@@ -1,0 +1,13 @@
+version: "3.9"
+services:
+  platform:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - RUST_LOG=info
+    restart: unless-stopped
+    volumes:
+      - platform-data:/data
+volumes:
+  platform-data:
