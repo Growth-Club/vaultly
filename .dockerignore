@@ -1,0 +1,6 @@
+target/
+.git/
+.github/
+.env
+__pycache__/
+*.pyc
