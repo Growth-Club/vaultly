@@ -16,4 +16,5 @@ USER platform
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
+ENV PLATFORM_DATA_DIR=/data
 CMD ["vaultly-platform"]

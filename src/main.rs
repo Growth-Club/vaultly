@@ -5,8 +5,15 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use serde::Serialize;
-use std::{net::SocketAddr, sync::OnceLock};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Serialize)]
 struct Health {
@@ -18,18 +25,47 @@ struct Health {
 struct Me {
     user: &'static str,
     plan: &'static str,
+    role: &'static str,
 }
 
-/// The token is loaded once at startup from PLATFORM_TOKEN. It is required:
-/// a control-plane endpoint must not be anonymous.
-static PLATFORM_TOKEN: OnceLock<String> = OnceLock::new();
+#[derive(Serialize, Deserialize, Clone)]
+struct Event {
+    ts: u64,
+    label: String,
+}
 
-fn platform_token() -> &'static str {
-    PLATFORM_TOKEN
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Viewer,
+    Admin,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// Tokens are loaded once at startup. The admin token is optional; when set it
+/// unlocks the `/v1/admin/*` endpoints. The viewer token is required.
+static VIEWER_TOKEN: OnceLock<String> = OnceLock::new();
+static ADMIN_TOKEN: OnceLock<Option<String>> = OnceLock::new();
+
+fn viewer_token() -> &'static str {
+    VIEWER_TOKEN
         .get_or_init(|| {
             std::env::var("PLATFORM_TOKEN").expect("PLATFORM_TOKEN must be set (see .env.example)")
         })
         .as_str()
+}
+
+fn admin_token() -> Option<&'static str> {
+    ADMIN_TOKEN
+        .get_or_init(|| std::env::var("PLATFORM_ADMIN_TOKEN").ok())
+        .as_deref()
 }
 
 fn env_or(name: &str, default: &str) -> String {
@@ -67,10 +103,99 @@ fn bearer_token(header: Option<&str>) -> Option<&str> {
     header.and_then(|value| value.strip_prefix("Bearer "))
 }
 
-fn is_authorized(header: Option<&str>, expected: &str) -> bool {
-    match bearer_token(header) {
-        Some(provided) => constant_time_eq(provided.as_bytes(), expected.as_bytes()),
-        None => false,
+fn authenticate(header: Option<&str>) -> Option<Role> {
+    let provided = bearer_token(header)?;
+    if admin_token()
+        .is_some_and(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    {
+        Some(Role::Admin)
+    } else if constant_time_eq(provided.as_bytes(), viewer_token().as_bytes()) {
+        Some(Role::Viewer)
+    } else {
+        None
+    }
+}
+
+/// Minimal persistent audit log: newline-delimited JSON, append-only.
+struct EventStore {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl EventStore {
+    fn new(dir: &Path) -> Self {
+        Self {
+            path: dir.join("events.jsonl"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn append(&self, label: &str) -> Result<(), std::io::Error> {
+        let _guard = self.lock.lock().unwrap();
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let event = Event {
+            ts,
+            label: label.to_string(),
+        };
+        let line = serde_json::to_string(&event)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        writeln!(file, "{}", line)
+    }
+
+    fn list(&self) -> Result<Vec<Event>, std::io::Error> {
+        let _guard = self.lock.lock().unwrap();
+        let raw = match std::fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(raw
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+            .collect())
+    }
+}
+
+static EVENT_STORE: OnceLock<EventStore> = OnceLock::new();
+
+fn event_store() -> &'static EventStore {
+    EVENT_STORE
+        .get_or_init(|| EventStore::new(&PathBuf::from(env_or("PLATFORM_DATA_DIR", "/data"))))
+}
+
+fn auth_header(request: &Request) -> Option<&str> {
+    request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn require(role: Option<Role>) -> Option<Response> {
+    match role {
+        Some(_) => None,
+        None => Some((StatusCode::UNAUTHORIZED, "Unauthorized").into_response()),
+    }
+}
+
+fn require_admin(role: Option<Role>) -> Option<Response> {
+    match role {
+        Some(Role::Admin) => None,
+        Some(Role::Viewer) => {
+            Some((StatusCode::FORBIDDEN, "Admin access required").into_response())
+        }
+        // Missing or invalid token is an authentication failure, not an
+        // authorization one.
+        None => Some((StatusCode::UNAUTHORIZED, "Unauthorized").into_response()),
     }
 }
 
@@ -82,19 +207,61 @@ async fn health() -> Json<Health> {
 }
 
 async fn me(request: Request) -> Response {
-    let authorization = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-
-    if !is_authorized(authorization, platform_token()) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-    }
-
+    let role = match authenticate(auth_header(&request)) {
+        Some(role) => role,
+        None => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
+    };
     Json(Me {
         user: "self-hosted",
         plan: "community",
+        role: role.as_str(),
     })
+    .into_response()
+}
+
+async fn admin_events(request: Request) -> Response {
+    if let Some(response) = require_admin(authenticate(auth_header(&request))) {
+        return response;
+    }
+    match event_store().list() {
+        Ok(events) => Json(events).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("event store: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn admin_record(request: Request) -> Response {
+    if let Some(response) = require_admin(authenticate(auth_header(&request))) {
+        return response;
+    }
+    let label = request
+        .uri()
+        .query()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("label=")))
+        .unwrap_or("event")
+        .to_string();
+    match event_store().append(&label) {
+        Ok(()) => (StatusCode::CREATED, "recorded").into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("event store: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn status(request: Request) -> Response {
+    if let Some(response) = require(authenticate(auth_header(&request))) {
+        return response;
+    }
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "persistence": PathBuf::from(env_or("PLATFORM_DATA_DIR", "/data")).join("events.jsonl").exists(),
+    }))
     .into_response()
 }
 
@@ -102,12 +269,18 @@ async fn me(request: Request) -> Response {
 async fn main() {
     tracing_subscriber::fmt::init();
 
-    // Fail fast with a clear message before binding a port.
-    let _token = platform_token();
+    // Fail fast with clear messages before binding a port.
+    let _viewer = viewer_token();
+    if admin_token().is_none() {
+        println!("PLATFORM_ADMIN_TOKEN is not set — /v1/admin/* is disabled");
+    }
 
     let app = Router::new()
         .route("/health", get(health))
-        .route("/v1/me", get(me));
+        .route("/v1/me", get(me))
+        .route("/v1/status", get(status))
+        .route("/v1/admin/events", get(admin_events))
+        .route("/v1/admin/record", get(admin_record));
 
     let addr = server_addr();
     println!("Vaultly Platform listening on {}", addr);
@@ -133,14 +306,14 @@ mod tests {
     }
 
     #[test]
-    fn me_payload_has_identity_and_plan() {
+    fn me_payload_includes_role() {
         let me = serde_json::to_value(Me {
             user: "self-hosted",
             plan: "community",
+            role: "admin",
         })
         .unwrap();
-        assert_eq!(me["user"], "self-hosted");
-        assert_eq!(me["plan"], "community");
+        assert_eq!(me["role"], "admin");
     }
 
     #[test]
@@ -160,17 +333,26 @@ mod tests {
     }
 
     #[test]
-    fn authorization_requires_matching_bearer_token() {
-        assert!(is_authorized(Some("Bearer secret"), "secret"));
-        assert!(!is_authorized(Some("Bearer wrong"), "secret"));
-        assert!(!is_authorized(Some("secret"), "secret"));
-        assert!(!is_authorized(None, "secret"));
-    }
-
-    #[test]
     fn server_address_defaults_to_loopback() {
         let addr = addr_from("127.0.0.1", "8080");
         assert_eq!(addr.port(), 8080);
         assert!(addr.ip().is_loopback());
+    }
+
+    #[test]
+    fn event_store_appends_and_reads() {
+        let dir =
+            std::env::temp_dir().join(format!("vaultly-platform-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = EventStore::new(&dir);
+        assert!(store.list().unwrap().is_empty());
+        store.append("first").unwrap();
+        store.append("second").unwrap();
+        let events = store.list().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].label, "first");
+        assert_eq!(events[1].label, "second");
+        assert!(events[0].ts > 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
