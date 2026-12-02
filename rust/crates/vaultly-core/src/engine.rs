@@ -2,28 +2,62 @@
 //! Both CLI and MCP server use this — same permissions, same audit, same security.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 
-use crate::crypto::SecretMeta;
+use crate::crypto::{derive_key, verify_password, SecretMeta};
 use crate::deploy::{
     approved_target_script, discover_deployment_spec, extract_secret_names, is_migration_file,
     migration_safety_verdict, parse_d1_migration_query, patch_d1_database_id, pending_migrations,
-    target_exec_allowed_keys, target_script_workdir, wrangler_d1_bindings, wrangler_r2_bindings,
-    D1Preflight, DeploymentProvider, DeploymentResult, DeploymentTarget, TargetExecResult,
-    TargetPreflight, APPROVED_TARGET_SCRIPTS,
+    target_exec_allowed_keys_for, target_script_workdir, wrangler_d1_bindings,
+    wrangler_r2_bindings, D1Preflight, DeploymentProvider, DeploymentResult, DeploymentTarget,
+    TargetExecResult, TargetPreflight, APPROVED_TARGET_SCRIPTS,
 };
 use crate::error::{Result, VaultError};
 use crate::policy::{CallerContext, Operation, PolicyEngine};
 use crate::scrubber::scrub_output;
 use crate::vault::VaultStore;
 use zeroize::{Zeroize, Zeroizing};
+
+/// Serialize resource provisioning within a process so two concurrent deploys
+/// cannot both create the same D1/R2 resource or race on config patching.
+static PROVISION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Cross-process provisioning lock. Held on a persistent file in the vault
+/// store so two Vaultly processes cannot create the same D1/R2 resource.
+#[cfg(unix)]
+fn acquire_provision_lock(store: &crate::vault::VaultStore) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = store.dir().join(".provision.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| VaultError::Policy(format!("cannot open provision lock: {e}")))?;
+    // Blocking is intentional: provisioning is rare and correctness matters.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(VaultError::Policy(format!(
+            "cannot acquire provision lock: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn acquire_provision_lock(_store: &crate::vault::VaultStore) -> Result<()> {
+    Ok(())
+}
 
 pub const MAX_BUFFER: usize = 5 * 1024 * 1024; // 5MB output cap per stream
 pub const DEFAULT_TIMEOUT_MS: u64 = 300_000; // 5 minutes
@@ -47,6 +81,64 @@ fn output_tail(output: &str, max: usize) -> String {
         chars[chars.len() - max..].iter().collect()
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Atomically replace a text file without following a pre-existing symlink.
+fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension(format!("vaultly-tmp-{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
+        let mut file = options.open(&tmp).map_err(|e| {
+            VaultError::Policy(format!(
+                "cannot create temporary file '{}': {e}",
+                tmp.display()
+            ))
+        })?;
+        file.write_all(text.as_bytes()).map_err(|e| {
+            VaultError::Policy(format!(
+                "cannot write temporary file '{}': {e}",
+                tmp.display()
+            ))
+        })?;
+        file.sync_all().map_err(|e| {
+            VaultError::Policy(format!(
+                "cannot sync temporary file '{}': {e}",
+                tmp.display()
+            ))
+        })?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+            .map_err(|e| VaultError::Policy(format!("cannot replace '{}': {e}", path.display())))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Recursively redact JSON string values. Scrubbing serialized JSON as plain
+/// text can break JSON syntax and previously fell back to the original,
+/// unscrubbed response; redacting decoded strings is fail-closed.
+fn scrub_json(value: &Value, secret_values: &[&str]) -> Value {
+    match value {
+        Value::String(text) => Value::String(scrub_output(text, secret_values)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| scrub_json(v, secret_values)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_json(v, secret_values)))
+                .collect(),
+        ),
+        _ => value.clone(),
     }
 }
 
@@ -249,12 +341,12 @@ impl VaultEngine {
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<()> {
-        // A killswitch (from another process, e.g. `vaultly kill`) refuses
-        // re-entry until explicitly cleared.
-        if self.store.is_killed() {
-            let _ = self.store.clear_killed(); // intentional re-open
-        }
+        // Verify the password before clearing a killswitch. A failed unlock
+        // must never disable the emergency lock.
         let key = self.store.unlock(password)?;
+        if self.store.is_killed() {
+            self.store.clear_killed()?; // intentional, verified re-open
+        }
         self.key = Some(key);
         self.unlocked_at = Some(Instant::now());
         self.last_activity = Instant::now();
@@ -291,12 +383,18 @@ impl VaultEngine {
     pub fn kill(&mut self, ctx: Option<&CallerContext>) {
         self.lock(ctx);
         let _ = self.store.set_killed();
-        if self.manages_keychain {
-            crate::keychain::delete_from_keychain();
-        }
+        let keychain_detail = if self.manages_keychain {
+            match crate::keychain::delete_from_keychain_result() {
+                Ok(()) => "keychain cleared".to_string(),
+                Err(crate::keychain::KeychainError::Absent) => "no keychain entry".to_string(),
+                Err(e) => format!("keychain clear failed: {e}"),
+            }
+        } else {
+            "keychain untouched".to_string()
+        };
         self.audit(
             "KILL",
-            "🚨 Killswitch activated — vault locked, keychain cleared",
+            &format!("🚨 Killswitch activated — vault locked, {keychain_detail}"),
             ctx,
         );
     }
@@ -385,10 +483,27 @@ impl VaultEngine {
                     "roles": p.roles,
                     "vault_roles": p.vault_roles,
                     "max_ops_per_minute": p.max_ops_per_minute,
+                    "allowed_sync_keys": p.allowed_sync_keys,
+                    "allowed_sync_destinations": p.allowed_sync_destinations,
                 })
             })
             .collect();
         serde_json::Value::Array(agents)
+    }
+
+    /// Read-only policy query for metadata tools that need to filter a
+    /// pre-existing list (targets, audit lines) without performing an op.
+    pub fn policy_allows(&self, ctx: &CallerContext, op: Operation, vault: &str) -> bool {
+        self.policy.check(Some(ctx), op, vault).is_ok()
+    }
+
+    fn sync_target_allowed(
+        &self,
+        ctx: Option<&CallerContext>,
+        key: &str,
+        destination: &str,
+    ) -> bool {
+        self.policy.sync_target_allowed(ctx, key, destination)
     }
 
     /// Central gate applied at the start of every operation: refuse when a
@@ -443,6 +558,26 @@ impl VaultEngine {
     /// is wiped when it drops. Store calls take `&[u8]` via deref coercion.
     fn require_unlocked_copy(&mut self) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(self.require_unlocked()?.to_vec()))
+    }
+
+    /// Snapshot every stored credential value for the MCP response scrubber.
+    /// This is an internal redaction input only; it is never serialized.
+    pub fn all_secret_values(&mut self) -> Vec<String> {
+        let Ok(key) = self.require_unlocked_copy() else {
+            return Vec::new();
+        };
+        let mut values = Vec::new();
+        for vault in self.store.list_vaults() {
+            if let Ok(secrets) = self.store.get_secrets(&vault, &key) {
+                values.extend(
+                    secrets
+                        .values()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        values
     }
 
     fn zero_key(&mut self) {
@@ -852,6 +987,28 @@ impl VaultEngine {
         self.store.get_secrets(vault_name, &key)
     }
 
+    /// Expiry is checked for direct brokerage too, not only for generic
+    /// subprocess injection. Any expired credential in `keys` that is actually
+    /// present in the vault fails the operation before a request is made.
+    fn reject_expired_keys(
+        &mut self,
+        vault_name: &str,
+        secrets: &Map<String, Value>,
+        keys: &[&str],
+    ) -> Result<()> {
+        let key = self.require_unlocked_copy()?;
+        let meta = self.store.get_secret_meta(vault_name, &key)?;
+        let expired = meta.iter().any(|(name, m)| {
+            m.expired && keys.contains(&name.as_str()) && secrets.contains_key(name)
+        });
+        if expired {
+            return Err(VaultError::Policy(
+                "An approved credential has expired".into(),
+            ));
+        }
+        Ok(())
+    }
+
     // ─── Command Execution (with scrubbing) ───────────────
 
     pub async fn run(
@@ -884,6 +1041,16 @@ impl VaultEngine {
     ) -> Result<RunResult> {
         let vault_exists = self.store.vault_exists(vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         // `allowed_keys` restricts which secrets are injected into the child
         // (env allowlist). None = inject every secret in the vault.
         let allowed = |key: &str| match opts.allowed_keys {
@@ -917,13 +1084,18 @@ impl VaultEngine {
             });
         }
 
+        // Audit metadata must never become a plaintext backup of a credential
+        // supplied on the command line. Scrub copies of the values before
+        // recording anything.
+        let scrubbed_args = scrub_output(&args.join(" "), &secret_values);
+        let scrubbed_command = scrub_output(command, &secret_values);
         self.audit(
             audit_action,
             &format!(
                 "vault={} cmd=\"{} {}\" secrets=[{}]",
                 vault_name,
-                command,
-                args.join(" "),
+                scrubbed_command,
+                scrubbed_args,
                 secret_keys.join(",")
             ),
             ctx,
@@ -959,6 +1131,7 @@ impl VaultEngine {
                 &env,
                 opts.cwd,
                 opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+                None,
             )
             .await?;
 
@@ -1026,6 +1199,7 @@ impl VaultEngine {
             &[],
             opts.cwd,
             opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
+            None,
         )
         .await
     }
@@ -1039,6 +1213,7 @@ impl VaultEngine {
         ctx: Option<&CallerContext>,
     ) -> Result<DeploymentResult> {
         target.validate().map_err(VaultError::Policy)?;
+        Self::verify_target_config_digest(target)?;
         self.op(ctx, Operation::Deploy, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
 
@@ -1080,6 +1255,7 @@ impl VaultEngine {
                 "Deployment account changed during build".into(),
             ));
         }
+        Self::verify_target_config_digest(target)?;
 
         // End-to-end provisioning: declared D1/R2 storage exists before
         // publish, so first deploys succeed without manual setup.
@@ -1165,12 +1341,26 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
                 // guards (remote migrations and required secret checks) while
                 // Vaultly injects only the approved Cloudflare credentials.
                 // Legacy human targets retain the old fixed Wrangler path.
-                let allowed_keys = [
-                    "CLOUDFLARE_API_TOKEN".to_string(),
-                    "CLOUDFLARE_EMAIL".to_string(),
-                    "CLOUDFLARE_API_KEY".to_string(),
-                    "CLOUDFLARE_ACCOUNT_ID".to_string(),
-                ];
+                // Inject exactly one authentication method: a scoped token
+                // when present, otherwise the email/global-key pair. Never
+                // hand both to repository tooling.
+                let auth_secrets = self.read_secrets(&target.vault)?;
+                let allowed_keys: Vec<String> = if auth_secrets
+                    .get("CLOUDFLARE_API_TOKEN")
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    vec![
+                        "CLOUDFLARE_API_TOKEN".to_string(),
+                        "CLOUDFLARE_ACCOUNT_ID".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "CLOUDFLARE_EMAIL".to_string(),
+                        "CLOUDFLARE_API_KEY".to_string(),
+                        "CLOUDFLARE_ACCOUNT_ID".to_string(),
+                    ]
+                };
                 let result = if target.worker_package_deploy {
                     self.run_with_secrets(
                         &target.vault,
@@ -1258,6 +1448,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         ctx: Option<&CallerContext>,
     ) -> Result<TargetExecResult> {
         target.validate().map_err(VaultError::Policy)?;
+        Self::verify_target_config_digest(target)?;
         self.op(ctx, Operation::Run, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
 
@@ -1338,7 +1529,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             }
         }
 
-        let allowed = target_exec_allowed_keys();
+        let allowed = target_exec_allowed_keys_for(script_name);
         let script_dir_str = script_dir.to_string_lossy().to_string();
         let result = self
             .run_with_secrets(
@@ -1390,6 +1581,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         ctx: Option<&CallerContext>,
     ) -> Result<TargetPreflight> {
         target.validate().map_err(VaultError::Policy)?;
+        Self::verify_target_config_digest(target)?;
         self.op(ctx, Operation::Deploy, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
 
@@ -1529,7 +1721,12 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         let pending = pending_migrations(&local_files, &applied);
         let mut verdicts = Vec::new();
         for file in &pending {
-            let sql = fs::read_to_string(dir.join(file)).unwrap_or_default();
+            let sql = match fs::read_to_string(dir.join(file)) {
+                Ok(sql) => sql,
+                Err(e) => {
+                    return blank(format!("cannot read migration '{file}': {e}"));
+                }
+            };
             verdicts.push(migration_safety_verdict(file, &sql));
         }
         D1Preflight {
@@ -1561,6 +1758,29 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         } else {
             None
         }
+    }
+
+    /// Reject a Wrangler config that changed after adoption. Legacy targets
+    /// without a recorded digest keep their prior behavior.
+    fn verify_target_config_digest(target: &DeploymentTarget) -> Result<()> {
+        let (Some(path), Some(expected)) = (&target.config_path, &target.config_digest) else {
+            return Ok(());
+        };
+        let path = Path::new(path);
+        let bytes = fs::read(path).map_err(|e| {
+            VaultError::Policy(format!(
+                "recorded Wrangler config '{}' is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if actual != *expected {
+            return Err(VaultError::Policy(format!(
+                "Wrangler config '{}' changed since adoption; re-adopt the target",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Bucket names from an R2 list response, accepting both the bare-array
@@ -1602,6 +1822,8 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         target: &DeploymentTarget,
         ctx: Option<&CallerContext>,
     ) -> Result<()> {
+        let _provision_guard = PROVISION_LOCK.lock().await;
+        let _cross_process_lock = acquire_provision_lock(&self.store)?;
         let Some(config_path) = Self::default_wrangler_config(&target.project_dir) else {
             return Ok(());
         };
@@ -1639,7 +1861,13 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
                     .find(|(name, _)| name == &binding.database_name)
                 {
                     Some((_, uuid)) if uuid == &binding.database_id => {}
-                    Some((_, uuid)) => {
+                    Some((_, uuid))
+                        if binding.database_id.starts_with("00000000-")
+                            || binding.database_id.eq_ignore_ascii_case("placeholder") =>
+                    {
+                        // Explicit provisioning placeholder: adopt the name-matched
+                        // database only for a target registered with allowCreate.
+                        let _ = uuid;
                         let text =
                             raw.get_or_insert(fs::read_to_string(&config_path).map_err(|e| {
                                 VaultError::Policy(format!(
@@ -1654,6 +1882,12 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
                             &format!("database={} target={}", binding.database_name, target.id),
                             ctx,
                         );
+                    }
+                    Some((_, _)) => {
+                        return Err(VaultError::Policy(format!(
+                            "D1 database '{}' exists with a different UUID than the explicit database_id; refusing to rebind it",
+                            binding.database_name
+                        )));
                     }
                     None => {
                         let created = self
@@ -1700,12 +1934,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
                 }
             }
             if let Some(text) = raw {
-                fs::write(&config_path, text).map_err(|e| {
-                    VaultError::Policy(format!(
-                        "cannot update database_id in '{}': {e}; set it manually",
-                        config_path.display()
-                    ))
-                })?;
+                atomic_write_text(&config_path, &text)?;
             }
         }
 
@@ -1825,6 +2054,18 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         // from the vault above, and only the config-derived project name in
         // that account can ever be created — no arbitrary names.
         let provisioning = !resource_exists;
+        let config_bytes = fs::read(config_path).map_err(|e| {
+            VaultError::Policy(format!(
+                "cannot read Wrangler config '{}': {e}",
+                config_path.display()
+            ))
+        })?;
+        let config_digest = blake3::hash(&config_bytes).to_hex().to_string();
+        let config_path_str = config_path
+            .canonicalize()
+            .unwrap_or_else(|_| config_path.to_path_buf())
+            .to_string_lossy()
+            .to_string();
 
         let target = DeploymentTarget {
             id: spec.target_id(&account_id),
@@ -1839,6 +2080,8 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             worker_package_deploy: spec.worker_package_deploy,
             compatibility_date: spec.compatibility_date,
             compatibility_flags: spec.compatibility_flags,
+            config_path: Some(config_path_str),
+            config_digest: Some(config_digest),
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         };
         target.validate().map_err(VaultError::Policy)?;
@@ -1901,6 +2144,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         }
 
         let secrets = self.read_secrets(&target.vault)?;
+        self.reject_expired_keys(
+            &target.vault,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let api_headers = Self::build_cf_headers(&target.vault, &secrets)?;
         let client = reqwest::Client::new();
         let base = format!(
@@ -2136,6 +2389,86 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
 
     // ─── Spawn (timeout + output cap) ─────────────────────
 
+    /// Resolve a subprocess executable without trusting an agent-controlled
+    /// PATH. In production only fixed system directories (plus an explicitly
+    /// configured owner path) are searched. Tests keep the full PATH so they
+    /// can inject hermetic fake binaries.
+    /// A candidate is trusted only when it is a regular executable file that no
+    /// group or other user can replace, and is owned by root or the current
+    /// user. Symlinks are followed here; the resolved target must still pass
+    /// these checks.
+    fn trusted_executable_ok(path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            let mode = meta.permissions().mode();
+            if mode & 0o111 == 0 || mode & 0o022 != 0 {
+                return false;
+            }
+            let uid = meta.uid();
+            uid == 0 || uid == unsafe { libc::geteuid() }
+        }
+        #[cfg(not(unix))]
+        {
+            path.is_file()
+        }
+    }
+
+    fn resolve_trusted_executable(command: &str) -> Result<PathBuf> {
+        if command.contains('/') || command.contains('\\') {
+            let path = PathBuf::from(command);
+            return if Self::trusted_executable_ok(&path) {
+                Ok(path)
+            } else {
+                Err(VaultError::Policy(format!(
+                    "executable not found: {command}"
+                )))
+            };
+        }
+        let dirs: Vec<PathBuf> = {
+            #[cfg(test)]
+            {
+                std::env::var_os("PATH")
+                    .map(|p| std::env::split_paths(&p).collect())
+                    .unwrap_or_default()
+            }
+            #[cfg(not(test))]
+            {
+                let mut dirs: Vec<PathBuf> = [
+                    "/usr/local/sbin",
+                    "/usr/local/bin",
+                    "/usr/sbin",
+                    "/usr/bin",
+                    "/sbin",
+                    "/bin",
+                ]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+                if let Some(extra) = std::env::var_os("VAULTLY_TRUSTED_PATH") {
+                    dirs.extend(std::env::split_paths(&extra));
+                }
+                dirs
+            }
+        };
+        for dir in dirs {
+            let candidate = dir.join(command);
+            if !Self::trusted_executable_ok(&candidate) {
+                continue;
+            }
+            return Ok(candidate);
+        }
+        Err(VaultError::Policy(format!(
+            "executable '{command}' was not found in the trusted PATH"
+        )))
+    }
+
     async fn spawn(
         &mut self,
         command: &str,
@@ -2143,21 +2476,58 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         env: &[(String, String)],
         cwd: Option<&str>,
         timeout_ms: u64,
+        stdin_data: Option<&str>,
     ) -> Result<RunResult> {
         let injected_keys: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
-        let mut child = TokioCommand::new(command);
+        let program = Self::resolve_trusted_executable(command)?;
+        // The child needs its own directory (and any trusted extra dirs) on
+        // PATH so interpreter shebangs such as `#!/usr/bin/env node` resolve.
+        let mut child = TokioCommand::new(&program);
         child
             .env_clear()
             .kill_on_drop(true)
             .args(args)
             .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
+            .stdin(if stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Keep command discovery working after env_clear(). Secrets remain
-        // isolated because only PATH is restored from the parent process;
-        // all other inherited environment variables stay excluded.
-        if let Some(path) = std::env::var_os("PATH") {
+        // Use only the trusted PATH used for resolution above; all other
+        // inherited environment variables remain excluded.
+        let path = {
+            #[cfg(test)]
+            {
+                std::env::var_os("PATH")
+            }
+            #[cfg(not(test))]
+            {
+                let mut dirs: Vec<PathBuf> = [
+                    "/usr/local/sbin",
+                    "/usr/local/bin",
+                    "/usr/sbin",
+                    "/usr/bin",
+                    "/sbin",
+                    "/bin",
+                ]
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+                if let Some(extra) = std::env::var_os("VAULTLY_TRUSTED_PATH") {
+                    dirs.extend(std::env::split_paths(&extra));
+                }
+                if let Some(dir) = program.parent() {
+                    dirs.push(dir.to_path_buf());
+                }
+                Some(
+                    std::env::join_paths(dirs)
+                        .unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin")),
+                )
+            }
+        };
+        if let Some(path) = path {
             child.env("PATH", path);
         }
         if let Some(dir) = cwd {
@@ -2172,6 +2542,12 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             .map_err(|e| VaultError::Policy(format!("Failed to start '{}': {}", command, e)))?;
         #[cfg(unix)]
         let group = CommandGroup(child.id().unwrap_or(0) as i32);
+        if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+            stdin
+                .write_all(data.as_bytes())
+                .await
+                .map_err(|e| VaultError::CommandSpawn(command.to_string(), e.to_string()))?;
+        }
         let mut stdout = child.stdout.take().ok_or_else(|| {
             VaultError::CommandSpawn(command.to_string(), "stdout pipe missing".into())
         })?;
@@ -2297,6 +2673,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     ) -> Result<ApiResult> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
 
         self.audit(
@@ -2326,12 +2712,8 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             .await
             .map_err(|e| VaultError::Policy(format!("Invalid response: {}", e)))?;
 
-        // Scrub credentials from response (in case they're echoed back)
-        let scrubbed = scrub_output(
-            &serde_json::to_string_pretty(&data).unwrap_or_default(),
-            &Self::cf_secret_values(&secrets),
-        );
-        let data: Value = serde_json::from_str(&scrubbed).unwrap_or(data);
+        // Scrub credentials from response (in case they're echoed back).
+        let data = scrub_json(&data, &Self::cf_secret_values(&secrets));
 
         Ok(ApiResult { status, data })
     }
@@ -2339,6 +2721,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     /// Resolve the Cloudflare account ID for a vault (account-level endpoints).
     pub fn cf_account_id(&mut self, vault_name: &str) -> Result<String> {
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         secrets
             .get("CLOUDFLARE_ACCOUNT_ID")
             .and_then(|v| v.as_str())
@@ -2379,6 +2771,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     ) -> Result<ApiResult> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
         self.audit(
             "CF_API",
@@ -2595,6 +2997,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     ) -> Result<(String, Vec<String>)> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
         let account_id = secrets
             .get("CLOUDFLARE_ACCOUNT_ID")
@@ -2649,6 +3061,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     ) -> Result<Vec<Value>> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
         let account_id = secrets
             .get("CLOUDFLARE_ACCOUNT_ID")
@@ -2819,8 +3241,19 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         if action == "set" && value.is_none() {
             return Err(VaultError::RequiredField("value".into(), "set".into()));
         }
+        let submitted_value = value.map(str::to_owned);
 
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
         let account_id = secrets
             .get("CLOUDFLARE_ACCOUNT_ID")
@@ -2880,11 +3313,11 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             .json()
             .await
             .map_err(|e| VaultError::Policy(e.to_string()))?;
-        let scrubbed = scrub_output(
-            &serde_json::to_string_pretty(&data).unwrap_or_default(),
-            &Self::cf_secret_values(&secrets),
-        );
-        let data: Value = serde_json::from_str(&scrubbed).unwrap_or(data);
+        let mut values = Self::cf_secret_values(&secrets);
+        if let Some(value) = submitted_value.as_deref() {
+            values.push(value);
+        }
+        let data = scrub_json(&data, &values);
 
         Ok(ApiResult { status, data })
     }
@@ -2966,6 +3399,16 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     ) -> Result<(bool, String)> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
+        self.reject_expired_keys(
+            vault_name,
+            &secrets,
+            &[
+                "CLOUDFLARE_API_TOKEN",
+                "CLOUDFLARE_EMAIL",
+                "CLOUDFLARE_API_KEY",
+                "CLOUDFLARE_ACCOUNT_ID",
+            ],
+        )?;
         let token = secrets.get("CLOUDFLARE_API_TOKEN").and_then(|v| v.as_str());
         let email = secrets.get("CLOUDFLARE_EMAIL").and_then(|v| v.as_str());
         let api_key = secrets.get("CLOUDFLARE_API_KEY").and_then(|v| v.as_str());
@@ -3089,6 +3532,11 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         if source_key.trim().is_empty() || source_key.chars().any(|c| c.is_control()) {
             return Err(VaultError::Policy("source key name is invalid".into()));
         }
+        if !self.sync_target_allowed(ctx, source_key, repo) {
+            return Err(VaultError::Policy(
+                "GitHub sync destination or source key is not allowed by the agent policy".into(),
+            ));
+        }
         let key = self.require_unlocked_copy()?;
         if self
             .store
@@ -3122,35 +3570,28 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             ),
             ctx,
         );
-        // Fixed script: names travel via env (no shell parsing of agent
-        // input), and the secret value is piped on STDIN. It must never be
-        // passed via `--body`, which would expose it in `gh`'s argv (visible
-        // to any local process via `ps`). Nothing agent-controlled appears on
-        // the command line. The optional environment flag is interpolated only
-        // after strict validation (no quotes, spaces, or shell metacharacters).
-        let env_flag = env.map(|e| format!(" --env \"{e}\"")).unwrap_or_default();
-        let script = format!(
-            "printf '%s' \"$VAULTLY_SYNC_BODY\" | gh secret set \"$VAULTLY_SYNC_SECRET\" --repo \"$VAULTLY_SYNC_REPO\"{env_flag}"
-        );
-        let mut child_env = vec![
-            ("VAULTLY_SYNC_SECRET".to_string(), secret_name.to_string()),
-            ("VAULTLY_SYNC_REPO".to_string(), repo.to_string()),
-            ("VAULTLY_SYNC_BODY".to_string(), value.to_string()),
+        // Invoke `gh` directly: validated names are argv values, and the
+        // credential is written only to the child's stdin. Neither the value
+        // nor a shell interpolation appears in any process environment.
+        let mut args = vec![
+            "secret".to_string(),
+            "set".to_string(),
+            secret_name.to_string(),
+            "--repo".to_string(),
+            repo.to_string(),
         ];
+        if let Some(env) = env {
+            args.push("--env".to_string());
+            args.push(env.to_string());
+        }
         // `gh` authenticates via the human's config file (~/.config/gh); the
-        // spawn environment is otherwise cleared, so HOME must be restored
-        // for `gh` to find it. HOME itself is not secret.
+        // spawn environment is otherwise cleared, so HOME must be restored.
+        let mut child_env = Vec::new();
         if let Some(home) = std::env::var_os("HOME") {
             child_env.push(("HOME".to_string(), home.to_string_lossy().into_owned()));
         }
         let result = self
-            .spawn(
-                "sh",
-                &["-c".to_string(), script.to_string()],
-                &child_env,
-                None,
-                120_000,
-            )
+            .spawn("gh", &args, &child_env, None, 120_000, Some(value))
             .await
             .map_err(|e| VaultError::Policy(format!("GitHub sync failed to start: {}", e)))?;
         // Scrub before any error text can reach the caller.
@@ -3218,6 +3659,11 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         }
         if let Some(team) = team_id {
             Self::validate_vercel_slug(team, "team id")?;
+        }
+        if !self.sync_target_allowed(ctx, source_key, &project) {
+            return Err(VaultError::Policy(
+                "Vercel sync destination or source key is not allowed by the agent policy".into(),
+            ));
         }
         if source_key.trim().is_empty() || source_key.chars().any(char::is_control) {
             return Err(VaultError::Policy("source key name is invalid".into()));
@@ -3312,10 +3758,25 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     pub fn get_encrypted_vaults(&self) -> Map<String, Value> {
         self.store.get_encrypted_vaults()
     }
+    /// Fail-closed variant for backup creation: any unreadable or corrupt
+    /// vault aborts the backup instead of producing a partial archive.
+    pub fn try_get_encrypted_vaults(&self) -> Result<Map<String, Value>> {
+        self.store.try_get_encrypted_vaults()
+    }
     /// KDF material (salt/verifier) for a backup, so the backup can be restored
     /// into a fresh VAULTLY_DIR with only the master password.
     pub fn get_config_for_backup(&self) -> Result<crate::crypto::VaultConfig> {
         self.store.get_config_for_backup()
+    }
+    /// Verify a candidate password against the store's own verifier before it
+    /// is reused for encrypted export/import.
+    pub fn verify_master_password(&self, password: &str) -> Result<bool> {
+        if password.is_empty() {
+            return Ok(false);
+        }
+        let config = self.store.load_config()?;
+        let key = derive_key(password, &config.salt)?;
+        Ok(verify_password(&config.verifier, &key))
     }
     /// Install backup KDF material into an uninitialized store.
     pub fn restore_config(&self, config: &crate::crypto::VaultConfig) -> Result<()> {
@@ -3343,6 +3804,9 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         password: &str,
         ctx: Option<&CallerContext>,
     ) -> Result<crate::crypto::EncryptedExport> {
+        if let Some(ctx) = ctx {
+            self.op(Some(ctx), Operation::ReadKeys, vault_name)?;
+        }
         let key = self.require_unlocked_copy()?;
         let entries = self.store.get_secret_entries(vault_name, &key)?;
         if entries.is_empty() {
@@ -3376,6 +3840,9 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         } else {
             target_vault
         };
+        if let Some(ctx) = ctx {
+            self.op(Some(ctx), Operation::Write, vault)?;
+        }
         let count = entries.len();
         for (key, entry) in &entries {
             let key_material = self.require_unlocked_copy()?;
@@ -3502,6 +3969,13 @@ struct DeployFile {
 }
 
 fn collect_deploy_files(root: &Path) -> Result<Vec<DeployFile>> {
+    let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(VaultError::Policy(
+            "Pages output directory must not be a symlink".into(),
+        ));
+    }
+    let _canonical_root = fs::canonicalize(root)?;
     let mut paths = Vec::new();
     collect_deploy_paths(root, root, &mut paths)?;
     let mut files = Vec::with_capacity(paths.len());
@@ -3549,10 +4023,16 @@ fn pages_asset_ignored(rel: &str) -> bool {
             | ".DS_Store"
             | "node_modules"
             | ".git"
+            | ".env"
+            | ".dev.vars"
+            | ".npmrc"
     ) || rel.starts_with("_worker.js/")
         || rel.starts_with("functions/")
         || rel.starts_with("node_modules/")
         || rel.starts_with(".git/")
+        || rel.starts_with(".env.")
+        || rel.starts_with(".dev.vars.")
+        || rel.starts_with(".npmrc.")
 }
 
 /// Build the multipart blob Cloudflare expects in the `_worker.bundle` field
@@ -3797,6 +4277,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn trusted_executable_resolution_rejects_missing_binary() {
+        assert!(VaultEngine::resolve_trusted_executable("vaultly-no-such-executable").is_err());
+    }
+
+    fn grant_op(engine: &mut VaultEngine, operation: Operation) {
+        engine.set_agent_policies(vec![crate::policy::AgentPolicy {
+            name: "test-agent".into(),
+            allowed_vaults: crate::policy::AllowedVaults::All,
+            allowed_operations: crate::policy::AllowedOperations::List(vec![operation]),
+            roles: Default::default(),
+            vault_roles: Default::default(),
+            max_ops_per_minute: 60,
+            allowed_sync_keys: None,
+            allowed_sync_destinations: None,
+            created_at: "2020-01-01T00:00:00Z".into(),
+        }]);
+    }
+
+    fn grant_vercel_ops(engine: &mut VaultEngine) {
+        engine.set_agent_policies(vec![crate::policy::AgentPolicy {
+            name: "test-agent".into(),
+            allowed_vaults: crate::policy::AllowedVaults::All,
+            allowed_operations: crate::policy::AllowedOperations::List(vec![
+                Operation::Write,
+                Operation::SecretSync,
+            ]),
+            roles: Default::default(),
+            vault_roles: Default::default(),
+            max_ops_per_minute: 60,
+            allowed_sync_keys: None,
+            allowed_sync_destinations: None,
+            created_at: "2020-01-01T00:00:00Z".into(),
+        }]);
+    }
+
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir() -> PathBuf {
@@ -3884,6 +4400,7 @@ mod tests {
     async fn github_sync_copies_value_without_exposing_it() {
         use std::os::unix::fs::PermissionsExt;
         let (mut engine, dir) = setup();
+        grant_op(&mut engine, Operation::GithubSync);
         let fake_value = "gh-sync-fake-cloudflare-token-abcdef123456";
         engine
             .add_secret("cf-test", "CLOUDFLARE_API_TOKEN", fake_value, None)
@@ -3898,7 +4415,7 @@ mod tests {
         std_fs::write(
             bindir.join("gh"),
             format!(
-                "#!/bin/sh\nprintf '%s' \"$VAULTLY_SYNC_BODY\" > '{}'\nprintf '%s|%s' \"$VAULTLY_SYNC_SECRET\" \"$VAULTLY_SYNC_REPO\" > '{}'\nprintf '%s' \"$*\" > '{}'\n",
+                "#!/bin/sh\ncat > '{}'\nprintf '%s|%s' \"$3\" \"$5\" > '{}'\nprintf '%s' \"$*\" > '{}'\n",
                 marker.display(),
                 argmarker.display(),
                 argvmarker.display()
@@ -3937,7 +4454,8 @@ mod tests {
             .await
             .unwrap();
         std::env::set_var("PATH", old_path);
-        // The value reached `gh` stdin-equivalent (env body) byte-for-byte.
+        // The value reached `gh` stdin byte-for-byte and was not placed in
+        // the child environment.
         assert_eq!(std_fs::read_to_string(&marker).unwrap(), fake_value);
         assert_eq!(
             std_fs::read_to_string(&argmarker).unwrap(),
@@ -3951,8 +4469,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_destination_allowlist_blocks_unlisted_repo() {
+        let (mut engine, _dir) = setup();
+        engine.set_agent_policies(vec![crate::policy::AgentPolicy {
+            name: "test-agent".into(),
+            allowed_vaults: crate::policy::AllowedVaults::All,
+            allowed_operations: crate::policy::AllowedOperations::List(vec![Operation::GithubSync]),
+            allowed_sync_keys: Some(vec!["CLOUDFLARE_API_TOKEN".into()]),
+            allowed_sync_destinations: Some(vec!["owner/allowed".into()]),
+            roles: Default::default(),
+            vault_roles: Default::default(),
+            max_ops_per_minute: 60,
+            created_at: "2020-01-01T00:00:00Z".into(),
+        }]);
+        engine
+            .add_secret("cf-test", "CLOUDFLARE_API_TOKEN", "v", None)
+            .unwrap();
+        let err = engine
+            .sync_github_secret(
+                "cf-test",
+                "CLOUDFLARE_API_TOKEN",
+                "owner/other",
+                "TOKEN",
+                None,
+                Some(&agent_ctx()),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not allowed by the agent policy"), "{err}");
+    }
+
+    #[tokio::test]
     async fn github_sync_missing_key_reports_names_only() {
         let (mut engine, _dir) = setup();
+        grant_op(&mut engine, Operation::GithubSync);
         engine
             .add_secret("cf-test", "OTHER_KEY", "v", None)
             .unwrap();
@@ -4100,6 +4651,8 @@ mod tests {
             roles: Default::default(),
             vault_roles: Default::default(),
             max_ops_per_minute: 60,
+            allowed_sync_keys: None,
+            allowed_sync_destinations: None,
             created_at: "2020-01-01T00:00:00Z".into(),
         }]);
 
@@ -4147,6 +4700,7 @@ mod tests {
                 &[],
                 None,
                 1000,
+                None,
             )
             .await
             .unwrap();
@@ -4159,6 +4713,7 @@ mod tests {
                 &[],
                 None,
                 100,
+                None,
             )
             .await
             .unwrap();
@@ -4171,6 +4726,7 @@ mod tests {
                 &[],
                 None,
                 1000,
+                None,
             )
             .await
             .unwrap();
@@ -4237,6 +4793,8 @@ mod tests {
             worker_package_deploy: true,
             compatibility_date: None,
             compatibility_flags: Vec::new(),
+            config_path: None,
+            config_digest: None,
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         engine
@@ -4829,6 +5387,8 @@ mod tests {
             roles: Default::default(),
             vault_roles: Default::default(),
             max_ops_per_minute: 60,
+            allowed_sync_keys: None,
+            allowed_sync_destinations: None,
             created_at: "2020-01-01T00:00:00Z".into(),
         }]);
 
@@ -5681,6 +6241,8 @@ mod tests {
             worker_package_deploy: true,
             compatibility_date: None,
             compatibility_flags: Vec::new(),
+            config_path: None,
+            config_digest: None,
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }
@@ -5893,7 +6455,7 @@ mod tests {
             r#"{
           "name": "w",
           "d1_databases": [
-            {"binding": "DB", "database_name": "have-db", "database_id": "stale-id"},
+            {"binding": "DB", "database_name": "have-db", "database_id": "00000000-0000-4000-8000-000000000001"},
             {"binding": "DB2", "database_name": "need-db", "database_id": "00000000-0000-4000-8000-000000000000"}
           ],
           "r2_buckets": [
@@ -5945,6 +6507,8 @@ mod tests {
             worker_package_deploy: true,
             compatibility_date: None,
             compatibility_flags: Vec::new(),
+            config_path: None,
+            config_digest: None,
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
         };
         engine
@@ -6095,6 +6659,7 @@ mod tests {
     #[tokio::test]
     async fn vercel_env_sync_posts_encrypted_value_without_leaking_it() {
         let (mut engine, _dir) = setup();
+        grant_vercel_ops(&mut engine);
         engine
             .add_secret(
                 "vercel",
@@ -6148,6 +6713,7 @@ mod tests {
     #[tokio::test]
     async fn vercel_env_sync_rejects_unknown_target_and_missing_token() {
         let (mut engine, _dir) = setup();
+        grant_vercel_ops(&mut engine);
         engine
             .add_secret("vercel", "APP_KEY", "value", Some(&agent_ctx()))
             .unwrap();
@@ -6198,6 +6764,10 @@ mod pages_deploy_tests {
             "functions/api/[[path]].ts",
             "node_modules/pkg/index.js",
             ".git/config",
+            ".env",
+            ".env.production",
+            ".dev.vars",
+            ".npmrc",
         ] {
             assert!(pages_asset_ignored(path), "{path} should be ignored");
         }

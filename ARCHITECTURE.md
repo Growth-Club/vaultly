@@ -9,12 +9,12 @@ not exist in this repository and have been removed from the documentation.
 
 | Metric | Actual |
 |---|---|
-| Rust LOC | 19,513 (vaultly-core 11,833 / vaultly 5,398 / vaultly-mcp 2,282) |
+| Rust LOC | ~20,553 including tests (vaultly-core ~12,511 / vaultly ~5,713 / vaultly-mcp ~2,329) |
 | Crates | 3 (`vaultly-core`, `vaultly`, `vaultly-mcp`) |
-| Public core modules | 9 (`engine`, `vault`, `deploy`, `policy`, `crypto`, `scrubber`, `keychain`, `keychain_linux`, `generate`, `error`) |
+| Public core modules | 9 (`engine`, `vault`, `deploy`, `policy`, `crypto`, `scrubber`, `keychain`, `generate`, `error`; Linux keychain backend is private) |
 | MCP tools | 38 (`vaultly-mcp/src/lib.rs` `tools/list` + dispatch) |
-| CLI subcommands | 36 (`vaultly/src/main.rs`) |
-| Tests | 203 (`#[test]` / `#[tokio::test]`, including proptests) |
+| CLI subcommands | 38 (`vaultly/src/main.rs`) |
+| Tests | 240 passing, 1 ignored (`#[test]` / `#[tokio::test]`, including proptests) |
 | Interfaces | MCP over stdio (JSON-RPC 2.0) and the `vaultly` CLI |
 | TUI / HTTP server / templates | **not implemented** |
 
@@ -23,10 +23,10 @@ not exist in this repository and have been removed from the documentation.
 ### MCP server (`vaultly-mcp`)
 
 A hand-rolled JSON-RPC 2.0 server speaking over stdio. It advertises 38 tools,
-including vault CRUD, `run` with approved keys, secret references (`${KEY}`),
-diff/history/rollback/trash, Cloudflare discovery and DNS/Worker operations,
-GitHub/Vercel secret sync, and deployment operations. No tool returns raw
-secret values; values are scrubbed from all output.
+including vault CRUD, history/rollback/trash, Cloudflare discovery and
+DNS/Worker operations, owner-gated GitHub/Vercel secret sync, and deployment
+operations. There is no agent `run` tool and no secret-reference interpolation
+at the MCP boundary. No tool returns raw secret values.
 
 ### CLI (`vaultly`)
 
@@ -53,7 +53,7 @@ and scrubs its output. `read_value` is blocked for agents by default policy.
   and per-key allowlists, owner-managed `agent-policy.json`, rate limits.
 - **Scrubber** (`scrubber.rs`, 284 LOC): exact, URL/base64/quoted, prefix/suffix,
   and interior-fragment redaction; char-boundary-safe for multibyte secrets.
-- **Session**: 120-minute auto-lock, key wiped on lock/TTL/drop, persistent
+- **Session**: 60-minute CLI / 120-minute MCP TTL, key wiped on lock/TTL/drop, persistent
   killswitch, SHA-256 hash-chained JSON audit log (`audit.log`).
 - **OS unlock**: macOS Keychain (`keychain.rs`, 205 LOC) and Linux Secret
   Service over encrypted D-Bus (`keychain_linux.rs`, 168 LOC).

@@ -3,8 +3,10 @@
 //! if a child process leaks them in stdout/stderr, we catch them here.
 //! Mirrors the TypeScript scrubber exactly.
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
 
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -33,6 +35,76 @@ fn escape_regex(value: &str) -> String {
     out
 }
 
+/// Lowercase only `%AB` escape triplets, leaving literal characters alone.
+fn lowercase_percent_escapes(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1].to_ascii_lowercase() as char);
+            out.push(bytes[i + 2].to_ascii_lowercase() as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Every textual representation we know how to recognize. Keeping this as a
+/// list of explicit variants avoids case-insensitive matching of short values.
+fn replacement_variants(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |v: String| {
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push(value.to_string());
+    push(value.nfc().collect());
+    push(value.nfd().collect());
+
+    let uri = encode_uri_component(value);
+    push(uri.clone());
+    push(lowercase_percent_escapes(&uri));
+    let form = uri.replace("%20", "+");
+    push(form.clone());
+    push(lowercase_percent_escapes(&form));
+
+    for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+        push(engine.encode(value.as_bytes()));
+    }
+
+    // JSON escaping of the inner string (without the surrounding quotes).
+    if let Ok(json) = serde_json::to_string(value) {
+        if json.len() >= 2 {
+            push(json[1..json.len() - 1].to_string());
+        }
+    }
+    out
+}
+
+/// Pick a marker that cannot reintroduce any known secret.
+fn redaction_marker(secret_values: &[&str]) -> &'static str {
+    const CANDIDATES: [&str; 3] = [REDACTED, "[FILTERED]", "[HIDDEN]"];
+    for candidate in CANDIDATES {
+        if !secret_values
+            .iter()
+            .any(|secret| !secret.is_empty() && candidate.contains(*secret))
+        {
+            return candidate;
+        }
+    }
+    "[X]"
+}
+
 /// Scrub all known secret values from output text.
 /// Handles: exact, URL-encoded, base64, quoted, prefix/suffix partials,
 /// and dense interior windows of long whitespace-free secrets.
@@ -43,44 +115,32 @@ pub fn scrub_output(output: &str, secret_values: &[&str]) -> String {
     }
 
     let mut scrubbed = output.to_string();
+    let marker = redaction_marker(secret_values);
 
     for &value in secret_values {
-        if value.is_empty() || value.len() < 4 {
+        if value.is_empty() {
             continue;
         }
 
-        // 1. Exact match
-        if let Ok(re) = Regex::new(&escape_regex(value)) {
-            scrubbed = re.replace_all(&scrubbed, REDACTED).to_string();
-        }
-
-        // 2. URL-encoded version
-        let url_encoded = encode_uri_component(value);
-        if url_encoded != *value {
-            if let Ok(re) = Regex::new(&escape_regex(&url_encoded)) {
-                scrubbed = re.replace_all(&scrubbed, REDACTED).to_string();
+        // Exact, URI/form encoded (upper and lower percent triplets), all
+        // common base64 dialects, JSON-escaped text, and Unicode NFC/NFD.
+        for variant in replacement_variants(value) {
+            if let Ok(re) = Regex::new(&escape_regex(&variant)) {
+                scrubbed = re.replace_all(&scrubbed, marker).to_string();
             }
         }
 
-        // 3. Base64 version
-        let b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
-        if b64 != *value && b64.len() > 4 {
-            if let Ok(re) = Regex::new(&escape_regex(&b64)) {
-                scrubbed = re.replace_all(&scrubbed, REDACTED).to_string();
-            }
-        }
-
-        // 4. Quoted versions: "value" and 'value'
+        // Quoted versions: "value" and 'value'
         let quoted = format!("\"{}\"", escape_regex(value));
         if let Ok(re) = Regex::new(&quoted) {
             scrubbed = re
-                .replace_all(&scrubbed, format!("\"{}\"", REDACTED))
+                .replace_all(&scrubbed, format!("\"{}\"", marker))
                 .to_string();
         }
         let quoted = format!("'{}'", escape_regex(value));
         if let Ok(re) = Regex::new(&quoted) {
             scrubbed = re
-                .replace_all(&scrubbed, format!("'{}'", REDACTED))
+                .replace_all(&scrubbed, format!("'{}'", marker))
                 .to_string();
         }
 
@@ -98,7 +158,7 @@ pub fn scrub_output(output: &str, secret_values: &[&str]) -> String {
                 escape_regex(&suffix)
             );
             if let Ok(re) = Regex::new(&re_src) {
-                scrubbed = re.replace_all(&scrubbed, REDACTED).to_string();
+                scrubbed = re.replace_all(&scrubbed, marker).to_string();
             }
 
             // 6. Interior fragments: dense overlapping windows across the whole
@@ -118,7 +178,7 @@ pub fn scrub_output(output: &str, secret_values: &[&str]) -> String {
                 }
                 if !windows.is_empty() {
                     if let Ok(re) = Regex::new(&windows.join("|")) {
-                        scrubbed = re.replace_all(&scrubbed, REDACTED).to_string();
+                        scrubbed = re.replace_all(&scrubbed, marker).to_string();
                     }
                 }
             }
@@ -137,6 +197,33 @@ mod tests {
     }
 
     #[test]
+    fn encoded_and_normalized_variants_are_scrubbed() {
+        let out = scrub_output("value=a%2fbc", &[s("a/bc")]);
+        assert!(!out.contains("a%2fbc"), "{out}");
+
+        let out = scrub_output("value=a+bc", &[s("a bc")]);
+        assert!(!out.contains("a+bc"), "{out}");
+
+        let out = scrub_output("value=Pz8_Pw== tail=Pz8_Pw", &[s("????")]);
+        assert!(!out.contains("Pz8_Pw"), "{out}");
+
+        let out = scrub_output("{\"x\":\"a\\\"bc\"}", &[s("a\"bc")]);
+        assert!(!out.contains("a\\\"bc"), "{out}");
+
+        let composed = "éééé";
+        let decomposed: String = composed.nfd().collect();
+        let out = scrub_output(&format!("value={decomposed}"), &[s(composed)]);
+        assert!(!out.contains(&decomposed), "{out}");
+    }
+
+    #[test]
+    fn redaction_marker_never_becomes_the_secret() {
+        let out = scrub_output("x [REDACTED] y", &[s("[REDACTED]")]);
+        assert!(!out.contains("[REDACTED]"), "{out}");
+        assert!(out.contains("[FILTERED]"), "{out}");
+    }
+
+    #[test]
     fn exact_match() {
         let out = scrub_output("token=sk-live-abc123456", &[s("sk-live-abc123456")]);
         assert!(!out.contains("sk-live-abc123456"));
@@ -144,9 +231,9 @@ mod tests {
     }
 
     #[test]
-    fn short_values_are_ignored() {
-        // TS: values with length < 4 are skipped ("abc"), 4+ chars are scrubbed
-        assert_eq!(scrub_output("abc", &[s("abc")]), "abc");
+    fn short_values_are_scrubbed() {
+        // Even short credentials must never survive in agent-visible output.
+        assert_eq!(scrub_output("abc", &[s("abc")]), "[REDACTED]");
         assert_eq!(scrub_output("abcd", &[s("abcd")]), "[REDACTED]");
     }
 

@@ -504,7 +504,6 @@ async fn mcp_generate_rotates_and_shape() {
 async fn mcp_encrypted_export_import_roundtrip() {
     tokio::time::timeout(Duration::from_secs(120), async {
         let dir = tempfile::tempdir().unwrap();
-        let export_dir = tempfile::tempdir().unwrap();
         let mut mcp = new_client(dir.path()).await;
 
         // 1. Add secrets
@@ -522,12 +521,12 @@ async fn mcp_encrypted_export_import_roundtrip() {
         .await;
 
         // 2. Encrypted export — must NOT contain plaintext
-        let export_file = export_dir.path().join("blob.vaultly");
+        let export_file = dir.path().join("exports/blob.vaultly");
         let res = mcp
             .call_tool(
                 3,
                 "vault_export_encrypted",
-                json!({ "vaultName": "xport", "file": export_file.to_str().unwrap() }),
+                json!({ "vaultName": "xport", "file": "blob.vaultly" }),
             )
             .await;
         assert!(
@@ -548,7 +547,7 @@ async fn mcp_encrypted_export_import_roundtrip() {
             .call_tool(
                 4,
                 "vault_import_encrypted",
-                json!({ "file": export_file.to_str().unwrap(), "vaultName": "imported" }),
+                json!({ "file": "blob.vaultly", "vaultName": "imported" }),
             )
             .await;
         assert!(

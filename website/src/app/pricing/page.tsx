@@ -1,12 +1,11 @@
 import Nav from "@/components/Nav";
 import Footer from "@/components/Footer";
-import { Sprout, Users, Building2 } from "lucide-react";
 
 export default function Pricing() {
   const tiers = [
     { name: "Community", price: "Free", desc: "MIT licensed, self-hosted, unlimited vaults and secrets.", featured: false, items: ["AES-256-GCM vaults","CLI + MCP server","Cloudflare integration","Hash-chained audit","Secret versioning + trash","Self-hosted by default"] },
     { name: "Team", price: "$8", unit: "/user/mo", desc: "Managed control plane (coming).", featured: true, items: ["Shared vaults","Change approvals","Audit retention 90 days","SSO","Priority support"] },
-    { name: "Enterprise", price: "Custom", desc: "Self-host or dedicated, compliance, SLAs.", featured: false, items: ["SOC 2 / ISO 27001","SCIM + SAML","Custom retention","Dedicated support","On-prem deployment"] },
+    { name: "Enterprise", price: "Custom", desc: "Self-host or dedicated, compliance, SLAs.", featured: false, items: ["Compliance support (roadmap)","SCIM + SAML (roadmap)","Custom retention","Dedicated support","On-prem deployment"] },
   ];
   return (
     <main className="min-h-screen bg-bg text-fg">

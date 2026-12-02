@@ -34,12 +34,26 @@ Agent: "Deploy my Worker to Cloudflare"
      never sees: token ●    returns status     response
 ```
 
-Agents request approved operations through Vaultly. For deployment, the build
-receives no Cloudflare credentials; Vaultly holds the credential only inside
-the authenticated API call and returns structured status. The policy engine
-lets you grant agents fine-grained access without exposing a raw value.
+Agents request approved operations through Vaultly. Pages builds receive no
+Cloudflare credentials; Vaultly performs the upload and returns structured
+status. Worker deployment necessarily runs trusted repository tooling with the
+target's scoped credentials, which are never returned to the agent. The policy
+engine lets you grant agents fine-grained operations without exposing raw values.
 
 ## 🚀 Quickstart
+
+On x86-64 Linux with glibc or macOS (Intel and Apple silicon), download the
+versioned installer with curl. It verifies the release archive, installs into
+`~/.local/bin`, and leaves your vault data in place.
+
+```bash
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.2/install-release.sh -o install-release.sh && bash install-release.sh v1.2.2
+export PATH="$HOME/.local/bin:$PATH"
+vaultly
+```
+
+The bare `vaultly` command opens the TUI. Type `/` to browse commands.
+To build from source and initialize a vault, use the commands below.
 
 ```bash
 # 1. Install (Rust)
@@ -68,6 +82,24 @@ vaultly mcp                          # add to your tool's MCP config (see below)
 
 For setup, use the CLI help and the one-time human bootstrap above.
 
+### Interactive terminal
+
+Run `vaultly` in a macOS or Linux terminal. Type `/` for inline command
+suggestions. Use ↑/↓ to select a command and Tab to complete it. Enter runs
+the command and leaves its output in terminal scrollback. The prompt shows
+the selected command’s arguments. For example, type `/target list --j` and
+press Tab to complete `--json`. If an argument is missing, the prompt shows
+what to add and keeps your draft.
+
+Try `/list demo --json`, `/target list`, or `/help platform`. At an empty
+prompt, ↑ recalls previous command names. Arguments are excluded from recall.
+Use `/vaults` to browse local vaults and key names, Esc to return, and
+`/quit` to end the session. CLI subcommands also work directly in scripts.
+
+For authenticated Platform status, run `VAULTLY_HUMAN_MODE=1 vaultly human approve`,
+log in with `VAULTLY_HUMAN_MODE=1 vaultly platform login --url <HTTPS_URL>`, and
+start `VAULTLY_HUMAN_MODE=1 vaultly`. Enter `/platform status` at the prompt.
+
 ### Linux desktop unlock
 
 Version 1.2.2 supports Linux Secret Service over encrypted D-Bus. Build with a current stable Rust toolchain (`cargo +stable build --release`, Rust 1.89 or newer for Linux dependencies). The owner stores the existing vault master password once with `VAULTLY_HUMAN_MODE=1 vaultly keychain store`. For a custom store, set `VAULTLY_DIR` and explicitly opt in with `VAULTLY_ALLOW_KEYCHAIN=1`. Agent CLI/MCP calls then auto-unlock from that store's saved key without receiving its value. See [Linux setup](docs/config.md#linux-desktop-auto-unlock). A locked desktop keyring requires owner interaction; no plaintext fallback is used.
@@ -92,6 +124,7 @@ One-time human bootstrap for local agents:
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly keychain store
+VAULTLY_HUMAN_MODE=1 vaultly human approve   # mint short-lived owner approval
 ```
 
 After this, `vaultly mcp` and `vaultly deploy` can unlock through the
@@ -119,6 +152,7 @@ vaultly rotate <vault> <key> [--expired]  Rotate a secret (or all expired) to a 
 vaultly doctor [--json]                   Environment diagnostics + health checks
 vaultly cf add|list|remove|zones|pages|secrets  Cloudflare credentials/discovery
 vaultly mcp                               Start the MCP server (38 agent tools)
+vaultly human approve|revoke|status       Manage OS-backed owner approval
 vaultly keychain store|remove             Manage Keychain auto-unlock
 vaultly kill                              Emergency lock + clear Keychain
 vaultly status                            Session and vault info
@@ -169,7 +203,7 @@ and never returned.
 |---------|---------|
 | Encryption | AES-256-GCM + PBKDF2-SHA256 (600,000 iterations) |
 | Output scrubbing | Secrets redacted from ALL command output (exact, URL, base64, partial) |
-| Session TTL | Auto-lock after 120 minutes |
+| Session TTL | 60 minutes for CLI, 120 minutes for MCP |
 | Policy engine | Per-agent allowed ops + rate limiting (60 ops/min default) |
 | Audit trail | Hash-chained, structured JSON log of every operation |
 | Target-bound deployment | Agents cannot select an arbitrary account, project, branch, or command |

@@ -1,10 +1,11 @@
 # Vaultly MCP tools
 
 `vaultly mcp` exposes a deliberately small, agent-safe interface over stdio.
-It supports 38 tools: encrypted personal credentials, Cloudflare discovery,
-write-only Worker secrets, value-blind GitHub secret sync, validated
-deployment targets, read-only target preflight, and approved target
-maintenance execution.
+It supports 38 tools: encrypted personal credentials with history/trash,
+Cloudflare discovery and DNS/Worker inspection, write-only Worker secrets,
+owner-gated GitHub/Vercel secret sync, validated deployment targets, read-only
+target preflight, and approved target maintenance execution. Outbound sync is
+denied by default.
 
 No tool returns a raw credential. Agents never receive the master password,
 Cloudflare token, or any other stored secret. A human unlocks Vaultly once via
@@ -28,6 +29,13 @@ OS credential store (macOS Keychain or Linux Secret Service); the MCP process pe
 | `vault_lock` | Wipe the in-memory encryption key |
 | `vault_unlock` | Unlock through OS credential store (macOS Keychain or Linux Secret Service) |
 | `vault_audit` | Read the hash-chained audit trail without values |
+| `vault_trash_list` | List soft-deleted credentials (metadata only) |
+| `vault_trash_restore` | Restore one soft-deleted credential |
+| `vault_history` | List versions of one credential |
+| `vault_rollback` | Restore an earlier version of one credential |
+
+Encrypted export/import accept a plain file name and confine it to
+`VAULTLY_DIR/exports`; paths, symlinks, and files over 10 MiB are rejected.
 
 All credential names and values are validated before storage. Expiry may be
 provided as either `ttlSeconds` or `expiresAt`, never both. Plaintext export,
@@ -49,6 +57,8 @@ must not see the generated value.
 | `cf_d1_list` | Discover D1 databases (names and ids) |
 | `cf_r2_list` | Discover R2 buckets (names) |
 | `cf_kv_list` | Discover Workers KV namespaces (titles and ids) |
+| `cf_dns_list` | List DNS records for a zone |
+| `cf_worker_versions` | List Worker versions |
 | `cf_secrets` | List, set, or delete Worker secrets; values are write-only |
 
 Cloudflare credentials remain inside Vaultly's authenticated request path. API
@@ -63,7 +73,9 @@ responses are scrubbed before they are returned to the agent.
 | `deploy_target` | Deploy one target by ID |
 | `deploy_target_preflight` | Read-only check: worker existence, secret names, per-D1-database applied/pending migrations with safety verdicts |
 | `deploy_target_exec` | Run one approved maintenance script (`check:migrations`, `backup:d1`, `backup:verify`, `migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts`); mutating scripts need typed confirm + granted `run` op |
-| `github_secret_sync` | Copy one vault credential into a GitHub Actions repo secret; value never returned |
+| `github_secret_sync` | Copy one vault credential into a GitHub Actions repo secret; owner-granted `github_sync` required; value never returned |
+| `vercel_env_sync` | Copy one vault credential into a Vercel environment; owner-granted `secret_sync` required |
+|  | Outbound sync additionally honors optional owner allowlists `allowed_sync_keys` and `allowed_sync_destinations` in `agent-policy.json` |
 
 Agents normally call `deploy_target_adopt` with a selected Cloudflare vault and
 a Wrangler config inside the current workspace. The account ID comes only from

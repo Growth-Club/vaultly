@@ -1,6 +1,6 @@
 # Changelog
 
-> Current implementation (v1.2.2): 38 MCP tools, 36 CLI commands, 203 tests.
+> Current implementation (v1.2.2): 38 MCP tools, 38 CLI commands, 240 tests.
 > Earlier entries describe the original TypeScript design (TUI, HTTP/REST
 > server, 14 templates); those components were not part of the Rust port and
 > ARCHITECTURE.md now documents the code that actually ships.
@@ -20,6 +20,38 @@ source version, per `rust/Cargo.toml` (`[workspace.package].version`), is
 **1.2.2**.
 
 ## [Unreleased]
+
+### Changed
+
+- `github_sync` and `secret_sync` are no longer default agent operations; owners
+  must grant them explicitly. Policy-load failures now fail closed instead of
+  falling back to the broad default policy.
+
+### Security
+
+- Kernel `flock` write locking with one lock per transaction; rekey now includes
+  history/trash sidecars and recovers interrupted generations on unlock.
+- Atomic 0600 config/audit writes, fail-closed backup enumeration, duplicate-name
+  restore rejection, and staged restore rollback.
+- Human mode now requires a terminal; agent-mode CLI operations carry an explicit
+  caller context; subprocess executables come from a trusted PATH; GitHub sync
+  writes the credential to `gh` stdin.
+- macOS Keychain uses Security.framework (no password in argv) with
+  canonical-store-scoped identity; killswitch reports real deletion failures.
+- Human-only CLI commands require an OS-credential-store approval token minted
+  by `vaultly human approve` and revocable by `vaultly human revoke` or `kill`.
+- Outbound sync supports owner allowlists for source keys and destinations;
+  `github_sync` and `secret_sync` remain default-deny.
+- Scrubber covers lowercase/form URL encoding, URL-safe and unpadded base64,
+  JSON-escaped and Unicode-normalized values; the redaction marker cannot
+  reintroduce a secret. Interrupted restores recover and clean up snapshots.
+- Encryption validates key/IV/tag/salt lengths; JSON responses are scrubbed
+  structurally; a final recursive MCP response scrubber redacts any stored
+  credential echoed through results or errors; short secrets are redacted;
+  MCP export/import are confined to `VAULTLY_DIR/exports`.
+- Adopted Wrangler configs are digest-pinned; D1 name/UUID drift is refused;
+  migration guard tokens in comments no longer mark SQL safe; Pages uploads
+  exclude sensitive filenames and reject symlinked output roots.
 
 ### Added
 - `purge:test-accounts` as an approved mutating target maintenance script

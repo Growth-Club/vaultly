@@ -44,6 +44,7 @@ impl VaultlyEnv {
         std::env::set_var("NO_COLOR", "1");
         std::env::remove_var("VAULTLY_AGENT_MODE");
         std::env::set_var("VAULTLY_HUMAN_MODE", "1");
+        std::env::set_var("VAULTLY_ALLOW_NON_TTY_HUMAN", "1");
         VaultlyEnv { _guard, dir }
     }
 
@@ -61,6 +62,7 @@ impl Drop for VaultlyEnv {
         std::env::remove_var("VAULTLY_DIR");
         std::env::remove_var("VAULTLY_MASTER_PASSWORD");
         std::env::remove_var("VAULTLY_HUMAN_MODE");
+        std::env::remove_var("VAULTLY_ALLOW_NON_TTY_HUMAN");
     }
 }
 

@@ -1,37 +1,47 @@
-import Nav from "@/components/Nav";
-import Footer from "@/components/Footer";
-import { Rocket, BookOpen, Bot, Search, Cloud, Shield } from "lucide-react";
+import Quickstart from "@/components/Quickstart";
+
+export const metadata = { title: "Vaultly CLI quickstart", description: "Install Vaultly, create a local vault, and list a sample key from your coding agent." };
 
 export default function Docs() {
+  const tag = process.env.VAULTLY_RELEASE_TAG;
+  const release = tag && /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag) ? tag : undefined;
   return (
-    <main className="min-h-screen bg-bg text-fg">
-      <Nav />
-      <div className="pagehead"><h1>Documentation</h1><p>Diátaxis-shaped: tutorials, how-to guides, reference, explanation.</p></div>
-      <div className="container py-12">
-        <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {[
-            { Icon: Rocket, title: "Quickstart", desc: "From zero to a deployed Worker in 5 minutes.", code: "vaultly init\nvaultly add prod -k DATABASE_URL -v 'postgres://...'\nvaultly list prod\nvaultly run prod -- npm run migrate\nvaultly deploy api" },
-            { Icon: BookOpen, title: "Core concepts", desc: "Vault, agent mode, human mode, deployment target, policy, trash.", list: ["Vault — encrypted file holding named credentials","Agent mode — default, blocks value reads","Human mode — VAULTLY_HUMAN_MODE=1","Deployment target — registered metadata","Policy — owner-managed agent-policy.json","Trash — soft-deleted secrets, recoverable"] },
-            { Icon: Bot, title: "MCP server", desc: "Start with vaultly mcp. Advertises 38 agent-safe tools over stdio JSON-RPC 2.0." },
-            { Icon: Search, title: "CLI reference", desc: "Generated from vaultly --help. See docs/cli-reference.md in the repo." },
-            { Icon: Cloud, title: "Cloudflare", desc: "Accounts, zones, Workers, D1, R2, KV discovery. Adopt targets from a Wrangler config." },
-            { Icon: Shield, title: "Threat model", desc: "See docs/threat-model.md in the repository for the full trust boundary analysis." },
-          ].map((c) => (
-            <div key={c.title} className="glass rounded-2xl p-7">
-              <div className="w-10 h-10 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center mb-3 text-emerald-400"><c.Icon className="w-5 h-5" /></div>
-              <h3 className="text-xl font-bold mb-2">{c.title}</h3>
-              <p className="text-muted text-sm mb-4">{c.desc}</p>
-              {c.code && <pre className="text-xs">{c.code}</pre>}
-              {c.list && <ul className="space-y-1 text-sm text-muted">{c.list.map((l) => <li key={l}>→ {l}</li>)}</ul>}
-            </div>
-          ))}
-        </div>
-        <div className="mt-16 text-center">
-          <a href="https://github.com/Growth-Club/vaultly/issues" className="btn btn-primary">Open an issue</a>
-          <a href="https://github.com/Growth-Club/vaultly/discussions" className="btn btn-outline ml-3">Discussions</a>
-        </div>
-      </div>
-      <Footer />
-    </main>
+    <Quickstart
+      product="CLI"
+      title="Give your agent a local vault."
+      summary="Install the CLI, create a sample credential, and ask your agent which keys it can use."
+      prerequisites={<>Use {release ? "an Intel or Apple silicon Mac, or x86-64 Linux with glibc, with curl and Bash" : "a macOS or Linux desktop with Git and Rust 1.89 or newer"}. Unlock macOS Keychain or Linux Secret Service. Run the setup commands in your own interactive terminal.</>}
+      steps={[
+        {
+          id: "install", title: "Install the CLI",
+          body: release ? "Download the tagged installer. It verifies the archive checksum, installs Vaultly in ~/.local/bin, and opens the default terminal when you run vaultly." : "Build the CLI from the public repository. Cargo installs the executable in its bin directory, usually ~/.cargo/bin. Make sure that directory is on your PATH.",
+          code: release ? `curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/${release}/install-release.sh -o install-release.sh && bash install-release.sh ${release}\nexport PATH="$HOME/.local/bin:$PATH"\nvaultly` : "git clone https://github.com/Growth-Club/vaultly.git\ncd vaultly\ncargo +stable install --locked --path rust/crates/vaultly\nvaultly --version",
+        },
+        {
+          id: "initialize", title: "Initialize your vault",
+          body: "Approve owner operations, then create a master password. Accept the prompt to store it in your OS credential store so the agent can unlock the vault. If you already have a vault, skip initialization and keep your existing store.",
+          code: "VAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly init",
+          result: <>If you skipped the credential-store prompt, run <code>VAULTLY_HUMAN_MODE=1 vaultly keychain store</code> before continuing.</>,
+        },
+        {
+          id: "sample-key", title: "List a sample key",
+          body: "Add this disposable sample to a demo vault. Run the list command in default agent mode to see what your agent can discover.",
+          code: "VAULTLY_HUMAN_MODE=1 vaultly add demo -k EXAMPLE_TOKEN -v sample-only\nvaultly list demo --json",
+          result: <>Look for <code>EXAMPLE_TOKEN</code> in the returned <code>keys</code> array. Run <code>vaultly</code> to open the interactive prompt. Press <code>/</code> to browse commands or type <code>/list demo --json</code> and press Enter.</>,
+        },
+        {
+          id: "connect", title: "Connect your agent",
+          body: "In your MCP client, add a stdio server with command vaultly and argument mcp. Clients that use an mcpServers JSON object accept this entry. Use the absolute executable path if your client has a different PATH.",
+          code: '{\n  "mcpServers": {\n    "vaultly": { "command": "vaultly", "args": ["mcp"] }\n  }\n}', label: "MCP configuration",
+          result: <>Reconnect the client and ask, “Use Vaultly to list the key names in the demo vault.” The response should include <code>EXAMPLE_TOKEN</code>.</>,
+        },
+      ]}
+      resources={[
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/cli-reference.md", title: "CLI reference" },
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/mcp-tools.md", title: "MCP tools" },
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/cloudflare.md", title: "Cloudflare setup" },
+        { href: "/security/", title: "Security model" },
+      ]}
+    />
   );
 }

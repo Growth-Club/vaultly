@@ -5,20 +5,20 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
-          - os: macos-13
-            # macOS 13 runner provides the x86_64 (Intel) artifact.
+          - os: macos-15-intel
+            # Intel runner provides the x86_64 artifact.
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     defaults:
@@ -26,6 +26,8 @@ jobs:
         working-directory: rust
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -35,27 +37,51 @@ jobs:
         with:
           workspaces: rust
 
-      - run: cargo test --workspace
+      - run: cargo test --locked --workspace
 
-      - run: cargo build --release --package vaultly --target ${{ matrix.target }}
+      - run: cargo build --locked --release --package vaultly --target ${{ matrix.target }}
 
-      - name: Package artifact
-        shell: bash
+      - name: Package and install this target
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          NAME="vaultly-${{ matrix.target }}-v${VERSION}"
-          BIN="target/${{ matrix.target }}/release/vaultly"
-          mkdir -p "dist/${NAME}"
-          cp "${BIN}" "dist/${NAME}/vaultly"
-          chmod +x "dist/${NAME}/vaultly"
-          (cd dist && tar -czf "${NAME}.tar.gz" "${NAME}")
-          echo "artifact_path=$(realpath "dist/${NAME}.tar.gz")" >>"$GITHUB_ENV"
-          echo "artifact_name=${NAME}.tar.gz" >>"$GITHUB_ENV"
+          ../scripts/package-release.sh "target/$TARGET/release/vaultly" "$TARGET" "$GITHUB_REF_NAME" dist
+          VAULTLY_RELEASE_DIR="$PWD/dist" VAULTLY_BIN_DIR="$RUNNER_TEMP/vaultly-bin" \
+            ../scripts/install-release.sh "$GITHUB_REF_NAME"
+          "$RUNNER_TEMP/vaultly-bin/vaultly" tui --help
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            ${{ github.workspace }}/rust/dist/*.tar.gz
-          generate_release_notes: true
+          name: release-${{ matrix.target }}
+          path: rust/dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - run: cp scripts/install-release.sh dist/
+      - name: Publish the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --json isDraft > "$RUNNER_TEMP/release-state.json"; then
+            jq -e '.isDraft' "$RUNNER_TEMP/release-state.json" >/dev/null || {
+              echo "This tag already has a public release." >&2
+              exit 1
+            }
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false

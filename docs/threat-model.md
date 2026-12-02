@@ -53,6 +53,26 @@ constructs authenticated Cloudflare requests.
   but a hostile project or compromised host could inspect its own subprocess
   environment; that is outside the Vaultly process boundary.
 - A weak master password reduces the protection of encrypted files.
+- `VAULTLY_HUMAN_MODE=1` requires an owner approval credential stored in the OS
+  credential store by the interactive `vaultly human approve` command, plus a
+  real terminal and a live confirmation prompt. `vaultly human revoke` and the
+  killswitch revoke it immediately. An agent that can only set environment
+  variables and launch a non-interactive CLI cannot claim human mode. A process
+  that already controls the owner's terminal and credential store remains a
+  trusted operator; use OS/sandbox isolation and the MCP surface for untrusted
+  agents.
+- Subprocess executables are resolved from a fixed trusted PATH (or the owner's
+  explicit `VAULTLY_TRUSTED_PATH`), and GitHub sync writes the credential to
+  `gh` stdin rather than its environment. Repository scripts themselves remain
+  trusted code and are not sandboxed.
+- Provisioning is serialized both in-process (Tokio mutex) and across processes
+  (kernel `flock` on `.provision.lock`), so two Vaultly processes cannot race
+  to create the same D1/R2 resource.
+- Read paths take a shared `flock`; rekey holds the exclusive lock for the whole
+  generation swap, so readers cannot observe a half-committed vault set.
+- macOS Keychain is exercised by a synthetic scoped round-trip test on the
+  macOS CI runner; Linux Secret Service has an opt-in round-trip test. Real
+  keychain runtime behavior cannot be exercised on the Linux host.
 
 ## Verification
 
