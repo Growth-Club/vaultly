@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vaultly-platform",
+  "main": "cloudflare/worker.mjs",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "AUDIT", "class_name": "AuditLog" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AuditLog"] }]
+}

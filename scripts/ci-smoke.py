@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -15,14 +17,18 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def fetch(path, token=None):
+def fetch(path, token=None, method="GET", payload=None):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return urlopen(Request(BASE + path, headers=headers), timeout=2)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    return urlopen(Request(BASE + path, data=data, headers=headers, method=method), timeout=2)
 
 
-def expect_status(path, token, expected):
+def expect_status(path, token, expected, method="GET", payload=None):
     try:
-        with fetch(path, token) as response:
+        with fetch(path, token, method, payload) as response:
             actual = response.status
     except HTTPError as err:
         actual = err.code
@@ -31,10 +37,16 @@ def expect_status(path, token, expected):
 
 VIEWER = "smoke-viewer-token"
 ADMIN = "smoke-admin-token"
-PORT = os.environ.get("PLATFORM_PORT", "8080")
+_probe = socket.socket()
+_probe.bind(("127.0.0.1", 0))
+PORT = str(_probe.getsockname()[1])
+_probe.close()
 BASE = f"http://127.0.0.1:{PORT}"
 
-binary = Path(__file__).resolve().parents[1] / "target/debug/vaultly-platform"
+target_dir = Path(
+    os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[1] / "target")
+)
+binary = target_dir / "debug/vaultly-platform"
 data_dir = tempfile.mkdtemp(prefix="vaultly-platform-smoke-")
 env = {
     **os.environ,
@@ -66,6 +78,15 @@ try:
 
     # Auth: anonymous is rejected, viewer and admin get their roles.
     expect_status("/v1/me", None, 401)
+    try:
+        with fetch("/v1/me") as response:
+            raise AssertionError("anonymous /v1/me unexpectedly succeeded")
+    except HTTPError as err:
+        check(err.headers.get("Cache-Control") == "no-store", "missing no-store header")
+        check(err.headers.get("X-Content-Type-Options") == "nosniff", "missing nosniff")
+        check(err.headers.get("WWW-Authenticate") == "Bearer", "missing Bearer challenge")
+    with fetch("/v1/me", VIEWER) as response:
+        check(response.headers.get("Cache-Control") == "no-store", "viewer response not no-store")
     with fetch("/v1/me", VIEWER) as response:
         check(json.load(response)["role"] == "viewer", "viewer role missing")
     with fetch("/v1/me", ADMIN) as response:
@@ -79,12 +100,15 @@ try:
     # Admin-only endpoints: anonymous 401, viewer 403, admin allowed.
     expect_status("/v1/admin/events", None, 401)
     expect_status("/v1/admin/events", VIEWER, 403)
-    expect_status("/v1/admin/record?label=smoke", VIEWER, 403)
-    with fetch("/v1/admin/record?label=smoke", ADMIN) as response:
+    expect_status("/v1/admin/record", VIEWER, 403, "POST", {"label": "smoke"})
+    with fetch("/v1/admin/record", ADMIN, "POST", {"label": "smoke"}) as response:
         check(response.status == 201, "admin record failed")
     with fetch("/v1/admin/events", ADMIN) as response:
         events = json.load(response)
     check(any(e["label"] == "smoke" for e in events), "recorded event not persisted")
+    with fetch("/v1/admin/events?limit=1&offset=0", ADMIN) as response:
+        page = json.load(response)
+    check(len(page) == 1, "audit pagination limit was not applied")
 
     print("Local /health, auth/RBAC, admin endpoints and persistence smoke checks passed")
 finally:
@@ -94,3 +118,4 @@ finally:
     except subprocess.TimeoutExpired:
         service.kill()
         service.wait(timeout=5)
+    shutil.rmtree(data_dir, ignore_errors=True)

@@ -1,8 +1,13 @@
 use axum::{
-    extract::Request,
-    http::{header::AUTHORIZATION, StatusCode},
+    body::to_bytes,
+    extract::{Query, Request},
+    http::{
+        header::{AUTHORIZATION, CACHE_CONTROL, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS},
+        HeaderValue, StatusCode,
+    },
+    middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -11,7 +16,7 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -33,6 +38,20 @@ struct Event {
     ts: u64,
     label: String,
 }
+
+#[derive(Deserialize)]
+struct RecordRequest {
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+const MAX_LABEL_BYTES: usize = 256;
+const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -86,30 +105,49 @@ fn server_addr() -> SocketAddr {
     )
 }
 
-/// Compare two byte strings without short-circuiting on the first difference,
-/// so a wrong token does not reveal how many leading bytes were correct.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+fn tokens_are_valid(viewer: &str, admin: Option<&str>) -> bool {
+    if viewer.is_empty() {
         return false;
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    match admin {
+        Some("") => false,
+        // The admin token is checked first, so equal tokens would make every
+        // viewer an administrator. Fail closed instead of silently collapsing
+        // the two roles.
+        Some(admin) => !constant_time_eq::constant_time_eq(admin.as_bytes(), viewer.as_bytes()),
+        None => true,
     }
-    diff == 0
 }
 
+fn validate_tokens() {
+    let viewer = viewer_token();
+    let admin = admin_token();
+    if !tokens_are_valid(viewer, admin) {
+        panic!("PLATFORM_TOKEN and PLATFORM_ADMIN_TOKEN must both be non-empty and different");
+    }
+}
+
+/// HTTP auth schemes are case-insensitive; only the token itself is opaque.
 fn bearer_token(header: Option<&str>) -> Option<&str> {
-    header.and_then(|value| value.strip_prefix("Bearer "))
+    let value = header?;
+    let prefix = "Bearer ";
+    if value.len() < prefix.len() || !value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    Some(&value[prefix.len()..])
+}
+
+fn label_is_valid(label: &str) -> bool {
+    !label.is_empty() && label.len() <= MAX_LABEL_BYTES && !label.chars().any(|c| c.is_control())
 }
 
 fn authenticate(header: Option<&str>) -> Option<Role> {
     let provided = bearer_token(header)?;
-    if admin_token()
-        .is_some_and(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
-    {
+    if admin_token().is_some_and(|expected| {
+        constant_time_eq::constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    }) {
         Some(Role::Admin)
-    } else if constant_time_eq(provided.as_bytes(), viewer_token().as_bytes()) {
+    } else if constant_time_eq::constant_time_eq(provided.as_bytes(), viewer_token().as_bytes()) {
         Some(Role::Viewer)
     } else {
         None
@@ -117,16 +155,17 @@ fn authenticate(header: Option<&str>) -> Option<Role> {
 }
 
 /// Minimal persistent audit log: newline-delimited JSON, append-only.
+#[derive(Clone)]
 struct EventStore {
     path: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl EventStore {
     fn new(dir: &Path) -> Self {
         Self {
             path: dir.join("events.jsonl"),
-            lock: Mutex::new(()),
+            lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -145,24 +184,44 @@ impl EventStore {
         };
         let line = serde_json::to_string(&event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        writeln!(file, "{}", line)
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.path)?;
+        writeln!(file, "{}", line)?;
+        file.sync_data()
     }
 
-    fn list(&self) -> Result<Vec<Event>, std::io::Error> {
+    /// Bounded read: large audit logs never become an unbounded response body.
+    fn list_range(&self, offset: usize, limit: usize) -> Result<Vec<Event>, std::io::Error> {
         let _guard = self.lock.lock().unwrap();
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        Ok(raw
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-            .collect())
+        let mut events = Vec::new();
+        let mut seen = 0usize;
+        for (index, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let event = serde_json::from_str::<Event>(line).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("malformed audit event at line {}", index + 1),
+                )
+            })?;
+            if seen >= offset && events.len() < limit {
+                events.push(event);
+            }
+            seen += 1;
+        }
+        Ok(events)
     }
 }
 
@@ -171,6 +230,32 @@ static EVENT_STORE: OnceLock<EventStore> = OnceLock::new();
 fn event_store() -> &'static EventStore {
     EVENT_STORE
         .get_or_init(|| EventStore::new(&PathBuf::from(env_or("PLATFORM_DATA_DIR", "/data"))))
+}
+
+/// API security headers. This service is a JSON-only control plane; browsers
+/// should neither cache responses nor render them as a document.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let status = response.status();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
+    );
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    response
 }
 
 fn auth_header(request: &Request) -> Option<&str> {
@@ -219,15 +304,24 @@ async fn me(request: Request) -> Response {
     .into_response()
 }
 
-async fn admin_events(request: Request) -> Response {
+async fn admin_events(Query(query): Query<EventQuery>, request: Request) -> Response {
     if let Some(response) = require_admin(authenticate(auth_header(&request))) {
         return response;
     }
-    match event_store().list() {
-        Ok(events) => Json(events).into_response(),
-        Err(e) => (
+    let offset = query.offset.unwrap_or(0).min(1_000_000);
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    let store = event_store().clone();
+    let result = tokio::task::spawn_blocking(move || store.list_range(offset, limit)).await;
+    match result {
+        Ok(Ok(events)) => Json(events).into_response(),
+        Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("event store: {e}"),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("event store task: {e}"),
         )
             .into_response(),
     }
@@ -237,12 +331,19 @@ async fn admin_record(request: Request) -> Response {
     if let Some(response) = require_admin(authenticate(auth_header(&request))) {
         return response;
     }
-    let label = request
-        .uri()
-        .query()
-        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("label=")))
-        .unwrap_or("event")
-        .to_string();
+    let (_, body) = request.into_parts();
+    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
+    };
+    let payload: RecordRequest = match serde_json::from_slice(&bytes) {
+        Ok(payload) => payload,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON body").into_response(),
+    };
+    let label = payload.label.unwrap_or_default();
+    if !label_is_valid(&label) {
+        return (StatusCode::BAD_REQUEST, "invalid label").into_response();
+    }
     match event_store().append(&label) {
         Ok(()) => (StatusCode::CREATED, "recorded").into_response(),
         Err(e) => (
@@ -270,7 +371,7 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     // Fail fast with clear messages before binding a port.
-    let _viewer = viewer_token();
+    validate_tokens();
     if admin_token().is_none() {
         println!("PLATFORM_ADMIN_TOKEN is not set — /v1/admin/* is disabled");
     }
@@ -280,7 +381,8 @@ async fn main() {
         .route("/v1/me", get(me))
         .route("/v1/status", get(status))
         .route("/v1/admin/events", get(admin_events))
-        .route("/v1/admin/record", get(admin_record));
+        .route("/v1/admin/record", post(admin_record))
+        .layer(middleware::from_fn(security_headers));
 
     let addr = server_addr();
     println!("Vaultly Platform listening on {}", addr);
@@ -317,19 +419,38 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_requires_exact_prefix() {
+    fn bearer_token_is_scheme_case_insensitive() {
         assert_eq!(bearer_token(Some("Bearer secret")), Some("secret"));
-        assert_eq!(bearer_token(Some("bearer secret")), None);
+        assert_eq!(bearer_token(Some("bearer secret")), Some("secret"));
+        assert_eq!(bearer_token(Some("BEARER secret")), Some("secret"));
         assert_eq!(bearer_token(Some("Token secret")), None);
+        assert_eq!(bearer_token(Some("Bearer")), None);
         assert_eq!(bearer_token(None), None);
     }
 
     #[test]
     fn constant_time_comparison_is_exact() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secreT"));
-        assert!(!constant_time_eq(b"secret", b"secre"));
-        assert!(!constant_time_eq(b"secret", b"secret "));
+        assert!(constant_time_eq::constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq::constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq::constant_time_eq(b"secret", b"secre"));
+        assert!(!constant_time_eq::constant_time_eq(b"secret", b"secret "));
+    }
+
+    #[test]
+    fn tokens_must_be_non_empty_and_distinct() {
+        assert!(tokens_are_valid("viewer", Some("admin")));
+        assert!(tokens_are_valid("viewer", None));
+        assert!(!tokens_are_valid("", Some("admin")));
+        assert!(!tokens_are_valid("viewer", Some("")));
+        assert!(!tokens_are_valid("same", Some("same")));
+    }
+
+    #[test]
+    fn labels_are_bounded_and_printable() {
+        assert!(label_is_valid("deployment"));
+        assert!(!label_is_valid(""));
+        assert!(!label_is_valid(&"x".repeat(MAX_LABEL_BYTES + 1)));
+        assert!(!label_is_valid("line\nbreak"));
     }
 
     #[test]
@@ -345,14 +466,50 @@ mod tests {
             std::env::temp_dir().join(format!("vaultly-platform-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = EventStore::new(&dir);
-        assert!(store.list().unwrap().is_empty());
+        assert!(store.list_range(0, usize::MAX).unwrap().is_empty());
         store.append("first").unwrap();
         store.append("second").unwrap();
-        let events = store.list().unwrap();
+        let events = store.list_range(0, usize::MAX).unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].label, "first");
         assert_eq!(events[1].label, "second");
         assert!(events[0].ts > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_store_list_range_is_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "vaultly-platform-range-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = EventStore::new(&dir);
+        for i in 0..5 {
+            store.append(&format!("event-{i}")).unwrap();
+        }
+        let page = store.list_range(1, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].label, "event-1");
+        assert_eq!(page[1].label, "event-2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_store_rejects_malformed_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "vaultly-platform-malformed-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{not json}\n").unwrap();
+        let store = EventStore::new(&dir);
+        let error = match store.list_range(0, usize::MAX) {
+            Ok(_) => panic!("malformed event was silently accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("line 1"), "unexpected error: {error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

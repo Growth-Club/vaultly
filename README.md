@@ -2,6 +2,52 @@
 
 Private, self-hostable platform services for Vaultly (team control plane).
 
+## Cloudflare Workers
+
+The Worker implements the same five HTTP endpoints as the Docker service.
+One SQLite-backed Durable Object per Worker environment stores the manual
+audit log. A new deployment starts with an empty log. CLI vaults stay local.
+
+From this checkout, install Node.js 22.12 or newer and run the preflight checks.
+
+```sh
+npm ci
+npm run test:worker
+npm run check:worker
+```
+
+For a local Worker, create `.dev.vars` with a random `PLATFORM_TOKEN` and
+optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
+the loopback URL printed by Wrangler.
+
+To deploy from GitHub, set the production environment secrets
+`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `PLATFORM_TOKEN` in
+this repository. Use a random printable viewer token and keep a copy for your
+desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
+Run **Deploy Platform to Cloudflare** from the Actions tab on `main`.
+
+For a workstation release, select your intended account in Wrangler and supply
+the same viewer token through your secret manager. The release command uploads
+the Worker with its viewer secret, provisions the audit storage, prints the
+workers.dev URL, and verifies health, viewer identity, and authenticated status.
+
+```sh
+npx wrangler whoami
+npm run release:worker
+```
+
+Copy the deployed HTTPS URL from Wrangler. Check `/health`, then use the same
+URL on your desktop to connect the terminal dashboard.
+
+```sh
+VAULTLY_HUMAN_MODE=1 vaultly human approve
+VAULTLY_HUMAN_MODE=1 vaultly platform login --url <HTTPS_URL>
+VAULTLY_HUMAN_MODE=1 vaultly
+```
+
+Enter `/platform status` and confirm the owner prompt to check service status. Enter your viewer token during login. A Cloudflare account token is used only by the
+deployment tooling.
+
 ## Self-hosted
 
 ```bash
@@ -16,18 +62,23 @@ The service exposes:
 | `GET /health` | public | liveness/version probe |
 | `GET /v1/me` | viewer or admin | identity, plan, and role |
 | `GET /v1/status` | viewer or admin | service status |
-| `GET /v1/admin/events` | admin only | persistent audit events (JSON lines) |
-| `GET /v1/admin/record?label=...` | admin only | append an audit event (201) |
+| `GET /v1/admin/events?limit=100&offset=0` | admin only | audit events as a JSON array (stored as JSONL); `limit` is clamped to 1–1000 |
+| `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
 
 By default the container publishes only on `127.0.0.1:8080`. For remote access,
 put a TLS-terminating reverse proxy in front and change the port mapping
 deliberately — do not expose the plain HTTP port directly to the internet.
 
+All API responses carry `Cache-Control: no-store`, `X-Content-Type-Options:
+nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a
+restrictive `Content-Security-Policy`; `401` responses include a `Bearer`
+challenge.
+
 Connect the CLI:
 
 ```bash
-vaultly platform login --url http://localhost:8080 --token <PLATFORM_TOKEN>
-vaultly platform status
+VAULTLY_HUMAN_MODE=1 vaultly platform login --url http://localhost:8080
+VAULTLY_HUMAN_MODE=1 vaultly platform status
 ```
 
 ## Configuration
@@ -54,6 +105,9 @@ export PLATFORM_DATA_DIR=./data
 cargo run
 curl -H "Authorization: Bearer $PLATFORM_TOKEN" http://localhost:8080/v1/me
 curl -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" http://localhost:8080/v1/admin/events
+curl -X POST -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"manual-check"}' http://localhost:8080/v1/admin/record
 ```
 
 `cargo test` runs unit tests for token handling, roles, address parsing,
