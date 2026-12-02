@@ -3,11 +3,14 @@ name = "vaultly-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Vaultly MCP server — 31 agent-safe tools, no raw secret exposure"
+description = "Vaultly MCP server — 38 agent-safe tools, no raw secret exposure"
 
 [dependencies]
 vaultly-core = { path = "../vaultly-core" }
 chrono.workspace = true
+dirs.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

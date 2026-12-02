@@ -10,12 +10,12 @@ echo ""
 # Step 1: Initialize
 echo "Step 1: Create your master password"
 echo "  (min 8 chars, encrypts everything locally)"
-vaultly init
+VAULTLY_HUMAN_MODE=1 vaultly init
 echo ""
 
 # Step 2: Keychain
-echo "Step 2: Store in macOS Keychain for auto-unlock"
-vaultly keychain store
+echo "Step 2: Store in the OS credential store for auto-unlock"
+VAULTLY_HUMAN_MODE=1 vaultly keychain store
 echo ""
 
 # Step 3: Cloudflare accounts
@@ -27,33 +27,35 @@ echo ""
 while true; do
   read -p "  Account name (e.g. personal, work, client-x): " name
   [ -z "$name" ] && break
-  vaultly cf add "$name"
+  VAULTLY_HUMAN_MODE=1 vaultly cf add "$name"
   echo ""
 done
 
 # Step 4: Other credentials
 echo "Step 4: Add other credentials (optional)"
 echo "  Examples:"
-echo "    vaultly template github"
-echo "    vaultly add stripe -k STRIPE_SECRET_KEY -v 'sk_live_xxx'"
+echo "    VAULTLY_HUMAN_MODE=1 vaultly add github -k GITHUB_TOKEN -v 'ghp_xxx'"
+echo "    VAULTLY_HUMAN_MODE=1 vaultly add stripe -k STRIPE_SECRET_KEY -v 'sk_live_xxx'"
+echo "  Or use the MCP tool vault_add from your coding agent."
 echo ""
-read -p "  Add a GitHub account now? (y/n) " yn
+read -p "  Add a GitHub token now? (y/n) " yn
 if [ "$yn" = "y" ]; then
-  vaultly template github
+  VAULTLY_HUMAN_MODE=1 vaultly add github -k GITHUB_TOKEN -v 'ghp_xxx'
 fi
 echo ""
 
 # Step 5: Verify
 echo "Step 5: Verify"
-vaultly status
+VAULTLY_HUMAN_MODE=1 vaultly status
 echo ""
 
 echo "✅ Setup complete!"
 echo ""
 echo "Usage:"
 echo "  vaultly cf list                          # your CF accounts"
-echo "  vaultly cf deploy personal ~/project     # deploy a Worker"
-echo "  vaultly run github -- git push           # run with injected creds"
+echo "  vaultly target adopt --vault cf-personal --config apps/api/wrangler.jsonc"
+echo "  vaultly deploy <TARGET_ID> --json         # agent-safe brokered deploy"
+echo "  VAULTLY_HUMAN_MODE=1 vaultly run github -- git push"
 echo ""
 echo "Connect your AI tool (MCP config):"
 echo '  { "vaultly": { "command": "vaultly", "args": ["mcp"] } }'

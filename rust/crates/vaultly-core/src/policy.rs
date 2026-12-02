@@ -87,10 +87,10 @@ const DEFAULT_AGENT_OPS: &[Operation] = &[
     Operation::Delete,
     Operation::Deploy,
     Operation::CfApi,
-    Operation::GithubSync,
-    Operation::SecretSync,
 ];
-// NOTE: read_value, delete_vault, admin are NOT in default agent ops
+// NOTE: read_value, delete_vault, admin, github_sync and secret_sync are NOT
+// in default agent ops. Outbound secret sync must be granted explicitly by the
+// owner and scoped to the intended vault/destination.
 
 const DEFAULT_MAX_OPS_PER_MINUTE: u32 = 60;
 
@@ -112,6 +112,14 @@ pub struct AgentPolicy {
     pub vault_roles: BTreeMap<String, String>,
     #[serde(default = "default_max_ops")]
     pub max_ops_per_minute: u32,
+    /// Optional allowlist of vault credential keys an agent may copy outward.
+    /// `None` means no key-level restriction beyond the operation gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sync_keys: Option<Vec<String>>,
+    /// Optional allowlist of outbound destinations (`owner/repo`, Vercel
+    /// project). `None` means no destination restriction beyond the op gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sync_destinations: Option<Vec<String>>,
     #[serde(default = "default_created_at")]
     pub created_at: String,
 }
@@ -397,6 +405,8 @@ impl PolicyEngine {
                 roles: Default::default(),
                 vault_roles: Default::default(),
                 max_ops_per_minute: default_max_ops(),
+                allowed_sync_keys: None,
+                allowed_sync_destinations: None,
                 created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             },
         );
@@ -415,6 +425,8 @@ impl PolicyEngine {
             roles: Default::default(),
             vault_roles: Default::default(),
             max_ops_per_minute: default_max_ops(),
+            allowed_sync_keys: None,
+            allowed_sync_destinations: None,
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         });
         policy.name = name.to_string();
@@ -474,6 +486,35 @@ impl PolicyEngine {
 
     /// Snapshot of the registered agent policies (agent-safe: names, op
     /// allowlists, vault/role scopes — never secret values).
+    /// Check an outbound sync key/destination against the agent's allowlists.
+    /// Humans and unrestricted policies pass; restricted agents fail closed.
+    pub fn sync_target_allowed(
+        &self,
+        ctx: Option<&CallerContext>,
+        key: &str,
+        destination: &str,
+    ) -> bool {
+        let Some(ctx) = ctx else { return true };
+        if ctx.caller == Caller::Human {
+            return true;
+        }
+        let name = ctx.agent_name.as_deref().unwrap_or("unknown");
+        let Some(policy) = self.policies.get(name).or_else(|| self.policies.get("*")) else {
+            return false;
+        };
+        let key_ok = policy
+            .allowed_sync_keys
+            .as_ref()
+            .map(|list| list.iter().any(|k| k == key))
+            .unwrap_or(true);
+        let dest_ok = policy
+            .allowed_sync_destinations
+            .as_ref()
+            .map(|list| list.iter().any(|d| d == destination))
+            .unwrap_or(true);
+        key_ok && dest_ok
+    }
+
     pub fn policy_summaries(&self) -> Vec<AgentPolicy> {
         self.policies.clone().into_values().collect()
     }
@@ -657,6 +698,8 @@ mod tests {
                 roles: Default::default(),
                 vault_roles: Default::default(),
                 max_ops_per_minute: 60,
+                allowed_sync_keys: None,
+                allowed_sync_destinations: None,
                 created_at: String::new(),
             }),
         );
@@ -684,6 +727,8 @@ mod tests {
                 )]),
                 vault_roles: BTreeMap::from([("ci".to_string(), "readonly".to_string())]),
                 max_ops_per_minute: 60,
+                allowed_sync_keys: None,
+                allowed_sync_destinations: None,
                 created_at: String::new(),
             }),
         );
@@ -715,6 +760,8 @@ mod tests {
                 roles: Default::default(),
                 vault_roles: BTreeMap::from([("v".to_string(), "ghost".to_string())]),
                 max_ops_per_minute: 60,
+                allowed_sync_keys: None,
+                allowed_sync_destinations: None,
                 created_at: String::new(),
             }),
         );

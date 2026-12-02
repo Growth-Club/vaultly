@@ -25,6 +25,11 @@ dirs.workspace = true
 chrono.workspace = true
 colored.workspace = true
 rpassword.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+shell-words.workspace = true
+rustix = { version = "1", features = ["termios", "event"] }
 
 [dev-dependencies]
 tempfile = "3"

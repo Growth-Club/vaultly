@@ -2,7 +2,7 @@
 //! Rust port of src/index.ts (clap). All commands route through vaultly_core::VaultEngine
 //! for identical audit + policy + encryption behavior.
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -15,15 +15,27 @@ use vaultly_core::{
 };
 
 mod prompt;
+#[cfg(unix)]
+mod tui;
 
 fn agent_mode() -> bool {
-    if std::env::var("VAULTLY_HUMAN_MODE").as_deref() == Ok("1") {
+    let human_requested = std::env::var("VAULTLY_HUMAN_MODE").as_deref() == Ok("1");
+    let legacy_opt_out = std::env::var("VAULTLY_AGENT_MODE").as_deref() == Ok("0");
+    if !human_requested && !legacy_opt_out {
+        return true;
+    }
+    // An environment variable alone is not a human identity. Owner operations
+    // require an approval credential minted interactively by `vaultly human
+    // approve` and stored in the OS credential store, plus a real terminal.
+    if std::env::var("VAULTLY_ALLOW_NON_TTY_HUMAN").as_deref() == Ok("1")
+        || std::env::var("VAULTLY_HUMAN_APPROVING").as_deref() == Ok("1")
+    {
         return false;
     }
-    // Vaultly is agent-first: agent policy is the safe default. Keep the
-    // legacy VAULTLY_AGENT_MODE=0 opt-out, while human users get the clearer
-    // VAULTLY_HUMAN_MODE=1 escape hatch.
-    std::env::var("VAULTLY_AGENT_MODE").as_deref() != Ok("0")
+    if !keychain::has_human_approval() || !std::io::stdin().is_terminal() {
+        return true;
+    }
+    false
 }
 
 fn non_interactive() -> bool {
@@ -39,6 +51,14 @@ fn block_in_agent_mode(command_name: &str) {
         );
         exit(1);
     }
+    // Require a live owner confirmation for human-only commands. Isolated
+    // test harnesses set VAULTLY_ALLOW_NON_TTY_HUMAN=1 to opt out.
+    if std::env::var("VAULTLY_ALLOW_NON_TTY_HUMAN").as_deref() != Ok("1")
+        && !prompt::prompt_confirm(&format!("Confirm owner operation: {command_name}?"))
+    {
+        eprintln!("{} Cancelled.", "✗".red());
+        exit(1);
+    }
 }
 
 /// Whether `--quiet`/`-q` was requested (mirrors the NO_COLOR env-var pattern,
@@ -51,15 +71,15 @@ fn engine() -> VaultEngine {
     let mut engine = VaultEngine::new(None);
     // Owner-managed grants first (`agent-policy.json` in the vault dir);
     // an explicit VAULTLY_AGENT_POLICY wins when both exist.
+    // Fail closed: a malformed or unsafe policy must never fall back to the
+    // broad built-in default.
     if let Err(e) = engine.load_default_policy_file() {
-        eprintln!("{} Failed to load agent policy file: {}", "⚠".yellow(), e);
+        eprintln!("{} Failed to load agent policy file: {}", "✗".red(), e);
+        exit(1);
     }
     if let Err(e) = engine.load_policy_from_env() {
-        eprintln!(
-            "{} Failed to load VAULTLY_AGENT_POLICY: {}",
-            "⚠".yellow(),
-            e
-        );
+        eprintln!("{} Failed to load VAULTLY_AGENT_POLICY: {}", "✗".red(), e);
+        exit(1);
     }
     engine
 }
@@ -159,6 +179,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Browse local vault metadata and connected Platform status in a terminal
+    #[cfg(unix)]
+    Tui,
     /// Initialize Vaultly with a master password
     Init,
     /// Add or update a secret in a vault
@@ -347,6 +370,11 @@ enum Command {
     Cf {
         #[command(subcommand)]
         sub: CfCommand,
+    },
+    /// Owner approval for human-only CLI operations
+    Human {
+        #[command(subcommand)]
+        sub: HumanCommand,
     },
     /// Manage OS credential-store integration
     Keychain {
@@ -646,13 +674,25 @@ enum TrashCommand {
 }
 
 #[derive(Subcommand)]
+enum HumanCommand {
+    /// Mint an owner approval in the OS credential store
+    Approve,
+    /// Revoke the owner approval immediately
+    Revoke,
+    /// Show whether an owner approval exists
+    Status,
+}
+
+#[derive(Subcommand)]
 enum PlatformCommand {
     /// Store platform URL and token (connects this CLI to vaultly-platform)
     Login {
         #[arg(long, help = "Platform base URL, e.g. https://api.vaultly.dev")]
         url: String,
-        #[arg(long, help = "Platform API token")]
-        token: String,
+        #[arg(long, help = "Platform API token (prefer the secure prompt)")]
+        token: Option<String>,
+        #[arg(long, help = "Read the platform token from stdin")]
+        token_stdin: bool,
     },
     /// Show connection status and platform health
     Status {
@@ -761,7 +801,19 @@ async fn main() {
         colored::control::set_override(false);
     }
 
-    match cli.command {
+    let command = cli.command;
+    #[cfg(unix)]
+    let command = command.or_else(|| {
+        (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()).then_some(Command::Tui)
+    });
+    match command {
+        #[cfg(unix)]
+        Some(Command::Tui) => {
+            if let Err(error) = tui::run(cli.no_color).await {
+                eprintln!("Vaultly TUI: {error}");
+                exit(1);
+            }
+        }
         Some(Command::Init) => {
             block_in_agent_mode("init");
             cmd_init().await
@@ -790,8 +842,13 @@ async fn main() {
                 (Some(_), Some(_)) => unreachable!(),
             };
             let mut engine = require_unlock();
-            match engine.add_secret_with_expiry(&vault_name, &key, &value, expiry.as_deref(), None)
-            {
+            match engine.add_secret_with_expiry(
+                &vault_name,
+                &key,
+                &value,
+                expiry.as_deref(),
+                target_context().as_ref(),
+            ) {
                 Ok(()) => println!("{} {}/{} saved", "✓".green(), vault_name, key),
                 Err(e) => {
                     eprintln!("{} {}", "✗".red(), e);
@@ -806,7 +863,7 @@ async fn main() {
         }) => {
             block_in_agent_mode("get");
             let mut engine = require_unlock();
-            match engine.get_secret_value(&vault_name, &secret_key, None) {
+            match engine.get_secret_value(&vault_name, &secret_key, target_context().as_ref()) {
                 Ok(value) => {
                     if export {
                         println!("export {}='{}'", secret_key, shell_escape(&value));
@@ -831,7 +888,7 @@ async fn main() {
         Some(Command::Env { vault_name }) => {
             block_in_agent_mode("env");
             let mut engine = require_unlock();
-            match engine.get_secrets(&vault_name, None) {
+            match engine.get_secrets(&vault_name, target_context().as_ref()) {
                 Ok(secrets) => {
                     if secrets.is_empty() {
                         eprintln!(
@@ -960,8 +1017,12 @@ async fn main() {
             }
         },
         Some(Command::Platform { sub }) => match sub {
-            PlatformCommand::Login { url, token } => cmd_platform_login(&url, &token),
-            PlatformCommand::Status { json } => cmd_platform_status(json),
+            PlatformCommand::Login {
+                url,
+                token,
+                token_stdin,
+            } => cmd_platform_login(&url, token.as_deref(), token_stdin).await,
+            PlatformCommand::Status { json } => cmd_platform_status(json).await,
             PlatformCommand::Logout => cmd_platform_logout(),
         },
         Some(Command::Deploy { target, json }) => cmd_deploy_target(&target, json).await,
@@ -1050,7 +1111,7 @@ async fn main() {
                     eprintln!("{} Not initialized. Run: vaultly init", "✗".red());
                     exit(1);
                 }
-                match engine.delete_vault(&vault_name, None) {
+                match engine.delete_vault(&vault_name, target_context().as_ref()) {
                     Ok(true) => println!("{} Removed '{}'", "✓".green(), vault_name),
                     _ => eprintln!("{} '{}' not found", "✗".red(), vault_name),
                 }
@@ -1150,6 +1211,11 @@ async fn main() {
                 )
                 .await
             }
+        },
+        Some(Command::Human { sub }) => match sub {
+            HumanCommand::Approve => cmd_human_approve(),
+            HumanCommand::Revoke => cmd_human_revoke(),
+            HumanCommand::Status => cmd_human_status(),
         },
         Some(Command::Keychain { sub }) => match sub {
             KeychainCommand::Store => {
@@ -1425,7 +1491,7 @@ fn cmd_list(vault_name: &Option<String>, json: bool) {
         }
         Some(name) => {
             let mut engine = require_unlock();
-            match engine.list_keys(name, None) {
+            match engine.list_keys(name, target_context().as_ref()) {
                 Ok(keys) => {
                     if json {
                         println!("{}", serde_json::json!({ "vault": name, "keys": keys }));
@@ -1496,7 +1562,7 @@ fn cmd_inspect(vault_name: &str) {
     }
     // Key names require unlocking (agent-safe: names only).
     let mut engine = require_unlock();
-    match engine.list_keys(vault_name, None) {
+    match engine.list_keys(vault_name, target_context().as_ref()) {
         Ok(keys) => {
             println!("{} {}", "Keys:".bold(), keys.len());
             for k in keys {
@@ -1515,7 +1581,7 @@ fn cmd_delete(vault_name: &str, secret_key: Option<&str>) {
     match secret_key {
         Some(key) => {
             let mut engine = require_unlock();
-            match engine.delete_secret(vault_name, key, None) {
+            match engine.delete_secret(vault_name, key, target_context().as_ref()) {
                 Ok(true) => println!("{} Deleted {}/{}", "✓".green(), vault_name, key),
                 _ => eprintln!("{} '{}' not found in '{}'", "✗".red(), key, vault_name),
             }
@@ -1533,7 +1599,7 @@ fn cmd_delete(vault_name: &str, secret_key: Option<&str>) {
                 eprintln!("{} Not initialized. Run: vaultly init", "✗".red());
                 exit(1);
             }
-            match engine.delete_vault(vault_name, None) {
+            match engine.delete_vault(vault_name, target_context().as_ref()) {
                 Ok(true) => println!("{} Vault '{}' deleted", "✓".green(), vault_name),
                 _ => eprintln!("{} Vault '{}' not found", "✗".red(), vault_name),
             }
@@ -1683,7 +1749,7 @@ fn cmd_import(file: &str, vault_name: &str, delete_after: bool, dry_run: bool) {
 
     let mut engine = require_unlock();
 
-    match engine.import_secrets(vault_name, &entries, None) {
+    match engine.import_secrets(vault_name, &entries, target_context().as_ref()) {
         Ok(count) => println!(
             "{} Imported {} secrets into vault '{}'",
             "✓".green(),
@@ -1774,7 +1840,7 @@ fn cmd_rotate(
     let mut engine = require_unlock();
 
     if expired {
-        let targets = match engine.expired_keys(vault_name, None) {
+        let targets = match engine.expired_keys(vault_name, target_context().as_ref()) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("{} {}", "✗".red(), e);
@@ -1819,7 +1885,13 @@ fn cmd_rotate(
         }
     };
     let new_value = vaultly_core::generate::generate_secret(length, symbols);
-    match engine.add_secret_with_expiry(vault_name, key, &new_value, expiry.as_deref(), None) {
+    match engine.add_secret_with_expiry(
+        vault_name,
+        key,
+        &new_value,
+        expiry.as_deref(),
+        target_context().as_ref(),
+    ) {
         Ok(()) => {
             let suffix = if expiry.is_some() {
                 " (fresh expiry set)"
@@ -1887,8 +1959,11 @@ fn cmd_cf_add(
     let had_api_key = api_key.is_some();
 
     let mut failures: Vec<&str> = Vec::new();
-    let mut add =
-        |key: &str, val: &str| -> bool { engine.add_secret(&vault_name, key, val, None).is_ok() };
+    let mut add = |key: &str, val: &str| -> bool {
+        engine
+            .add_secret(&vault_name, key, val, target_context().as_ref())
+            .is_ok()
+    };
     if let Some(t) = token {
         if !add("CLOUDFLARE_API_TOKEN", &t) {
             failures.push("CLOUDFLARE_API_TOKEN");
@@ -2054,6 +2129,8 @@ fn cmd_target_add(
         worker_package_deploy: false,
         compatibility_date: None,
         compatibility_flags: Vec::new(),
+        config_path: None,
+        config_digest: None,
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
     if let Err(e) = target.validate() {
@@ -2346,7 +2423,13 @@ async fn cmd_cf_zones(name: &str) {
     let mut engine = require_unlock();
 
     match engine
-        .cloudflare_api(&vault_name, "GET", "/zones?per_page=50", None, None)
+        .cloudflare_api(
+            &vault_name,
+            "GET",
+            "/zones?per_page=50",
+            None,
+            target_context().as_ref(),
+        )
         .await
     {
         Ok(r) => {
@@ -2411,7 +2494,13 @@ async fn cmd_cf_pages(name: &str) {
     let vault_name = cf_vault(name);
     let mut engine = require_unlock();
     match engine
-        .cloudflare_account_api(&vault_name, "GET", "/pages/projects", None, None)
+        .cloudflare_account_api(
+            &vault_name,
+            "GET",
+            "/pages/projects",
+            None,
+            target_context().as_ref(),
+        )
         .await
     {
         Ok(r) => {
@@ -2451,9 +2540,21 @@ async fn cmd_cf_storage(name: &str, listing: StorageListing) {
     let vault_name = cf_vault(name);
     let mut engine = require_unlock();
     let listed = match listing {
-        StorageListing::D1 => engine.list_d1_databases(&vault_name, None).await,
-        StorageListing::R2 => engine.list_r2_buckets(&vault_name, None).await,
-        StorageListing::Kv => engine.list_kv_namespaces(&vault_name, None).await,
+        StorageListing::D1 => {
+            engine
+                .list_d1_databases(&vault_name, target_context().as_ref())
+                .await
+        }
+        StorageListing::R2 => {
+            engine
+                .list_r2_buckets(&vault_name, target_context().as_ref())
+                .await
+        }
+        StorageListing::Kv => {
+            engine
+                .list_kv_namespaces(&vault_name, target_context().as_ref())
+                .await
+        }
     };
     match listed {
         Ok(items) => {
@@ -2882,27 +2983,42 @@ fn cmd_keychain_store() {
         eprintln!("{} Wrong password.", "✗".red());
         exit(1);
     }
-    if keychain::store_in_keychain(&pw) {
-        println!(
-            "{} Master password stored in {}.",
-            "✓".green(),
-            keychain::backend_name()
-        );
-        println!(
-            "{}",
-            "  MCP server will auto-unlock without password prompt.".dimmed()
-        );
-    } else {
-        eprintln!("{} Failed to store in the OS credential store.", "✗".red());
-        exit(1);
+    match keychain::store_in_keychain_result(&pw) {
+        Ok(()) => {
+            println!(
+                "{} Master password stored in {}.",
+                "✓".green(),
+                keychain::backend_name()
+            );
+            println!(
+                "{}",
+                "  MCP server will auto-unlock without password prompt.".dimmed()
+            );
+        }
+        Err(e) => {
+            eprintln!(
+                "{} Failed to store in the OS credential store: {e}",
+                "✗".red()
+            );
+            exit(1);
+        }
     }
 }
 
 fn cmd_keychain_remove() {
-    if keychain::delete_from_keychain() {
-        println!("{} Removed from Keychain.", "✓".green());
-    } else {
-        println!("{} No Keychain entry found.", "⚠".yellow());
+    match keychain::delete_from_keychain_result() {
+        Ok(()) => println!("{} Removed from Keychain.", "✓".green()),
+        Err(keychain::KeychainError::Absent) => {
+            println!("{} No Keychain entry found.", "⚠".yellow())
+        }
+        Err(keychain::KeychainError::Unavailable) => {
+            eprintln!("{} OS credential store unavailable.", "✗".red());
+            exit(1);
+        }
+        Err(keychain::KeychainError::Operational(msg)) => {
+            eprintln!("{} Failed to remove Keychain entry: {msg}", "✗".red());
+            exit(1);
+        }
     }
 }
 
@@ -2925,6 +3041,57 @@ fn cmd_keychain_status() {
     }
 }
 
+// ─── human approval ────────────────────────────────────────
+
+fn cmd_human_approve() {
+    // This command mints the approval; it cannot require one.
+    std::env::set_var("VAULTLY_HUMAN_APPROVING", "1");
+    if !std::io::stdin().is_terminal()
+        && std::env::var("VAULTLY_ALLOW_NON_TTY_HUMAN").as_deref() != Ok("1")
+    {
+        eprintln!(
+            "{} Owner approval requires an interactive terminal.",
+            "✗".red()
+        );
+        exit(1);
+    }
+    if !prompt::prompt_confirm("Grant human-only Vaultly operations on this machine?") {
+        eprintln!("{} Cancelled.", "✗".red());
+        return;
+    }
+    let token = vaultly_core::generate::generate_secret(32, false);
+    if keychain::store_human_approval(&token) {
+        println!(
+            "{} Owner approval stored in {}.",
+            "✓".green(),
+            keychain::backend_name()
+        );
+    } else {
+        eprintln!("{} Failed to store owner approval.", "✗".red());
+        exit(1);
+    }
+}
+
+fn cmd_human_revoke() {
+    if keychain::delete_human_approval() {
+        println!("{} Owner approval revoked.", "✓".green());
+    } else {
+        println!("{} No owner approval was active.", "⚠".yellow());
+    }
+}
+
+fn cmd_human_status() {
+    println!(
+        "{} Owner approval: {}",
+        "ℹ".cyan(),
+        if keychain::has_human_approval() {
+            "active"
+        } else {
+            "absent"
+        }
+    );
+}
+
 // ─── kill (killswitch) ──────────────────────────────────────
 
 fn cmd_kill() {
@@ -2932,22 +3099,19 @@ fn cmd_kill() {
         println!("{}", "Cancelled.".dimmed());
         return;
     }
-    let kc_cleared = keychain::delete_from_keychain();
+    let _ = keychain::delete_human_approval();
+    let kc_detail = match keychain::delete_from_keychain_result() {
+        Ok(()) => "cleared".to_string(),
+        Err(keychain::KeychainError::Absent) => "(no entry found)".to_string(),
+        Err(e) => format!("(failed: {e})"),
+    };
 
     let mut engine = engine();
     engine.kill(None);
 
     println!("{} Killswitch activated:", "🚨".red());
     println!("{} Vault locked (key wiped from memory)", "✓".red());
-    println!(
-        "{} Keychain {}",
-        if kc_cleared { "✓".red() } else { "⚠".red() },
-        if kc_cleared {
-            "cleared"
-        } else {
-            "(no entry found)"
-        }
-    );
+    println!("{} Keychain {}", "✓".red(), kc_detail);
     println!(
         "{}",
         "  To re-enable: vaultly init (or vaultly keychain store)".yellow()
@@ -2993,7 +3157,7 @@ fn cmd_status() {
 
     let mut expired = 0usize;
     for v in &vaults {
-        if let Ok(meta) = engine.list_keys_meta(v, None) {
+        if let Ok(meta) = engine.list_keys_meta(v, target_context().as_ref()) {
             expired += meta.iter().filter(|m| m.expired).count();
         }
     }
@@ -3018,7 +3182,7 @@ fn cmd_export(vault_name: &str, file: &str) {
         return;
     }
     let mut engine = require_unlock();
-    let secrets = match engine.get_secrets(vault_name, None) {
+    let secrets = match engine.get_secrets(vault_name, target_context().as_ref()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
@@ -3056,10 +3220,14 @@ fn cmd_export(vault_name: &str, file: &str) {
 /// (same sources as `require_unlock`), without consuming the engine.
 fn master_password() -> String {
     if let Ok(password) = std::env::var("VAULTLY_MASTER_PASSWORD") {
-        return password;
+        if !password.is_empty() {
+            return password;
+        }
     }
     if let Some(password) = keychain::get_from_keychain() {
-        return password;
+        if !password.is_empty() {
+            return password;
+        }
     }
     if non_interactive() {
         eprintln!(
@@ -3071,10 +3239,28 @@ fn master_password() -> String {
     prompt::prompt_password("🔑 Master password: ")
 }
 
+fn verified_master_password(engine: &VaultEngine) -> String {
+    let password = master_password();
+    match engine.verify_master_password(&password) {
+        Ok(true) => password,
+        Ok(false) => {
+            eprintln!(
+                "{} The password source does not match this vault's master password.",
+                "✗".red()
+            );
+            exit(1);
+        }
+        Err(e) => {
+            eprintln!("{} Failed to verify master password: {}", "✗".red(), e);
+            exit(1);
+        }
+    }
+}
+
 fn cmd_export_encrypted(vault_name: &str, file: &str) {
     let mut engine = require_unlock();
-    let password = master_password();
-    let blob = match engine.export_encrypted(vault_name, &password, None) {
+    let password = verified_master_password(&engine);
+    let blob = match engine.export_encrypted(vault_name, &password, target_context().as_ref()) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
@@ -3119,8 +3305,8 @@ fn cmd_import_encrypted(file: &str, target_vault: &str) {
             exit(1);
         }
     };
-    let password = master_password();
-    match engine.import_encrypted(&blob, &password, target_vault, None) {
+    let password = verified_master_password(&engine);
+    match engine.import_encrypted(&blob, &password, target_vault, target_context().as_ref()) {
         Ok(count) => println!(
             "{} Imported {} secrets into '{}' from encrypted export",
             "✓".green(),
@@ -3154,14 +3340,14 @@ fn set_0600(_path: &str) {}
 
 fn cmd_diff(vault_a: &str, vault_b: &str, json: bool) {
     let mut engine = require_unlock();
-    let list_a = match engine.list_keys_meta(vault_a, None) {
+    let list_a = match engine.list_keys_meta(vault_a, target_context().as_ref()) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
     };
-    let list_b = match engine.list_keys_meta(vault_b, None) {
+    let list_b = match engine.list_keys_meta(vault_b, target_context().as_ref()) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
@@ -3261,7 +3447,7 @@ fn cmd_diff(vault_a: &str, vault_b: &str, json: bool) {
 
 fn cmd_history(vault_name: &str, secret_key: &str, json: bool) {
     let mut engine = require_unlock();
-    match engine.secret_history(vault_name, secret_key, None) {
+    match engine.secret_history(vault_name, secret_key, target_context().as_ref()) {
         Ok(list) => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
@@ -3293,7 +3479,7 @@ fn cmd_history(vault_name: &str, secret_key: &str, json: bool) {
 
 fn cmd_rollback(vault_name: &str, secret_key: &str, version: usize) {
     let mut engine = require_unlock();
-    match engine.rollback_secret(vault_name, secret_key, version, None) {
+    match engine.rollback_secret(vault_name, secret_key, version, target_context().as_ref()) {
         Ok(true) => println!(
             "{} {}/{} restored to version {}",
             "✓".green(),
@@ -3331,88 +3517,277 @@ fn platform_config_path() -> std::path::PathBuf {
     base.join("platform.json")
 }
 
-fn cmd_platform_login(url: &str, token: &str) {
-    let path = platform_config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let cfg = serde_json::json!({ "url": url.trim_end_matches('/'), "token": token });
-    match std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()) {
-        Ok(_) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+fn platform_normalize_url(raw: &str) -> Result<String, String> {
+    let mut url = reqwest::Url::parse(raw).map_err(|e| format!("invalid platform URL: {e}"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" => {
+            let host = url.host_str().unwrap_or("");
+            if !matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+                return Err(
+                    "plain HTTP is only allowed for localhost/loopback; use HTTPS for remote platforms".into(),
+                );
             }
-            println!("{} Connected to {}", "✓".green(), url);
         }
+        other => return Err(format!("unsupported platform URL scheme: {other}")),
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("platform URL must not contain credentials, query, or fragment".into());
+    }
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string().trim_end_matches('/').to_owned())
+}
+
+fn platform_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+fn platform_clean_token(token: String) -> Result<String, String> {
+    if token.is_empty() || token.chars().any(|c| c.is_control()) {
+        return Err("platform token must be non-empty and contain no control characters".into());
+    }
+    Ok(token)
+}
+
+fn platform_read_token(arg: Option<&str>, from_stdin: bool) -> Result<String, String> {
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read token from stdin: {e}"))?;
+        return platform_clean_token(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    if let Some(token) = arg {
+        return platform_clean_token(token.to_owned());
+    }
+    if let Ok(token) = std::env::var("VAULTLY_PLATFORM_TOKEN") {
+        return platform_clean_token(token);
+    }
+    let token = rpassword::prompt_password("Platform token: ")
+        .map_err(|e| format!("failed to read platform token: {e}"))?;
+    platform_clean_token(token)
+}
+
+fn write_platform_config(url: &str) -> Result<(), String> {
+    let path = platform_config_path();
+    let parent = path
+        .parent()
+        .ok_or_else(|| "platform config has no parent directory".to_string())?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create platform config directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to secure platform config directory: {e}"))?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(".platform.json.{}.{}", std::process::id(), nanos));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let body = serde_json::to_string_pretty(&serde_json::json!({ "url": url }))
+        .map_err(|e| format!("failed to serialize platform config: {e}"))?;
+    let result = (|| -> Result<(), String> {
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("failed to create platform config: {e}"))?;
+        file.write_all(body.as_bytes())
+            .map_err(|e| format!("failed to write platform config: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to sync platform config: {e}"))?;
+        drop(file);
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("failed to replace platform config: {e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn read_platform_config() -> Result<(String, Option<String>), String> {
+    let path = platform_config_path();
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read platform config: {e}"))?;
+    let cfg: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid platform config: {e}"))?;
+    let url = cfg
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "platform config is missing its URL".to_string())?;
+    let url = platform_normalize_url(url)?;
+    let legacy_token = cfg
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Ok((url, legacy_token))
+}
+
+fn platform_audit(action: &str, url: &str, status: reqwest::StatusCode) {
+    let mut engine = engine();
+    engine.audit(
+        action,
+        &format!("url={url} httpStatus={}", status.as_u16()),
+        None,
+    );
+}
+
+async fn cmd_platform_login(url: &str, token: Option<&str>, token_stdin: bool) {
+    block_in_agent_mode("platform login");
+    let url = match platform_normalize_url(url) {
+        Ok(url) => url,
         Err(e) => {
-            eprintln!("{} Failed to save platform config: {}", "✗".red(), e);
+            eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
+    };
+    let token = match platform_read_token(token, token_stdin) {
+        Ok(token) => token,
+        Err(e) => {
+            eprintln!("{} {}", "✗".red(), e);
+            exit(1);
+        }
+    };
+    let client = match platform_client() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("{} {}", "✗".red(), e);
+            exit(1);
+        }
+    };
+    let response = client
+        .get(format!("{url}/v1/me"))
+        .bearer_auth(&token)
+        .send()
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("{} Platform unreachable: {}", "✗".red(), e);
+            exit(1);
+        }
+    };
+    if !response.status().is_success() {
+        eprintln!(
+            "{} Platform rejected the token (HTTP {}).",
+            "✗".red(),
+            response.status()
+        );
+        exit(1);
+    }
+    if !keychain::store_platform_token(&token) {
+        eprintln!(
+            "{} Failed to store the platform token in {}.",
+            "✗".red(),
+            keychain::backend_name()
+        );
+        exit(1);
+    }
+    if let Err(e) = write_platform_config(&url) {
+        eprintln!("{} {}", "✗".red(), e);
+        exit(1);
+    }
+    platform_audit("PLATFORM_LOGIN", &url, response.status());
+    println!("{} Connected to {}", "✓".green(), url);
+}
+
+async fn fetch_platform_status() -> Result<(String, Value, reqwest::StatusCode), String> {
+    let (url, legacy_token) = read_platform_config()?;
+    let token = keychain::get_platform_token()
+        .or_else(|| legacy_token.clone())
+        .ok_or_else(|| {
+            "No platform token found. Run: VAULTLY_HUMAN_MODE=1 vaultly platform login --url ..."
+                .to_string()
+        })?;
+    // Preserve the existing login if the OS credential store is unavailable.
+    if legacy_token.is_some() && keychain::store_platform_token(&token) {
+        write_platform_config(&url)?;
+    }
+    let response = platform_client()?
+        .get(format!("{url}/v1/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("Platform unreachable: {e}"))?;
+    let http_status = response.status();
+    if !http_status.is_success() {
+        return Err(format!(
+            "Platform authentication or status check failed (HTTP {http_status})."
+        ));
+    }
+    let status = response
+        .json::<Value>()
+        .await
+        .map_err(|_| "Platform returned invalid JSON.".to_string())?;
+    Ok((url, status, http_status))
+}
+
+async fn cmd_platform_status(json: bool) {
+    block_in_agent_mode("platform status");
+    let (url, status, response_status) = fetch_platform_status().await.unwrap_or_else(|e| {
+        eprintln!("{} {}", "✗".red(), e);
+        exit(1);
+    });
+    platform_audit("PLATFORM_STATUS", &url, response_status);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).unwrap_or_default()
+        );
+    } else {
+        println!("{} Platform: {}", "✓".green(), url);
+        println!(
+            "  Status: {}",
+            status
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+        );
+        println!(
+            "  Version: {}",
+            status
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+        );
     }
 }
 
 fn cmd_platform_logout() {
-    let path = platform_config_path();
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
+    block_in_agent_mode("platform logout");
+    if !keychain::delete_platform_token() {
+        eprintln!("{} Failed to remove the platform token.", "✗".red());
+        exit(1);
+    }
+    match std::fs::remove_file(platform_config_path()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            eprintln!("{} Failed to remove platform config: {}", "✗".red(), e);
+            exit(1);
+        }
     }
     println!("{} Logged out from platform.", "✓".green());
-}
-
-fn cmd_platform_status(json: bool) {
-    let path = platform_config_path();
-    if !path.exists() {
-        eprintln!(
-            "{} Not connected. Run: vaultly platform login --url ... --token ...",
-            "✗".red()
-        );
-        exit(1);
-    }
-    let raw = std::fs::read_to_string(&path).unwrap_or_default();
-    let cfg: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
-    let url = cfg.get("url").and_then(|v| v.as_str()).unwrap_or("");
-    let token = cfg.get("token").and_then(|v| v.as_str()).unwrap_or("");
-    if url.is_empty() {
-        eprintln!("{} Invalid platform config.", "✗".red());
-        exit(1);
-    }
-    // Call platform health endpoint via curl.
-    let output = std::process::Command::new("curl")
-        .args([
-            "-sS",
-            "-m",
-            "5",
-            "-H",
-            &format!("Authorization: Bearer {}", token),
-            &format!("{}/health", url),
-        ])
-        .output();
-    match output {
-        Ok(o) if o.status.success() => {
-            let body = String::from_utf8_lossy(&o.stdout);
-            if json {
-                println!("{}", body);
-            } else {
-                println!("{} Platform: {}", "✓".green(), url);
-                println!("  Health: {}", body.trim());
-            }
-        }
-        Ok(o) => {
-            eprintln!(
-                "{} Platform unreachable (HTTP {}). {}",
-                "✗".red(),
-                o.status,
-                String::from_utf8_lossy(&o.stderr)
-            );
-            exit(1);
-        }
-        Err(e) => {
-            eprintln!("{} Failed to call platform: {}", "✗".red(), e);
-            exit(1);
-        }
-    }
 }
 
 // ─── trash ──────────────────────────────────────────────────
@@ -3425,7 +3800,7 @@ fn cmd_trash_list(vault: Option<&str>, json: bool) {
     };
     let mut all: Vec<(String, Vec<vaultly_core::vault::TrashEntry>)> = Vec::new();
     for v in &vaults {
-        match engine.list_trash(v, None) {
+        match engine.list_trash(v, target_context().as_ref()) {
             Ok(items) => {
                 if !items.is_empty() {
                     all.push((v.clone(), items));
@@ -3467,7 +3842,7 @@ fn cmd_trash_list(vault: Option<&str>, json: bool) {
 
 fn cmd_trash_restore(vault_name: &str, secret_key: &str) {
     let mut engine = require_unlock();
-    match engine.restore_trash(vault_name, secret_key, None) {
+    match engine.restore_trash(vault_name, secret_key, target_context().as_ref()) {
         Ok(true) => println!(
             "{} {}/{} restored from trash",
             "✓".green(),
@@ -3492,7 +3867,7 @@ fn cmd_trash_restore(vault_name: &str, secret_key: &str) {
 
 fn cmd_trash_purge(vault_name: &str) {
     let mut engine = require_unlock();
-    match engine.purge_trash(vault_name, None) {
+    match engine.purge_trash(vault_name, target_context().as_ref()) {
         Ok(_) => println!("{} Trash purged for '{}'", "✓".green(), vault_name),
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
@@ -3531,7 +3906,10 @@ async fn cmd_run(
         timeout_ms: timeout,
         allowed_keys: allowed_keys.as_deref(),
     };
-    match engine.run(vault_name, cmd, args, &opts, None).await {
+    match engine
+        .run(vault_name, cmd, args, &opts, target_context().as_ref())
+        .await
+    {
         Ok(res) => {
             if !res.stdout.is_empty() {
                 print!("{}", res.stdout);
@@ -3571,7 +3949,7 @@ fn cmd_stats() {
     }
     println!("  {:<22} {}", "Vault".cyan(), "Keys".cyan());
     for v in &vaults {
-        if let Ok(keys) = engine.list_keys(v, None) {
+        if let Ok(keys) = engine.list_keys(v, target_context().as_ref()) {
             println!("  {:<20} {}", v, keys.len());
             total += keys.len();
         }
@@ -3717,7 +4095,13 @@ fn cmd_backup(file: &str, json: bool) {
         eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
         exit(1);
     }
-    let vaults = engine.get_encrypted_vaults();
+    let vaults = match engine.try_get_encrypted_vaults() {
+        Ok(vaults) => vaults,
+        Err(e) => {
+            eprintln!("{} {}", "✗".red(), e);
+            exit(1);
+        }
+    };
     let checksum = match vaultly_core::vault::backup_checksum(&vaults) {
         Ok(c) => c,
         Err(e) => {
@@ -3913,17 +4297,16 @@ fn cmd_passwd(new_password_stdin: bool) {
             // Keep OS auto-unlock working with the new credential instead of
             // leaving a stale entry that would silently fail later.
             if keychain::keychain_entry_exists() {
-                if keychain::store_in_keychain(&new1) {
-                    println!(
+                match keychain::store_in_keychain_result(&new1) {
+                    Ok(()) => println!(
                         "{} Updated the {} entry.",
                         "✓".green(),
                         keychain::backend_name()
-                    );
-                } else {
-                    eprintln!(
-                        "{} Could not update the OS credential store; run `vaultly keychain store`.",
+                    ),
+                    Err(e) => eprintln!(
+                        "{} Could not update the OS credential store ({e}); run `vaultly keychain store`.",
                         "⚠".yellow()
-                    );
+                    ),
                 }
             }
             if std::env::var_os("VAULTLY_MASTER_PASSWORD").is_some() {
@@ -4133,7 +4516,7 @@ fn cmd_expire(days: i64, json: bool) {
     let cutoff = now + chrono::Duration::days(days.max(0));
     let mut rows: Vec<serde_json::Value> = Vec::new();
     for vault in &vaults {
-        let Ok(meta) = engine.list_keys_meta(vault, None) else {
+        let Ok(meta) = engine.list_keys_meta(vault, target_context().as_ref()) else {
             continue;
         };
         for m in meta {
@@ -4265,13 +4648,6 @@ fn cmd_schedule_print(format: &str, vaults: &[String], at: &str) {
 // ─── mcp install ───────────────────────────────────────────
 
 fn cmd_mcp_install(client: &str, write: bool, explicit_path: Option<&str>) {
-    if write && agent_mode() {
-        eprintln!(
-            "{} 'mcp install --write' is blocked in agent mode (it edits client config).",
-            "✗".red()
-        );
-        exit(1);
-    }
     let path = explicit_path.map(|p| p.to_string()).unwrap_or_else(|| {
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
         match client {
@@ -4299,6 +4675,20 @@ fn cmd_mcp_install(client: &str, write: bool, explicit_path: Option<&str>) {
     } else {
         "mcpServers"
     };
+
+    // Agents may print a static snippet, but must never read, merge, or write
+    // an existing client config: those files often contain other servers'
+    // credentials.
+    if agent_mode() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                root_key: { "vaultly": entry }
+            }))
+            .unwrap()
+        );
+        return;
+    }
 
     let mut config: serde_json::Value = if std::path::Path::new(&path).exists() {
         match std::fs::read_to_string(&path)
@@ -4577,5 +4967,36 @@ fn fix_store_permissions(engine: &VaultEngine) -> (usize, Vec<String>) {
             }
         }
         (fixed, errors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_url_requires_tls_or_loopback() {
+        assert_eq!(
+            platform_normalize_url("https://api.example.com/").unwrap(),
+            "https://api.example.com"
+        );
+        assert_eq!(
+            platform_normalize_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(platform_normalize_url("http://example.com").is_err());
+        assert!(platform_normalize_url("file:///etc/passwd#/health").is_err());
+        assert!(platform_normalize_url("https://user:pass@example.com").is_err());
+        assert!(platform_normalize_url("https://example.com?q=1").is_err());
+    }
+
+    #[test]
+    fn platform_tokens_reject_empty_and_control_characters() {
+        assert_eq!(
+            platform_clean_token("good-token".into()).unwrap(),
+            "good-token"
+        );
+        assert!(platform_clean_token(String::new()).is_err());
+        assert!(platform_clean_token("bad\ntoken".into()).is_err());
     }
 }

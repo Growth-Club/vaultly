@@ -4,6 +4,23 @@ Vaultly is a local encrypted credential store for personal credentials and
 Cloudflare. Agent mode is the default. Human-only commands require
 `VAULTLY_HUMAN_MODE=1`; agents never receive raw secret values.
 
+## Interactive terminal
+
+Run `vaultly` to open an interactive command session on macOS or Linux. Press `/` to search
+the CLI command tree or type a full command, such as `/target list --json`.
+Use ↑/↓ to highlight a suggestion and Tab to insert it. Type `-` after a
+command to see its options. For example, `/target list --j` completes to
+`/target list --json`. You can also move the cursor back and complete a flag
+while keeping the arguments after it. Enter submits the command. If an argument
+is missing, its name appears beneath the draft so you can fill it in.
+Ctrl-W erases the preceding word, Ctrl-U erases to the start of the line, and
+Ctrl-K erases to the end. Esc clears the draft.
+Use `/help <command>` for arguments and options, and `/quit` to exit.
+Use `/vaults` to open the metadata browser and Esc to return to the prompt.
+Command output stays in terminal scrollback. For a running `/mcp` stdio server,
+press Ctrl-D on an empty line to close its input and return. Explicit `vaultly tui` also opens the session. With redirected input or
+output, bare `vaultly` prints CLI help.
+
 ## Human setup
 
 ```bash
@@ -60,7 +77,7 @@ Copy one vault credential into a GitHub Actions repository secret. The value
 travels vault -> `gh` only (via the human's existing `gh` login) and is never
 shown, logged, or placed on a command line. Repo must be `owner/name`;
 secret names are `A-Z, 0-9, _`. Agents may use it: authorization is enforced
-by the `github_sync` policy op, which is allowed by default.
+by the `github_sync` policy op, which is denied by default and must be granted by the owner.
 
 Cloudflare credentials are stored in normal Vaultly vaults using the `cf-`
 prefix. Account/project selection for deployments is never taken from agent
@@ -153,8 +170,12 @@ plus `D1_BACKUP_*` keys when the vault holds them. Mutating scripts require
 the typed confirmation (`APPLY`, `BACKUP`, `PURGE`) and fail closed on unsafe or unverifiable migration
 state. Execution is gated on the `run` policy operation (default-deny for
 agents; a human grants it via policy file). Migration backup keys are added
-once by a human: `vaultly add --vault <cf-vault> --key D1_BACKUP_R2_BUCKET
---value ...` (same for `D1_BACKUP_PASSPHRASE`).
+once by a human:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly add <cf-vault> -k D1_BACKUP_R2_BUCKET -v '<value>'
+VAULTLY_HUMAN_MODE=1 vaultly add <cf-vault> -k D1_BACKUP_PASSPHRASE -v '<value>'
+```
 
 ## Agent unlock
 

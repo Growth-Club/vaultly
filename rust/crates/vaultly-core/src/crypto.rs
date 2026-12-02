@@ -190,6 +190,11 @@ pub fn generate_salt() -> String {
 pub fn derive_key(password: &str, salt_hex: &str) -> Result<Zeroizing<Vec<u8>>> {
     let salt = hex::decode(salt_hex)
         .map_err(|e| VaultError::Crypto(format!("Invalid salt hex: {}", e)))?;
+    if salt.len() != SALT_LENGTH {
+        return Err(VaultError::Crypto(format!(
+            "Invalid salt length: expected {SALT_LENGTH} bytes"
+        )));
+    }
     let mut key = [0u8; KEY_LENGTH];
     pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key)
         .map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
@@ -202,6 +207,9 @@ pub(crate) fn now_iso() -> String {
 
 /// Encrypt plaintext → EncryptedPayload
 pub fn encrypt(plaintext: &str, key: &[u8]) -> Result<EncryptedPayload> {
+    if key.len() != KEY_LENGTH {
+        return Err(VaultError::Crypto("Invalid key length".into()));
+    }
     let cipher = Aes256Gcm16::new(GenericArray::from_slice(key));
     let mut iv = [0u8; IV_LENGTH];
     rand::thread_rng().fill_bytes(&mut iv);
@@ -220,12 +228,21 @@ pub fn encrypt(plaintext: &str, key: &[u8]) -> Result<EncryptedPayload> {
 
 /// Decrypt an EncryptedPayload → plaintext. Err if auth fails (wrong key).
 pub fn decrypt(payload: &EncryptedPayload, key: &[u8]) -> Result<String> {
+    if key.len() != KEY_LENGTH {
+        return Err(VaultError::Crypto("Invalid key length".into()));
+    }
     let cipher = Aes256Gcm16::new(GenericArray::from_slice(key));
     let iv = hex::decode(&payload.iv).map_err(|_| VaultError::Crypto("Invalid IV".into()))?;
+    if iv.len() != IV_LENGTH {
+        return Err(VaultError::Crypto("Invalid IV length".into()));
+    }
     let mut ct = hex::decode(&payload.ciphertext)
         .map_err(|_| VaultError::Crypto("Invalid ciphertext".into()))?;
     let tag = hex::decode(&payload.auth_tag)
         .map_err(|_| VaultError::Crypto("Invalid auth tag".into()))?;
+    if tag.len() != AUTH_TAG_LENGTH {
+        return Err(VaultError::Crypto("Invalid auth tag length".into()));
+    }
     ct.extend_from_slice(&tag);
 
     let plaintext = cipher
@@ -397,6 +414,22 @@ mod tests {
         let b = encrypt("x", &key).unwrap();
         assert_eq!(a.iv.len(), 32); // 16 bytes hex
         assert_ne!(a.iv, b.iv);
+    }
+
+    #[test]
+    fn malformed_payload_lengths_fail_without_panicking() {
+        let key = vec![4u8; 32];
+        let mut payload = encrypt("secret", &key).unwrap();
+        payload.iv = "00".into();
+        assert!(decrypt(&payload, &key).is_err());
+
+        let mut payload = encrypt("secret", &key).unwrap();
+        payload.auth_tag = "00".into();
+        assert!(decrypt(&payload, &key).is_err());
+
+        let short_key = [1u8; 8];
+        assert!(encrypt("x", &short_key).is_err());
+        assert!(decrypt(&encrypt("x", &key).unwrap(), &short_key).is_err());
     }
 
     #[test]

@@ -1,17 +1,16 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
 import "./globals.css";
-
-const inter = Inter({ subsets: ["latin"], variable: "--font-geist-sans", display: "swap" });
+import "./launch.css";
 
 export const metadata: Metadata = {
-  title: "Vaultly — the credential boundary for human and AI work",
-  description: "Vaultly is an agent-first encrypted credential manager. Humans hold the master key; agents request approved operations and never receive a stored secret.",
+  title: { default: "Vaultly | Credentials for AI agents", template: "%s | Vaultly" },
+  description: "Use Vaultly CLI to give coding agents approved access to credentials. Run Vaultly Platform on your own infrastructure for service status and team audit events.",
+  icons: { icon: "/logo.svg" },
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={inter.variable}>
+    <html lang="en">
       <body>{children}</body>
     </html>
   );

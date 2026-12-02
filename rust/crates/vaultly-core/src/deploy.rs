@@ -46,6 +46,12 @@ pub struct DeploymentTarget {
     pub compatibility_date: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compatibility_flags: Vec<String>,
+    /// Canonical Wrangler config captured at adoption and its BLAKE3 digest.
+    /// When present, later operations refuse config drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
     pub created_at: String,
 }
 
@@ -212,6 +218,30 @@ pub fn target_exec_allowed_keys() -> Vec<String> {
     .collect()
 }
 
+/// Per-script allowlist. Backup credentials (bucket, passphrase, optional
+/// object pin) are granted only to scripts that create, verify, or compare a
+/// backup — the guarded migration sequence and the watchdog included.
+/// Read-only and other mutation scripts get Cloudflare identity alone.
+pub fn target_exec_allowed_keys_for(script: &str) -> Vec<String> {
+    let mut keys = vec![
+        "CLOUDFLARE_API_TOKEN".to_string(),
+        "CLOUDFLARE_EMAIL".to_string(),
+        "CLOUDFLARE_API_KEY".to_string(),
+        "CLOUDFLARE_ACCOUNT_ID".to_string(),
+    ];
+    if script == "backup:d1"
+        || script == "backup:verify"
+        || script == "migrate:apply"
+        || script == "watchdog"
+    {
+        keys.push("D1_BACKUP_R2_BUCKET".to_string());
+        keys.push("D1_BACKUP_PASSPHRASE".to_string());
+        // Optional pin for the exact backup object a verify/watchdog run reads.
+        keys.push("D1_BACKUP_OBJECT_KEY".to_string());
+    }
+    keys
+}
+
 /// Agent-safe result of a target maintenance execution. Command output is
 /// already secret-scrubbed; only injected key NAMES are reported.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -287,11 +317,53 @@ pub fn pending_migrations(local_files: &[String], applied_remote: &[String]) -> 
     pending
 }
 
+/// Remove `--` line comments and `/* ... */` block comments while preserving
+/// line breaks, so comment text cannot influence migration safety verdicts.
+fn strip_sql_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_block = false;
+    let mut in_line = false;
+    while let Some(c) = chars.next() {
+        if in_line {
+            if c == '\n' {
+                in_line = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if in_block {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                in_block = false;
+            } else if c == '\n' {
+                out.push('\n');
+            }
+            continue;
+        }
+        if c == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            in_line = true;
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            in_block = true;
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Classify one migration's SQL text. Mirrors the repository convention:
 /// `DROP TABLE|INDEX|COLUMN`, `TRUNCATE`, and `DELETE FROM` are destructive
 /// unless the file carries a `_migration_guard_abort` trigger that aborts
 /// when guarded tables contain rows.
 pub fn migration_safety_verdict(file: &str, sql: &str) -> MigrationVerdict {
+    // Comments must not provide or hide a safety verdict. Strip both SQL
+    // comment forms before looking for destructive statements or guards.
+    let sql = strip_sql_comments(sql);
     // Normalize: lowercase, non-word chars become single spaces (approximates
     // the `\b` word boundaries of the repository's destructive regex).
     let mut normalized = String::with_capacity(sql.len());
@@ -305,7 +377,17 @@ pub fn migration_safety_verdict(file: &str, sql: &str) -> MigrationVerdict {
             last_space = true;
         }
     }
-    let spaced = format!(" {normalized} ");
+    let mut spaced = format!(" {normalized} ");
+    // The single approved data-preserving index replacement is exempted by
+    // removing exactly that statement. Any other destructive statement in the
+    // same file still fails the verdict.
+    if file == "0047_coin_debt_and_two_extra_attempts.sql" {
+        spaced = spaced.replacen(
+            " drop index if exists uq_gamification_purchase_activity ",
+            " ",
+            1,
+        );
+    }
     let destructive_hit = [
         " drop table ",
         " drop index ",
@@ -315,11 +397,7 @@ pub fn migration_safety_verdict(file: &str, sql: &str) -> MigrationVerdict {
     ]
     .iter()
     .any(|pat| spaced.contains(pat));
-    // The single approved data-preserving index replacement (see repository
-    // migration gate): re-creating one known unique index is not destructive.
-    let approved_index_replacement = file == "0047_coin_debt_and_two_extra_attempts.sql"
-        && spaced.contains(" drop index if exists uq_gamification_purchase_activity ");
-    if !destructive_hit || approved_index_replacement {
+    if !destructive_hit {
         return MigrationVerdict {
             file: file.to_string(),
             safe: true,
@@ -366,7 +444,8 @@ impl DeploymentTarget {
             );
         }
         if std::path::Path::new(&self.output_dir).is_absolute()
-            || self.output_dir.split('/').any(|part| part == "..")
+            || self.output_dir.is_empty()
+            || self.output_dir.split(['/', '\\']).any(|part| part == "..")
         {
             return Err("deployment target output_dir must stay inside project_dir".into());
         }
@@ -1493,6 +1572,8 @@ mod tests {
             worker_package_deploy: false,
             compatibility_date: None,
             compatibility_flags: Vec::new(),
+            config_path: None,
+            config_digest: None,
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }
@@ -1632,6 +1713,56 @@ IGNORED = "value"
             "SELECT updated_at FROM t; -- refresh updated_at column",
         );
         assert!(upsert.safe);
+    }
+
+    #[test]
+    fn target_exec_keys_are_scoped_per_script() {
+        let read_only = super::target_exec_allowed_keys_for("check:migrations");
+        assert!(!read_only.iter().any(|k| k == "D1_BACKUP_PASSPHRASE"));
+        assert!(read_only.iter().any(|k| k == "CLOUDFLARE_API_TOKEN"));
+        let backup = super::target_exec_allowed_keys_for("backup:d1");
+        assert!(backup.iter().any(|k| k == "D1_BACKUP_PASSPHRASE"));
+        // The guarded sequence and the watchdog both read the latest backup.
+        for script in ["migrate:apply", "watchdog"] {
+            let keys = super::target_exec_allowed_keys_for(script);
+            assert!(
+                keys.iter().any(|k| k == "D1_BACKUP_PASSPHRASE"),
+                "{script} must receive the backup passphrase"
+            );
+            assert!(
+                keys.iter().any(|k| k == "D1_BACKUP_R2_BUCKET"),
+                "{script} must receive the backup bucket"
+            );
+            assert!(
+                keys.iter().any(|k| k == "D1_BACKUP_OBJECT_KEY"),
+                "{script} must receive the optional backup object pin"
+            );
+        }
+    }
+
+    #[test]
+    fn safety_verdict_ignores_comments_and_keeps_approved_file_strict() {
+        let commented_guard = migration_safety_verdict(
+            "0100_drop.sql",
+            "-- CREATE TRIGGER IF NOT EXISTS _migration_guard_abort RAISE(ABORT)\nDROP TABLE users;",
+        );
+        assert!(
+            !commented_guard.safe,
+            "guard tokens in a comment must not mark SQL safe"
+        );
+
+        let hidden_destructive =
+            migration_safety_verdict("0101_safe.sql", "/* DROP TABLE users; */ SELECT 1;");
+        assert!(hidden_destructive.safe);
+
+        let extra_destructive = migration_safety_verdict(
+            "0047_coin_debt_and_two_extra_attempts.sql",
+            "DROP INDEX IF EXISTS uq_gamification_purchase_activity; DROP TABLE users;",
+        );
+        assert!(
+            !extra_destructive.safe,
+            "the approved index exemption must not hide another destructive statement"
+        );
     }
 
     #[test]

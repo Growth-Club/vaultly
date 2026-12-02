@@ -1,15 +1,37 @@
 name: Deploy website to Cloudflare Pages
 on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   push:
     branches: [main]
     paths: ["website/**"]
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-production
+  cancel-in-progress: true
+
 jobs:
   deploy:
+    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name != 'workflow_run' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with: { node-version: "22" }
+      - name: Select the published installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp > "$RUNNER_TEMP/releases.json"
+          tag=$(jq -r 'flatten | map(select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) and any(.assets[]; .name == "install-release.sh"))) | first.tag_name // empty' "$RUNNER_TEMP/releases.json")
+          echo "VAULTLY_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - run: cd website && npm ci && npm run build
       - uses: cloudflare/wrangler-action@v3
         with:

@@ -56,12 +56,16 @@ command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH."
 
 # ── Build & install from source ─────────────────────────────────
 log "Building Vaultly with cargo (this may take a few minutes)..."
+INSTALL_ARGS=(--locked)
+if [ -n "${VAULTLY_FORCE_REINSTALL:-}" ]; then
+  INSTALL_ARGS+=(--force)
+fi
 if [ -d "$PKG_PATH" ]; then
-  cargo install --path "$PKG_PATH" --locked
+  cargo install --path "$PKG_PATH" "${INSTALL_ARGS[@]}"
 else
   warn "Local source not found at '$PKG_PATH'."
   say "Falling back to installing the published crate..."
-  cargo install vaultly --locked
+  cargo install vaultly "${INSTALL_ARGS[@]}"
 fi
 
 command -v vaultly >/dev/null 2>&1 || die "Install succeeded but 'vaultly' is not on PATH. Check your cargo bin dir (usually ~/.cargo/bin)."
@@ -89,9 +93,9 @@ say ""
 log "✅ Vaultly installed successfully!"
 say ""
 say "Next steps:"
-say "  1. Initialize:  vaultly init"
-say "  2. Store master password in macOS Keychain:  vaultly keychain store"
-say "  3. Add Cloudflare accounts:  vaultly cf add <name>"
+say "  1. Initialize:  VAULTLY_HUMAN_MODE=1 vaultly init"
+say "  2. Store in OS credential store:  VAULTLY_HUMAN_MODE=1 vaultly keychain store"
+say "  3. Add Cloudflare accounts:  VAULTLY_HUMAN_MODE=1 vaultly cf add <name>"
 say "  4. Connect your AI tool (MCP config):"
 say '     { "vaultly": { "command": "vaultly", "args": ["mcp"] } }'
 say ""

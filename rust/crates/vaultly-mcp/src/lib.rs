@@ -12,7 +12,10 @@ use std::process::exit;
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
+use vaultly_core::policy::Operation;
+use vaultly_core::scrubber::scrub_output;
 use vaultly_core::{generate, keychain, CallerContext, VaultEngine, VaultError};
+use zeroize::Zeroizing;
 
 pub const SERVER_NAME: &str = "vaultly";
 /// Always report the crate version so agents see the version they are
@@ -22,12 +25,12 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The master password, captured at startup before the env var is removed.
 /// Used by encrypted export/import tools that need to derive a fresh key.
-static MASTER_PASSWORD: OnceLock<String> = OnceLock::new();
+static MASTER_PASSWORD: OnceLock<Zeroizing<String>> = OnceLock::new();
 
 /// Retrieve the stored master password, falling back to env (for non-env unlock paths).
 fn master_password() -> Option<String> {
     if let Some(pw) = MASTER_PASSWORD.get() {
-        return Some(pw.clone());
+        return Some((**pw).clone());
     }
     std::env::var("VAULTLY_MASTER_PASSWORD").ok()
 }
@@ -107,6 +110,63 @@ fn write_export_file(path: &str, contents: &str) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn write_export_file(path: &str, contents: &str) -> std::io::Result<()> {
     std::fs::write(path, contents)
+}
+
+/// Confine encrypted export/import to `VAULTLY_DIR/exports` and a plain file
+/// name. Agents cannot use these tools to truncate or read arbitrary files.
+fn safe_export_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.trim().is_empty() || raw.contains('/') || raw.contains('\\') || raw == "." || raw == ".."
+    {
+        return Err("export path must be a plain file name inside the exports directory".into());
+    }
+    let base = std::env::var_os("VAULTLY_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join(".vaultly")
+        });
+    let exports = base.join("exports");
+    std::fs::create_dir_all(&exports)
+        .map_err(|e| format!("cannot create exports directory: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot secure exports directory: {e}"))?;
+    }
+    let path = exports.join(raw);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("export path must be a regular file, not a symlink".into());
+        }
+    }
+    Ok(path)
+}
+
+/// Final MCP boundary: redact any stored credential that leaked into a
+/// structured result or error through a provider response or error message.
+fn scrub_response(value: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    match value {
+        Value::String(text) => *text = scrub_output(text, &refs),
+        Value::Array(items) => {
+            for item in items {
+                scrub_response(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                // Keys are metadata, but values can contain echoed credentials.
+                let _ = key;
+                scrub_response(item, secrets);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Bind required string args as `&str` (ident `name` for JSON key `"KEY"`)
@@ -220,12 +280,23 @@ async fn tool_cf_pages_projects(
     }
 }
 
-async fn tool_deploy_targets(engine: &mut VaultEngine, _ctx: &CallerContext) -> Value {
+async fn tool_deploy_targets(engine: &mut VaultEngine, ctx: &CallerContext) -> Value {
     match engine.store().load_deployment_targets() {
-        Ok(targets) => json!({
-            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&targets).unwrap_or_else(|_| "[]".into()) }],
-            "targets": targets,
-        }),
+        Ok(targets) => {
+            let targets: Vec<_> = targets
+                .into_iter()
+                .filter(|t| engine.policy_allows(ctx, Operation::List, &t.vault))
+                .collect();
+            engine.audit(
+                "MCP_TARGETS",
+                &format!("visible={}", targets.len()),
+                Some(ctx),
+            );
+            json!({
+                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&targets).unwrap_or_else(|_| "[]".into()) }],
+                "targets": targets,
+            })
+        }
         Err(e) => fail_err(&e),
     }
 }
@@ -385,7 +456,7 @@ async fn call_tool(engine: &mut VaultEngine, name: &str, args: &Value) -> Value 
         "deploy_target_preflight" => tool_deploy_target_preflight(engine, args, &ctx).await,
         "deploy_target_exec" => tool_deploy_target_exec(engine, args, &ctx).await,
         "github_secret_sync" => tool_github_secret_sync(engine, args, &ctx).await,
-        "policy_info" => tool_policy_info().await,
+        "policy_info" => tool_policy_info(engine).await,
         "vault_run" | "cf_deploy" | "cf_pages_deploy" => {
             fail("This operation is disabled for agents. Use deploy_target_adopt or a validated deployment target.")
         }
@@ -427,8 +498,9 @@ fn expiry_from_args(args: &Value) -> Result<Option<String>, Value> {
         ));
     }
     if let Some(seconds) = ttl {
+        let seconds = i64::try_from(seconds).map_err(|_| fail("ttlSeconds is out of range."))?;
         return chrono::Utc::now()
-            .checked_add_signed(chrono::Duration::seconds(seconds as i64))
+            .checked_add_signed(chrono::Duration::seconds(seconds))
             .map(|time| Some(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
             .ok_or_else(|| fail("ttlSeconds is out of range."));
     }
@@ -520,7 +592,7 @@ async fn tool_vault_unlock(engine: &mut VaultEngine) -> Value {
     }
 }
 
-async fn tool_vault_audit(engine: &mut VaultEngine, args: &Value, _ctx: &CallerContext) -> Value {
+async fn tool_vault_audit(engine: &mut VaultEngine, args: &Value, ctx: &CallerContext) -> Value {
     let lines = args.get("lines").and_then(|l| l.as_u64()).unwrap_or(20) as usize;
     let vault = args
         .get("vault")
@@ -535,11 +607,20 @@ async fn tool_vault_audit(engine: &mut VaultEngine, args: &Value, _ctx: &CallerC
         .and_then(|a| a.as_str())
         .filter(|s| !s.is_empty());
 
+    // Agents only see audit entries that mention a vault they may list.
+    let allowed_vaults = match engine.list_vaults(Some(ctx)) {
+        Ok(vaults) => vaults,
+        Err(e) => return fail_err(&e),
+    };
     // Read a large tail, then apply structured filters (audit entries are JSON per line).
     let all = engine.get_audit_log(10_000);
     let mut out: Vec<String> = Vec::new();
     for line in all {
         if let Ok(j) = serde_json::from_str::<Value>(&line) {
+            let detail = j.get("detail").and_then(|d| d.as_str()).unwrap_or("");
+            if !allowed_vaults.iter().any(|name| detail.contains(name)) {
+                continue;
+            }
             if let Some(v) = vault {
                 let detail = j.get("detail").and_then(|d| d.as_str()).unwrap_or("");
                 if !detail.contains(v) {
@@ -1151,12 +1232,46 @@ async fn tool_vault_generate(engine: &mut VaultEngine, args: &Value, ctx: &Calle
 }
 
 async fn tool_vault_rotate(engine: &mut VaultEngine, args: &Value, ctx: &CallerContext) -> Value {
-    require!(args, vault => "vaultName", key => "key");
-    let length = args.get("length").and_then(|l| l.as_u64()).unwrap_or(32) as usize;
+    require!(args, vault => "vaultName");
+    let length = args
+        .get("length")
+        .and_then(Value::as_u64)
+        .unwrap_or(32)
+        .min(1024) as usize;
     let symbols = args
         .get("symbols")
-        .and_then(|s| s.as_bool())
+        .and_then(Value::as_bool)
         .unwrap_or(false);
+    let expired_only = args
+        .get("expired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if expired_only {
+        let keys = match engine.expired_keys(vault, Some(ctx)) {
+            Ok(keys) => keys,
+            Err(e) => return fail_err(&e),
+        };
+        if keys.is_empty() {
+            return ok(format!("✓ No expired credentials in '{vault}'."));
+        }
+        let mut rotated = 0;
+        for key in keys {
+            let secret = generate::generate_secret(length, symbols);
+            if let Err(e) = engine.add_secret(vault, &key, &secret, Some(ctx)) {
+                return fail_err(&e);
+            }
+            rotated += 1;
+        }
+        return ok(format!(
+            "✓ Rotated {rotated} expired credential(s) in '{vault}'. New values not shown."
+        ));
+    }
+
+    let key = match args.get("key").and_then(Value::as_str) {
+        Some(key) if !key.is_empty() => key,
+        _ => return fail("key is required unless expired=true"),
+    };
     let secret = generate::generate_secret(length, symbols);
     match engine.add_secret(vault, key, &secret, Some(ctx)) {
         Ok(()) => ok(format!(
@@ -1196,6 +1311,10 @@ async fn tool_vault_export_encrypted(
     ctx: &CallerContext,
 ) -> Value {
     require!(args, vault => "vaultName", file => "file");
+    let path = match safe_export_path(file) {
+        Ok(path) => path,
+        Err(e) => return fail(e),
+    };
     // The engine's export_encrypted needs the master password to derive a fresh
     // key. The MCP server captures it at startup (before clearing the env var).
     let password = match master_password() {
@@ -1208,12 +1327,13 @@ async fn tool_vault_export_encrypted(
                 Ok(j) => j,
                 Err(e) => return fail(format!("Serialization failed: {e}")),
             };
-            if let Err(e) = write_export_file(file, &json) {
+            if let Err(e) = write_export_file(&path.to_string_lossy(), &json) {
                 return fail(format!("Write failed: {e}"));
             }
             ok(format!(
                 "✓ Encrypted export of '{}' → {} (AES-256-GCM, portable). No plaintext values exposed.",
-                vault, file
+                vault,
+                path.display()
             ))
         }
         Err(e) => fail_err(&e),
@@ -1228,13 +1348,22 @@ async fn tool_vault_import_encrypted(
     ctx: &CallerContext,
 ) -> Value {
     require!(args, file => "file");
+    let path = match safe_export_path(file) {
+        Ok(path) => path,
+        Err(e) => return fail(e),
+    };
     let target = args
         .get("vaultName")
         .and_then(|v| v.as_str())
         .unwrap_or("imported");
-    let raw = match std::fs::read_to_string(file) {
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 10 * 1024 * 1024 {
+            return fail("Encrypted export file exceeds the 10 MiB import limit".to_string());
+        }
+    }
+    let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
-        Err(e) => return fail(format!("Failed to read '{file}': {e}")),
+        Err(e) => return fail(format!("Failed to read '{}': {e}", path.display())),
     };
     let blob: vaultly_core::crypto::EncryptedExport = match serde_json::from_str(&raw) {
         Ok(b) => b,
@@ -1252,10 +1381,13 @@ async fn tool_vault_import_encrypted(
     }
 }
 
-async fn tool_policy_info() -> Value {
+async fn tool_policy_info(engine: &VaultEngine) -> Value {
+    let effective = serde_json::to_string_pretty(&engine.policy_info())
+        .unwrap_or_else(|_| "unavailable".to_string());
     ok(format!(
-        "Vaultly agent security policy:\n  Session TTL: {} min\n\n  Raw reads and arbitrary credential-injected commands are disabled.\n  Permitted: encrypted credential operations, safe Cloudflare discovery,\n  write-only Worker secrets, validated dynamic target adoption, deployment,\n  read-only target preflight, and approved target maintenance scripts.\n  Maintenance execution (deploy_target_exec) needs the human-granted `run`\n  operation plus a typed confirmation for mutations; the default agent\n  policy denies it (policy_denied). Every tool returns names, metadata, or\n  safe operation status — never raw secret values.",
-        SESSION_TTL_MINUTES
+        "Vaultly agent security policy:\n  Session TTL: {} min\n\n  Raw reads and arbitrary credential-injected commands are disabled.\n  Maintenance execution and outbound secret sync need explicit owner grants.\n  Every tool returns names, metadata, or safe operation status — never raw\n  secret values.\n\nEffective policy:\n{}",
+        SESSION_TTL_MINUTES,
+        effective
     ))
 }
 
@@ -1284,12 +1416,15 @@ fn tool_schema_list() -> Value {
 pub async fn start_mcp_server() {
     let mut engine = VaultEngine::new(Some(SESSION_TTL_MINUTES));
 
-    // Owner-managed grants first; explicit env policy wins when both exist.
+    // Fail closed: a malformed or unsafe policy must never fall back to the
+    // broad built-in default.
     if let Err(e) = engine.load_default_policy_file() {
-        eprintln!("⚠ Failed to load agent policy file: {e}");
+        eprintln!("✗ Failed to load agent policy file: {e}");
+        exit(1);
     }
     if let Err(e) = engine.load_policy_from_env() {
-        eprintln!("⚠ Failed to load VAULTLY_AGENT_POLICY: {e}");
+        eprintln!("✗ Failed to load VAULTLY_AGENT_POLICY: {e}");
+        exit(1);
     } else if let Ok(n) = std::env::var("VAULTLY_AGENT_POLICY") {
         if !n.trim().is_empty() {
             eprintln!("✓ Loaded agent policies from {n}");
@@ -1301,12 +1436,18 @@ pub async fn start_mcp_server() {
         exit(1);
     }
 
+    // Capture and clear the CI password before any unlock path, so no child
+    // process can inherit it if a later tool spawns one.
+    let env_password = std::env::var("VAULTLY_MASTER_PASSWORD").ok();
+    std::env::remove_var("VAULTLY_MASTER_PASSWORD");
+
     // ─── Unlock: keychain → env var → terminal prompt ─────
     let mut unlocked = false;
 
     if keychain::is_keychain_available() {
         if let Some(pw) = keychain::get_from_keychain() {
             if engine.unlock(&pw).is_ok() {
+                let _ = MASTER_PASSWORD.set(Zeroizing::new(pw));
                 unlocked = true;
                 eprintln!("✓ Unlocked from {}", keychain::backend_name());
             } else {
@@ -1316,12 +1457,10 @@ pub async fn start_mcp_server() {
     }
 
     if !unlocked {
-        if let Ok(pw) = std::env::var("VAULTLY_MASTER_PASSWORD") {
+        if let Some(pw) = env_password {
             if engine.unlock(&pw).is_ok() {
+                let _ = MASTER_PASSWORD.set(Zeroizing::new(pw));
                 unlocked = true;
-                // Retain a copy for encrypted export/import tools before clearing.
-                let _ = MASTER_PASSWORD.set(pw);
-                std::env::remove_var("VAULTLY_MASTER_PASSWORD");
                 eprintln!("✓ Unlocked from env var");
             } else {
                 eprintln!("⚠ Env var password invalid");
@@ -1335,6 +1474,7 @@ pub async fn start_mcp_server() {
         {
             if let Some(pw) = read_tty_password() {
                 if engine.unlock(&pw).is_ok() {
+                    let _ = MASTER_PASSWORD.set(Zeroizing::new(pw));
                     unlocked = true;
                 }
             }
@@ -1444,7 +1584,7 @@ async fn handle_jsonrpc_message(
 
     let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
-    let response = match method {
+    let mut response = match method {
         "initialize" => {
             let params = msg.get("params").unwrap_or(&Value::Null);
             let client_version = params
@@ -1486,7 +1626,8 @@ async fn handle_jsonrpc_message(
                 .and_then(|p| p.get("uri"))
                 .and_then(|u| u.as_str())
                 .unwrap_or("");
-            match read_resource(engine, uri) {
+            let ctx = agent_ctx();
+            match read_resource(engine, uri, &ctx) {
                 Ok(contents) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -1506,6 +1647,8 @@ async fn handle_jsonrpc_message(
         }),
     };
 
+    let secret_values = engine.all_secret_values();
+    scrub_response(&mut response, &secret_values);
     let _ = out.write_all(response.to_string().as_bytes()).await;
     let _ = out.write_all(b"\n").await;
     let _ = out.flush().await;
@@ -1530,16 +1673,23 @@ fn resource_list() -> Value {
     ])
 }
 
-fn read_resource(engine: &mut VaultEngine, uri: &str) -> Result<Vec<Value>, String> {
+fn read_resource(
+    engine: &mut VaultEngine,
+    uri: &str,
+    ctx: &CallerContext,
+) -> Result<Vec<Value>, String> {
     let payload = match uri {
         "vaultly://policy" => engine.policy_info(),
-        "vaultly://status" => json!({
-            "version": SERVER_VERSION,
-            "platform": std::env::consts::OS,
-            "unlocked": engine.is_unlocked(),
-            "killswitch": engine.store().is_killed(),
-            "vaults": engine.store().list_vaults(),
-        }),
+        "vaultly://status" => {
+            let vaults = engine.list_vaults(Some(ctx)).map_err(|e| e.to_string())?;
+            json!({
+                "version": SERVER_VERSION,
+                "platform": std::env::consts::OS,
+                "unlocked": engine.is_unlocked(),
+                "killswitch": engine.store().is_killed(),
+                "vaults": vaults,
+            })
+        }
         _ => return Err(format!("Unknown resource: {uri}")),
     };
     Ok(vec![json!({
@@ -1549,16 +1699,30 @@ fn read_resource(engine: &mut VaultEngine, uri: &str) -> Result<Vec<Value>, Stri
     })])
 }
 
-/// Read a password from /dev/tty (keeps stdin free for MCP JSON-RPC).
+/// Read a password from /dev/tty with echo disabled (one line only).
 fn read_tty_password() -> Option<String> {
-    use std::io::Read;
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .open("/dev/tty")
-        .ok()?;
-    eprint!("🔑 Master password: ");
-    let mut buf = String::new();
-    tty.read_to_string(&mut buf).ok()?;
-    eprintln!();
-    Some(buf.trim_end().to_string())
+    let password = rpassword::prompt_password("🔑 Master password: ").ok()?;
+    if password.is_empty() {
+        None
+    } else {
+        Some(password)
+    }
+}
+
+#[cfg(test)]
+mod response_scrub_tests {
+    use super::*;
+
+    #[test]
+    fn final_response_scrubs_nested_strings() {
+        let mut response = json!({
+            "result": {
+                "content": [{ "text": "provider echoed sk-live-123456 and {\"nested\":\"sk-live-123456\"}" }]
+            }
+        });
+        scrub_response(&mut response, &["sk-live-123456".to_string()]);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("sk-live-123456"), "{text}");
+        assert!(text.contains("[REDACTED]"));
+    }
 }

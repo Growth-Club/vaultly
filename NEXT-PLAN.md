@@ -1,6 +1,6 @@
 # Vaultly — Next Phase Plan
 
-## Status: All previous PLAN items complete. Build clean, 119 tests pass.
+## Status: Historical plan. Current suite has 240 passing tests, 1 ignored.
 
 ---
 

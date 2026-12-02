@@ -6,16 +6,18 @@ password, or arbitrary credential-injected child process.
 
 ## Agent-visible MCP surface
 
-The server advertises 31 tools:
+The server advertises 38 tools:
 
 - Vault metadata and lifecycle: `vault_list`, `vault_keys`, `vault_meta`,
-  `vault_status`, `vault_audit`, `vault_lock`, `vault_unlock`.
+  `vault_status`, `vault_audit`, `vault_lock`, `vault_unlock`,
+  `vault_trash_list`, `vault_trash_restore`, `vault_history`, `vault_rollback`.
 - Write-only credentials: `vault_add`, `vault_delete`, `vault_generate`,
   `vault_rotate`, `vault_import`, `vault_export_encrypted`,
   `vault_import_encrypted`.
 - Cloudflare discovery and write-only secret management: `cf_accounts`,
   `cf_account_label`, `cf_health`, `cf_zones`, `cf_pages_projects`,
-  `cf_workers_list`, `cf_d1_list`, `cf_r2_list`, `cf_kv_list`, `cf_secrets`.
+  `cf_workers_list`, `cf_d1_list`, `cf_r2_list`, `cf_kv_list`, `cf_dns_list`,
+  `cf_worker_versions`, `cf_secrets`.
 - Approved deployment: `deploy_targets`, `deploy_target_adopt`, `deploy_target`.
 - Read-only target preflight: `deploy_target_preflight` (worker existence,
   secret names, per-D1-database applied/pending migrations with safety
@@ -28,9 +30,11 @@ The server advertises 31 tools:
   human-granted `run` operation; the default agent policy denies it
   (`policy_denied`). There is deliberately no generic run: the agent supplies
   only target ID + script name, never a command.
-- Value-blind GitHub sync: `github_secret_sync` copies one vault credential
-  into a GitHub Actions repository secret via the human's `gh` login. The
-  value is never returned, logged, or placed on a command line.
+- Value-blind outbound sync: `github_secret_sync` copies one vault credential
+  into a GitHub Actions repository secret via the human's `gh` login, and
+  `vercel_env_sync` copies one into a Vercel environment. Both are denied by
+  default and require an explicit owner grant; the value is never returned,
+  logged, or placed on a command line.
 - Policy: `policy_info` (includes the `github_sync` operation).
 
 `vault_run`, generic Cloudflare API calls, arbitrary Pages deployment, and all
