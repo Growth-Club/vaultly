@@ -32,6 +32,15 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp > "$RUNNER_TEMP/releases.json"
           tag=$(jq -r 'flatten | map(select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) and any(.assets[]; .name == "install-release.sh"))) | first.tag_name // empty' "$RUNNER_TEMP/releases.json")
           echo "VAULTLY_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - name: Verify the curl installer before advertising it
+        if: env.VAULTLY_RELEASE_TAG != ''
+        env:
+          VAULTLY_BIN_DIR: ${{ runner.temp }}/vaultly-release-bin
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL "https://github.com/Growth-Club/vaultly/releases/download/$VAULTLY_RELEASE_TAG/install-release.sh" -o install-release.sh
+          bash install-release.sh "$VAULTLY_RELEASE_TAG"
+          test "$("$VAULTLY_BIN_DIR/vaultly" version)" = "${VAULTLY_RELEASE_TAG#v}"
       - run: cd website && npm ci && npm run build
       - uses: cloudflare/wrangler-action@v3
         with:
