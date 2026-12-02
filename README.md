@@ -20,7 +20,22 @@ For a local Worker, create `.dev.vars` with a random `PLATFORM_TOKEN` and
 optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
 the loopback URL printed by Wrangler.
 
-To deploy from GitHub, set the production environment secrets
+To launch both the website and Platform from your desktop, sign in with the
+GitHub CLI and run this command from the Platform checkout with Python 3.
+It fills missing Actions secrets, starts both workflows, and waits for their
+results. Enter the Cloudflare account ID, scoped deployment token, and a viewer
+token saved in your password manager when prompted.
+
+```sh
+python3 scripts/launch-cloudflare.py
+```
+
+If the Cloudflare credentials are already in Vaultly, append
+`--vault <vault-name>` to sync them directly. This uses the vault's
+`github_sync` permission and desktop unlock. The viewer token can also be
+synced from the same vault.
+
+To deploy only Platform from GitHub, set the production environment secrets
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `PLATFORM_TOKEN` in
 this repository. Use a random printable viewer token and keep a copy for your
 desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
