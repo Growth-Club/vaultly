@@ -96,7 +96,7 @@ deployment path with only the target's approved Cloudflare scope.
 `Deploy` authorizes this fixed subprocess; default agents still cannot use
 generic `Run`. Agent targets must exactly match registered metadata and reside
 inside the server's current working directory. Start the server from the
-repository root. Agent Worker targets require dynamic adoption and exactly one
+target repository root. Agent Worker targets require dynamic adoption and exactly one
 default Wrangler config. Permissions, target/config identity, account identity
 and unlock state are rechecked after the build. Expired subprocess credentials
 are rejected, and authenticated execution records a `DEPLOY_RUN` audit event.
@@ -159,6 +159,6 @@ Add the server to an MCP client:
 }
 ```
 
-The integration suite in `rust/crates/vaultly-mcp/tests/mcp_e2e.rs` verifies
+The integration suite in `apps/cli/rust/crates/vaultly-mcp/tests/mcp_e2e.rs` verifies
 the tool list, write-only behavior, locking, audit integrity, and unknown-tool
 handling.

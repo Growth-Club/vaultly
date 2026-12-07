@@ -1,6 +1,6 @@
 #!/bin/bash
 # ─── Vaultly Setup ──────────────────────────────────────────
-# Run: bash vaultly/setup.sh
+# Run: bash apps/cli/setup.sh   (from the monorepo root)
 set -e
 
 echo "🔐 Vaultly Setup"

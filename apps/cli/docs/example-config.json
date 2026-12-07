@@ -8,7 +8,7 @@
   //
   // All hex strings below are PUBLIC, non-secret example placeholders (zeroed).
   // Use them as a shape reference only — never copy them into a real vault.
-  // The struct source of truth is rust/crates/vaultly-core/src/crypto.rs (VaultConfig).
+  // The struct source of truth is apps/cli/rust/crates/vaultly-core/src/crypto.rs (VaultConfig).
 
   // Config format version. Currently always 1.
   "version": 1,

@@ -8,8 +8,11 @@ like.
 
 ## Repository layout
 
+This app lives in the `vaultly` monorepo under `apps/cli/`. Paths below are
+relative to that directory.
+
 ```
-vaultly/
+apps/cli/
 ├── rust/
 │   ├── Cargo.toml              # workspace: version, shared deps, release profile
 │   └── crates/
@@ -17,10 +20,12 @@ vaultly/
 │       ├── vaultly/            # CLI + interactive TUI + HTTP server
 │       └── vaultly-mcp/        # MCP server (31 agent-safe tools)
 ├── docs/                       # user-facing reference docs & examples
-├── AGENTS.md                   # guidance for AI coding agents
+├── website/                    # marketing site (Next.js)
 ├── ARCHITECTURE.md             # system design & diagrams
 └── PLAN.md                     # roadmap
 ```
+
+The repository-level [AGENTS.md](../../AGENTS.md) carries the agent contract.
 
 Version number lives in `rust/Cargo.toml` under `[workspace.package].version` and
 is shared by all three crates via `version.workspace = true`.

@@ -2,8 +2,8 @@
 .DS_Store
 
 # Rust build output
-rust/target/
-rust/crates/*/target/
+apps/cli/rust/target/
+apps/cli/rust/crates/*/target/
 
 # Secrets
 .env*

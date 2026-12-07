@@ -76,7 +76,7 @@ constructs authenticated Cloudflare requests.
 
 ## Verification
 
-Run the workspace checks from `rust/`:
+Run the workspace checks from `apps/cli/rust/`:
 
 ```bash
 cargo check --workspace

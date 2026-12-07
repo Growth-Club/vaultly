@@ -8,11 +8,11 @@ class Vaultly < Formula
 
   depends_on "rust" => :build
 
-  # The crate is the `vaultly` workspace member under rust/crates/vaultly.
+  # The crate is the `vaultly` workspace member under apps/cli/rust/crates/vaultly.
   # std_cargo_args(path:) keeps the formula offline-friendly and free of
   # network fetches at audit time (no vendoring required).
   def install
-    system "cargo", "install", *std_cargo_args(path: "rust/crates/vaultly")
+    system "cargo", "install", *std_cargo_args(path: "apps/cli/rust/crates/vaultly")
   end
 
   test do

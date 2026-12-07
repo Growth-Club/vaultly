@@ -97,7 +97,7 @@ environment; Vaultly performs the authenticated Cloudflare upload internally.
 Worker adoption runs the repository's fixed `npm run deploy` script with only
 the scoped Cloudflare credentials.
 
-Run CLI/MCP from the repository root. Agent deployments require exact registered
+Run CLI/MCP from the target repository root. Agent deployments require exact registered
 metadata and a canonical target directory inside that root; Worker targets need
 dynamic adoption and exactly one default Wrangler config. `Deploy` permits the
 fixed deployment subprocess without enabling generic `Run`; `Exec` permits only

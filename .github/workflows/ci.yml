@@ -13,7 +13,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        working-directory: rust
+        working-directory: apps/cli/rust
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,7 +23,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: apps/cli/rust
       - name: Prepare runner-owned npm for deployment tests
         run: |
           tools_dir="$RUNNER_TEMP/vaultly-test-tools"

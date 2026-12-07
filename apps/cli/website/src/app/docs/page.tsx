@@ -15,7 +15,7 @@ export default function Docs() {
         {
           id: "install", title: "Install the CLI",
           body: release ? "Download the tagged installer. It verifies the archive checksum, installs Vaultly in ~/.local/bin, and opens the default terminal when you run vaultly." : "Build the CLI from the public repository. Cargo installs the executable in its bin directory, usually ~/.cargo/bin. Make sure that directory is on your PATH.",
-          code: release ? `curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/${release}/install-release.sh -o install-release.sh && bash install-release.sh ${release}\nexport PATH="$HOME/.local/bin:$PATH"\nvaultly` : "git clone https://github.com/Growth-Club/vaultly.git\ncd vaultly\ncargo +stable install --locked --path rust/crates/vaultly\nvaultly --version",
+          code: release ? `curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/${release}/install-release.sh -o install-release.sh && bash install-release.sh ${release}\nexport PATH="$HOME/.local/bin:$PATH"\nvaultly` : "git clone https://github.com/Growth-Club/vaultly.git\ncd vaultly\ncargo +stable install --locked --path apps/cli/rust/crates/vaultly\nvaultly --version",
         },
         {
           id: "initialize", title: "Initialize your vault",
@@ -37,9 +37,9 @@ export default function Docs() {
         },
       ]}
       resources={[
-        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/cli-reference.md", title: "CLI reference" },
-        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/mcp-tools.md", title: "MCP tools" },
-        { href: "https://github.com/Growth-Club/vaultly/blob/main/docs/cloudflare.md", title: "Cloudflare setup" },
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cli-reference.md", title: "CLI reference" },
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md", title: "MCP tools" },
+        { href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cloudflare.md", title: "Cloudflare setup" },
         { href: "/security/", title: "Security model" },
       ]}
     />
