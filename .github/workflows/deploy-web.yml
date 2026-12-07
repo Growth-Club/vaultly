@@ -49,6 +49,25 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages project create vaultly-web --production-branch=main
         continue-on-error: true # already exists on subsequent runs
+      - name: Attach the custom domain
+        # Idempotent: the API answers 409 once the domain is already attached.
+        # The zone lives in this Cloudflare account, so Pages creates the
+        # proxied CNAME itself.
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          domain=vaultly.gateandtech.in
+          code=$(curl -sS -o "$RUNNER_TEMP/domain.json" -w '%{http_code}' -X POST \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web/domains" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H 'Content-Type: application/json' \
+            --data "{\"name\":\"$domain\"}")
+          case "$code" in
+            200|201) echo "attached $domain" ;;
+            409) echo "$domain already attached" ;;
+            *) cat "$RUNNER_TEMP/domain.json"; exit 1 ;;
+          esac
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
