@@ -2326,7 +2326,7 @@ dependencies = [
 
 [[package]]
 name = "vaultly"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "chrono",
  "clap",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "vaultly-core"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "vaultly-mcp"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "chrono",
  "dirs",

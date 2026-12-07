@@ -1,6 +1,6 @@
 # Vaultly Architecture
 
-This document describes the **actual Rust implementation** at v1.2.2. Earlier
+This document describes the **actual Rust implementation** at v1.2.3. Earlier
 versions of this file described an aspirational TypeScript-era design (TUI,
 HTTP/REST server, template library, remote Worker backup); those components do
 not exist in this repository and have been removed from the documentation.
