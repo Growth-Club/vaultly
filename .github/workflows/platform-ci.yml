@@ -74,7 +74,7 @@ jobs:
     name: Rust checks on dedicated NUC runner
     # PR code must not execute on a persistent host.
     if: github.event_name != 'pull_request'
-    runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly-platform]
+    runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly]
     timeout-minutes: 20
     continue-on-error: true
     defaults:
