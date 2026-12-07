@@ -49,25 +49,49 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages project create vaultly-web --production-branch=main
         continue-on-error: true # already exists on subsequent runs
-      - name: Attach the custom domain
-        # Idempotent: the API answers 409 once the domain is already attached.
-        # The zone lives in this Cloudflare account, so Pages creates the
-        # proxied CNAME itself.
+      - name: Attach the custom domain and its DNS record
+        # Idempotent: Pages reports 8000018 once the domain is attached, and the
+        # CNAME is upserted by name. The zone lives in this Cloudflare account,
+        # so the proxied record points straight at the Pages project.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           domain=vaultly.gateandtech.in
-          code=$(curl -sS -o "$RUNNER_TEMP/domain.json" -w '%{http_code}' -X POST \
-            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web/domains" \
-            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-            -H 'Content-Type: application/json' \
+          zone=gateandtech.in
+          api=https://api.cloudflare.com/client/v4
+          auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          json="$RUNNER_TEMP/domain.json"
+
+          code=$(curl -sS -o "$json" -w '%{http_code}' -X POST \
+            "$api/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web/domains" \
+            -H "$auth" -H 'Content-Type: application/json' \
             --data "{\"name\":\"$domain\"}")
-          case "$code" in
-            200|201) echo "attached $domain" ;;
-            409) echo "$domain already attached" ;;
-            *) cat "$RUNNER_TEMP/domain.json"; exit 1 ;;
-          esac
+          if [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 409 ] \
+            || jq -e '.errors[]? | select(.code == 8000018)' "$json" > /dev/null; then
+            echo "$domain is attached to the Pages project"
+          else
+            cat "$json"; exit 1
+          fi
+
+          zone_id=$(curl -sS "$api/zones?name=$zone" -H "$auth" | jq -r '.result[0].id // empty')
+          if [ -z "$zone_id" ]; then
+            echo "zone $zone is not visible to this token"; exit 1
+          fi
+          records="$RUNNER_TEMP/dns.json"
+          curl -sS "$api/zones/$zone_id/dns_records?type=CNAME&name=$domain" -H "$auth" -o "$records"
+          record_id=$(jq -r '.result[0].id // empty' "$records")
+          payload="{\"type\":\"CNAME\",\"name\":\"$domain\",\"content\":\"vaultly-web.pages.dev\",\"proxied\":true,\"ttl\":1}"
+          if [ -n "$record_id" ]; then
+            method=PUT; target="$api/zones/$zone_id/dns_records/$record_id"
+          else
+            method=POST; target="$api/zones/$zone_id/dns_records"
+          fi
+          curl -sS -X "$method" "$target" -H "$auth" -H 'Content-Type: application/json' \
+            --data "$payload" -o "$json"
+          jq -e '.success' "$json" > /dev/null || { cat "$json"; exit 1; }
+          echo "CNAME $domain -> vaultly-web.pages.dev is in place"
+
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
