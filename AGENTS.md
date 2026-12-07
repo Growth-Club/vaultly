@@ -4,6 +4,9 @@ Vaultly is the credential boundary for human and AI work. Agents may request
 approved operations, but they must never receive a stored credential, master
 password, or arbitrary credential-injected child process.
 
+This repository is a monorepo: the CLI, MCP server, and website live in
+`apps/cli/`; the self-hostable Platform service lives in `apps/platform/`.
+
 ## Agent-visible MCP surface
 
 The server advertises 38 tools:

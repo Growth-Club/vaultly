@@ -1,6 +1,10 @@
 # Vaultly Platform
 
-Private, self-hostable platform services for Vaultly (team control plane).
+Self-hostable platform services for Vaultly (team control plane).
+
+This app lives in the Vaultly monorepo under `apps/platform/`. Run the
+commands below from that directory (or prefix npm commands with
+`npm --prefix apps/platform`).
 
 ## Cloudflare Workers
 
@@ -8,7 +12,7 @@ The Worker implements the same five HTTP endpoints as the Docker service.
 One SQLite-backed Durable Object per Worker environment stores the manual
 audit log. A new deployment starts with an empty log. CLI vaults stay local.
 
-From this checkout, install Node.js 22.12 or newer and run the preflight checks.
+From `apps/platform/`, install Node.js 22.12 or newer and run the preflight checks.
 
 ```sh
 npm ci
@@ -21,7 +25,7 @@ optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
 the loopback URL printed by Wrangler.
 
 To launch both the website and Platform from your desktop, sign in with the
-GitHub CLI and run this command from the Platform checkout with Python 3.
+GitHub CLI and run this command from `apps/platform/` with Python 3.
 It fills missing Actions secrets, starts both workflows, and waits for their
 results. Enter the Cloudflare account ID, scoped deployment token, and a viewer
 token saved in your password manager when prompted.
@@ -37,7 +41,8 @@ synced from the same vault.
 
 To deploy only Platform from GitHub, set the production environment secrets
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `PLATFORM_TOKEN` in
-this repository. Use a random printable viewer token and keep a copy for your
+this repository (create the `production` environment if it does not exist).
+Use a random printable viewer token and keep a copy for your
 desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
 Run **Deploy Platform to Cloudflare** from the Actions tab on `main`.
 
@@ -137,5 +142,5 @@ The authoritative gate is GitHub-hosted (`ubuntu-latest`). A second job still
 runs the same checks on this repository's dedicated Linux NUC runner (labels
 `self-hosted`, `Linux`, `X64`, `nuc`, `data2`,
 `repo-growth-club-vaultly-platform`) but is non-blocking, so a runner outage
-can no longer hold up merges. The public Vaultly CLI repository has separate
-workflows.
+can no longer hold up merges. The CLI app in `apps/cli/` has separate CI and
+release workflows.

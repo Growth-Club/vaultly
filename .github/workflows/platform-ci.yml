@@ -1,10 +1,16 @@
-name: CI
+name: Platform CI
 
 on:
   push:
     branches: [main]
+    paths:
+      - "apps/platform/**"
+      - ".github/workflows/platform-ci.yml"
   pull_request:
     branches: [main]
+    paths:
+      - "apps/platform/**"
+      - ".github/workflows/platform-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -23,6 +29,9 @@ jobs:
     name: Rust checks and HTTP smoke test (GitHub-hosted)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/platform
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -68,6 +77,9 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly-platform]
     timeout-minutes: 20
     continue-on-error: true
+    defaults:
+      run:
+        working-directory: apps/platform
     steps:
       - name: Check out source
         uses: actions/checkout@v4

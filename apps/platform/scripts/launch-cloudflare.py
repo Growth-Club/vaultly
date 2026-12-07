@@ -8,11 +8,10 @@ import subprocess
 import sys
 import warnings
 
-PUBLIC = "Growth-Club/vaultly"
-PRIVATE = "Growth-Club/vaultly-platform"
+REPO = "Growth-Club/vaultly"
 CLOUDFLARE_KEYS = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")
 VIEWER = "PLATFORM_TOKEN"
-WORKFLOWS = {PUBLIC: "deploy-web.yml", PRIVATE: "deploy-worker.yml"}
+WORKFLOWS = ("deploy-web.yml", "deploy-worker.yml")
 
 
 def output(*args):
@@ -38,11 +37,11 @@ def prompt(key):
 
 
 def configure(vault):
-    public_names = secret_names(PUBLIC)
-    private_names = secret_names(PRIVATE) | secret_names(PRIVATE, "--env", "production")
+    repo_names = secret_names(REPO)
+    production_names = secret_names(REPO, "--env", "production")
     destinations = [
-        (PUBLIC, [], CLOUDFLARE_KEYS, public_names),
-        (PRIVATE, ["--env", "production"], (*CLOUDFLARE_KEYS, VIEWER), private_names),
+        (REPO, [], CLOUDFLARE_KEYS, repo_names),
+        (REPO, ["--env", "production"], (*CLOUDFLARE_KEYS, VIEWER), production_names),
     ]
     missing = [(repo, scope, key) for repo, scope, keys, names in destinations
                for key in keys if key not in names]
@@ -70,21 +69,21 @@ def configure(vault):
 def deploy():
     runs = []
     failed = False
-    for repo, workflow in WORKFLOWS.items():
+    for workflow in WORKFLOWS:
         try:
-            result = output("gh", "workflow", "run", workflow, "--repo", repo, "--ref", "main")
+            result = output("gh", "workflow", "run", workflow, "--repo", REPO, "--ref", "main")
         except subprocess.CalledProcessError:
             failed = True
             continue
-        match = re.search(rf"https://github\.com/{re.escape(repo)}/actions/runs/(\d+)\b", result)
+        match = re.search(rf"https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)\b", result)
         if not match:
-            print(f"Dispatched {workflow}. Check https://github.com/{repo}/actions/workflows/{workflow} for its result.", file=sys.stderr)
+            print(f"Dispatched {workflow}. Check https://github.com/{REPO}/actions/workflows/{workflow} for its result.", file=sys.stderr)
             failed = True
             continue
         print(match.group(), flush=True)
-        runs.append((repo, match[1]))
-    for repo, run in runs:
-        result = subprocess.run(["gh", "run", "watch", run, "--repo", repo, "--exit-status", "--interval", "10"])
+        runs.append(match[1])
+    for run in runs:
+        result = subprocess.run(["gh", "run", "watch", run, "--repo", REPO, "--exit-status", "--interval", "10"])
         if result.returncode:
             failed = True
     return 1 if failed else 0
