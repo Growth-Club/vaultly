@@ -49,6 +49,14 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages project create vaultly-web --production-branch=main
         continue-on-error: true # already exists on subsequent runs
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/cli/website/out --project-name=vaultly-web --commit-dirty=true
+      # Runs after the deploy so a DNS-permission problem can never block the
+      # website itself. Keep this last: a red run means the custom domain is
+      # not being managed, while the site is already updated.
       - name: Attach the custom domain and its DNS record
         # Idempotent: Pages reports 8000018 once the domain is attached, and the
         # CNAME is upserted by name. The zone lives in this Cloudflare account,
@@ -92,8 +100,3 @@ jobs:
           jq -e '.success' "$json" > /dev/null || { cat "$json"; exit 1; }
           echo "CNAME $domain -> vaultly-web.pages.dev is in place"
 
-      - uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/cli/website/out --project-name=vaultly-web --commit-dirty=true
