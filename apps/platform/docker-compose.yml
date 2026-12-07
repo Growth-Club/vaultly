@@ -1,0 +1,32 @@
+services:
+  platform:
+    build: .
+    # Loopback-only by default: put a TLS reverse proxy in front for remote use.
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file: .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - PLATFORM_BIND=0.0.0.0
+      - PLATFORM_PORT=8080
+      - PLATFORM_DATA_DIR=/data
+    volumes:
+      - platform-data:/data
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  platform-data:

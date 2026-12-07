@@ -1,0 +1,13 @@
+target/
+.git/
+.github/
+.env
+.env.*
+data/
+*.jsonl
+__pycache__/
+*.pyc
+
+node_modules/
+.wrangler/
+.dev.vars*

@@ -1,0 +1,16 @@
+{
+  "name": "vaultly-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "release:worker": "node scripts/release-worker.mjs",
+    "deploy": "wrangler deploy",
+    "check:worker": "wrangler deploy --dry-run",
+    "test:worker": "sh scripts/worker-test/run.sh"
+  },
+  "devDependencies": {
+    "wrangler": "4.169.0"
+  }
+}

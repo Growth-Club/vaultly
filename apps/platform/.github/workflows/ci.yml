@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The dedicated NUC runner stays in use for on-host validation, but it is a
+# single point of failure: when offline, jobs queue forever and block PRs.
+# The GitHub-hosted job below is the authoritative gate; the NUC job still
+# runs and reports, but cannot block a merge when the runner is unavailable.
+jobs:
+  validate-hosted:
+    name: Rust checks and HTTP smoke test (GitHub-hosted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build service
+        run: cargo build --locked
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify Cloudflare Worker
+        run: |
+          npm ci
+          npm run test:worker
+          npm run check:worker
+
+      - name: Build container image
+        run: docker build -t vaultly-platform:ci .
+
+      - name: Verify local HTTP endpoints
+        run: python3 scripts/ci-smoke.py
+
+  validate-nuc:
+    name: Rust checks on dedicated NUC runner
+    # PR code must not execute on a persistent host.
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly-platform]
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build service
+        run: cargo build --locked
+
+      - name: Build container image
+        run: docker build -t vaultly-platform:ci .
+
+      - name: Verify local HTTP endpoints
+        run: python3 scripts/ci-smoke.py

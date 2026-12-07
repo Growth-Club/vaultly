@@ -1,0 +1,16 @@
+target/
+
+__pycache__/
+
+# Local secrets and persistent audit data
+.env
+.env.*
+!.env.example
+data/
+*.jsonl
+
+# Cloudflare development
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
