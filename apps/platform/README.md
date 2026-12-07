@@ -141,6 +141,7 @@ HTTP smoke checks on pushes and pull requests to `main`, or by manual dispatch.
 The authoritative gate is GitHub-hosted (`ubuntu-latest`). A second job still
 runs the same checks on this repository's dedicated Linux NUC runner (labels
 `self-hosted`, `Linux`, `X64`, `nuc`, `data2`,
-`repo-growth-club-vaultly-platform`) but is non-blocking, so a runner outage
-can no longer hold up merges. The CLI app in `apps/cli/` has separate CI and
-release workflows.
+`repo-growth-club-vaultly`) but is non-blocking and only runs once the runner
+is registered (repo variable `NUC_RUNNER_READY`), so a runner outage can no
+longer hold up merges. The CLI app in `apps/cli/` has separate CI and release
+workflows.
