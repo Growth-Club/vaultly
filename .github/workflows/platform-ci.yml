@@ -8,9 +8,6 @@ on:
       - ".github/workflows/platform-ci.yml"
   pull_request:
     branches: [main]
-    paths:
-      - "apps/platform/**"
-      - ".github/workflows/platform-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -25,8 +22,40 @@ concurrency:
 # The GitHub-hosted job below is the authoritative gate; the NUC job still
 # runs and reports, but cannot block a merge when the runner is unavailable.
 jobs:
+  changes:
+    name: Platform changes
+    # Always reports, so the required check never leaves a PR stuck when only
+    # the CLI app changed. Pushes only start this workflow when the platform
+    # paths already matched, so they always mean "changed".
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      platform: ${{ steps.set.outputs.platform }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect platform changes
+        id: set
+        run: |
+          platform=true
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if git diff --name-only HEAD^1 HEAD | grep -qE '^(apps/platform/|\.github/workflows/platform-ci\.yml)'; then
+              platform=true
+            else
+              platform=false
+            fi
+          fi
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
   validate-hosted:
     name: Rust checks and HTTP smoke test (GitHub-hosted)
+    needs: changes
+    if: needs.changes.outputs.platform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -75,7 +104,8 @@ jobs:
     # PR code must not execute on a persistent host. The runner must also be
     # registered with this repository (set the NUC_RUNNER_READY repository
     # variable to "true" once it is); otherwise the job would queue forever.
-    if: github.event_name != 'pull_request' && vars.NUC_RUNNER_READY == 'true'
+    needs: changes
+    if: needs.changes.outputs.platform == 'true' && github.event_name != 'pull_request' && vars.NUC_RUNNER_READY == 'true'
     runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly]
     timeout-minutes: 20
     continue-on-error: true
