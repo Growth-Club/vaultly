@@ -72,8 +72,10 @@ jobs:
 
   validate-nuc:
     name: Rust checks on dedicated NUC runner
-    # PR code must not execute on a persistent host.
-    if: github.event_name != 'pull_request'
+    # PR code must not execute on a persistent host. The runner must also be
+    # registered with this repository (set the NUC_RUNNER_READY repository
+    # variable to "true" once it is); otherwise the job would queue forever.
+    if: github.event_name != 'pull_request' && vars.NUC_RUNNER_READY == 'true'
     runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly]
     timeout-minutes: 20
     continue-on-error: true
