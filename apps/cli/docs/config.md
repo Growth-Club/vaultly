@@ -47,7 +47,7 @@ returned through MCP.
 
 ## Linux desktop auto-unlock
 
-Vaultly 1.2.2 supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.
+Vaultly 1.2.3 supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.
 
 The owner runs `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in a desktop terminal and enters the existing vault's master password at Vaultly's hidden prompt. A custom store also needs its exact `VAULTLY_DIR` and the explicit `VAULTLY_ALLOW_KEYCHAIN=1` opt-in on that command and subsequent CLI/MCP launches. This does not change the master password, recreate the vault, or grant deployment/maintenance permissions.
 

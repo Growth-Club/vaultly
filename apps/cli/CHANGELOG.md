@@ -1,9 +1,16 @@
 # Changelog
 
-> Current implementation (v1.2.2): 38 MCP tools, 38 CLI commands, 240 tests.
+> Current implementation (v1.2.3): 38 MCP tools, 38 CLI commands, 240 tests.
 > Earlier entries describe the original TypeScript design (TUI, HTTP/REST
 > server, 14 templates); those components were not part of the Rust port and
 > ARCHITECTURE.md now documents the code that actually ships.
+
+## 1.2.3
+
+- The CLI and the self-hostable platform now ship from one public repository
+  (`apps/cli/` and `apps/platform/`), with both project histories preserved.
+- No CLI behaviour changed in this release; the binaries are built from the
+  merged tree and are interchangeable with 1.2.2.
 
 ## 1.2.2
 
@@ -17,7 +24,7 @@ All notable changes to Vaultly are documented here, grouped by release.
 Format follows [Keep a Changelog](https://keepachangelog.com/) and
 [Conventional Commits](https://www.conventionalcommits.org/). The current
 source version, per `rust/Cargo.toml` (`[workspace.package].version`), is
-**1.2.2**.
+**1.2.3**.
 
 ## [Unreleased]
 

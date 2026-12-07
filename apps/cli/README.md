@@ -47,7 +47,7 @@ versioned installer with curl. It verifies the release archive, installs into
 `~/.local/bin`, and leaves your vault data in place.
 
 ```bash
-curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.2/install-release.sh -o install-release.sh && bash install-release.sh v1.2.2
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.3/install-release.sh -o install-release.sh && bash install-release.sh v1.2.3
 export PATH="$HOME/.local/bin:$PATH"
 vaultly
 ```
@@ -102,7 +102,7 @@ start `VAULTLY_HUMAN_MODE=1 vaultly`. Enter `/platform status` at the prompt.
 
 ### Linux desktop unlock
 
-Version 1.2.2 supports Linux Secret Service over encrypted D-Bus. Build with a current stable Rust toolchain (`cargo +stable build --release`, Rust 1.89 or newer for Linux dependencies). The owner stores the existing vault master password once with `VAULTLY_HUMAN_MODE=1 vaultly keychain store`. For a custom store, set `VAULTLY_DIR` and explicitly opt in with `VAULTLY_ALLOW_KEYCHAIN=1`. Agent CLI/MCP calls then auto-unlock from that store's saved key without receiving its value. See [Linux setup](docs/config.md#linux-desktop-auto-unlock). A locked desktop keyring requires owner interaction; no plaintext fallback is used.
+Version 1.2.3 supports Linux Secret Service over encrypted D-Bus. Build with a current stable Rust toolchain (`cargo +stable build --release`, Rust 1.89 or newer for Linux dependencies). The owner stores the existing vault master password once with `VAULTLY_HUMAN_MODE=1 vaultly keychain store`. For a custom store, set `VAULTLY_DIR` and explicitly opt in with `VAULTLY_ALLOW_KEYCHAIN=1`. Agent CLI/MCP calls then auto-unlock from that store's saved key without receiving its value. See [Linux setup](docs/config.md#linux-desktop-auto-unlock). A locked desktop keyring requires owner interaction; no plaintext fallback is used.
 
 ### Human and agent unlock modes
 
