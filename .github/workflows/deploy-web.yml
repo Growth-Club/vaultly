@@ -42,8 +42,15 @@ jobs:
           bash install-release.sh "$VAULTLY_RELEASE_TAG"
           test "$("$VAULTLY_BIN_DIR/vaultly" version)" = "${VAULTLY_RELEASE_TAG#v}"
       - run: cd apps/cli/website && npm ci && npm run build
+      - name: Ensure the Pages project exists
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages project create vaultly-web --production-branch=main
+        continue-on-error: true # already exists on subsequent runs
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/cli/website/out --project-name=vaultly-web
+          command: pages deploy apps/cli/website/out --project-name=vaultly-web --commit-dirty=true
