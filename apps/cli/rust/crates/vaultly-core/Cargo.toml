@@ -40,7 +40,7 @@ mime_guess = "2"
 # Pre-compressed Pages assets (`.gz`, `.br`) are decompressed, size-capped,
 # for the pre-publication secret scan. Pure-Rust backends only.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-brotli-decompressor = "5"
+brotli-decompressor = "6"
 
 [features]
 # TEST ONLY. Lowers the PBKDF2 iteration count recorded in new stores to 1,000
