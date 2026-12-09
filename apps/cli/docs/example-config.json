@@ -1,6 +1,9 @@
 {
   // Vaultly master config — written to ~/.vaultly/config.json (or $VAULTLY_DIR/config.json).
   //
+  // This is JSONC (it has comments) for documentation only: it cannot be used
+  // as config.json as-is. `vaultly init` writes the real file.
+  //
   // This file holds the KDF parameters used to derive your encryption key and a
   // verifier that proves the master password is correct — it NEVER contains a raw
   // secret. Secret values live only inside per-vault AES-256-GCM ciphertext files
@@ -10,12 +13,16 @@
   // Use them as a shape reference only — never copy them into a real vault.
   // The struct source of truth is apps/cli/rust/crates/vaultly-core/src/crypto.rs (VaultConfig).
 
-  // Config format version. Currently always 1.
-  "version": 1,
+  // Store format version. Format 4 binds every encrypted file to its kind and
+  // name and authenticates its header (label, updatedAt, write generation).
+  // Older stores migrate once at the first unlock; a store written by a newer
+  // Vaultly is refused with an "Upgrade Vaultly" error.
+  "version": 4,
 
-  // 32 random bytes (64 hex chars), generated once at `vaultly init` and shared
-  // by every vault under this install. Combined with the master password it is
-  // fed to PBKDF2-SHA256 (600,000 iterations) to derive the 256-bit key.
+  // 32 random bytes (64 hex chars), generated at `vaultly init` (and renewed by
+  // the format migration and `vaultly passwd`), shared by every vault in this
+  // store. Combined with the master password it is fed to the KDF below to
+  // derive the 256-bit key.
   "salt": "0000000000000000000000000000000000000000000000000000000000000000",
 
   // Encrypted snapshot of the derived 256-bit key, used to verify the password
@@ -29,9 +36,38 @@
   // ISO-8601 timestamp when the vault was initialized (UTC, millisecond precision).
   "createdAt": "2026-01-01T00:00:00.000Z",
 
+  // Optional. Idle auto-lock in minutes, recorded by `vaultly init` from
+  // VAULTLY_AUTO_LOCK_MINUTES (absent = disabled; the session TTL still applies).
+  // Changing the environment variable after init has no effect.
+  "autoLockMinutes": 30,
+
+  // Optional key-derivation descriptor. Absent on older stores, which means
+  // PBKDF2-SHA256 at 600,000 iterations.
+  "kdf": {
+    "algorithm": "pbkdf2-sha256",
+    "iterations": 600000
+  },
+
+  // Vault-set seal (format 4): the last write generation of every vault,
+  // history and trash file ("deleted": true marks a removed file), plus
+  // autoLockMinutes, under an HMAC keyed from the vault key. Vaultly updates
+  // it under the store lock on every write. A single file swapped for an
+  // older copy, or a removed file put back, fails closed as an integrity
+  // violation. Rolling back the whole store, this file included, cannot be
+  // detected locally.
+  "vaultSet": {
+    "entries": {
+      "vault/personal": { "generation": 1767225600000 },
+      "history/personal": { "generation": 1767225600000 },
+      "vault/old": { "generation": 1767225600000, "deleted": true }
+    },
+    "mac": "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+
   // NOTE: There is no per-vault "updatedAt" here — each secret lives in its OWN
-  // *.vault file (VaultFile) which carries its own "updatedAt". The policy engine
-  // (allowed operations / max ops per minute) is NOT stored in this file; it is
-  // applied in-memory per agent and tuned via the VAULTLY_MAX_OPS_PER_MINUTE env
-  // var. See docs/config.md for full details.
+  // *.vault file (VaultFile) which carries its own "updatedAt". Agent policy is
+  // NOT stored in this file: owner grants live in agent-policy.json (sealed by
+  // agent-policy.json.mac), and VAULTLY_MAX_OPS_PER_MINUTE can only lower the
+  // rate limit. A vestigial optional "backup" field may appear in old files;
+  // nothing writes it. See docs/config.md for full details.
 }

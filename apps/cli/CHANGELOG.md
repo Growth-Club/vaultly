@@ -1,48 +1,666 @@
 # Changelog
 
-> Current implementation (v1.2.3): 38 MCP tools, 38 CLI commands, 240 tests.
-> Earlier entries describe the original TypeScript design (TUI, HTTP/REST
-> server, 14 templates); those components were not part of the Rust port and
-> ARCHITECTURE.md now documents the code that actually ships.
+All notable changes to Vaultly are documented here, grouped by release.
+Format follows [Keep a Changelog](https://keepachangelog.com/) and
+[Conventional Commits](https://www.conventionalcommits.org/). The source
+version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
-## 1.2.3
+## [Unreleased]
+
+These changes will ship as **1.2.4**. That release must be cut: it is the
+first one with the patched TLS roots (see Security), and every release from
+v1.2.0 to v1.2.3 trusts a distrusted certificate authority.
+
+### Upgrading from 1.2.3
+
+Most steps need the owner at a terminal. Run them in this order.
+
+1. **Back up first.** The vault format migrates once to v4 at the first
+   unlock after upgrading (with a fresh salt). Older Vaultly versions cannot
+   read the migrated store. Take `VAULTLY_HUMAN_MODE=1 vaultly backup <file>`
+   with 1.2.3 before you upgrade.
+2. **Onboarding order is `init` → `human approve` → `keychain store`.** An
+   empty store can be initialized without an approval; every other owner
+   command needs one.
+3. **Approvals now expire and need the typed master password.**
+   `VAULTLY_HUMAN_MODE=1 vaultly human approve` asks for the master password
+   at the terminal (never the stored copy), is refused in agent mode, and
+   expires after 15 minutes by default (`--minutes` up to 1440). An approval
+   minted by an older version is rejected; mint a new one.
+4. **Linux: re-run `VAULTLY_HUMAN_MODE=1 vaultly keychain store`** to keep
+   agent auto-unlock. Auto-unlock from Secret Service is now an explicit owner
+   opt-in behind a same-user warning; until you opt in again, agent CLI and
+   MCP processes do not read the saved password.
+5. **Seal an existing `agent-policy.json`.** Run
+   `VAULTLY_HUMAN_MODE=1 vaultly policy seal` (or any `policy grant` /
+   `policy revoke`, which seal too). An unsealed file can only narrow the
+   built-in default.
+6. **Grant `deploy` and `cf_write` explicitly if agents need them.**
+   Deploys (including target adoption and preflight) and provider-side
+   Cloudflare changes are no longer default agent operations, for example
+   `VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example`.
+   Encrypted export needs `export_encrypted`.
+7. **Re-adopt existing deploy targets in human mode** to pin their package
+   files: `VAULTLY_HUMAN_MODE=1 vaultly target adopt --vault <cf-vault> --config <wrangler config>`.
+   Targets saved by earlier versions have no pins, and agents cannot deploy
+   or exec them until this one human re-adoption.
+8. **`vaultly restore` asks for the master password**, and refuses a backup
+   whose salt or verifier differ from the live store.
+9. Owners who route provider traffic through a proxy: the agent-mode CLI now
+   ignores `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`. Set the proxy in
+   the MCP client configuration (the MCP server honours it) or use human mode.
+   Likewise set `VAULTLY_TRUSTED_PATH` only in the MCP server configuration or
+   a human-mode shell; the agent-mode CLI ignores it.
+10. Scripts that parse `expire --json` or `trash list --json`, or that relied
+    on `rotate` creating missing keys, need the changes listed under Breaking
+    changes.
+11. **Pin the programs that receive credentials:**
+    `VAULTLY_HUMAN_MODE=1 vaultly target pin` (npm, npx, gh and their
+    interpreter). Unpinned programs still run with a warning; after an npm or
+    node upgrade, re-run it, or agent deploys are refused.
+12. **Give every named agent-policy entry an `allowed_vaults`.** In the
+    sealed file an entry other than `*` without it now gets no vaults (its
+    per-vault `vault_operations` grants still apply). `policy list` and
+    `doctor` name such entries; add `"allowed_vaults": [...]` (or `"*"`) and
+    run `VAULTLY_HUMAN_MODE=1 vaultly policy seal`.
+13. **Start the MCP server (or agent-mode CLI) from a repository root.**
+    Agent adoption, deploy and exec need `.git` or `package.json` in the
+    working directory, not only a directory other than `/` or `$HOME`.
+
+### Security
+
+- **Pinned credential-receiving executables (1.16).** `vaultly target pin`
+  (owner only; human-mode `target adopt` pins npm/npx too) records the
+  canonical path and SHA-256 of `npm`, `npx`, `gh` and their `#!`
+  interpreter in a sealed `executable-pins.json`. Agent deploys, `exec` runs
+  and GitHub syncs are refused when a pinned program no longer matches, with
+  the exact re-pin command. Unpinned programs warn and are audited
+  (`EXEC_PIN`). A master-password change re-seals the pins.
+- **Pages scan covers compressed assets; owner override (3.4).** `.gz`/`.br`
+  assets (and gzip by magic bytes) are decompressed up to 64 MiB and scanned;
+  a decompression bomb or undecodable compressed asset is refused. The owner
+  sees the flagged paths (agents get a fixed message) and can publish anyway
+  with `vaultly deploy <ID> --allow-secret-in-output` (human mode, typed
+  `PUBLISH`, audited). New targets skip `*.map` source maps unless the owner
+  opts in with `--source-maps publish`; existing targets keep publishing them.
+- **Worker post-deploy verification (4.8).** After `npm run deploy`, adopted
+  Worker targets are checked through read-only API calls: the Worker named in
+  the pinned config was updated by this deploy, and its declared routes and
+  custom domains point at it. A mismatch fails the deploy and is audited.
+- **MCP protocol errors are rate-limited and audited (7.12).** Malformed
+  JSON-RPC, unknown methods/tools/resources and invalid params count against
+  the per-agent rate limit (`-32000` once spent) and are audited as
+  `MCP_PROTOCOL_ERROR`, throttled per kind. A regression test asserts that
+  correct and incorrect guesses of stored values produce identical
+  responses.
+- **Human-mode `vaultly audit` scrubs the display (3.12).** When the store
+  unlocks without a prompt (OS credential store or `VAULTLY_MASTER_PASSWORD`),
+  displayed entries also pass the final scrubber.
+- **Explicit owner context.** Every engine operation names its caller; the
+  owner is `CallerContext::owner()`, and there is no longer a "missing context
+  means human" default that an accidental `None` could hit. CLI paths that
+  are not in verified human mode run as `cli-agent`.
+- **Owner-chosen MCP identity.** `vaultly mcp --agent <name>` (and
+  `vaultly mcp install --agent <name>`, which writes it into the client
+  configuration) runs every tool call of that server under the policy entry
+  `<name>` (`[A-Za-z0-9_.-]`, at most 64 characters). Nothing an agent sends
+  over the protocol changes it. It selects a policy, it does not
+  authenticate: a same-user process can start a server under any name.
+- **Fail-closed audit.** State-changing operations write their attributed
+  audit entry before the change and are refused when it cannot be written
+  (`<ACTION>_FAILED` records a mutation that then fails). A denial whose
+  `DENY` entry cannot be written returns an `Audit` error instead of
+  dropping the record silently.
+- **Audit details are not a value oracle.** Audit details are no longer run
+  through the value scrubber, which redacted an agent-chosen vault or key
+  name only when it equalled a stored value; only fields that can hold a
+  value (owner-typed build command, Platform URL) are scrubbed.
+- **`forbid_global_key`.** An optional per-entry policy setting refuses an
+  agent's Cloudflare API calls, deploys and maintenance exec when the vault
+  has no scoped `CLOUDFLARE_API_TOKEN`, only the user-level global API key and
+  email, and refuses that agent's GitHub or Vercel sync of
+  `CLOUDFLARE_API_KEY`. The refusal is audited as a denial.
+- **Repository-root workspace.** Agent adoption, deploy and exec require
+  `.git` or `package.json` at the workspace root (`/` and the home directory
+  stay refused).
+- **`init` reset under the store lock.** The reset deletes the store only
+  under the exclusive store lock, after re-checking that `config.json` is
+  still the one the owner confirmed.
+- **TLS roots (RUSTSEC-2026-0381/0382).** v1.2.0 to v1.2.3 trust the
+  distrusted emSign ECC Root CA - G3 with no distrust check in
+  rustls-webpki, so an on-path attacker could impersonate api.cloudflare.com
+  or api.vercel.com. The lockfile now has webpki-roots 1.0.12, rustls-webpki
+  0.103.17, rustls 0.23.48, url 2.5.9 and serde_json 1.0.157, plus tokio
+  1.54.1 and rustix 1.1.6 (unsound advisories) and replacements for yanked
+  serde 1.0.229 and pin-project-lite 0.2.17. All are semver-compatible and
+  build on the 1.89 MSRV. **Cut 1.2.4 from this lockfile**, then point
+  `Formula/vaultly.rb` at v1.2.4 (the release job summary prints the url and
+  sha256).
+- **No proxy choice for agents.** In the agent-mode CLI, provider HTTP
+  clients (Cloudflare, Vercel, GitHub API) and the Platform client ignore the
+  proxy environment variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`,
+  `NO_PROXY`), so an agent cannot route provider tokens through a proxy it
+  chose. The MCP server and the human-mode CLI still honour the proxy in
+  their environment; for the MCP server that environment comes from the
+  owner's client configuration. Provider requests have connect and total
+  timeouts.
+- **Owner mode cannot be switched on by environment.** `VAULTLY_HUMAN_APPROVING`
+  is no longer read, and `VAULTLY_ALLOW_NON_TTY_HUMAN` exists only in test
+  builds (Cargo feature `test-hooks`), so `VAULTLY_HUMAN_MODE=1` always needs
+  an unexpired owner approval for this store and a terminal. When it is set
+  without them, the block message says why and names `vaultly human approve`.
+- **Expiring, password-confirmed approvals.** `vaultly human approve` is
+  refused in agent mode and needs the master password typed at the terminal.
+  The approval names its store, expires (15 minutes by default, `--minutes`
+  up to 1440) and carries a MAC keyed from the vault key that is verified
+  after unlock; a forged or foreign approval is revoked.
+- **Typed password for value-revealing and policy-changing commands.** `get`,
+  `env`, plaintext `export`, `run`, `backup`, `policy grant`/`revoke`/`seal`,
+  `unlock` and `human approve` read the master password from the terminal,
+  never from the OS credential store or `VAULTLY_MASTER_PASSWORD`. `delete
+  <vault>`, `cf remove` and `restore` also ask for it.
+- **Sealed agent policy.** `agent-policy.json` is sealed with an HMAC keyed
+  from the vault key (`agent-policy.json.mac`), written by `policy grant`,
+  `policy revoke` and the new `policy seal`. The seal is checked at unlock and
+  whenever the file changes. An unsealed file can only narrow the built-in
+  default (agents are warned); a bad seal denies every agent. Unknown fields
+  and `null` lists are rejected.
+- **Narrow-only overrides.** `VAULTLY_AGENT_POLICY` can only narrow the
+  owner's grants, in the agent-mode CLI and in the MCP server (it previously
+  replaced the owner's entry for that agent). `VAULTLY_MAX_OPS_PER_MINUTE`
+  can only lower the limit. In the agent-mode CLI, `VAULTLY_TRUSTED_PATH` is
+  ignored and the rate limit is shared across invocations (`rate-limit.json`);
+  denied calls are not charged.
+- **Killswitch.** Unlocking no longer clears it. Agents (CLI unlock, MCP
+  `vault_unlock` and MCP startup) are refused while it is set, and a running
+  MCP server wipes its key when it sees the marker. The owner re-opens with
+  `VAULTLY_HUMAN_MODE=1 vaultly human approve`, then
+  `VAULTLY_HUMAN_MODE=1 vaultly unlock` (typed password). `vaultly kill`
+  reports each step (marker, credential store, approval) and exits 1 if any
+  fails; `human revoke` likewise reports credential-store failures.
+- **Linux auto-unlock is an owner opt-in.** Secret Service has no
+  per-application access control, so `VAULTLY_HUMAN_MODE=1 vaultly keychain
+  store` (and `init`) shows a same-user readability warning and records the
+  opt-in (`keychain-auto-unlock.json`, bound to the store) only after
+  confirmation. `keychain status` and `doctor` show the state; `keychain
+  remove` withdraws it.
+- **macOS Keychain.** Items are created with Vaultly's access list and
+  replaced (delete and add), never updated in place; the legacy unscoped item
+  is migrated or deleted. Platform tokens and owner approvals are scoped per
+  store on macOS and Linux.
+- **Vault format v4.** AES-GCM associated data binds each vault, history,
+  trash and verifier file to its kind and name and authenticates its header
+  (`label`, `updatedAt`, a write generation), so a file cannot be swapped
+  into another vault and an edited label fails closed. The KDF parameters are
+  recorded in the config. Existing v1–v3 stores migrate once at unlock
+  (fresh salt) and then refuse older-format files; stores written by a newer
+  Vaultly are refused with an "Upgrade Vaultly" error. Decrypted values are
+  held in zeroizing buffers.
+- **Rollback detection.** `config.json` carries a vault-set seal: the write
+  generation of every vault, history and trash file plus tombstones for
+  removed ones, under an HMAC keyed from the vault key and updated under the
+  store lock on every write. A single file replaced by an older copy, or a
+  removed file put back, is refused as an integrity violation (MCP code
+  `integrity_violation`), reported at unlock and audited as
+  `INTEGRITY_ALERT` (an alert that cannot be written is an audit failure,
+  and a key-changing rewrite re-seals the vault set, the owner policy and
+  the executable pins together, rolling all three back on failure). `vaultly integrity` lists the issues;
+  `VAULTLY_HUMAN_MODE=1 vaultly integrity --accept --confirm ACCEPT` (typed
+  master password) re-seals the files as they are. Limitation: rolling back
+  the whole store, `config.json` included, to an older consistent copy cannot
+  be detected locally.
+- **Master password handling.** `VAULTLY_MASTER_PASSWORD` is captured into a
+  wiping buffer, overwritten and unset at startup (CLI and MCP), so children
+  never inherit it; processes are non-dumpable on Linux and core dumps are
+  disabled. `init` rejects a value ending in a newline.
+- **MCP redaction cannot be used as an oracle.** Protocol errors no longer
+  echo method names, tool names or URIs; text the agent sent in the same
+  request is returned unchanged; and only long, high-entropy stored values are
+  matched, as whole values in their known encodings (no prefix, suffix or
+  window fragments). The marker is always `[REDACTED]`. The redaction set
+  covers current, history and trash values, is rebuilt when any vault file
+  changes (also from other processes), keeps every value seen until lock, and
+  fails closed: if a vault cannot be read the response is withheld
+  (`redaction_unavailable`). Redaction never rewrites the JSON-RPC envelope,
+  `protocolVersion`, `serverInfo` or tool schemas. A master-password change
+  made outside the session locks it; while locked, `vault_audit` withholds
+  entry details.
+- **Agent-mode CLI output** passes through a final scrubber built from every
+  vault value and covering known encodings and partial echoes. Build failure
+  and timeout tails, `vaultly run` output and audit details are redacted
+  against all vault values, overlapping or adjacent
+  matches merge into one marker, and values stay redacted for one response
+  after a session expires. Pages deployments are refused when the build
+  output contains a stored value.
+- **Unsafe variable names.** `vaultly run` and `vaultly env` skip keys that
+  are not shell identifiers or that name code-executing variables (`PATH`,
+  `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, `PYTHON*`, `GIT_*`, ...) unless the
+  owner names them with `--keys`, print the injected and skipped names on
+  stderr, and quote values correctly. Agents cannot store such keys.
+- **Package pinning.** Target adoption (and `target add`) records digests of
+  `package.json`, `.npmrc` and the nearest lockfile. Agent `deploy`/`exec`
+  refuse to run npm with credentials when they changed; only a human
+  re-adoption re-pins. Agent workspaces may not be the filesystem root or the
+  home directory.
+- **Policy scope.** Vault names must be canonical (`[A-Za-z0-9_-]`); aliases
+  are rejected before policy checks. Per-vault grants (`--vault`) are stored
+  in `vault_operations`, so a grant on one vault no longer applies to the
+  agent's other vaults. Agents see only vaults they may list in `list`,
+  `stats`, `expire`, `cf list`, `target list`, `trash list` and `schedule
+  print`; `audit` and `vault_audit` filter on a structured, exact `vault`
+  field; `inspect` checks policy before printing file metadata. Out-of-scope
+  Cloudflare account calls are denied before any credential is decrypted. An
+  agent unlock never extends the session TTL and is audited as that agent.
+  Agent role names match case-insensitively. Trash listings never serialize
+  values.
+- **Outbound sync.** Vercel sync rejects an expired `VERCEL_TOKEN`. For
+  agents, `gh` runs with the owner's home and config directory, and the sync
+  is refused if that config redirects the API.
+- **Audit integrity.** The audit log keeps five rotated generations, each
+  chained to the previous one. An unlocked session maintains an
+  HMAC-authenticated head anchor (`audit.anchor`), so truncation, deletion and
+  re-forging are detected; a torn last line from a crash is quarantined and
+  logged as `AUDIT_REPAIR` instead of reading as tampering. Audit writes are
+  fail-closed: mutations record their entry before committing, and
+  subprocesses, GitHub/Vercel syncs and Worker-secret changes do not start
+  without one; syncs, Worker-secret calls and mutating Cloudflare calls also
+  record their outcome.
+- **Store hardening.** `VAULTLY_DIR` must be a non-empty absolute UTF-8 path
+  (anything else exits 2). Store directories are created with mode 0700, the
+  lock file and audit log are never opened through a symlink, symlinked vault
+  files are ignored, and deletes and renames are fsynced (filesystems without
+  directory fsync produce a warning). Sessions that unlocked before `vaultly
+  passwd` are refused with `stale_key` and their key wiped.
+- **Files.** Plaintext and encrypted `export` create the file with
+  `O_EXCL|O_NOFOLLOW` and mode 0600, verify owner and mode, and refuse an
+  existing path unless `--force` (atomic replace). MCP encrypted export/import
+  file names reject `:`, Windows device names, leading/trailing dots and
+  control characters; exports go through a 0600 temp file and rename (never
+  through a symlink), and imports are opened without following symlinks and
+  size-checked on the opened file. Pages uploads refuse symlinks (including
+  `_worker.js`, `_headers`, `_redirects`, `_routes.json` and output-dir
+  components) and read files without following links, with size and count
+  limits.
+- **Subprocesses.** Ctrl-C, SIGTERM and SIGHUP during `deploy`, `exec` or
+  `run` stop the credentialed child's process group (SIGTERM, then SIGKILL)
+  before exiting 130/143/129; on Linux the direct child also gets
+  `PR_SET_PDEATHSIG`. `exec` scripts get one Cloudflare auth method plus the
+  account ID, and `D1_BACKUP_*` only for `backup:d1`, `backup:verify`,
+  `migrate:apply` and `watchdog`; npm uses `--script-shell=/bin/sh`.
+- **Releases.** Signed build-provenance attestations for every archive and
+  for `install-release.sh`; the installer verifies them with `gh attestation
+  verify` when the GitHub CLI is logged in, warns loudly when it cannot, and
+  fails when `VAULTLY_REQUIRE_ATTESTATION=1`. Release binaries build from a
+  clean target directory and `CARGO_HOME` with an explicit toolchain. Every CI
+  action is pinned to a full commit SHA with least `permissions`.
+- **Platform.** `.env.example` no longer ships working placeholder tokens
+  (`PLATFORM_TOKEN` is empty). The Docker service refuses to start, and the
+  Worker answers 503, while a token is a published example value (for example
+  one starting with `replace-with-`) or contains spaces or non-ASCII
+  characters. Worker releases revoke admin access when `PLATFORM_ADMIN_TOKEN`
+  is unset and fail unless the bound secret names match.
+  `launch-cloudflare.py` writes Cloudflare credentials only to the
+  `production` environment and warns about leftover repository-level copies.
+- Added `SECURITY.md` (private vulnerability reporting) and
+  `.github/CODEOWNERS`.
+
+### Breaking changes
+
+- A named agent-policy entry (not `*`) that omits `allowed_vaults` gets no
+  vaults in the sealed file (it used to get every vault).
+- The agent workspace (process working directory) must be a repository root
+  with `.git` or `package.json`; a directory holding several repositories is
+  refused.
+- `VaultEngine` methods take `&CallerContext` instead of
+  `Option<&CallerContext>`; embedders pass `CallerContext::owner()` for the
+  human owner.
+
+- `deploy` is no longer a default agent operation; target adoption and
+  preflight need it too. Provider-side Cloudflare changes (Worker secret
+  set/delete, DNS upsert/delete) need the new `cf_write` operation, and
+  `cf_api` is read-only. Encrypted export needs the new `export_encrypted`
+  operation, and agents can import a blob only back into its source vault.
+  `policy_denied` messages name the grant needed.
+- Outbound sync (`github_sync`, `secret_sync`) also needs an exact sync rule
+  (`policy grant --sync-key/--sync-dest/--sync-name/--sync-env/--sync-team`).
+- Targets saved before package pinning need one human re-adoption before
+  agents can deploy or exec them. D1/R2 creation requires a target adopted
+  with `--create`; adoption requires the directory's single default Wrangler
+  config.
+- `rotate` (CLI) and `vault_rotate` (MCP) replace existing credentials only:
+  a missing key or vault is an error (CLI `--create` opts in). MCP rejects
+  `key` together with `expired=true`.
+- `expire --json` is now `{credentials, hiddenVaults, errors}` and `trash
+  list --json` is `{vaults, hiddenVaults, errors}` (both were bare arrays).
+- `delete`, `cf remove`, `trash purge`, `inspect`, `trash list`, `expire`,
+  `stats` and `status` exit 1 on not-found or per-vault errors and name
+  unreadable vaults (policy-hidden vaults are counted, never named).
+- `trash purge` is human-only and needs `delete_vault`.
+- The vault format is v4 after the first unlock; older Vaultly versions
+  cannot read the store. A file replaced by an older copy now fails closed
+  (`integrity_violation`) until the owner runs `vaultly integrity --accept`.
+- `restore` asks for the master password and refuses a backup whose
+  salt/verifier differ from the live store (`backup_conflict`, unless
+  `--reencrypt`) or a config-less backup into an empty directory. Restored
+  vaults are re-sealed with fresh generations, and `restore --json` adds
+  `removed` and `reencrypted`.
+- RUN audit details are `vault=… program="…" args=N secrets=[KEY,…]`; BUILD
+  details are `target=<id> program="<name>" args=N` (no command line).
+  `CF_SECRETS_RESULT` reads `status=success|failed http=N` or `status=error`.
+- `gen`/`rotate` lengths must be 16–4096 and symbol mode uses only the
+  URL-unreserved `-._~`; MCP `vault_generate` length is limited to 1–1024.
+- `--value` without `--set`, contradictory `cf secrets` actions and
+  `platform login --token` with `--token-stdin` fail at parse time (exit 2).
+- The end-to-end `cli` test suite needs `cargo test -p vaultly --features
+  test-hooks`.
+- Platform: `/v1/admin/events` `offset` above 1,000,000, `offset` combined
+  with `after`, and repeated pagination parameters return 400. `RUST_LOG`
+  takes a single level.
+
+### Added
+
+- `vaultly unlock`: owner-only re-open after `vaultly kill` (typed password).
+- `vaultly policy seal`, per-vault grants (`vault_operations`), exact
+  `sync_rules`, and the `cf_write` and `export_encrypted` operations.
+  `policy grant` warns about identities Vaultly never assigns (only
+  `mcp-agent`, `cli-agent` and `*` apply) and prints the effective
+  operations; `policy revoke` exits 1 when nothing changed; `policy list`
+  and MCP `policy_info` show the caller identities and the seal status.
+- `add` takes the key positionally (`-k/--key` still works) and reads the
+  value from a hidden prompt or `--value-stdin`. `cf secrets --value-stdin`.
+- `env --keys A,B` emits only the named keys; naming a sensitive key there is
+  the owner override.
+- `rotate --ttl/--expires/--no-expiry`; `schedule print --ttl` adds a fixed
+  lifetime to the printed job. MCP `vault_generate` and `vault_rotate` accept
+  `ttlSeconds`/`expiresAt`.
+- `export --force` (atomic replace).
+- Global `--no-color`; `-q` hides decorative output (list headers, banners,
+  next-step hints).
+- New `--json` on `status`, `inspect`, `stats`, `trash restore` and `cf
+  list|zones|pages|d1|r2|kv`.
+- `audit -n 0` shows all entries.
+- `cf dns upsert --no-proxied`.
+- Preflight reports `complete`, `errors` and the available maintenance
+  scripts.
+- MCP error codes `invalid_request`, `provider_error`, `cloudflare_error`,
+  `command_spawn`, `preflight_incomplete`, `redaction_unavailable`,
+  `stale_key`, `store_busy`, `backup_conflict`, `recovery_pending` and
+  `invalid_store_dir`.
+- New audit entries: `ROTATE`, `READ_ALL` (bulk plaintext reads),
+  `EXPORT_PLAINTEXT`, `META`, `HISTORY`, `TARGET_ADD`, `TARGET_REMOVE`,
+  `AUDIT_REPAIR`. Audit entries carry a structured `vault` field.
+- `delete <vault>` keeps an encrypted copy in `deleted-vaults/`.
+- `vaultly integrity [--json]` checks the vault-set seal;
+  `integrity --accept --confirm ACCEPT` (human, typed master password)
+  accepts the current files. Restore gains `--replace` (typed `REPLACE`;
+  removes live vaults the backup does not contain, inside the snapshot
+  protocol) and `--reencrypt` (`--backup-password-stdin` or a prompt): a
+  backup made under another key is decrypted with the backup's password and
+  re-sealed under the live key, only after both passwords verify. Restore
+  stays human-only.
+- Outcome audit entries after each outbound call: `GITHUB_SYNC_RESULT`
+  (`status=success|failed exit=N`), `VERCEL_SYNC_RESULT`
+  (`status=success|failed http=N`), `CF_SECRETS_RESULT`, and `CF_API_RESULT`
+  for mutating `cloudflare_api` and raw R2/KV calls. Never values.
+- Platform: `/v1/admin/events` events carry an `id`, and an `after` cursor
+  pages by it. The image has a built-in `vaultly-platform healthcheck`.
+- `policy grant` writes `allowed_vaults` for every named entry it creates or
+  edits (inherited from `*`, else `"*"`; `[]` for an existing entry that
+  omitted it, so the edit never widens it). Loading validates that every
+  `vault_roles` value names a defined role.
+- `vaultly mcp --agent <name>`, `vaultly mcp install --agent <name>` and
+  `vaultly-mcp --agent <name>`; configured names are recorded in
+  `agent-identities.json` so `policy grant`/`policy list`/`doctor` stop
+  warning about them.
+- Test suites: the CLI tests run the binary with a cleared environment
+  (plus `VAULTLY_DIR`, the password, a temporary `HOME` and per-test
+  variables), and the core tests exercise the production trusted-PATH
+  resolution (fixtures replace the trusted directories, never the ambient
+  `PATH`).
+- Test suites: `agent_gate` runs the CLI without the test hook and checks
+  that human-only commands stay blocked in agent mode; `secret_boundary`
+  checks value-blind output.
+
+### Changed
+
+- **Rotation** keeps the credential's lifetime (a new expiry the same
+  distance from now), moves the old value to history and is audited as
+  `ROTATE`; a backdated expiry with no lifetime to carry needs
+  `--ttl`/`--expires`/`--no-expiry`. `rotate --expired` checks the caller's
+  `write` permission, records the agent in the audit log and exits 1 if any
+  key fails; MCP reports partial progress.
+- **Encrypted export (format 2)** uses the unlocked store key and records the
+  salt and KDF: exporting needs no password, importing into the same store
+  needs none, and another store imports it with the master password. Older
+  exports still import with the master password. Import checks policy and
+  unlock state before decrypting, keeps expiry and honors `--dry-run`;
+  `import --encrypted` rejects `--delete-after` at parse time.
+- **Import** uses a real dotenv parser (multi-line quoted values, escapes,
+  inline comments, `export`), strict CSV (header row skipped, quoted values)
+  and detects duplicate JSON keys; unparseable lines are reported by line
+  number without echoing content. Values replaced by an import (CLI or
+  `vault_import`) are kept in history. `--delete-after` overwrites in place
+  without following symlinks, refuses when lines were skipped, exits non-zero
+  if removal fails, and no longer claims secure deletion. `vault_import`
+  rejects non-string values, more than 1000 entries or more than 8 MiB of
+  JSON; the core import also size-checks converted values.
+- **Prompts** go to stderr (passwords through the terminal), so `$(vaultly get
+  …)` and `vaultly env > file` capture only data. Argv values (`add -v`, `cf
+  add --token/--api-key`, `cf secrets --value`) print a warning. Empty prompt
+  answers and terminal read errors no longer store or send an empty
+  credential; a blank `cf add` prompt keeps the stored value.
+- **Onboarding**: `setup.sh` runs `vaultly init`, then `vaultly human
+  approve`, then `vaultly keychain store`, uses `set -euo pipefail`, and no
+  longer stores a placeholder GitHub token or recommends `add -v <secret>`.
+  An owner at a terminal can `init` an empty store without an approval.
+  `init` on an existing store needs the store path typed back and removes only
+  Vaultly's own files, refusing when the directory holds anything else.
+- **Messages** name the actual credential store (macOS Keychain / Linux
+  Secret Service) instead of "Keychain". `init` no longer claims the password
+  is never stored. Killswitch messages give the owner recovery (`human
+  approve`, then `vaultly unlock`), never `init`, and tell agents to stop and
+  report. A "not found in the trusted PATH" error names
+  `VAULTLY_TRUSTED_PATH`; on macOS `/opt/homebrew/bin` is a fixed trusted
+  directory.
+- **Audit reading**: `audit -n N` and MCP `vault_audit` return the newest N
+  matches across every rotated generation; `--after` is parsed as RFC 3339
+  (invalid input exits 2); tampering is always warned about but only
+  `--verify` exits 1. MCP `vault_audit` `lines: 0` returns none and `vault`
+  must be the exact name of a listable vault. `RUN` entries record the
+  program, the argument count and the injected key names, not argv.
+- **Expiry** values are validated and normalized to UTC on write;
+  unparseable expiry is treated as expired. `VAULTLY_AUTO_LOCK_MINUTES` is
+  bounded and the idle auto-lock applies to every operation. `--ttl` and
+  `--days` are range-checked.
+- **Storage limits**: trash is capped at 500 entries per vault and history at
+  100 versions per key and 2,000 per vault. Deleting a vault also deletes its
+  history and trash; purging the trash also removes the purged values from
+  history, so `vault_rollback` cannot bring them back; restoring from trash
+  removes the entry. History and trash write errors fail the write, and a
+  corrupt sidecar is moved aside and audited.
+- **RustCrypto**: vaultly-core moved to aes-gcm 0.11, pbkdf2 0.13, sha2 0.11
+  and hmac 0.13 (the generation secret-service already uses), removing the
+  duplicate aes, cipher, digest, hmac and sha2 lines from the lock. The vault
+  format is unchanged: the known-answer tests and a checked-in store written
+  by the previous crates pin it.
+- **Backup and restore**: restore and rekey share one crash-safe protocol
+  (settle any interrupted snapshot under the store lock, record the config
+  generation and a count-and-hash manifest, mark the snapshot `committed` or
+  `rolled_back`, remove it before releasing the lock). Recovery deletes only
+  vaults the interrupted restore created, never replays a snapshot from
+  another key generation, and leaves invalid or older-version snapshots in
+  place with a warning. New backups carry a version 2 checksum over config and
+  vaults (version 1 and unchecksummed backups are still accepted). `backup`
+  captures config and vaults under one lock and fails when the store is busy;
+  `backup` and `mcp install --write` replace their file atomically. `passwd`
+  reminds the owner to restart running MCP servers.
+- **Deploy**: Wrangler TOML is parsed with a real TOML parser and JSONC
+  accepts trailing commas; env-scoped D1 bindings, `migrations_dir`,
+  `migrations_pattern` and `migrations_table` are honored; the D1 id patch
+  touches only the matching top-level binding and refreshes the recorded
+  digest; a real `database_id` is verified against the account (by id and
+  name) and never replaced; R2 `jurisdiction` is honored; provisioning is
+  serialized with a bounded lock wait. Agent re-adoption refreshes the config
+  digest, compatibility settings and `allowCreate` but never re-pins.
+- **Migration gate**: a SQLite-faithful tokenizer (comments, string literals
+  and quoted identifiers no longer hide or fake statements); `ALTER TABLE ...
+  DROP COLUMN`, `TRUNCATE` and `DELETE FROM` are destructive; a guard trigger
+  must name each affected table; unparseable SQL is refused; the `0047`
+  exemption is removed. `migrate:apply` refuses targets with no D1 binding,
+  migrations that do not match the configured pattern, and applied
+  migrations missing locally.
+- **Cloudflare client**: request timeouts; listings page through all results
+  (bounded, with a truncation note); Worker/secret names are validated and
+  `.`/`..` path segments rejected; `cf dns upsert` normalizes the name against
+  the zone and updates with PATCH (keeping unspecified fields). Pages uploads
+  are batched, content types come from `mime_guess`, and `worker.bundle.js` is
+  the worker only in the `_worker.js/` layout.
+- **MCP protocol**: batches and malformed requests get `-32600` (with the
+  request id when readable), responses are ignored, unknown tools and
+  non-object arguments are `-32602`, unknown resources are `-32002`,
+  `initialize` answers only with supported protocol versions, input lines are
+  capped at 16 MiB, and a non-UTF-8 line is `-32700` instead of a silent exit.
+  Wrong-typed arguments are errors instead of silent defaults (notably
+  `target` for `vercel_env_sync` and `environment` for `github_secret_sync`);
+  `ttlSeconds`/`expiresAt` are validated (integral floats accepted, RFC 3339
+  normalized to UTC). SIGTERM/SIGINT give an in-flight call up to 5 s, then
+  the key is wiped and the process exits, even while stdin stays open.
+- **`doctor`** checks and `--fix`es every store path (directory, `vaults/`,
+  `history/`, `trash/`, config, audit, policy, targets, `platform.json`, lock
+  files) and reports an unsafe or malformed `agent-policy.json` as a finding
+  instead of exiting. `platform logout` always removes `platform.json` (and
+  any legacy token in it) and treats an absent or unavailable credential store
+  as nothing to delete. `mcp install` without `--write` prints only the
+  Vaultly entry, never the rest of an existing client config.
+- **Installers**: `install.sh` no longer falls back to `cargo install vaultly`
+  from crates.io (Vaultly is not published there), exits when the same version
+  is installed, refuses downgrades unless `VAULTLY_FORCE_REINSTALL=1`, warns
+  about PATH shadowing, builds with rustup's stable toolchain, checks Rust
+  1.89+, and skips completions with a hint until `vaultly human approve` has
+  run instead of aborting. `install-release.sh` reports when the Linux binary
+  cannot run (it needs glibc 2.34 or newer) instead of a misleading version
+  mismatch.
+- **Build and CI**: the crates inherit the workspace `rust-version`, so an old
+  toolchain gets a clear "requires rustc 1.89" error. The Homebrew formula
+  builds v1.2.3, the first tag with the monorepo layout (it pointed at v1.2.0,
+  which could not build). CI jobs have timeouts, PR concurrency and
+  `--locked`; new jobs check the 1.89 MSRV, audit all four lockfiles
+  (cargo-deny with `deny.toml`, `npm audit`) on every change and nightly,
+  lint and build the website before merge, shellcheck and smoke-run the
+  installers, and build the Homebrew formula. Dependabot covers cargo, npm,
+  GitHub Actions and Docker. The website deploy is split so the build job
+  holds no secrets and the deploy job runs in the `production` environment.
+- **Tests** use a fast, test-only KDF through the `insecure-test-kdf` dev
+  feature (release builds always use 600,000 PBKDF2 rounds). The `cli` suite
+  sets the environment per child process, so its tests run in parallel and
+  one failure no longer poisons the rest; the GitHub-sync engine test no
+  longer mutates `PATH`; the rate-limit test no longer depends on
+  `VAULTLY_MAX_OPS_PER_MINUTE`; the MCP end-to-end suite starts the server
+  with a cleared environment; vaultly-core tests clean up their temporary
+  store directories.
+- **Platform**: the Docker image listens on `0.0.0.0` (`PLATFORM_BIND`;
+  publish it with `-p 127.0.0.1:8080:8080`), uses the built-in health check
+  instead of curl, and builds on digest-pinned Rust 1.99.1 / Debian trixie
+  images. The service times out slow request heads and idle keep-alives
+  (10 s) and slow requests (30 s, 408), caps connections at 256, drains on
+  SIGTERM, writes each audit event in one write and repairs a torn final
+  line, logs 401/403 and the causes of 500s (whose bodies are now generic,
+  with a reference), streams the event log instead of loading it whole, and
+  accepts IPv6 `PLATFORM_BIND` values such as `::1`. It checks
+  authentication before pagination (401/403 instead of 400). Dependencies
+  were updated to axum 0.8, tower-http 0.6, serde_json 1.0.157 and wrangler
+  4.172.1, which fixes the `ws` advisory GHSA-37g9-w4hg-h9qr.
+
+### Fixed
+
+- `add --value-stdin` works from an owner's shell: with it, owner presence
+  and every confirmation use the controlling terminal instead of stdin, so
+  piped input can never answer a prompt.
+- Agent-facing help and the killswitch message now say that `target adopt`
+  and `preflight` need the deploy grant, and that recovery after `kill` is
+  `human approve` followed by `unlock`. `doctor` names the actual credential
+  store on Linux.
+- `scripts/launch-cloudflare.py` (Platform) targets the current checkout's
+  repository, or `--repo OWNER/NAME`, instead of a hardcoded upstream.
+- A stored value equal to `0` or `2.0` no longer breaks every MCP response.
+- A busy store is reported as `store_busy`, not as "no vaults".
+- Preflight that cannot complete exits 1 (CLI) or is an MCP error
+  (`preflight_incomplete`) instead of reading as "nothing pending".
+- A non-2xx Cloudflare answer is an error, not an empty list; transport and
+  decoding failures are `cloudflare_error` and Vercel failures
+  `provider_error` instead of `policy_denied`; `health` reports rate limits
+  and transport errors as errors.
+- `target add` and `target remove` update the registry in one locked
+  transaction and fail on a registry that cannot be loaded, instead of
+  replacing it.
+- `backup` no longer writes an empty backup when the store is busy.
+- Subprocess output read before a timeout is kept; output still held by a
+  detached descendant is marked incomplete. Config patches keep file mode and
+  refuse symlinks. Lossy target-id sanitization adds a hash suffix.
+- `exec --confirm` help lists every confirm word, including `PURGE`; the
+  help states that every script needs `run`.
+- TUI truncation counts terminal columns (CJK, emoji) instead of characters,
+  and the browser disables autowrap while drawing.
+- Library: `set_agent_policies` replaces the policy set instead of merging it.
+
+### Notes
+
+- History note: when the monorepo was assembled, main's CLI history was
+  re-created with identical trees but without the original commit
+  signatures, so the v1.2.0 and v1.2.2 tags are no longer ancestors of main.
+  Those tags still point at the original signed commits and are kept for
+  provenance; do not delete them.
+
+## [1.2.3] - 2026-12-07
 
 - The CLI and the self-hostable platform now ship from one public repository
   (`apps/cli/` and `apps/platform/`), with both project histories preserved.
 - No CLI behaviour changed in this release; the binaries are built from the
   merged tree and are interchangeable with 1.2.2.
 
-## 1.2.2
+## [1.2.2] - 2026-12-02
 
-- Linux auto-unlock through Secret Service over an encrypted D-Bus session; no external `secret-tool` program is required. Saved keys are bound to the canonical vault-store directory. Agent reads do not trigger keyring unlock prompts, and custom stores remain opt-in.
-- Agent-mode MCP startup fails promptly when no unlock source is available; a native terminal password prompt requires explicit owner human mode.
-- CLI unlock failures distinguish missing/empty input, rejected environment or saved passwords, and unreadable vault state. Failed unlocks never recommend a macOS-only fix on Linux and never reveal a password.
-- Credential-store status and setup messages name the actual backend. Failed owner-facing key storage exits nonzero.
+### Added
 
-
-All notable changes to Vaultly are documented here, grouped by release.
-Format follows [Keep a Changelog](https://keepachangelog.com/) and
-[Conventional Commits](https://www.conventionalcommits.org/). The current
-source version, per `rust/Cargo.toml` (`[workspace.package].version`), is
-**1.2.3**.
-
-## [Unreleased]
+- Interactive terminal: bare `vaultly` (or `vaultly tui`) on a macOS or Linux
+  terminal opens a command prompt with inline `/` suggestions and a
+  metadata-only vault browser, built on rustix termios (unix only).
+- `purge:test-accounts` as an approved mutating target maintenance script
+  (`exec`/`deploy_target_exec`, typed confirm word `PURGE`). The script
+  resolves from the repository's own `package.json` and implements its own
+  population assertions, pre-delete backup, explicit dependent-row deletes,
+  and zero-remain proof; Vaultly adds identity binding, the `run` policy
+  gate, migration-verdict fail-closed checks, scrubbing, and audit. It
+  receives the Cloudflare credentials only, not the `D1_BACKUP_*` keys, so
+  run `backup:d1` first.
 
 ### Changed
 
-- `github_sync` and `secret_sync` are no longer default agent operations; owners
-  must grant them explicitly. Policy-load failures now fail closed instead of
-  falling back to the broad default policy.
+- `github_sync` and `secret_sync` are no longer default agent operations;
+  owners must grant them explicitly. Policy-load failures now fail closed
+  instead of falling back to the broad default policy.
 
 ### Security
 
-- Kernel `flock` write locking with one lock per transaction; rekey now includes
-  history/trash sidecars and recovers interrupted generations on unlock.
-- Atomic 0600 config/audit writes, fail-closed backup enumeration, duplicate-name
-  restore rejection, and staged restore rollback.
-- Human mode now requires a terminal; agent-mode CLI operations carry an explicit
-  caller context; subprocess executables come from a trusted PATH; GitHub sync
-  writes the credential to `gh` stdin.
+- Linux auto-unlock through Secret Service over an encrypted D-Bus session; no
+  external `secret-tool` program is required. Saved keys are bound to the
+  canonical vault-store directory. Agent reads do not trigger keyring unlock
+  prompts, and custom stores remain opt-in.
+- Agent-mode MCP startup fails promptly when no unlock source is available; a
+  native terminal password prompt requires explicit owner human mode.
+- CLI unlock failures distinguish missing/empty input, rejected environment or
+  saved passwords, and unreadable vault state. Failed unlocks never recommend
+  a macOS-only fix on Linux and never reveal a password.
+- Credential-store status and setup messages name the actual backend. Failed
+  owner-facing key storage exits nonzero.
+- Kernel `flock` write locking with one lock per transaction; rekey now
+  includes history/trash sidecars and recovers interrupted generations on
+  unlock.
+- Atomic 0600 config/audit writes, fail-closed backup enumeration,
+  duplicate-name restore rejection, and staged restore rollback.
+- Human mode now requires a terminal; agent-mode CLI operations carry an
+  explicit caller context; subprocess executables come from a trusted PATH;
+  GitHub sync writes the credential to `gh` stdin.
 - macOS Keychain uses Security.framework (no password in argv) with
   canonical-store-scoped identity; killswitch reports real deletion failures.
 - Human-only CLI commands require an OS-credential-store approval token minted
@@ -59,14 +677,6 @@ source version, per `rust/Cargo.toml` (`[workspace.package].version`), is
 - Adopted Wrangler configs are digest-pinned; D1 name/UUID drift is refused;
   migration guard tokens in comments no longer mark SQL safe; Pages uploads
   exclude sensitive filenames and reject symlinked output roots.
-
-### Added
-- `purge:test-accounts` as an approved mutating target maintenance script
-  (`exec`/`deploy_target_exec`, typed confirm word `PURGE`). The script
-  resolves from the repository's own `package.json` and implements its own
-  population assertions, verified pre-delete backup, explicit dependent-row
-  deletes, and zero-remain proof; Vaultly adds identity binding, the `run`
-  policy gate, migration-verdict fail-closed checks, scrubbing, and audit.
 
 ## [1.2.0] - 2026-09-30
 
@@ -106,8 +716,8 @@ TypeScript implementation was removed). Highlights:
   MCP `deploy_target_exec` tool run one allowlisted repository script
   (`check:migrations`, `backup:d1`, `backup:verify`, `migrate:apply`,
   `watchdog`, `smoke`) resolved from the repo's own `package.json` with the
-  target's Cloudflare scope (plus `D1_BACKUP_*` keys when the vault holds
-  them). Mutating scripts require the typed confirmation word and pass
+  target's Cloudflare scope (plus `D1_BACKUP_*` keys for the backup, migrate
+  and watchdog scripts when the vault holds them). Mutating scripts require the typed confirmation word and pass
   Vaultly's own pending-migration safety verdicts fail-closed. Gated on the
   `run` policy operation, which stays default-deny for agents
   (`policy_denied` until a human grants it).
@@ -132,15 +742,9 @@ TypeScript implementation was removed). Highlights:
   never values. `health=true` verifies each credential live.
 - **`cf_account_label` MCP tool** — set/clear/read a human-readable alias on a
   Cloudflare account vault (non-secret, stored in plaintext).
-- **Interactive TUI** (`vaultly` / `vaultly tui`) — human-only menu UI built on
-  ratatui, routing all actions through the same audited, encrypted engine.
 - **Cloudflare management** — dynamically add/manage unlimited accounts with
   API tokens or global keys, list zones/DNS, deploy Workers, and manage Worker
   secrets (write-only values).
-- **Template vaults** — 14 templates to scaffold a vault for common services.
-- **HTTP/REST server** (`vaultly serve`) — local axum edge for agents and CI,
-  bearer-token authenticated, reusing the same `VaultEngine`, policy, and audit
-  pipeline as the CLI and MCP server. No endpoint returns a raw secret value.
 - **Secret generation & rotation** — `vaultly gen` and `vaultly rotate`
   produce CSPRNG secrets (URL/shell-safe alphabet); `rotate --expired` renews
   every expired key in a batch. Both are agent-safe (never print values).
@@ -149,12 +753,13 @@ TypeScript implementation was removed). Highlights:
 - **Shell completions** — `vaultly completions <shell>` generates or installs
   bash/zsh/fish completion scripts.
 - **Diagnostics** — `vaultly doctor` checks initialization, config validity,
-  permissions, keychain, and audit health; `--json` for machine-readable output;
-  exits non-zero on errors.
+  permissions and the keychain, and reports whether the audit log exists and
+  its size (it does not verify the hash chain; use `vaultly audit --verify`);
+  `--json` for machine-readable output; exits non-zero on errors.
 
 ### Changed
 
-- Migrated the entire codebase to Rust: `vaultly-core`, `vaultly` (CLI/TUI/HTTP),
+- Migrated the entire codebase to Rust: `vaultly-core`, `vaultly` (CLI),
   and `vaultly-mcp` crates in a single Cargo workspace.
 - `VaultEngine::run` and `run_command` now take a `RunOptions` struct
   (`cwd`, `timeout_ms`, `allowed_keys`) instead of separate parameters.
@@ -180,8 +785,8 @@ TypeScript implementation was removed). Highlights:
 - Worker secret `set` now sends the explicit `secret_text` type Cloudflare
   requires; the unit test asserting the old body shape was stale and now
   matches.
-- Updated all `run`/`run_command` call sites (CLI, TUI, MCP, HTTP server) to
-  match the new `RunOptions` signature — the workspace now builds cleanly.
+- Updated all `run`/`run_command` call sites (CLI and MCP) to match the new
+  `RunOptions` signature — the workspace now builds cleanly.
 - `vaultly doctor` now returns a non-zero exit code when any ERROR finding is
   present.
 - **Encrypted export/import** — `vaultly export --encrypted <vault> <file>` and
@@ -213,12 +818,11 @@ TypeScript implementation was removed). Highlights:
 
 ### Documentation
 
-- Rewrote `ARCHITECTURE.md` with accurate LOC, test counts, data-flow
-  diagrams, and file map.
+- Rewrote `ARCHITECTURE.md` to describe the code that ships.
 - Updated `README.md` command cheat-sheet, `docs/cli-reference.md`, and
   `docs/threat-model.md` to reflect all current commands and features.
 
-## [0.1.0] - Initial
+## 0.1.0 (TypeScript, untagged)
 
 First tagged release of Vaultly. Provides the core feature set that the Rust
 port preserves:
@@ -231,5 +835,7 @@ port preserves:
 - Agent-first model: agents can use secrets (via scrubbed `run`) but cannot
   read raw values.
 
-[Unreleased]: https://github.com/Growth-Club/vaultly/compare/0.1.0...HEAD
-[0.1.0]: https://github.com/Growth-Club/vaultly/releases/tag/0.1.0
+[Unreleased]: https://github.com/Growth-Club/vaultly/compare/v1.2.3...HEAD
+[1.2.3]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.3
+[1.2.2]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.2
+[1.2.0]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.0

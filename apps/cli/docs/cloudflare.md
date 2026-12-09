@@ -37,10 +37,20 @@ vaultly cf pages personal
 | `cf_d1_list` | Discover D1 databases |
 | `cf_r2_list` | Discover R2 buckets |
 | `cf_kv_list` | Discover Workers KV namespaces |
-| `cf_secrets` | List, set, or delete Worker secrets; values are write-only |
+| `cf_secrets` | List Worker secret names; set or delete (write-only values) needs the owner-granted `cf_write` op |
 | `deploy_targets` | List deployment metadata |
-| `deploy_target_adopt` | Derive and verify a target from a local Wrangler config |
-| `deploy_target` | Deploy one target by ID |
+| `deploy_target_adopt` | Derive and verify a target from a local Wrangler config (`deploy` op) |
+| `deploy_target_preflight` | Read-only migration and secret-name check (`deploy` op) |
+| `deploy_target` | Deploy one target by ID (`deploy` op) |
+| `deploy_target_exec` | Run one approved maintenance script (`run` op) |
+
+Discovery is in the default agent policy (`cf_api`, read-only). Deploys and
+provider-side changes are owner grants, scoped to the Cloudflare vault:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-personal
+VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op cf_write --vault cf-personal
+```
 
 Agents cannot issue arbitrary Cloudflare API paths, choose an account ID for a
 deployment, or pass an arbitrary project/build command. Dynamic adoption is
@@ -55,13 +65,15 @@ legacy explicit target can still be registered with `vaultly target add` by a
 human when a repository cannot be discovered from Wrangler configuration. The
 target contains the provider, vault, vault-bound account ID, project, branch,
 project directory, build command, and output directory. Vaultly validates this
-record before use.
+record before use. Adoption also pins `package.json`, `.npmrc` and the
+lockfile; when they change, agents cannot deploy until the owner re-adopts in
+human mode.
 
 For agents, the registered record must match exactly and its canonical directory
 must be inside the invoking workspace. Worker targets require dynamic adoption;
 legacy explicit Worker targets remain available to human callers. The fixed
 deployment subprocess is authorized by `Deploy`, while generic `Run` remains
-denied. Revalidation after the build catches changed registration, config,
+denied unless the owner grants `run`. Revalidation after the build catches changed registration, config,
 account, expired sessions and active killswitches before credential injection.
 
 For Pages, Vaultly runs the build without Cloudflare credentials, hashes and
@@ -69,8 +81,13 @@ uploads the generated assets through the Cloudflare API, and returns only a
 structured deployment result. For Workers, Vaultly uses the fixed target data
 and passes only the approved Cloudflare credential scope to the deployment
 tool. The agent receives no token. The Worker repository and its deployment
-tooling must be trusted; no credential boundary can protect a hostile program
-that is deliberately given the credential to perform the deployment.
+tooling receive the credential; no credential boundary can protect it from a
+hostile program that is deliberately given it, and an agent that can edit the
+workspace controls that program. Grant `deploy` only for reviewed
+repositories.
+
+In the agent-mode CLI, Cloudflare requests ignore proxy environment variables;
+the MCP server uses the proxy from the owner's client configuration.
 
 Network requests use bounded retries for transient transport and 5xx failures.
 Credential echoes in responses are scrubbed before agent output. All account

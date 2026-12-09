@@ -1,5 +1,10 @@
 # Vaultly — Implementation Plan
 
+> **Archived.** This plan is complete and kept for history only. Its counts
+> and file references describe the code at the time. Current behaviour is in
+> [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and
+> [CHANGELOG.md](CHANGELOG.md); open work is tracked in GitHub issues.
+
 ## 1. Migrate `engine.rs` / `vault.rs` to `VaultError`
 
 ### Goal
@@ -329,5 +334,5 @@ async fn run_with_custom_timeout() {
 
 ### Additional Fixes (discovered during execution)
 - **Build fix**: Migrated all `run`/`run_command` call sites to the new `RunOptions` struct (CLI, TUI, MCP, HTTP server)
-- **Docs**: Updated `ARCHITECTURE.md` (full rewrite), `CONTRIBUTING.md`, `CHANGELOG.md` to reflect 28 tools, 13,869 LOC, 119 tests
+- **Docs**: Updated `ARCHITECTURE.md` (full rewrite), `CONTRIBUTING.md`, `CHANGELOG.md` to reflect the code at the time
 - **Flaky test**: HTTP readiness timeout 20s → 60s

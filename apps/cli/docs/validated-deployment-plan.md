@@ -1,5 +1,11 @@
 # Validated deployment implementation
 
+> Historical design record. From 1.2.4 on, `deploy` is no longer a default agent
+> operation: adoption, preflight and deploy need an owner grant, and adoption
+> pins `package.json`, `.npmrc` and the lockfile. See
+> [mcp-tools.md](mcp-tools.md) and [threat-model.md](threat-model.md) for the
+> current contract. The test counts below were recorded at the time.
+
 ## Objective and authority
 
 Make the existing `Deploy` permission sufficient for an approved target in CLI
