@@ -21,7 +21,7 @@ thiserror = "1"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "time", "io-util", "io-std", "macros", "sync", "net", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
-dirs = "5"
+dirs = "7"
 shell-words = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
