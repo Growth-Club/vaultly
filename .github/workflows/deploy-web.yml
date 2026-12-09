@@ -99,56 +99,91 @@ jobs:
       # Runs after the deploy so a DNS-permission problem can never block the
       # website itself. Keep this last: a red run means the custom domain is
       # not being managed, while the site is already updated.
-      - name: Attach the custom domain and its DNS record
-        # Idempotent: Pages reports 8000018 once the domain is attached, and the
+      - name: Attach the custom domains and their DNS records
+        # Idempotent: Pages reports 8000018 once a domain is attached, and the
         # CNAME is upserted by name. The zone lives in this Cloudflare account,
-        # so the proxied record points straight at the Pages project.
+        # so the proxied records point straight at the Pages project. The
+        # `*.pages.dev` target is read from the API instead of assumed: a
+        # project name can be taken globally, in which case Pages assigns a
+        # suffixed subdomain.
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          domain=vaultly.gateandtech.in
-          zone=gateandtech.in
+          domain=usevaultly.dev
+          zone=usevaultly.dev
           api=https://api.cloudflare.com/client/v4
           auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
           json="$RUNNER_TEMP/domain.json"
+          project="$RUNNER_TEMP/project.json"
 
-          code=$(curl -sS -o "$json" -w '%{http_code}' -X POST \
-            "$api/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web/domains" \
-            -H "$auth" -H 'Content-Type: application/json' \
-            --data "{\"name\":\"$domain\"}")
-          if [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 409 ] \
-            || jq -e '.errors[]? | select(.code == 8000018)' "$json" > /dev/null; then
-            echo "$domain is attached to the Pages project"
-          else
-            cat "$json"; exit 1
+          code=$(curl -sS -o "$project" -w '%{http_code}' \
+            "$api/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web" \
+            -H "$auth")
+          pages_dev=$(jq -r '.result.subdomain // empty' "$project")
+          if [ "$code" != 200 ] || [ -z "$pages_dev" ]; then
+            cat "$project"
+            echo "::error::Could not read the vaultly-web pages.dev subdomain."
+            exit 1
           fi
 
           zone_id=$(curl -sS "$api/zones?name=$zone" -H "$auth" | jq -r '.result[0].id // empty')
           if [ -z "$zone_id" ]; then
-            echo "zone $zone is not visible to this token"; exit 1
+            echo "::error::zone $zone is not visible to this token"; exit 1
           fi
           records="$RUNNER_TEMP/dns.json"
-          curl -sS "$api/zones/$zone_id/dns_records?type=CNAME&name=$domain" -H "$auth" -o "$records"
-          record_id=$(jq -r '.result[0].id // empty' "$records")
-          # A correct record needs no write, so the token only needs DNS
-          # write access the first time (or the owner creates the record).
-          if jq -e '.result[0] | select(.content == "vaultly-web.pages.dev" and .proxied == true)' \
-              "$records" > /dev/null; then
-            echo "CNAME $domain -> vaultly-web.pages.dev is in place"; exit 0
-          fi
-          payload="{\"type\":\"CNAME\",\"name\":\"$domain\",\"content\":\"vaultly-web.pages.dev\",\"proxied\":true,\"ttl\":1}"
-          if [ -n "$record_id" ]; then
-            method=PUT; target="$api/zones/$zone_id/dns_records/$record_id"
-          else
-            method=POST; target="$api/zones/$zone_id/dns_records"
-          fi
-          curl -sS -X "$method" "$target" -H "$auth" -H 'Content-Type: application/json' \
-            --data "$payload" -o "$json"
-          if ! jq -e '.success' "$json" > /dev/null; then
-            cat "$json"
-            echo "::error::Could not write the $domain CNAME. Give the production token Zone DNS Edit on $zone, or create a proxied CNAME $domain -> vaultly-web.pages.dev once in the Cloudflare dashboard."
-            exit 1
-          fi
-          echo "CNAME $domain -> vaultly-web.pages.dev is in place"
+
+          for host in "$domain" "www.$domain"; do
+            # An apex CNAME cannot coexist with the parking A/AAAA records the
+            # registrar left behind. Remove them before attaching the domain.
+            curl -sS "$api/zones/$zone_id/dns_records?name=$host&per_page=100" \
+              -H "$auth" -o "$records"
+            for id in $(jq -r '.result[] | select(.type == "A" or .type == "AAAA") | .id' "$records"); do
+              code=$(curl -sS -o "$json" -w '%{http_code}' -X DELETE \
+                "$api/zones/$zone_id/dns_records/$id" -H "$auth")
+              if [ "$code" != 200 ]; then
+                cat "$json"
+                echo "::error::Could not remove the conflicting A/AAAA record $id for $host."
+                exit 1
+              fi
+              echo "removed conflicting A/AAAA record for $host"
+            done
+
+            code=$(curl -sS -o "$json" -w '%{http_code}' -X POST \
+              "$api/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/vaultly-web/domains" \
+              -H "$auth" -H 'Content-Type: application/json' \
+              --data "{\"name\":\"$host\"}")
+            if [ "$code" = 200 ] || [ "$code" = 201 ] || [ "$code" = 409 ] \
+              || jq -e '.errors[]? | select(.code == 8000018)' "$json" > /dev/null; then
+              echo "$host is attached to the Pages project"
+            else
+              cat "$json"; exit 1
+            fi
+
+            # Re-read after the attach: Pages may have created the CNAME itself.
+            curl -sS "$api/zones/$zone_id/dns_records?name=$host&per_page=100" \
+              -H "$auth" -o "$records"
+            record_id=$(jq -r '.result[] | select(.type == "CNAME") | .id' "$records" | head -n1)
+            # A correct record needs no write, so the token only needs DNS
+            # write access the first time (or the owner creates the record).
+            if jq -e --arg target "$pages_dev" \
+                '.result[]? | select(.type == "CNAME" and .content == $target and .proxied == true)' \
+                "$records" > /dev/null; then
+              echo "CNAME $host -> $pages_dev is in place"; continue
+            fi
+            payload="{\"type\":\"CNAME\",\"name\":\"$host\",\"content\":\"$pages_dev\",\"proxied\":true,\"ttl\":1}"
+            if [ -n "$record_id" ]; then
+              method=PUT; target="$api/zones/$zone_id/dns_records/$record_id"
+            else
+              method=POST; target="$api/zones/$zone_id/dns_records"
+            fi
+            code=$(curl -sS -o "$json" -w '%{http_code}' -X "$method" "$target" \
+              -H "$auth" -H 'Content-Type: application/json' --data "$payload")
+            if [ "$code" != 200 ] || ! jq -e '.success' "$json" > /dev/null; then
+              cat "$json"
+              echo "::error::Could not write the $host CNAME. Give the production token Zone DNS Edit on $zone, or create a proxied CNAME $host -> $pages_dev once in the Cloudflare dashboard."
+              exit 1
+            fi
+            echo "CNAME $host -> $pages_dev is in place"
+          done
 
