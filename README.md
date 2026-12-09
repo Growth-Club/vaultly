@@ -19,9 +19,9 @@
 
 This is the Vaultly monorepo. It contains the agent-first credential manager,
 its documentation, its website, and the self-hostable team control plane.
-Vaultly is completely free and open source (MIT): anyone can fork it and
-self-host the CLI and Platform on their own machine and infrastructure — no
-account required, nothing to buy.
+Vaultly is completely free and open source (MIT) — free forever, with no
+paid tiers: anyone can fork it and self-host the CLI and Platform on their
+own machine and infrastructure. No account required, nothing to buy.
 
 ## Repository layout
 
@@ -66,6 +66,20 @@ checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md) first.
 
 Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
 
+### Self-host the Platform (one command)
+
+With Docker installed, anyone can run the team control plane on their own
+machine — free forever, no account:
+
+```bash
+git clone https://github.com/Growth-Club/vaultly.git
+cd vaultly/apps/platform
+./self-host.sh   # generates tokens, builds, starts on 127.0.0.1:8080, waits for health
+```
+
+See [apps/platform/README.md](apps/platform/README.md) for the manual Docker
+and Cloudflare Workers options.
+
 ## The apps
 
 | App | What it is | Docs |
@@ -92,4 +106,5 @@ Platform build and deployment instructions.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — free forever, for every release, with no paid tiers. See
+[LICENSE](LICENSE).

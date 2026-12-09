@@ -85,7 +85,7 @@ export default function Home() {
           <p className="intro">
             Vaultly is the credential boundary between AI agents and everything they touch. Agents request
             approved operations over MCP. Your keys stay encrypted on your machine, out of prompts, logs, and context.
-            It is completely free and open source (MIT), and built to be self-hosted — no account required.
+            It is completely free forever — open source (MIT), built to be self-hosted, no account required.
           </p>
           <div className="actions">
             <Link href="/docs/" className="action primary">
@@ -240,9 +240,9 @@ export default function Home() {
             <p className="eyebrow ink">Free · Open source · Self-hosted</p>
             <h2>Completely free. Completely open source. Self-host it yourself.</h2>
             <p>
-              Vaultly costs nothing: MIT-licensed end to end — CLI, MCP server, website, and Platform — with no
-              paid tiers and nothing to buy. There is no hosted account to sign up for and no vendor holding your
-              keys: fork it, audit it, and run it on your own machine and infrastructure.
+              Vaultly costs nothing and always will: MIT-licensed end to end — CLI, MCP server, website, and
+              Platform — with no paid tiers and nothing to buy. There is no hosted account to sign up for and no
+              vendor holding your keys: fork it, audit it, and run it on your own machine and infrastructure.
             </p>
           </div>
           <ul className="stack-grid">
