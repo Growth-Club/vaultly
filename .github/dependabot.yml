@@ -21,7 +21,7 @@ updates:
         update-types: [patch]
 
   - package-ecosystem: npm
-    directory: /apps/cli/website
+    directory: /apps/web
     schedule:
       interval: weekly
     open-pull-requests-limit: 10

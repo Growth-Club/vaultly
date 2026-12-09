@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        directory: [apps/cli/website, apps/platform]
+        directory: [apps/web, apps/platform]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
