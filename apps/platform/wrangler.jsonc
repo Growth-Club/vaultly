@@ -3,6 +3,13 @@
   "name": "vaultly-platform",
   "main": "cloudflare/worker.mjs",
   "compatibility_date": "2026-11-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vaultly-platform",
+      "migrations_dir": "../../packages/db/migrations"
+    }
+  ],
   "durable_objects": {
     "bindings": [{ "name": "AUDIT", "class_name": "AuditLog" }]
   },

@@ -1,0 +1,5 @@
+Contact: https://github.com/Growth-Club/vaultly/security/advisories/new
+Expires: 2027-12-31T23:59:59Z
+Preferred-Languages: en
+Canonical: https://usevaultly.dev/.well-known/security.txt
+Policy: https://usevaultly.dev/security/

@@ -12,7 +12,9 @@
     "release:worker": "node scripts/release-worker.mjs",
     "deploy": "wrangler deploy",
     "check:worker": "wrangler deploy --dry-run",
-    "test:worker": "sh scripts/worker-test/run.sh"
+    "test:worker": "sh scripts/worker-test/run.sh",
+    "db:migrate:local": "wrangler d1 migrations apply vaultly-platform --local",
+    "db:migrate:remote": "wrangler d1 migrations apply vaultly-platform --remote"
   },
   "devDependencies": {
     "wrangler": "4.172.1"

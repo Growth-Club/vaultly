@@ -26,7 +26,10 @@ its documentation, its website, and the self-hostable team control plane.
 vaultly/
 ├── apps/
 │   ├── cli/          # Rust CLI, interactive TUI, and MCP server
+│   ├── web/          # Public website (Next.js, deployed on Cloudflare Pages)
 │   └── platform/     # Team control plane (Docker + Cloudflare Workers)
+├── packages/
+│   └── db/           # Drizzle schema + D1 migrations for Platform metadata
 ├── .github/          # CI, release, and deployment workflows
 ├── Formula/          # Homebrew formula
 ├── research_notes/   # Competitive and product research
@@ -60,12 +63,14 @@ checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md) first.
 
 Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
 
-## The two apps
+## The apps
 
 | App | What it is | Docs |
 | --- | --- | --- |
 | **`apps/cli`** | Local encrypted vault, agent policy engine, Cloudflare deployment target, and the MCP server agents talk to. | [README](apps/cli/README.md) · [CLI reference](apps/cli/docs/cli-reference.md) · [MCP tools](apps/cli/docs/mcp-tools.md) |
-| **`apps/platform`** | Self-hostable team control plane for shared audit events and authenticated status. Runs on Docker Compose or Cloudflare Workers. | [README](apps/platform/README.md) |
+| **`apps/web`** | Public website at [usevaultly.dev](https://usevaultly.dev): the product story, the 3D boundary diagram, and agent-native guides. Static Next.js export on Cloudflare Pages. | [README](apps/web/README.md) |
+| **`apps/platform`** | Self-hostable team control plane for shared audit events and authenticated status. Runs on Docker Compose or Cloudflare Workers, with D1 metadata via Drizzle. | [README](apps/platform/README.md) |
+| **`packages/db`** | Drizzle schema and D1 migrations for Platform metadata: teams, accounts, vault names, and an audit-event index. Never vault contents. | [README](packages/db/README.md) |
 
 ## Security
 

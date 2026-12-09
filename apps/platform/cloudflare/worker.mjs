@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import pkg from "../package.json";
+import { indexAuditEvent, listVaults, upsertVault } from "./registry.mjs";
 
 const encoder = new TextEncoder();
 const maxBody = 64 * 1024;
@@ -10,6 +11,8 @@ const routes = new Map([
   ["/health", "GET"],
   ["/v1/me", "GET"],
   ["/v1/status", "GET"],
+  ["/v1/vaults", "GET"],
+  ["/v1/admin/vaults", "PUT"],
   ["/v1/admin/events", "GET"],
   ["/v1/admin/record", "POST"],
 ]);
@@ -36,8 +39,11 @@ export class AuditLog extends DurableObject {
   }
 
   append(label) {
-    this.sql.exec("INSERT INTO events (ts, label) VALUES (?, ?)", Math.floor(Date.now() / 1000), label);
+    const ts = Math.floor(Date.now() / 1000);
+    this.sql.exec("INSERT INTO events (ts, label) VALUES (?, ?)", ts, label);
+    const { id } = this.sql.exec("SELECT last_insert_rowid() AS id").one();
     this.present = true;
+    return { id: Number(id), ts, label };
   }
 }
 
@@ -90,7 +96,7 @@ function tokenMatches(provided, expected) {
   return a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
 }
 
-async function readLabel(request) {
+async function readJson(request) {
   const reader = request.body?.getReader();
   if (!reader) return reply("invalid JSON body", 400);
   const chunks = [];
@@ -112,16 +118,34 @@ async function readLabel(request) {
       bytes.set(chunk, position);
       position += chunk.byteLength;
     }
-    const label = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.label;
-    if (typeof label !== "string" || !label || encoder.encode(label).length > 256 || /\p{Cc}|\p{Cs}/u.test(label)) {
-      return reply("invalid label", 400);
-    }
-    return label;
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } catch {
     return reply("invalid JSON body", 400);
   } finally {
     reader.releaseLock();
   }
+}
+
+async function readLabel(request) {
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const label = body?.label;
+  if (typeof label !== "string" || !label || encoder.encode(label).length > 256 || /\p{Cc}|\p{Cs}/u.test(label)) {
+    return reply("invalid label", 400);
+  }
+  return label;
+}
+
+// Vault names are metadata keys, not paths. Keep them predictable so they can
+// be used in URLs and CLI arguments without escaping surprises.
+async function readVaultName(request) {
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const name = body?.name;
+  if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    return reply("invalid vault name", 400);
+  }
+  return name;
 }
 
 async function route(request, env) {
@@ -145,9 +169,19 @@ async function route(request, env) {
   else return reply("Unauthorized", 401, { "WWW-Authenticate": "Bearer" });
 
   if (pathname === "/v1/me") return reply({ user: "self-hosted", plan: "community", role });
+  if (pathname === "/v1/vaults") {
+    if (!env.DB) return reply("Platform database not configured", 503);
+    return reply(await listVaults(env.DB));
+  }
   const audit = env.AUDIT.getByName("platform");
   if (pathname === "/v1/status") return reply({ ...health, persistence: await audit.hasEvents() });
   if (role !== "admin") return reply("Admin access required", 403);
+  if (pathname === "/v1/admin/vaults") {
+    if (!env.DB) return reply("Platform database not configured", 503);
+    const name = await readVaultName(request);
+    if (name instanceof Response) return name;
+    return reply({ vault: await upsertVault(env.DB, name) });
+  }
   if (pathname === "/v1/admin/events") {
     const page = parsePage(searchParams);
     if (!page) return reply("Invalid pagination", 400);
@@ -155,7 +189,16 @@ async function route(request, env) {
   }
   const label = await readLabel(request);
   if (label instanceof Response) return label;
-  await audit.append(label);
+  const event = await audit.append(label);
+  // D1 is a queryable mirror, not the source of truth. A failed index write
+  // must not turn a recorded audit event into a client error.
+  if (env.DB) {
+    try {
+      await indexAuditEvent(env.DB, event);
+    } catch (error) {
+      console.error("audit index write failed", error?.name, error?.message);
+    }
+  }
   return reply("recorded", 201);
 }
 

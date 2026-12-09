@@ -11,9 +11,11 @@ html { scroll-behavior: smooth; }
 body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   letter-spacing: -0.01em;
 }
-::selection { background: #a2f1ca; color: #10271c; }
+::selection { background: #d8ff57; color: #101210; }
+a { color: inherit; text-decoration: none; }
 
 code, pre { font-family: var(--font-mono); }
 pre { overflow: auto; }

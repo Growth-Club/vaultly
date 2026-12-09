@@ -5,6 +5,63 @@ function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+// Minimal D1 stand-in for the metadata plane. It implements only the queries
+// in cloudflare/registry.mjs; the Drizzle migration test covers real SQLite.
+function fakeD1() {
+  const teams = new Map();
+  const vaults = new Map();
+  const audit = [];
+  const now = () => Math.floor(Date.now() / 1000);
+  return {
+    _vaults: vaults,
+    _audit: audit,
+    prepare(sql) {
+      let args = [];
+      const statement = {
+        bind(...values) {
+          args = values;
+          return statement;
+        },
+        async run() {
+          if (sql.startsWith("INSERT INTO teams")) {
+            if (!teams.has(args[0])) teams.set(args[0], { id: args[0], name: args[1] });
+            return { success: true, meta: { changes: 1 } };
+          }
+          if (sql.startsWith("INSERT INTO vaults")) {
+            const [id, teamId, name] = args;
+            const existing = [...vaults.values()].find((vault) => vault.teamId === teamId && vault.name === name);
+            if (existing) {
+              existing.updatedAt = now();
+            } else {
+              vaults.set(id, { id, teamId, name, createdAt: now(), updatedAt: now() });
+            }
+            return { success: true, meta: { changes: 1 } };
+          }
+          if (sql.startsWith("INSERT INTO audit_events")) {
+            const [eventId, ts, label] = args;
+            if (!audit.some((event) => event.eventId === eventId)) audit.push({ eventId, ts, label });
+            return { success: true, meta: { changes: 1 } };
+          }
+          throw new Error("unexpected D1 run: " + sql);
+        },
+        async all() {
+          if (sql.includes("FROM vaults")) {
+            return { results: [...vaults.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+          }
+          throw new Error("unexpected D1 all: " + sql);
+        },
+        async first() {
+          if (sql.includes("FROM vaults")) {
+            return [...vaults.values()].find((vault) => vault.teamId === args[0] && vault.name === args[1]) ?? null;
+          }
+          throw new Error("unexpected D1 first: " + sql);
+        },
+      };
+      return statement;
+    },
+  };
+}
+
 const securityHeaders = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -38,7 +95,7 @@ export default {
     check((await call("/v1/me", viewer, {}, { ...env, PLATFORM_ADMIN_TOKEN: viewer })).status === 503, "identical tokens");
     check((await call("/v1/status", undefined)).status === 401, "status requires auth");
     check((await (await call("/v1/status", viewer)).json()).persistence === false, "empty log");
-    const record = (label, token) => call("/v1/admin/record", token, { method: "POST", body: JSON.stringify({ label }) });
+    const record = (label, token, config = env) => call("/v1/admin/record", token, { method: "POST", body: JSON.stringify({ label }) }, config);
     check((await record("forbidden", viewer)).status === 403, "viewer write");
     check((await record("a".repeat(65536), admin)).status === 413, "oversize body");
     check((await record("invalid\nlabel", admin)).status === 400, "control character");
@@ -118,5 +175,45 @@ export default {
     const audit = env.AUDIT.getByName("platform");
     for (let index = 0; index < 1000; index++) await audit.append("bulk-" + index);
     check((await page("limit=5000")).body.length === 1000, "limit clamps down to 1000");
+
+    // D1 metadata plane. The fake records the exact statements used by
+    // cloudflare/registry.mjs; packages/db tests the generated SQL itself.
+    const db = fakeD1();
+    const withDb = { ...env, DB: db };
+    check((await call("/v1/vaults", viewer)).status === 503, "vault registry requires D1");
+    const empty = await call("/v1/vaults", viewer, {}, withDb);
+    check(empty.status === 200 && (await empty.json()).length === 0, "empty vault registry");
+    const register = (name, token = admin, config = withDb) =>
+      call("/v1/admin/vaults", token, { method: "PUT", body: JSON.stringify({ name }) }, config);
+    check((await register("cf-production", viewer)).status === 403, "viewer cannot register a vault");
+    const created = await register("cf-production");
+    const createdVault = await created.json();
+    check(
+      created.status === 200 &&
+        createdVault.vault.name === "cf-production" &&
+        typeof createdVault.vault.id === "string" &&
+        typeof createdVault.vault.createdAt === "number",
+      "register vault",
+    );
+    const listed = await (await call("/v1/vaults", viewer, {}, withDb)).json();
+    check(listed.length === 1 && listed[0].name === "cf-production", "list vaults");
+    const repeated = await (await register("cf-production")).json();
+    check(repeated.vault.id === createdVault.vault.id, "vault registration is idempotent");
+    for (const name of ["", "has space", "../escape", "a".repeat(65), " vault"]) {
+      check((await register(name)).status === 400, "rejected vault name " + JSON.stringify(name));
+    }
+    check((await register(42)).status === 400, "rejected non-string vault name");
+    check((await call("/v1/admin/vaults", admin, { method: "PUT", body: "{}" }, withDb)).status === 400, "missing vault name");
+    check((await call("/v1/admin/vaults", admin, { method: "PUT", body: "{not json" }, withDb)).status === 400, "invalid vault JSON");
+    check((await call("/v1/admin/vaults", admin, {}, withDb)).status === 405, "vault registration requires PUT");
+
+    check((await record("indexed", admin, withDb)).status === 201, "record with D1 index");
+    check(
+      db._audit.length === 1 &&
+        db._audit[0].label === "indexed" &&
+        Number.isInteger(db._audit[0].eventId) &&
+        Number.isInteger(db._audit[0].ts),
+      "audit event mirrored to D1",
+    );
   },
 };

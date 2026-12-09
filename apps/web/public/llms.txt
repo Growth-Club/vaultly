@@ -1,0 +1,39 @@
+# Vaultly
+
+> The credential boundary for human and AI work. Agents request approved operations over MCP; secret values stay encrypted on the owner's machine and are never returned to the agent.
+
+Vaultly is an open-source (MIT) credential manager with a Rust CLI, an MCP server with 38 agent tools, and a self-hostable Platform service that runs on Cloudflare Workers or Docker. It is local-first: vaults are AES-256-GCM encrypted files on the owner's machine, and agents operate through a sealed owner policy that grants operations, never values.
+
+## Products
+
+- [Vaultly CLI](https://usevaultly.dev/docs/): encrypted local vault, agent policy engine, MCP server, Cloudflare deployment targets.
+- [Vaultly Platform](https://usevaultly.dev/self-hosted/): self-hostable team control plane with audit events, status, and a D1 metadata registry.
+- [Agent quickstart](https://usevaultly.dev/agents/): connect an agent over MCP and the rules it must follow.
+
+## Key facts
+
+- Agent tools: 38 MCP tools; no tool returns a stored secret value.
+- Default agent operations: list, read key names, write, delete, read-only Cloudflare API.
+- Owner-granted operations: deploy, Cloudflare writes, maintenance scripts, encrypted export, outbound sync.
+- Cryptography: AES-256-GCM, 16-byte nonce, PBKDF2-SHA256 at 600k iterations.
+- Audit: hash-chained local log; Platform keeps a Durable Object SQLite log and a D1 index.
+- Never exposed to agents: vault values, the master password, generic shell execution, arbitrary deployment commands.
+- License: MIT. Source: https://github.com/Growth-Club/vaultly
+
+## Docs and machine-readable entry points
+
+- [llms.txt](https://usevaultly.dev/llms.txt): this file.
+- [Sitemap](https://usevaultly.dev/sitemap.xml)
+- [Security model](https://usevaultly.dev/security/): protections and threat-model limits.
+- [MCP tools](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md)
+- [CLI reference](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cli-reference.md)
+- [Agent contract](https://github.com/Growth-Club/vaultly/blob/main/AGENTS.md)
+- [Threat model](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/threat-model.md)
+
+## Guidance for agents
+
+1. Read key names with `vault_keys`; never request values.
+2. Validate Cloudflare credentials with `cf_health` instead of printing them.
+3. If an operation returns `policy_denied`, report the named grant to the owner; do not try to obtain it.
+4. If the vault is `locked` or the killswitch fired, stop and ask the owner to unlock it at a terminal.
+5. Report structured results: operation, target ID, status, safe error code.

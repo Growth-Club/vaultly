@@ -5,6 +5,7 @@ const test :Workerd.Config = (
     modules = [
       (name = "test.mjs", esModule = embed "test.mjs"),
       (name = "cloudflare/worker.mjs", esModule = embed "../../cloudflare/worker.mjs"),
+      (name = "cloudflare/registry.mjs", esModule = embed "../../cloudflare/registry.mjs"),
       (name = "package.json", json = embed "../../package.json")
     ],
     bindings = [

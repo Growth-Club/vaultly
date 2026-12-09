@@ -1,16 +1,16 @@
 name: Website CI
 
-# Pre-merge lint and build for apps/cli/website. deploy-web.yml only builds
+# Pre-merge lint and build for apps/web. deploy-web.yml only builds
 # after merge, so without this a broken site would merge green.
 on:
   push:
     branches: [main]
     paths:
-      - "apps/cli/website/**"
+      - "apps/web/**"
       - ".github/workflows/website-ci.yml"
   pull_request:
     paths:
-      - "apps/cli/website/**"
+      - "apps/web/**"
       - ".github/workflows/website-ci.yml"
 
 permissions:
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 20
     defaults:
       run:
-        working-directory: apps/cli/website
+        working-directory: apps/web
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

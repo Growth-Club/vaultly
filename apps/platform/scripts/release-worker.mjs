@@ -53,6 +53,14 @@ try {
     env: { ...deployEnv, WRANGLER_OUTPUT_FILE_PATH: output },
   });
   rmSync(secrets);
+  // The deploy provisions the D1 database from the binding name on first run.
+  // Apply the Drizzle-generated migrations before verifying the new Worker.
+  console.log("Applying D1 migrations to vaultly-platform.");
+  execFileSync("wrangler", ["d1", "migrations", "apply", "vaultly-platform", "--remote"], {
+    env: deployEnv,
+    // Non-interactive stdin lets Wrangler confirm the migration itself.
+    stdio: ["ignore", "inherit", "inherit"],
+  });
   // `wrangler deploy --secrets-file` keeps secrets the file omits, so an admin
   // token removed from the release environment must be deleted explicitly.
   if (!admin && boundSecrets().has("PLATFORM_ADMIN_TOKEN")) {

@@ -6,7 +6,7 @@ on:
     types: [completed]
   push:
     branches: [main]
-    paths: ["apps/cli/website/**"]
+    paths: ["apps/web/**"]
 permissions:
   contents: read
 
@@ -60,11 +60,11 @@ jobs:
           fi
           bash install-release.sh "$VAULTLY_RELEASE_TAG"
           test "$("$VAULTLY_BIN_DIR/vaultly" version)" = "${VAULTLY_RELEASE_TAG#v}"
-      - run: cd apps/cli/website && npm ci && npm run build
+      - run: cd apps/web && npm ci && npm run build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: website
-          path: apps/cli/website/out
+          path: apps/web/out
           if-no-files-found: error
           retention-days: 1
 

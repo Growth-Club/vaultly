@@ -8,9 +8,21 @@ commands below from that directory (or prefix npm commands with
 
 ## Cloudflare Workers
 
-The Worker implements the same five HTTP endpoints as the Docker service.
-One SQLite-backed Durable Object per Worker environment stores the manual
-audit log. A new deployment starts with an empty log. CLI vaults stay local.
+The Worker implements the same five core HTTP endpoints as the Docker service,
+plus an optional D1 metadata plane. One SQLite-backed Durable Object per Worker
+environment stores the manual audit log; a new deployment starts with an empty
+log. CLI vaults stay local.
+
+The D1 database (`vaultly-platform`, binding `DB`) holds team/account metadata,
+registered vault names, and an index of audit events. It never holds vault
+contents, secret values, master passwords, or provider tokens. Wrangler
+provisions the database from the binding name on first deploy, then the release
+script applies the Drizzle migrations in `packages/db/migrations`.
+
+```sh
+npm run db:migrate:local     # local Wrangler D1
+npm run db:migrate:remote    # deployed D1 (needs CLOUDFLARE_* credentials)
+```
 
 From `apps/platform/`, install Node.js 22.12 or newer and run the preflight checks.
 
@@ -120,6 +132,8 @@ The service exposes:
 | `GET /v1/status` | viewer or admin | service status |
 | `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` (stored as JSONL) |
 | `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
+| `GET /v1/vaults` | viewer or admin | list registered vault names (Worker + D1 only) |
+| `PUT /v1/admin/vaults` with `{"name":"..."}` | admin only | register or update vault metadata (Worker + D1 only) |
 
 `/v1/admin/events` pagination: `limit` (default 100) is clamped to 1–1000.
 Page with the `after` cursor, passing the `id` of the last event already
