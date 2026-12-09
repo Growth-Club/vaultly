@@ -14,7 +14,7 @@ body {
   text-rendering: optimizeLegibility;
   letter-spacing: -0.01em;
 }
-::selection { background: #d8ff57; color: #101210; }
+::selection { background: #c8f169; color: #16210a; }
 a { color: inherit; text-decoration: none; }
 
 code, pre { font-family: var(--font-mono); }

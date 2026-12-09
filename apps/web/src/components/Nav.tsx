@@ -17,7 +17,7 @@ export default function Nav() {
         <Link className="wordmark" href="/">
           <Image src="/logo.svg" width={34} height={34} alt="" />
           <span>Vaultly</span>
-          <span className="wordmark-tag">boundary</span>
+          <span className="wordmark-tag">100% open source</span>
         </Link>
         <div className="nav-links">
           <Link href="/docs/">CLI</Link>
