@@ -11,7 +11,7 @@
 [![MCP](https://img.shields.io/badge/MCP-38_tools-8A2BE2)](apps/cli/docs/mcp-tools.md)
 [![Cloudflare](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com)
 [![Security](https://img.shields.io/badge/encryption-AES--256--GCM-red)](#security)
-[![Website](https://img.shields.io/badge/website-vaultly.gateandtech.in-blue?logo=cloudflarepages&logoColor=white)](https://vaultly.gateandtech.in)
+[![Website](https://img.shields.io/badge/website-usevaultly.dev-blue?logo=cloudflarepages&logoColor=white)](https://usevaultly.dev)
 
 </div>
 

@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 
-export const SITE_URL = "https://vaultly.gateandtech.in";
+export const SITE_URL = "https://usevaultly.dev";
 export const SITE_NAME = "Vaultly";
 export const REPO_URL = "https://github.com/Growth-Club/vaultly";
 export const HOME_DESCRIPTION =
