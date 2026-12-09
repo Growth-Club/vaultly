@@ -1,12 +1,11 @@
 class Vaultly < Formula
   desc "Agent-first encrypted credential manager with Cloudflare integration"
   homepage "https://github.com/Growth-Club/vaultly"
-  # v1.2.3 is the first tag with the apps/cli monorepo layout. Move this to
-  # v1.2.4 once it is cut: v1.2.4 is the first release with the patched
-  # rustls/webpki lockfile (RUSTSEC-2026-0381/0382). The release workflow
-  # prints the new url and sha256 in its job summary after publishing.
-  url "https://github.com/Growth-Club/vaultly/archive/refs/tags/v1.2.3.tar.gz"
-  sha256 "62a22c16c2332994d761cde8d90af81f44490989a0f27a0b06b54a33bed96a52"
+  # v1.2.4 is the first release with the patched rustls/webpki lockfile
+  # (RUSTSEC-2026-0381/0382). The release workflow prints the url and sha256
+  # for the next tag in its job summary after publishing.
+  url "https://github.com/Growth-Club/vaultly/archive/refs/tags/v1.2.4.tar.gz"
+  sha256 "010e74714056d03ae670729cd53fa6471aad60654af49546b97802be2097f4ac"
   license "MIT"
 
   depends_on "rust" => :build
