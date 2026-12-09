@@ -1,4 +1,5 @@
 use super::{
+    char_columns, fit_width,
     input::{input_ready, read_key, Key},
     terminal_size,
 };
@@ -132,21 +133,30 @@ impl Draft {
         }
     }
 
+    /// The draft cut to `width` terminal columns around the cursor, so the
+    /// cursor marker stays visible even with wide (CJK, emoji) text.
     fn display(&self, width: usize) -> String {
         if self.text.is_empty() {
-            return "Type a Vaultly command, or / to browse"
-                .chars()
-                .take(width)
-                .collect();
+            return fit_width("Type a Vaultly command, or / to browse", width);
         }
-        let left: Vec<_> = self.text[..self.cursor]
+        let budget = width.saturating_sub(1);
+        let mut used = 0;
+        let left: Vec<char> = self.text[..self.cursor]
             .chars()
             .rev()
-            .take(width.saturating_sub(1))
+            .take_while(|c| {
+                used += char_columns(*c);
+                used <= budget
+            })
             .collect();
+        let used_left: usize = left.iter().map(|c| char_columns(*c)).sum();
+        let mut used = used_left;
         let right: String = self.text[self.cursor..]
             .chars()
-            .take(width.saturating_sub(left.len() + 1))
+            .take_while(|c| {
+                used += char_columns(*c);
+                used <= budget
+            })
             .collect();
         format!("{}▏{right}", left.into_iter().rev().collect::<String>())
     }
@@ -255,11 +265,8 @@ impl Composer {
                 format!("{muted}{rule}{reset}"),
             ];
             if let Some(usage) = menu.usage {
-                let usage: String = usage
-                    .chars()
-                    .take_while(|c| !c.is_control())
-                    .take(width.saturating_sub(1))
-                    .collect();
+                let usage: String = usage.chars().take_while(|c| !c.is_control()).collect();
+                let usage = fit_width(&usage, width.saturating_sub(1));
                 lines.push(format!("{muted}{usage}{reset}"));
             }
             let start = selected.saturating_sub(limit.saturating_sub(1));
@@ -271,11 +278,7 @@ impl Composer {
                     entry.name,
                     entry.about
                 );
-                let row: String = row
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(width.saturating_sub(1))
-                    .collect();
+                let row = fit_width(&row, width.saturating_sub(1));
                 lines.push(if i == selected {
                     format!("{accent}{row}{reset}")
                 } else {
@@ -297,9 +300,7 @@ impl Composer {
             };
             lines.push(format!(
                 "{muted}{}{reset}",
-                hint.chars()
-                    .take(width.saturating_sub(1))
-                    .collect::<String>()
+                fit_width(hint, width.saturating_sub(1))
             ));
             if height < lines.len() {
                 // Keep the editor visible even on a one-line terminal.
@@ -457,6 +458,26 @@ mod tests {
         assert_eq!((draft.text.as_str(), draft.cursor), ("終", 0));
         draft.edit(Key::EraseRight);
         assert!(draft.text.is_empty());
+    }
+
+    #[test]
+    fn draft_display_fits_wide_text_and_keeps_the_cursor() {
+        let mut draft = Draft::default();
+        draft.set("/list 終わり終わり".into());
+        // 9 columns: 8 for text plus the cursor marker.
+        let shown = draft.display(9);
+        assert!(shown.ends_with('▏'), "{shown}");
+        let cols: usize = shown.trim_end_matches('▏').chars().map(char_columns).sum();
+        assert!(cols <= 8, "{shown} uses {cols} columns");
+        draft.cursor = 0;
+        let shown = draft.display(9);
+        assert!(shown.starts_with('▏'), "{shown}");
+        let cols: usize = shown
+            .trim_start_matches('▏')
+            .chars()
+            .map(char_columns)
+            .sum();
+        assert!(cols <= 8, "{shown} uses {cols} columns");
     }
 
     #[test]

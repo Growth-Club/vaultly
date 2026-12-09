@@ -23,7 +23,7 @@ pub enum VaultError {
     #[error("Wrong master password.")]
     WrongPassword,
 
-    #[error("Vault '{0}' not found. Create it with: vaultly add {0} -k KEY -v VALUE")]
+    #[error("Vault '{0}' not found. Create it with: vaultly add {0} KEY")]
     VaultNotFound(String),
 
     #[error("Vault '{0}' exists but has no secrets.")]
@@ -77,7 +77,7 @@ pub enum VaultError {
     #[error("No valid Cloudflare credentials in vault '{0}': {1}")]
     CloudflareCredentials(String, String),
 
-    #[error("Missing CLOUDFLARE_ACCOUNT_ID in vault '{0}'. Found: {1}")]
+    #[error("Missing CLOUDFLARE_ACCOUNT_ID in vault '{0}'. {1}")]
     MissingAccountId(String, String),
 
     #[error("Command '{0}' failed to start: {1}")]
@@ -94,6 +94,36 @@ pub enum VaultError {
 
     #[error("Audit log unavailable: {0}")]
     Audit(String),
+
+    #[error("Invalid request: {0}")]
+    InvalidRequest(String),
+    /// A non-Cloudflare provider (GitHub, Vercel) could not be reached or
+    /// answered with an error. Not a policy decision: retry or fix the
+    /// provider-side problem; no grant is needed.
+    #[error("{0} request failed: {1}")]
+    Provider(String, String),
+
+    #[error("The vault store was re-keyed (master password changed) after this session unlocked. Unlock again.")]
+    StaleKey,
+
+    #[error("Vault store is busy: {0}. Retry shortly.")]
+    StoreBusy(String),
+
+    #[error("Backup does not match this store: {0}")]
+    BackupConflict(String),
+
+    #[error("Interrupted restore/rekey recovery is pending: {0}")]
+    RecoveryPending(String),
+
+    #[error("Invalid VAULTLY_DIR: {0}")]
+    InvalidStoreDir(String),
+
+    /// A vault, history or trash file is older than the store's
+    /// authenticated record of it (swapped for an older copy, or a removed
+    /// file reappeared), or that record itself does not verify. Fails
+    /// closed; the owner inspects and accepts with `vaultly integrity`.
+    #[error("Vault integrity check failed: {0}. The owner can inspect with `vaultly integrity` and, if the files are trusted, accept them with `VAULTLY_HUMAN_MODE=1 vaultly integrity --accept`.")]
+    Tampered(String),
 }
 
 impl From<reqwest::Error> for VaultError {
@@ -105,18 +135,6 @@ impl From<reqwest::Error> for VaultError {
 impl From<shell_words::ParseError> for VaultError {
     fn from(e: shell_words::ParseError) -> Self {
         VaultError::CommandSpawn("shell-parse".into(), e.to_string())
-    }
-}
-
-impl From<String> for VaultError {
-    fn from(e: String) -> Self {
-        VaultError::Policy(e)
-    }
-}
-
-impl From<&str> for VaultError {
-    fn from(e: &str) -> Self {
-        VaultError::Policy(e.to_string())
     }
 }
 
@@ -153,18 +171,6 @@ mod tests {
         let json_err = serde_json::from_str::<serde_json::Value>("not json").unwrap_err();
         let vault_err: VaultError = json_err.into();
         assert!(matches!(vault_err, VaultError::Json(_)));
-    }
-
-    #[test]
-    fn vault_error_conversion_from_string() {
-        let vault_err: VaultError = "some policy violation".to_string().into();
-        assert!(matches!(vault_err, VaultError::Policy(_)));
-    }
-
-    #[test]
-    fn vault_error_conversion_from_str() {
-        let vault_err: VaultError = "rate limited".into();
-        assert!(matches!(vault_err, VaultError::Policy(_)));
     }
 
     #[test]

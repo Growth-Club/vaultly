@@ -2,20 +2,28 @@
 name = "vaultly-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Vaultly core: AES-256-GCM vaults, policy engine, scrubber, Cloudflare API"
 
 [dependencies]
-aes-gcm = "0.10"
-pbkdf2 = "0.12"
-sha2 = "0.10"
-hmac = "0.12"
+# RustCrypto 0.11/0.13 line (10.9). The on-disk format is unchanged: the
+# crypto KATs and the checked-in v3/v4 store fixture pin it byte for byte.
+# No `getrandom` feature: Vaultly draws IVs and salts from `rand`.
+# `zeroize` wipes the AES round keys and GHASH/POLYVAL state on drop (it
+# forwards to `aes/zeroize` and `ghash/zeroize`, which enables polyval's).
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha2 = "0.11"
+hmac = "0.13"
 rand = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 base64.workspace = true
 regex.workspace = true
+aho-corasick = "1"
+memchr = "2"
 unicode-normalization = "0.1"
 thiserror.workspace = true
 chrono.workspace = true
@@ -25,6 +33,24 @@ dirs.workspace = true
 shell-words.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
+# Wrangler TOML configs: parse-only, span-preserving (already in Cargo.lock).
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+# Pages asset Content-Type table (already in Cargo.lock via reqwest multipart).
+mime_guess = "2"
+# Pre-compressed Pages assets (`.gz`, `.br`) are decompressed, size-capped,
+# for the pre-publication secret scan. Pure-Rust backends only.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli-decompressor = "5"
+
+[features]
+# TEST ONLY. Lowers the PBKDF2 iteration count recorded in new stores to 1,000
+# and the accepted floor with it, so integration tests that spawn the real
+# binaries do not pay 600k iterations per unlock. The count is written into
+# config.json, so a store created by such a build is refused by every normal
+# build (floor 600k) instead of silently staying weak. Only enabled through
+# `[dev-dependencies]` of the vaultly and vaultly-mcp crates, which Cargo never
+# applies to `cargo build`/`cargo install`. Never enable it for a shipped binary.
+insecure-test-kdf = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -35,6 +61,7 @@ secret-service = { version = "=5.2.0", default-features = false, features = ["rt
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
 security-framework-sys = "2.17"
+core-foundation = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

@@ -4,14 +4,20 @@
 pub mod crypto;
 pub mod deploy;
 pub mod engine;
+pub mod env_names;
 pub mod error;
+pub mod exec_pins;
 pub mod generate;
 pub mod keychain;
+pub mod master_password;
+pub mod output_guard;
 pub mod policy;
 pub mod scrubber;
+#[cfg(test)]
+mod test_support;
 pub mod vault;
 
 pub use deploy::{DeploymentProvider, DeploymentResult, DeploymentTarget};
-pub use engine::{urlencode, ApiResult, RunOptions, RunResult, VaultEngine};
+pub use engine::{urlencode, ApiResult, DeployOptions, RunOptions, RunResult, VaultEngine};
 pub use error::VaultError;
 pub use policy::{AgentPolicy, AllowedOperations, AllowedVaults, Caller, CallerContext, Operation};
