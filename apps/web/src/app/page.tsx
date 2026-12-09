@@ -4,10 +4,8 @@ import {
   ArrowUpRight,
   Bot,
   Braces,
-  Cable,
   Cloud,
   Fingerprint,
-  KeyRound,
   ListChecks,
   LockKeyhole,
   RefreshCw,
@@ -61,8 +59,6 @@ const stack = [
   { name: "Workers", role: "Platform API", Icon: Workflow },
   { name: "D1", role: "Team metadata, Drizzle migrations", Icon: Braces },
   { name: "Durable Objects", role: "Serialized audit writes", Icon: RefreshCw },
-  { name: "KV", role: "Sessions and cache", Icon: KeyRound },
-  { name: "Queues + Cron", role: "Retention jobs", Icon: Cable },
 ];
 
 const tools: [string, string][] = [
