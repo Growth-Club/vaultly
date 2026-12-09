@@ -13,14 +13,17 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned to full commit SHAs (tag in the trailing comment);
+# Dependabot (.github/dependabot.yml) keeps the pins current.
 jobs:
   source:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       commit: ${{ steps.version.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -51,31 +54,39 @@ jobs:
             # Intel runner provides the x86_64 artifact.
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: apps/cli/rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # An explicit toolchain keeps release builds reproducible; bump it
+      # deliberately. No rust-cache here: a cache restored from the default
+      # branch could feed tampered artifacts into the shipped binary, so
+      # releases always build from a clean target directory and CARGO_HOME.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/cli/rust
 
       - name: Prepare runner-owned npm for deployment tests
         run: |
+          # npm is pinned with its integrity hash in .github/ci-tools.
           tools_dir="$RUNNER_TEMP/vaultly-test-tools"
-          npm install --prefix "$tools_dir" --ignore-scripts --no-audit --no-fund npm@10.9.4
+          mkdir -p "$tools_dir"
+          cp "$GITHUB_WORKSPACE/.github/ci-tools/package.json" "$GITHUB_WORKSPACE/.github/ci-tools/package-lock.json" "$tools_dir/"
+          npm ci --prefix "$tools_dir" --ignore-scripts --no-audit --no-fund
           chmod 755 "$tools_dir/node_modules/npm/bin/npm-cli.js"
           echo "$tools_dir/node_modules/.bin" >> "$GITHUB_PATH"
       - run: cargo test --locked --release --workspace --target ${{ matrix.target }}
+      - run: cargo test --locked --release --package vaultly --features test-hooks --target ${{ matrix.target }}
 
+      # Built last and without the test-hooks feature, so the shipped binary
+      # has no environment switch that skips the owner checks.
       - run: cargo build --locked --release --package vaultly --target ${{ matrix.target }}
 
       - name: Package and install this target
@@ -87,25 +98,57 @@ jobs:
             ../scripts/install-release.sh "$RELEASE_TAG"
           "$RUNNER_TEMP/vaultly-bin/vaultly" tui --help
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: apps/cli/rust/dist/*
           if-no-files-found: error
 
-  publish:
+  # Build provenance for every published asset, signed with the workflow's
+  # OIDC identity. This is the only job that can mint id-tokens or write
+  # attestations, and it runs no third-party code. Users verify with
+  #   gh attestation verify <file> --repo Growth-Club/vaultly \
+  #     --signer-workflow Growth-Club/vaultly/.github/workflows/release.yml
+  # which install-release.sh does automatically when gh is available.
+  attest:
     needs: [source, build]
-    env:
-      RELEASE_TAG: ${{ needs.source.outputs.tag }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - run: cp apps/cli/scripts/install-release.sh dist/
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/install-release.sh
+
+  publish:
+    needs: [source, build, attest]
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.commit }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: dist
@@ -125,3 +168,21 @@ jobs:
           fi
           gh release upload "$RELEASE_TAG" dist/* --clobber
           gh release edit "$RELEASE_TAG" --draft=false
+      - name: Print the Homebrew formula update
+        # Formula/vaultly.rb builds from the tag's source archive. Opening the
+        # formula PR stays a reviewed, human step; this prints the values.
+        run: |
+          archive="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$RELEASE_TAG.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            "$archive" -o "$RUNNER_TEMP/source.tar.gz"
+          sum=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d' ' -f1)
+          {
+            echo "### Homebrew formula update"
+            echo
+            echo "Set these in \`Formula/vaultly.rb\`:"
+            echo
+            echo '```ruby'
+            echo "  url \"$archive\""
+            echo "  sha256 \"$sum\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

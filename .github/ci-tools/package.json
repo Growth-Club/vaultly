@@ -1,0 +1,8 @@
+{
+  "name": "vaultly-ci-tools",
+  "private": true,
+  "description": "Runner-owned tools for the deployment tests, installed with npm ci from the committed lockfile.",
+  "dependencies": {
+    "npm": "10.9.4"
+  }
+}

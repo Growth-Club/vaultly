@@ -1,0 +1,62 @@
+name: Dependency audit
+
+# Gates every change on the advisory databases for all four lockfiles, and
+# re-runs nightly so newly published advisories surface without a code change.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs (tag in the trailing comment);
+# Dependabot (.github/dependabot.yml) keeps the pins current.
+jobs:
+  cargo-deny:
+    name: cargo deny (both Rust workspaces)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
+        with:
+          toolchain: stable
+      # Built from crates.io with its own lockfile, so every input is
+      # checksum-verified (unlike a curl-downloaded release binary).
+      - run: cargo install --locked cargo-deny --version 0.22.3
+      # Policy: deny.toml at the repository root.
+      - name: Check the CLI workspace
+        run: cargo deny --manifest-path apps/cli/rust/Cargo.toml check advisories bans sources
+      - name: Check the Platform workspace
+        if: ${{ !cancelled() }}
+        run: cargo deny --manifest-path apps/platform/Cargo.toml check advisories bans sources
+
+  npm-audit:
+    name: npm audit (${{ matrix.directory }})
+    strategy:
+      fail-fast: false
+      matrix:
+        directory: [apps/cli/website, apps/platform]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: "22" }
+      # Reads only the committed lockfile; nothing is installed or executed.
+      - run: npm audit --package-lock-only --audit-level=high
