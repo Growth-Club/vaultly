@@ -131,6 +131,12 @@ jobs:
           records="$RUNNER_TEMP/dns.json"
           curl -sS "$api/zones/$zone_id/dns_records?type=CNAME&name=$domain" -H "$auth" -o "$records"
           record_id=$(jq -r '.result[0].id // empty' "$records")
+          # A correct record needs no write, so the token only needs DNS
+          # write access the first time (or the owner creates the record).
+          if jq -e '.result[0] | select(.content == "vaultly-web.pages.dev" and .proxied == true)' \
+              "$records" > /dev/null; then
+            echo "CNAME $domain -> vaultly-web.pages.dev is in place"; exit 0
+          fi
           payload="{\"type\":\"CNAME\",\"name\":\"$domain\",\"content\":\"vaultly-web.pages.dev\",\"proxied\":true,\"ttl\":1}"
           if [ -n "$record_id" ]; then
             method=PUT; target="$api/zones/$zone_id/dns_records/$record_id"
@@ -139,6 +145,10 @@ jobs:
           fi
           curl -sS -X "$method" "$target" -H "$auth" -H 'Content-Type: application/json' \
             --data "$payload" -o "$json"
-          jq -e '.success' "$json" > /dev/null || { cat "$json"; exit 1; }
+          if ! jq -e '.success' "$json" > /dev/null; then
+            cat "$json"
+            echo "::error::Could not write the $domain CNAME. Give the production token Zone DNS Edit on $zone, or create a proxied CNAME $domain -> vaultly-web.pages.dev once in the Cloudflare dashboard."
+            exit 1
+          fi
           echo "CNAME $domain -> vaultly-web.pages.dev is in place"
 

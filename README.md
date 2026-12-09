@@ -39,7 +39,7 @@ vaultly/
 Install the released CLI:
 
 ```bash
-curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.3/install-release.sh -o install-release.sh && bash install-release.sh v1.2.3
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4
 export PATH="$HOME/.local/bin:$PATH"
 vaultly
 ```
@@ -54,9 +54,9 @@ VAULTLY_HUMAN_MODE=1 vaultly keychain store   # let agents unlock (Linux: explic
 
 Agents can list key names and write credentials by default; deploys,
 maintenance scripts, Cloudflare changes and outbound sync each need an owner
-grant (`vaultly policy grant`). v1.2.3 trusts a distrusted TLS root
-(RUSTSEC-2026-0381): upgrade to v1.2.4 once it is released, and read the
-upgrade checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md).
+grant (`vaultly policy grant`). Releases v1.2.0 to v1.2.3 trust a distrusted
+TLS root (RUSTSEC-2026-0381). Upgrading from one of them? Read the upgrade
+checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md) first.
 
 Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
 

@@ -12,9 +12,9 @@ const CHANGELOG_URL = `${REPO_URL}/blob/main/apps/cli/CHANGELOG.md`;
 
 const entries = [
   {
-    ver: "Unreleased (1.2.4)", date: undefined, href: CHANGELOG_URL,
+    ver: "v1.2.4", date: "2026-12-09", href: CHANGELOG_URL,
     title: "Agent boundary hardening and TLS root fix",
-    desc: "Updates the TLS roots (v1.2.0 to v1.2.3 trust a distrusted root). Human mode needs an owner approval and a terminal; approvals expire and are confirmed with the master password. Deploys and Cloudflare changes are no longer default agent operations; like maintenance scripts, encrypted export and outbound sync, they need an owner grant in a sealed agent policy, and agent-mode overrides can only narrow it. Adoption pins package files, the vault format moves to v3 at first unlock, and Linux auto-unlock becomes an explicit opt-in. The full changelog lists the upgrade steps.",
+    desc: "Updates the TLS roots (v1.2.0 to v1.2.3 trust a distrusted root). Human mode needs an owner approval and a terminal; approvals expire and are confirmed with the master password. Deploys and Cloudflare changes are no longer default agent operations; like maintenance scripts, encrypted export and outbound sync, they need an owner grant in a sealed agent policy, and agent-mode overrides can only narrow it. Adoption pins package files, the vault format moves to v4 at first unlock (back up with 1.2.3 first), and Linux auto-unlock becomes an explicit opt-in. The full changelog lists the upgrade steps.",
   },
   {
     ver: "v1.2.3", date: "2026-12-07", href: `${REPO_URL}/releases/tag/v1.2.3`,
