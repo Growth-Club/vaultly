@@ -741,6 +741,11 @@ main:focus {
   background: var(--bg);
 }
 
+.oss-section {
+  background: #0f1310;
+  border-top: 1px solid var(--line);
+}
+
 .stack-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));

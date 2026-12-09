@@ -2,7 +2,7 @@
 
 > The credential boundary for human and AI work. Agents request approved operations over MCP; secret values stay encrypted on the owner's machine and are never returned to the agent.
 
-Vaultly is an open-source (MIT) credential manager with a Rust CLI, an MCP server with 38 agent tools, and a self-hostable Platform service that runs on Cloudflare Workers or Docker. It is local-first: vaults are AES-256-GCM encrypted files on the owner's machine, and agents operate through a sealed owner policy that grants operations, never values.
+Vaultly is a completely free, open-source (MIT), self-hostable credential manager with a Rust CLI, an MCP server with 38 agent tools, and a Platform service that anyone can run on Cloudflare Workers or Docker. It is local-first: vaults are AES-256-GCM encrypted files on the owner's machine, and agents operate through a sealed owner policy that grants operations, never values. There is no hosted account requirement: fork the MIT source, self-host the CLI and Platform on your own infrastructure, and keep custody of your keys.
 
 ## Products
 

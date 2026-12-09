@@ -19,6 +19,9 @@
 
 This is the Vaultly monorepo. It contains the agent-first credential manager,
 its documentation, its website, and the self-hostable team control plane.
+Vaultly is completely free and open source (MIT): anyone can fork it and
+self-host the CLI and Platform on their own machine and infrastructure — no
+account required, nothing to buy.
 
 ## Repository layout
 

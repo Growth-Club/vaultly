@@ -31,7 +31,7 @@ const tiers = [
 export default function Pricing() {
   return (
     <>
-      <PageHead eyebrow={<><Tag size={17} aria-hidden="true" />Pricing</>} title="Free and open source." intro="Everything Vaultly ships today is free to use and self-host." />
+      <PageHead eyebrow={<><Tag size={17} aria-hidden="true" />Pricing</>} title="Completely free and open source." intro="Vaultly costs nothing: MIT-licensed, with no paid tiers and nothing to buy. Anyone can run everything it ships today on their own machine and infrastructure — no account, no vendor lock-in." />
       <div className="guide-paper">
         <div className="frame page-body">
           <div className="card-grid">
