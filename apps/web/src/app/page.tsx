@@ -15,6 +15,7 @@ import {
   Workflow,
 } from "lucide-react";
 import BoundaryDiagram from "@/components/BoundaryDiagram";
+import CommandBlock from "@/components/CommandBlock";
 import { HOME_DESCRIPTION, pageMetadata } from "@/lib/site";
 
 export const metadata = pageMetadata({ description: HOME_DESCRIPTION, path: "/" });
@@ -22,8 +23,8 @@ export const metadata = pageMetadata({ description: HOME_DESCRIPTION, path: "/" 
 const stats = [
   { value: "38", label: "agent tools over MCP", href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md" },
   { value: "0", label: "secret values returned to agents", href: "/security/" },
-  { value: "AES-256-GCM", label: "encrypted, local-first vaults", href: "/security/" },
-  { value: "$0", label: "completely free · MIT open source · self-host it yourself", href: "/pricing/" },
+  { value: "AES-256-GCM", label: "encrypted local vaults", href: "/security/" },
+  { value: "$0", label: "free · open source", href: "/pricing/" },
 ];
 
 const loop = [
@@ -272,13 +273,11 @@ export default function Home() {
               <h2>Give your agent a boundary.</h2>
               <p>Install the CLI, create a vault, and connect it over MCP. Grant more only when you mean it. Completely free and open source under MIT — self-host the CLI and Platform on your own infrastructure.</p>
             </div>
-            <div className="cta-terminal">
-              <pre tabIndex={0}><code>
-                <span className="prompt">$</span>{' curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh\n'}
-                <span className="prompt">$</span>{' bash install-release.sh v1.2.4\n'}
-                <span className="prompt">$</span>{' vaultly init\n'}
-                <span className="prompt">$</span>{' vaultly mcp'}
-              </code></pre>
+            <div>
+              <CommandBlock
+                label="Install Vaultly"
+                code={"curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4\nexport PATH=\"$HOME/.local/bin:$PATH\"\nVAULTLY_HUMAN_MODE=1 vaultly init\nvaultly mcp"}
+              />
               <div className="cta-actions">
                 <Link href="/docs/" className="action primary">CLI quickstart <ArrowRight size={16} aria-hidden="true" /></Link>
                 <Link href="/self-hosted/" className="action ghost">Self-host Platform</Link>

@@ -87,7 +87,7 @@ export default function BoundaryDiagram() {
 
           {/* Agent */}
           <g>
-            <text x="150" y="300" textAnchor="middle" fill="#a9c7b6" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="2.4">CLAUDE CODE · CURSOR · CODEX</text>
+            <text x="150" y="298" textAnchor="middle" fill="#a9c7b6" fontSize="11.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.6">AI CODING AGENTS</text>
             <polygon points="150,340 245,388 150,436 55,388" fill="url(#plate-top)" stroke="#4d8064" strokeWidth="1.2" />
             <polygon points="55,388 150,436 150,474 55,426" fill="#0b2017" stroke="#39624d" strokeWidth="1" />
             <polygon points="150,436 245,388 245,426 150,474" fill="#06130d" stroke="#39624d" strokeWidth="1" />
@@ -107,12 +107,12 @@ export default function BoundaryDiagram() {
 
           {/* Provider */}
           <g>
-            <text x="600" y="272" textAnchor="middle" fill="#a9c7b6" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="2">APPROVED DESTINATIONS</text>
+            <text x="600" y="270" textAnchor="middle" fill="#a9c7b6" fontSize="11.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.8">APPROVED TARGETS</text>
             <polygon points="600,300 698,350 600,400 502,350" fill="url(#plate-top)" stroke="#4d8064" strokeWidth="1.2" />
             <polygon points="502,350 600,400 600,438 502,388" fill="#0b2017" stroke="#39624d" strokeWidth="1" />
             <polygon points="600,400 698,350 698,388 600,438" fill="#06130d" stroke="#39624d" strokeWidth="1" />
             <text x="600" y="345" textAnchor="middle" fill="#effaf2" fontSize="14" fontWeight="650" fontFamily="ui-sans-serif, system-ui, sans-serif" letterSpacing="2.4">PROVIDERS</text>
-            <text x="600" y="364" textAnchor="middle" fill="#93b6a2" fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">CLOUDFLARE · GITHUB · VERCEL</text>
+            <text x="600" y="364" textAnchor="middle" fill="#93b6a2" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="0.4">CLOUDFLARE · GITHUB · VERCEL</text>
           </g>
 
           {/* Vault */}
@@ -122,21 +122,14 @@ export default function BoundaryDiagram() {
             <ellipse cx="390" cy="492" rx="74" ry="30" fill="none" stroke="#b9e85a" strokeOpacity=".42" strokeWidth="1" strokeDasharray="5 7" />
             <path d="M382 474a8 8 0 0 1 16 0v7h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-22a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h3zm4 7h8v-7a4 4 0 0 0-8 0z" fill="#d8ff57" />
             <text x="390" y="531" textAnchor="middle" fill="#effaf2" fontSize="12" fontWeight="650" fontFamily="ui-sans-serif, system-ui, sans-serif" letterSpacing="2">ENCRYPTED VAULT</text>
-            <text x="390" y="550" textAnchor="middle" fill="#93b6a2" fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.4">AES-256-GCM · LOCAL</text>
+            <text x="390" y="550" textAnchor="middle" fill="#93b6a2" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1">AES-256-GCM · LOCAL</text>
           </g>
 
           {/* Packet labels and blocked-path annotation */}
-          <g className="diagram-chip">
-            <rect x="250" y="405" width="98" height="28" rx="14" fill="#122b1f" stroke="#4d8064" />
-            <text x="299" y="423" textAnchor="middle" fill="#c9e6d5" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">request</text>
-          </g>
-          <g className="diagram-chip">
-            <rect x="492" y="304" width="132" height="28" rx="14" fill="#122b1f" stroke="#4d8064" />
-            <text x="558" y="322" textAnchor="middle" fill="#c9e6d5" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">approved op</text>
-          </g>
+          <text className="diagram-callout" x="255" y="430" textAnchor="middle" fill="#d8ff57" fontSize="12" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">request</text>
           <g>
-            <rect x="330" y="116" width="154" height="30" rx="15" fill="#2a1611" stroke="#ff7a5c" strokeOpacity=".55" />
-            <text x="407" y="135" textAnchor="middle" fill="#ff9b83" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">no credential path</text>
+            <rect x="320" y="114" width="174" height="32" rx="16" fill="#2a1611" stroke="#ff7a5c" strokeOpacity=".55" />
+            <text x="407" y="135" textAnchor="middle" fill="#ff9b83" fontSize="11" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">no credential path</text>
           </g>
 
           {/* Animated packets. Hidden when reduced motion is requested. */}
@@ -156,8 +149,8 @@ export default function BoundaryDiagram() {
             </animateMotion>
           </circle>
 
-          <text x="68" y="570" fill="#5f806e" fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.4">VALUES NEVER CROSS</text>
-          <text x="692" y="570" textAnchor="end" fill="#5f806e" fontSize="9.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.4">OPERATIONS DO</text>
+          <text x="68" y="570" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">VALUES NEVER CROSS</text>
+          <text x="692" y="570" textAnchor="end" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">OPERATIONS DO</text>
         </svg>
       </div>
       <div className="diagram-legend">
