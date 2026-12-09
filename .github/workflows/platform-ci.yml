@@ -16,7 +16,7 @@ permissions:
 # Actions are pinned to full commit SHAs (tag in the trailing comment);
 # Dependabot (.github/dependabot.yml) keeps the pins current.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: platform-ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The dedicated NUC runner stays in use for on-host validation, but it is a
