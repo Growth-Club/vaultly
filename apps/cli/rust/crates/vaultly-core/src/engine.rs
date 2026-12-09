@@ -9053,13 +9053,18 @@ mod tests {
         std_fs::create_dir_all(&dir).unwrap();
         let dir = std_fs::canonicalize(dir).unwrap();
         // This end-to-end test runs the real npm and node. Where they live
-        // varies (CI tool caches, nvm), so the test trusts npm's directory
+        // varies (CI tool caches, nvm), so the test trusts their directories
         // the way an owner would with VAULTLY_TRUSTED_PATH.
-        let Some(npm_dir) = ambient_program_dir("npm") else {
-            eprintln!("skipping: npm is not installed");
+        let (Some(npm_dir), Some(node_dir)) =
+            (ambient_program_dir("npm"), ambient_program_dir("node"))
+        else {
+            eprintln!("skipping: npm or node is not installed");
             return;
         };
         engine.trusted_extra_dirs = vec![npm_dir];
+        if !engine.trusted_extra_dirs.contains(&node_dir) {
+            engine.trusted_extra_dirs.push(node_dir);
+        }
         // The fixture is its own repository root (it has a package.json).
         engine.set_workspace_root(dir.clone());
         let config = r#"{"name":"test-worker","main":"index.js"}"#;
