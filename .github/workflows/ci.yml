@@ -44,6 +44,13 @@ jobs:
           npm ci --prefix "$tools_dir" --ignore-scripts --no-audit --no-fund
           chmod 755 "$tools_dir/node_modules/npm/bin/npm-cli.js"
           echo "$tools_dir/node_modules/.bin" >> "$GITHUB_PATH"
+          # The image's node may be group-writable or owned by another user,
+          # which Vaultly's executable check rightly refuses; give the tests
+          # a runner-owned 0755 copy.
+          mkdir -p "$tools_dir/bin"
+          cp "$(command -v node)" "$tools_dir/bin/node"
+          chmod 755 "$tools_dir/bin/node"
+          echo "$tools_dir/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo test --locked --workspace
       # The end-to-end CLI suite needs the test-only human-mode hook, which

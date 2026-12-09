@@ -7677,12 +7677,13 @@ mod tests {
         assert!(err.to_string().contains("VAULTLY_TRUSTED_PATH"), "{err}");
     }
 
-    /// Directory of `program` on the test process's own PATH, for tests that
-    /// must run a real tool. Production code never reads the ambient PATH.
+    /// First directory on the test process's own PATH whose `program`
+    /// passes Vaultly's executable trust check, for tests that must run a
+    /// real tool. Production code never reads the ambient PATH.
     fn ambient_program_dir(program: &str) -> Option<PathBuf> {
         std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
-                .find(|dir| dir.join(program).is_file())
+                .find(|dir| VaultEngine::trusted_executable_ok(&dir.join(program)))
                 .and_then(|dir| std_fs::canonicalize(dir).ok())
         })
     }
