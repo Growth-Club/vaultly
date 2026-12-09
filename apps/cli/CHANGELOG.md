@@ -69,6 +69,10 @@ Most steps need the owner at a terminal. Run them in this order.
 
 ### Security
 
+- A `#!/usr/bin/env <interpreter>` program is checked against the
+  interpreter the child will actually run (the first one on its PATH).
+  If that copy is group/world-writable or owned by another user, the spawn
+  is refused instead of a later, trusted copy being checked and pinned.
 - **Pinned credential-receiving executables (1.16).** `vaultly target pin`
   (owner only; human-mode `target adopt` pins npm/npx too) records the
   canonical path and SHA-256 of `npm`, `npx`, `gh` and their `#!`

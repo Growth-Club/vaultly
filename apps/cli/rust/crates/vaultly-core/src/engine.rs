@@ -4511,6 +4511,28 @@ deploy script and Wrangler config.",
         std::env::join_paths(dirs).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
     }
 
+    /// The interpreter a `#!/usr/bin/env <name>` line will actually run: the
+    /// first `<name>` on the child's PATH, trusted or not. It must pass the
+    /// trust check; skipping it to pin a later, trusted copy would check
+    /// one binary while the child runs another.
+    fn find_env_interpreter(name: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
+        let first = dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| m.is_file()));
+        match first {
+            Some(path) if Self::trusted_executable_ok(&path) => Ok(path),
+            Some(path) => Err(VaultError::CommandSpawn(
+                name.to_string(),
+                format!(
+                    "the first '{name}' on the child PATH, {}, is not trusted (must be owned by root or you and not group/world-writable); the child would run it, so fix its permissions or remove it",
+                    path.display()
+                ),
+            )),
+            None => Self::find_trusted_executable(name, dirs),
+        }
+    }
+
     fn find_trusted_executable(command: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
         if command.contains('/') || command.contains('\\') {
             let path = PathBuf::from(command);
@@ -4579,7 +4601,7 @@ group/world-writable.",
         match crate::exec_pins::shebang_interpreter(&program) {
             Some(crate::exec_pins::Shebang::Command(name)) => {
                 let dirs = self.child_search_dirs(&program);
-                out.push((name.clone(), Self::find_trusted_executable(&name, &dirs)?));
+                out.push((name.clone(), Self::find_env_interpreter(&name, &dirs)?));
             }
             Some(crate::exec_pins::Shebang::Path(path)) => {
                 let name = path
@@ -4587,6 +4609,15 @@ group/world-writable.",
                     .and_then(|n| n.to_str())
                     .unwrap_or("interpreter")
                     .to_string();
+                if !Self::trusted_executable_ok(&path) {
+                    return Err(VaultError::CommandSpawn(
+                        name,
+                        format!(
+                            "interpreter {} is not trusted (must be a regular executable owned by root or you, not group/world-writable)",
+                            path.display()
+                        ),
+                    ));
+                }
                 out.push((name, path));
             }
             None => {}
@@ -7730,6 +7761,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn env_interpreter_is_the_first_on_path_and_must_be_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let writable = tempfile::tempdir().unwrap();
+        let good = tempfile::tempdir().unwrap();
+        for (dir, mode) in [(&writable, 0o777), (&good, 0o755)] {
+            let file = dir.path().join("vaultly-fake-interp");
+            std::fs::write(&file, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        // `env` would run the writable copy first: refuse instead of
+        // checking the later, trusted one.
+        let shadowed = vec![writable.path().to_path_buf(), good.path().to_path_buf()];
+        let err = VaultEngine::find_env_interpreter("vaultly-fake-interp", &shadowed)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not trusted"), "{err}");
+        let clean = vec![
+            PathBuf::from("/nonexistent-vaultly-dir"),
+            good.path().to_path_buf(),
+        ];
+        assert_eq!(
+            VaultEngine::find_env_interpreter("vaultly-fake-interp", &clean).unwrap(),
+            good.path().join("vaultly-fake-interp")
+        );
+    }
+
+    #[test]
     fn find_trusted_executable_skips_writable_and_missing_candidates() {
         use std::os::unix::fs::PermissionsExt;
         let writable = tempfile::tempdir().unwrap();
@@ -9066,6 +9124,14 @@ mod tests {
         if !engine.trusted_extra_dirs.contains(&node_dir) {
             engine.trusted_extra_dirs.push(node_dir);
         }
+        // CI images can ship an untrusted node in a system directory, which
+        // Vaultly rightly refuses to let a child run; leave those out here.
+        engine.trusted_system_dirs.retain(|dir| {
+            ["node", "npm"].iter().all(|tool| {
+                let path = dir.join(tool);
+                std_fs::metadata(&path).is_err() || VaultEngine::trusted_executable_ok(&path)
+            })
+        });
         // The fixture is its own repository root (it has a package.json).
         engine.set_workspace_root(dir.clone());
         let config = r#"{"name":"test-worker","main":"index.js"}"#;
