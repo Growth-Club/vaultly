@@ -1,6 +1,6 @@
 # Vaultly website
 
-Source for <https://vaultly.gateandtech.in>: the landing page, the CLI and
+Source for <https://usevaultly.dev>: the landing page, the CLI and
 Platform quickstarts, and the security, compare, pricing and changelog pages.
 It is a Next.js App Router site built as a static export (`output: "export"`)
 and served by Cloudflare Pages.
