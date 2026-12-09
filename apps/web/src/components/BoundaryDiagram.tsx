@@ -40,25 +40,25 @@ export default function BoundaryDiagram() {
           </desc>
           <defs>
             <linearGradient id="scene-bg" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0" stopColor="#173528" />
-              <stop offset=".55" stopColor="#0b1812" />
-              <stop offset="1" stopColor="#07100c" />
+              <stop offset="0" stopColor="#12302b" />
+              <stop offset=".55" stopColor="#0a1712" />
+              <stop offset="1" stopColor="#060d0b" />
             </linearGradient>
             <linearGradient id="plate-top" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0" stopColor="#2a5740" />
-              <stop offset="1" stopColor="#133225" />
+              <stop offset="0" stopColor="#256355" />
+              <stop offset="1" stopColor="#12322b" />
             </linearGradient>
             <linearGradient id="plate-hot" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0" stopColor="#e5ff91" />
-              <stop offset=".4" stopColor="#b9e85a" />
-              <stop offset="1" stopColor="#6d9f39" />
+              <stop offset="0" stopColor="#e4fca0" />
+              <stop offset=".4" stopColor="#a3e635" />
+              <stop offset="1" stopColor="#65a30d" />
             </linearGradient>
             <linearGradient id="vault-top" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" stopColor="#355e49" />
-              <stop offset="1" stopColor="#173a2a" />
+              <stop offset="0" stopColor="#2b6252" />
+              <stop offset="1" stopColor="#14352b" />
             </linearGradient>
             <pattern id="iso-grid" width="46" height="46" patternUnits="userSpaceOnUse">
-              <path d="M46 0H0V46" fill="none" stroke="#9fc9ad" strokeOpacity=".07" />
+              <path d="M46 0H0V46" fill="none" stroke="#a8d8c8" strokeOpacity=".07" />
             </pattern>
             <filter id="soft-glow" x="-60%" y="-60%" width="220%" height="220%">
               <feGaussianBlur stdDeviation="9" result="blur" />
@@ -68,7 +68,7 @@ export default function BoundaryDiagram() {
               </feMerge>
             </filter>
             <marker id="arrow-lime" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M0 0 10 5 0 10z" fill="#d8ff57" />
+              <path d="M0 0 10 5 0 10z" fill="#c8f169" />
             </marker>
             <marker id="arrow-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M0 0 10 5 0 10z" fill="#ff7a5c" />
@@ -77,12 +77,12 @@ export default function BoundaryDiagram() {
 
           <rect width="760" height="620" fill="url(#scene-bg)" />
           <rect width="760" height="620" fill="url(#iso-grid)" />
-          <ellipse cx="360" cy="320" rx="290" ry="200" fill="#d8ff57" opacity=".055" filter="url(#soft-glow)" />
+          <ellipse cx="360" cy="320" rx="290" ry="200" fill="#c8f169" opacity=".055" filter="url(#soft-glow)" />
 
           {/* Connectors sit under the plates, like cables on a board. */}
-          <path id="agent-to-vaultly" className="flow-line" d="M242 398 C 280 378 294 360 326 344" fill="none" stroke="#d8ff57" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
-          <path id="vaultly-to-vault" className="flow-line" d="M358 368 C 366 407 374 438 384 468" fill="none" stroke="#d8ff57" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
-          <path id="vaultly-to-provider" className="flow-line" d="M472 328 C 505 328 523 338 548 352" fill="none" stroke="#d8ff57" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
+          <path id="agent-to-vaultly" className="flow-line" d="M242 398 C 280 378 294 360 326 344" fill="none" stroke="#c8f169" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
+          <path id="vaultly-to-vault" className="flow-line" d="M358 368 C 366 407 374 438 384 468" fill="none" stroke="#c8f169" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
+          <path id="vaultly-to-provider" className="flow-line" d="M472 328 C 505 328 523 338 548 352" fill="none" stroke="#c8f169" strokeWidth="2.4" strokeDasharray="8 8" markerEnd="url(#arrow-lime)" />
           <path id="agent-to-provider" className="flow-line blocked" d="M206 338 C 320 118 514 112 612 296" fill="none" stroke="#ff7a5c" strokeWidth="1.8" strokeDasharray="4 9" markerEnd="url(#arrow-coral)" />
 
           {/* Agent */}
@@ -103,7 +103,7 @@ export default function BoundaryDiagram() {
           <polygon points="355,352 478,290 478,332 355,394" fill="#0a1c13" stroke="#a8d06a" strokeWidth="1.2" />
           <text x="355" y="279" textAnchor="middle" fill="#0b160d" fontSize="20" fontWeight="760" fontFamily="ui-sans-serif, system-ui, sans-serif" letterSpacing="3.2">VAULTLY</text>
           <text x="355" y="300" textAnchor="middle" fill="#2b451c" fontSize="10" fontWeight="650" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="2">POLICY + BROKER</text>
-          <text x="355" y="205" textAnchor="middle" fill="#d8ff57" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="2.4">THE CREDENTIAL BOUNDARY</text>
+          <text x="355" y="205" textAnchor="middle" fill="#c8f169" fontSize="10" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="2.4">THE CREDENTIAL BOUNDARY</text>
 
           {/* Provider */}
           <g>
@@ -119,31 +119,31 @@ export default function BoundaryDiagram() {
           <g>
             <path d="M290 492v38c0 24 45 43 100 43s100-19 100-43v-38" fill="#0b2017" stroke="#4d8064" strokeWidth="1.2" />
             <ellipse cx="390" cy="492" rx="100" ry="42" fill="url(#vault-top)" stroke="#6d9f7c" strokeWidth="1.2" />
-            <ellipse cx="390" cy="492" rx="74" ry="30" fill="none" stroke="#b9e85a" strokeOpacity=".42" strokeWidth="1" strokeDasharray="5 7" />
-            <path d="M382 474a8 8 0 0 1 16 0v7h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-22a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h3zm4 7h8v-7a4 4 0 0 0-8 0z" fill="#d8ff57" />
+            <ellipse cx="390" cy="492" rx="74" ry="30" fill="none" stroke="#a3e635" strokeOpacity=".42" strokeWidth="1" strokeDasharray="5 7" />
+            <path d="M382 474a8 8 0 0 1 16 0v7h3a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-22a2 2 0 0 1-2-2v-10a2 2 0 0 1 2-2h3zm4 7h8v-7a4 4 0 0 0-8 0z" fill="#c8f169" />
             <text x="390" y="531" textAnchor="middle" fill="#effaf2" fontSize="12" fontWeight="650" fontFamily="ui-sans-serif, system-ui, sans-serif" letterSpacing="2">ENCRYPTED VAULT</text>
             <text x="390" y="550" textAnchor="middle" fill="#93b6a2" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1">AES-256-GCM · LOCAL</text>
           </g>
 
           {/* Packet labels and blocked-path annotation */}
-          <text className="diagram-callout" x="255" y="430" textAnchor="middle" fill="#d8ff57" fontSize="12" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">request</text>
+          <text className="diagram-callout" x="255" y="430" textAnchor="middle" fill="#c8f169" fontSize="12" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">request</text>
           <g>
             <rect x="320" y="114" width="174" height="32" rx="16" fill="#2a1611" stroke="#ff7a5c" strokeOpacity=".55" />
             <text x="407" y="135" textAnchor="middle" fill="#ff9b83" fontSize="11" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">no credential path</text>
           </g>
 
           {/* Animated packets. Hidden when reduced motion is requested. */}
-          <circle className="packet" r="4.5" fill="#d8ff57" filter="url(#soft-glow)">
+          <circle className="packet" r="4.5" fill="#c8f169" filter="url(#soft-glow)">
             <animateMotion dur="4.6s" repeatCount="indefinite">
               <mpath href="#agent-to-vaultly" />
             </animateMotion>
           </circle>
-          <circle className="packet" r="4.5" fill="#d8ff57" filter="url(#soft-glow)">
+          <circle className="packet" r="4.5" fill="#c8f169" filter="url(#soft-glow)">
             <animateMotion dur="4.6s" begin="1.5s" repeatCount="indefinite">
               <mpath href="#vaultly-to-provider" />
             </animateMotion>
           </circle>
-          <circle className="packet" r="4.5" fill="#b9e85a" filter="url(#soft-glow)">
+          <circle className="packet" r="4.5" fill="#a3e635" filter="url(#soft-glow)">
             <animateMotion dur="5.4s" begin=".7s" repeatCount="indefinite">
               <mpath href="#vaultly-to-vault" />
             </animateMotion>

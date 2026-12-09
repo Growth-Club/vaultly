@@ -1,26 +1,28 @@
 /* Vaultly design system.
-   Dark "instrument" surfaces for the product story, warm paper for guides.
-   One accent (signal lime), one warning (coral), monospace for machine facts. */
+   Palette: deep green-black surfaces, one softened signal-lime accent (with a
+   mint-to-lime gradient for hero moments), warm paper for guides, coral only
+   for the blocked path. Muted text stays at WCAG AA on both surfaces. */
 
 :root {
-  --bg: #0c0e0c;
-  --bg-raised: #121512;
-  --bg-panel: #161a16;
-  --ink: #101210;
-  --paper: #f4f2ea;
-  --paper-raised: #fbfaf5;
-  --paper-line: #d9d5c7;
-  --paper-muted: #5d665c;
-  --text: #f2f5ef;
-  --text-muted: #a3afa4;
-  --text-dim: #8a978c;
-  --lime: #d8ff57;
-  --lime-deep: #a8d06a;
-  --lime-ink: #1b2408;
-  --coral: #ff7a5c;
-  --line: #2a312a;
-  --line-strong: #3c463c;
-  --focus: #d8ff57;
+  --bg: #0a0e0c;
+  --bg-raised: #111613;
+  --bg-panel: #161d18;
+  --ink: #131711;
+  --paper: #f6f3ea;
+  --paper-raised: #fffdf7;
+  --paper-line: #ddd6c2;
+  --paper-muted: #4e574e;
+  --text: #f5f8f1;
+  --text-muted: #b9c4b6;
+  --text-dim: #96a596;
+  --lime: #c8f169;
+  --lime-deep: #8fbf3f;
+  --lime-ink: #16210a;
+  --mint: #5eead4;
+  --coral: #ff8a66;
+  --line: #273129;
+  --line-strong: #3e4d42;
+  --focus: #c8f169;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
 }
@@ -43,7 +45,7 @@
   position: sticky;
   top: 0;
   z-index: 50;
-  border-bottom: 1px solid rgba(216, 255, 87, 0.12);
+  border-bottom: 1px solid rgba(200, 241, 105, 0.12);
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: blur(14px);
 }
@@ -114,7 +116,7 @@ nav.site-nav {
 }
 
 .nav-cta:hover {
-  background: #e7ff9a;
+  background: #dcff8f;
 }
 
 .agents-link {
@@ -137,7 +139,7 @@ nav.site-nav {
 }
 
 .eyebrow.ink {
-  color: #4c6b2c;
+  color: #3f6212;
 }
 
 h1, h2, h3 {
@@ -205,9 +207,9 @@ main:focus {
   gap: clamp(2rem, 5vw, 5rem);
   padding-block: clamp(3.2rem, 6vw, 6.5rem);
   background-image:
-    radial-gradient(60% 50% at 85% 0%, rgba(216, 255, 87, 0.07), transparent 70%),
-    linear-gradient(rgba(216, 255, 87, 0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(216, 255, 87, 0.035) 1px, transparent 1px);
+    radial-gradient(60% 50% at 85% 0%, rgba(200, 241, 105, 0.07), transparent 70%),
+    linear-gradient(rgba(200, 241, 105, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(200, 241, 105, 0.035) 1px, transparent 1px);
   background-size: auto, 72px 72px, 72px 72px;
 }
 
@@ -245,6 +247,15 @@ main:focus {
   color: var(--lime);
 }
 
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .hero-em {
+    background: linear-gradient(94deg, #eaffa8 0%, var(--lime) 48%, var(--mint) 115%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
 .actions {
   display: flex;
   flex-wrap: wrap;
@@ -271,14 +282,15 @@ main:focus {
 
 .action.primary,
 .action.mint {
-  background: var(--lime);
-  border-color: var(--lime);
+  background: linear-gradient(135deg, #e2ffa1, #a8e063);
+  border-color: transparent;
   color: var(--lime-ink);
+  box-shadow: 0 10px 28px -10px rgba(168, 224, 99, 0.55);
 }
 
 .action.primary:hover,
 .action.mint:hover {
-  background: #e7ff9a;
+  background: linear-gradient(135deg, #efffb8, #bce884);
 }
 
 .action.ghost,
@@ -323,7 +335,7 @@ main:focus {
   border: 1px solid var(--line-strong);
   border-radius: 0.6rem;
   background:
-    radial-gradient(80% 60% at 50% 0%, rgba(216, 255, 87, 0.08), transparent 70%),
+    radial-gradient(80% 60% at 50% 0%, rgba(200, 241, 105, 0.08), transparent 70%),
     #0a120d;
   box-shadow:
     0 1px 0 rgba(255, 255, 255, 0.05) inset,
@@ -344,7 +356,7 @@ main:focus {
   align-items: center;
   gap: 0.55rem;
   padding: 0.7rem 0.95rem;
-  border-bottom: 1px solid rgba(216, 255, 87, 0.12);
+  border-bottom: 1px solid rgba(200, 241, 105, 0.12);
   color: var(--text-dim);
   font: 0.72rem var(--mono);
   letter-spacing: 0.09em;
@@ -356,13 +368,13 @@ main:focus {
   height: 7px;
   border-radius: 50%;
   background: var(--lime);
-  box-shadow: 0 0 10px rgba(216, 255, 87, 0.8);
+  box-shadow: 0 0 10px rgba(200, 241, 105, 0.8);
 }
 
 .diagram-badge {
   margin-left: auto;
   padding: 0.12rem 0.45rem;
-  border: 1px solid rgba(216, 255, 87, 0.3);
+  border: 1px solid rgba(200, 241, 105, 0.3);
   border-radius: 999px;
   color: var(--lime);
 }
@@ -385,7 +397,7 @@ main:focus {
   justify-content: space-between;
   gap: 0.6rem 1rem;
   padding: 0.7rem 0.95rem;
-  border-top: 1px solid rgba(216, 255, 87, 0.12);
+  border-top: 1px solid rgba(200, 241, 105, 0.12);
   color: var(--text-dim);
   font: 0.7rem var(--mono);
   letter-spacing: 0.03em;
@@ -570,7 +582,7 @@ main:focus {
 }
 
 .products-section .eyebrow.ink {
-  color: #4c6b2c;
+  color: #3f6212;
 }
 
 .product-grid {
@@ -612,7 +624,7 @@ main:focus {
   width: 1.9rem;
   height: 1.9rem;
   margin-bottom: 1.6rem;
-  color: #3c5221;
+  color: #46691f;
   stroke-width: 1.4;
 }
 
@@ -622,7 +634,7 @@ main:focus {
 
 .product-type {
   margin-bottom: 0.5rem;
-  color: #4c6b2c;
+  color: #3f6212;
   font: 0.72rem var(--mono);
   letter-spacing: 0.09em;
   text-transform: uppercase;
@@ -663,7 +675,7 @@ main:focus {
 
 .product-grid .text-link {
   margin-top: auto;
-  color: #2f4614;
+  color: #365314;
 }
 
 /* Boundary */
@@ -837,10 +849,10 @@ main:focus {
   align-items: center;
   gap: clamp(1.6rem, 4vw, 4rem);
   padding: clamp(1.6rem, 4vw, 3.4rem);
-  border: 1px solid rgba(216, 255, 87, 0.25);
+  border: 1px solid rgba(200, 241, 105, 0.25);
   border-radius: 0.6rem;
   background:
-    radial-gradient(100% 140% at 100% 0%, rgba(216, 255, 87, 0.12), transparent 60%),
+    radial-gradient(100% 140% at 100% 0%, rgba(200, 241, 105, 0.12), transparent 60%),
     var(--bg-raised);
 }
 
@@ -995,7 +1007,7 @@ main:focus {
 }
 
 .guide-index .eyebrow.ink {
-  color: #4c6b2c;
+  color: #3f6212;
 }
 
 .guide-index ol {
@@ -1209,7 +1221,7 @@ main:focus {
   height: 1.1em;
   margin-right: 0.45rem;
   vertical-align: -0.12em;
-  color: #4c6b2c;
+  color: #3f6212;
 }
 
 .card-grid {
@@ -1245,7 +1257,7 @@ main:focus {
   width: 1.7rem;
   height: 1.7rem;
   margin: 0 0 0.2rem;
-  color: #4c6b2c;
+  color: #3f6212;
 }
 
 .paper-card .text-link {
@@ -1295,7 +1307,7 @@ main:focus {
   content: "✓";
   position: absolute;
   left: 0;
-  color: #4c6b2c;
+  color: #3f6212;
   font-weight: 700;
 }
 
@@ -1351,7 +1363,7 @@ main:focus {
 }
 
 .matrix thead th {
-  color: #4c6b2c;
+  color: #3f6212;
   font: 600 0.72rem var(--mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1390,7 +1402,7 @@ main:focus {
 .stack-grid li:hover,
 .tool-chip:hover {
   transform: translateY(-3px);
-  border-color: rgba(216, 255, 87, 0.45);
+  border-color: rgba(200, 241, 105, 0.45);
 }
 
 .product-grid article:hover,
