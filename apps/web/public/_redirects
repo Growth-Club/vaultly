@@ -1,0 +1,3 @@
+# Cloudflare Pages upload skips dot-directories (wrangler 3.x), so the
+# security.txt lives at the root and this rewrite serves the standard path.
+/.well-known/security.txt /security.txt 200
