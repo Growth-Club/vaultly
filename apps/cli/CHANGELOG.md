@@ -7,9 +7,11 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
-These changes will ship as **1.2.4**. That release must be cut: it is the
-first one with the patched TLS roots (see Security), and every release from
-v1.2.0 to v1.2.3 trusts a distrusted certificate authority.
+## [1.2.4] - 2026-12-09
+
+This is the first release with the patched TLS roots (see Security). Every
+release from v1.2.0 to v1.2.3 trusts a distrusted certificate authority:
+upgrade.
 
 ### Upgrading from 1.2.3
 

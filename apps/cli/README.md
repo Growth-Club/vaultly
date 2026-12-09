@@ -47,14 +47,14 @@ versioned installer with curl. It verifies the release archive, installs into
 `~/.local/bin`, and leaves your vault data in place.
 
 ```bash
-curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.3/install-release.sh -o install-release.sh && bash install-release.sh v1.2.3
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4
 export PATH="$HOME/.local/bin:$PATH"
 vaultly
 ```
 
 The bare `vaultly` command opens the TUI. Type `/` to browse commands.
-v1.2.3 trusts a distrusted TLS root (RUSTSEC-2026-0381); install v1.2.4 or
-newer as soon as it is released. To build from source (Rust 1.89 or newer) and
+Releases v1.2.0 to v1.2.3 trust a distrusted TLS root (RUSTSEC-2026-0381);
+upgrade to v1.2.4 or newer. To build from source (Rust 1.89 or newer) and
 initialize a vault, use the commands below.
 
 ```bash

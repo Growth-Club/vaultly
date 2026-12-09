@@ -59,7 +59,7 @@ export default function Security() {
 
           <section className="page-section" aria-labelledby="limits">
             <h2 id="limits"><AlertTriangle className="inline-icon" aria-hidden="true" />Threat model limits</h2>
-            <p>Pages builds run without credentials; Worker tooling receives scoped Cloudflare credentials. Adoption pins package.json, .npmrc and the lockfile, but not the files those scripts run, so whoever can edit the repository controls the deploy. In agent mode the CLI ignores proxy settings for provider requests. Policy allowlists reduce prompt-injection impact but do not sandbox project scripts or protect a compromised host. Releases up to v1.2.3 trust a distrusted TLS root; upgrade to v1.2.4 when it is released.</p>
+            <p>Pages builds run without credentials; Worker tooling receives scoped Cloudflare credentials. Adoption pins package.json, .npmrc and the lockfile, but not the files those scripts run, so whoever can edit the repository controls the deploy. In agent mode the CLI ignores proxy settings for provider requests. Policy allowlists reduce prompt-injection impact but do not sandbox project scripts or protect a compromised host. Releases up to v1.2.3 trust a distrusted TLS root; upgrade to v1.2.4 or newer.</p>
           </section>
 
           <section className="page-section" aria-labelledby="verify">
