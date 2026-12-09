@@ -7677,6 +7677,16 @@ mod tests {
         assert!(err.to_string().contains("VAULTLY_TRUSTED_PATH"), "{err}");
     }
 
+    /// Directory of `program` on the test process's own PATH, for tests that
+    /// must run a real tool. Production code never reads the ambient PATH.
+    fn ambient_program_dir(program: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .find(|dir| dir.join(program).is_file())
+                .and_then(|dir| std_fs::canonicalize(dir).ok())
+        })
+    }
+
     #[test]
     fn ignoring_env_proxies_is_sticky_and_clients_still_build() {
         ignore_env_proxies();
@@ -9042,6 +9052,14 @@ mod tests {
             ));
         std_fs::create_dir_all(&dir).unwrap();
         let dir = std_fs::canonicalize(dir).unwrap();
+        // This end-to-end test runs the real npm and node. Where they live
+        // varies (CI tool caches, nvm), so the test trusts npm's directory
+        // the way an owner would with VAULTLY_TRUSTED_PATH.
+        let Some(npm_dir) = ambient_program_dir("npm") else {
+            eprintln!("skipping: npm is not installed");
+            return;
+        };
+        engine.trusted_extra_dirs = vec![npm_dir];
         // The fixture is its own repository root (it has a package.json).
         engine.set_workspace_root(dir.clone());
         let config = r#"{"name":"test-worker","main":"index.js"}"#;
