@@ -26,7 +26,7 @@ shell-words = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 serde_yaml = "0.9"
-colored = "2"
+colored = "3"
 rpassword = "7"
 zeroize = "1"
 blake3 = "1"
