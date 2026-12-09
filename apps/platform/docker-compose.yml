@@ -1,6 +1,8 @@
 services:
   platform:
     build: .
+    # Reap children and forward signals; the binary also drains on SIGTERM.
+    init: true
     # Loopback-only by default: put a TLS reverse proxy in front for remote use.
     ports:
       - "127.0.0.1:8080:8080"
