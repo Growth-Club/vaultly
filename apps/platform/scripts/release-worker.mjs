@@ -38,6 +38,18 @@ async function verify(base) {
       throw new Error("Unexpected response from " + path);
     }
   }
+  // The vault registry is the D1-backed surface: prove the binding and the
+  // migrated tables answer before calling the release verified.
+  const vaults = await fetch(base + "/v1/vaults", {
+    headers: { Authorization: "Bearer " + viewer },
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!vaults.ok) throw new Error("/v1/vaults returned HTTP " + vaults.status);
+  const registry = await vaults.json();
+  if (!Array.isArray(registry) || registry.some(vault => typeof vault?.name !== "string")) {
+    throw new Error("Unexpected response from /v1/vaults");
+  }
 }
 
 const work = mkdtempSync(join(tmpdir(), "vaultly-release-"));
@@ -92,7 +104,7 @@ try {
       await delay(3000);
     }
   }
-  console.log("Verified health, viewer identity, and authenticated status at " + url +
+  console.log("Verified health, viewer identity, authenticated status, and the D1 vault registry at " + url +
     (admin ? "; admin endpoints enabled." : "; admin endpoints disabled."));
 } finally {
   rmSync(work, { recursive: true, force: true });
