@@ -1,10 +1,12 @@
 import Link from "next/link";
 import {
+  Apple,
   ArrowRight,
   ArrowUpRight,
   Bot,
   Braces,
   Cloud,
+  Container,
   Fingerprint,
   ListChecks,
   LockKeyhole,
@@ -28,17 +30,25 @@ const stats = [
 ];
 
 const loop = [
-  { step: "01", title: "Request", body: "The agent asks for an operation, not a value: list keys, add a credential, deploy a target.", Icon: Bot },
-  { step: "02", title: "Scope", body: "Vaultly checks the sealed owner policy against the caller, vault, and operation before touching anything.", Icon: ShieldCheck },
-  { step: "03", title: "Broker", body: "The vault unseals only inside the boundary. Credentials are injected into approved subprocesses, never the conversation.", Icon: LockKeyhole },
-  { step: "04", title: "Prove", body: "Every request lands in a hash-chained audit log, locally and on the Platform you control.", Icon: ListChecks },
+  { step: "01", title: "Ask", body: "The agent asks to do a job — list keys, add a key, or deploy a website. It never asks to see a key.", Icon: Bot },
+  { step: "02", title: "Check", body: "Vaultly checks your rules first. It only allows the jobs you approved.", Icon: ShieldCheck },
+  { step: "03", title: "Use", body: "Vaultly unlocks the vault inside its boundary and gives the key only to the approved tool — never to the chat.", Icon: LockKeyhole },
+  { step: "04", title: "Record", body: "Every job is written to a tamper-evident log. You can check it at any time.", Icon: ListChecks },
+];
+
+const platforms = [
+  { name: "macOS", role: "Apple silicon and Intel Macs", Icon: Apple },
+  { name: "Linux", role: "Ubuntu, Debian, RHEL and other x86-64 distros", Icon: Terminal },
+  { name: "Docker", role: "Run the Platform on any machine with Docker", Icon: Container },
+  { name: "Cloudflare", role: "Workers, Pages and D1 on the free tier", Icon: Cloud },
+  { name: "Your AI agent", role: "Claude Code, Cursor, Codex, or any MCP client", Icon: Bot },
 ];
 
 const products = [
   {
     name: "Vaultly CLI",
     tag: "100% open source (MIT) · macOS & Linux",
-    body: "An encrypted local vault, a sealed agent policy, and the MCP server your coding agent talks to. Deploy targets for Cloudflare Pages and Workers are built in.",
+    body: "A safe, encrypted vault on your own computer. Your AI agent connects to it and can use keys for approved jobs — but it can never read them. Deploys to Cloudflare Pages and Workers are built in.",
     href: "/docs/",
     cta: "Install the CLI",
     Icon: Terminal,
@@ -47,7 +57,7 @@ const products = [
   {
     name: "Vaultly Platform",
     tag: "Self-hosted · Cloudflare Workers & Docker",
-    body: "The completely open-source, self-hostable control plane: shared audit events, service status, and a D1 metadata registry. Anyone can run it on their own infrastructure.",
+    body: "Run this on your own server. Your team can see if the service is up and read a shared activity log. Your keys never leave your computer.",
     href: "/self-hosted/",
     cta: "Deploy Platform",
     Icon: Server,
@@ -83,9 +93,9 @@ export default function Home() {
             <span className="hero-em">Never let them hold the key.</span>
           </h1>
           <p className="intro">
-            Vaultly is the credential boundary between AI agents and everything they touch. Agents request
-            approved operations over MCP. Your keys stay encrypted on your machine, out of prompts, logs, and context.
-            It is completely free forever — open source (MIT), built to be self-hosted, no account required.
+            AI agents need your keys to do real work. Vaultly lets them ask to use a key — without ever seeing it.
+            Your keys stay encrypted on your computer, out of chats, prompts, and logs.
+            Vaultly is free forever, open source, and easy to run on your own machine. No account needed.
           </p>
           <div className="actions">
             <Link href="/docs/" className="action primary">
@@ -96,10 +106,10 @@ export default function Home() {
             </Link>
           </div>
           <div className="hero-trust">
-            <span><ShieldCheck size={15} aria-hidden="true" /> Policy-scoped</span>
-            <span><LockKeyhole size={15} aria-hidden="true" /> Local-first</span>
-            <span><ListChecks size={15} aria-hidden="true" /> Audited</span>
-            <span><Server size={15} aria-hidden="true" /> Self-hostable</span>
+            <span><ShieldCheck size={15} aria-hidden="true" /> You approve every job</span>
+            <span><LockKeyhole size={15} aria-hidden="true" /> Keys stay on your computer</span>
+            <span><ListChecks size={15} aria-hidden="true" /> Full activity log</span>
+            <span><Server size={15} aria-hidden="true" /> Free to self-host</span>
           </div>
         </div>
         <BoundaryDiagram />
@@ -118,14 +128,32 @@ export default function Home() {
         </ul>
       </section>
 
+      <section className="section platforms-section">
+        <div className="frame">
+          <div className="section-head">
+            <p className="eyebrow ink">Runs on · Works with</p>
+            <h2>Made to run where you work.</h2>
+            <p>Simple names, no surprises: pick your computer, pick your agent. Vaultly fits in.</p>
+          </div>
+          <ul className="stack-grid">
+            {platforms.map(({ name, role, Icon }) => (
+              <li key={name}>
+                <Icon aria-hidden="true" />
+                <strong>{name}</strong>
+                <span>{role}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
       <section className="section loop-section">
         <div className="frame">
           <div className="section-head">
-            <p className="eyebrow ink">The loop</p>
-            <h2>Agent native is an architecture, not a chatbot.</h2>
+            <p className="eyebrow ink">How it works</p>
+            <h2>Made for AI agents, step by step.</h2>
             <p>
-              Vaultly is built around the operations an agent actually performs. Every capability is a
-              typed tool with a policy check and an audit entry, so autonomy has a shape you can inspect.
+              Every job an agent can do is a clear step. Vaultly checks it, does it safely, and writes it down.
             </p>
           </div>
           <ol className="loop-grid">
@@ -147,7 +175,8 @@ export default function Home() {
         <div className="frame">
           <div className="section-head">
             <p className="eyebrow ink">The products</p>
-            <h2>Two halves of one boundary.</h2>
+            <h2>Two parts. Same promise.</h2>
+            <p>Agents never see your keys. That is the whole idea.</p>
           </div>
           <div className="product-grid">
             {products.map(({ name, tag, body, href, cta, Icon, points }) => (
@@ -172,9 +201,8 @@ export default function Home() {
             <p className="eyebrow">Inside the CLI</p>
             <h2>What the agent sees.</h2>
             <p>
-              Ask which credentials are available. The agent gets names and metadata, enough to refer to a
-              key, never enough to read it. Write-only tools mean an agent can create or rotate a credential
-              without ever receiving one back.
+              Ask which keys you have. The agent sees only the names — never the values. It can add or change
+              a key, but it can never read one back.
             </p>
             <Link href="/security/" className="text-link">Read the security model <ArrowRight size={15} aria-hidden="true" /></Link>
           </div>
@@ -194,11 +222,11 @@ export default function Home() {
       <section className="section tools-section">
         <div className="frame">
           <div className="section-head">
-            <p className="eyebrow ink">MCP surface</p>
-            <h2>A small surface, on purpose.</h2>
+            <p className="eyebrow ink">For agents</p>
+            <h2>38 tools. No way to steal a key.</h2>
             <p>
-              Agents get 38 tools grouped into metadata, write-only credentials, Cloudflare discovery,
-              approved deployment, and policy. There is no generic shell and no way to ask for a value.
+              Agents can list key names, add keys, check Cloudflare, and deploy approved websites.
+              There is no tool that shows a secret value — on purpose.
             </p>
           </div>
           <div className="tool-grid">
@@ -219,8 +247,8 @@ export default function Home() {
         <div className="frame">
           <div className="section-head">
             <p className="eyebrow ink">Built on Cloudflare</p>
-            <h2>Free-tier services, serious boundaries.</h2>
-            <p>The website, API, and metadata plane run on Cloudflare&apos;s free services. Vaults do not leave your machine.</p>
+            <h2>Runs on free Cloudflare services.</h2>
+            <p>This website and the Platform run on free Cloudflare services. Your vault stays on your own computer.</p>
           </div>
           <ul className="stack-grid">
             {stack.map(({ name, role, Icon }) => (
@@ -238,11 +266,10 @@ export default function Home() {
         <div className="frame">
           <div className="section-head">
             <p className="eyebrow ink">Free · Open source · Self-hosted</p>
-            <h2>Completely free. Completely open source. Self-host it yourself.</h2>
+            <h2>Free forever. Open source. Run it yourself.</h2>
             <p>
-              Vaultly costs nothing and always will: MIT-licensed end to end — CLI, MCP server, website, and
-              Platform — with no paid tiers and nothing to buy. There is no hosted account to sign up for and no
-              vendor holding your keys: fork it, audit it, and run it on your own machine and infrastructure.
+              Vaultly is free, and it always will be. The code is open source (MIT), so anyone can read it,
+              change it, and run it. You do not need an account. No company holds your keys.
             </p>
           </div>
           <ul className="stack-grid">
@@ -271,7 +298,7 @@ export default function Home() {
             <div>
               <p className="eyebrow ink">Start in two minutes</p>
               <h2>Give your agent a boundary.</h2>
-              <p>Install the CLI, create a vault, and connect it over MCP. Grant more only when you mean it. Completely free and open source under MIT — self-host the CLI and Platform on your own infrastructure.</p>
+              <p>Install the CLI, make a vault, and connect your agent. Only allow more when you really mean it. Free forever and open source — run it all on your own machine.</p>
             </div>
             <div>
               <CommandBlock

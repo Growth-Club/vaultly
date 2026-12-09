@@ -10,6 +10,14 @@ Vaultly is a completely free forever, open-source (MIT), self-hostable credentia
 - [Vaultly Platform](https://usevaultly.dev/self-hosted/): self-hostable team control plane with audit events, status, and a D1 metadata registry.
 - [Agent quickstart](https://usevaultly.dev/agents/): connect an agent over MCP and the rules it must follow.
 
+## Supported platforms
+
+- macOS (Apple silicon and Intel): Vaultly CLI.
+- Linux (x86-64, glibc 2.34+ such as Ubuntu, Debian, RHEL): Vaultly CLI.
+- Docker (any machine with Docker): Vaultly Platform, via ./self-host.sh.
+- Cloudflare (Workers, Pages, D1 free tier): Vaultly Platform and this website.
+- AI agents: Claude Code, Cursor, Codex, or any MCP client.
+
 ## Key facts
 
 - Agent tools: 38 MCP tools; no tool returns a stored secret value.

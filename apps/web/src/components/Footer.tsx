@@ -50,7 +50,7 @@ export default function Footer() {
             <Image src="/logo.svg" width={34} height={34} alt="" />
             <span>Vaultly</span>
           </Link>
-          <p>The credential boundary for human and AI work. Completely free and open source (MIT) — anyone can self-host it on their own machine and infrastructure.</p>
+          <p>Vaultly lets AI agents use your keys without showing them. Free forever, open source, and easy to run yourself.</p>
           <div className="footer-badges" aria-label="Project attributes">
             <span>Completely free</span>
             <span>100% open source</span>
