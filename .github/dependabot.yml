@@ -1,0 +1,50 @@
+# Dependency updates for every lockfile and pinned action in the monorepo.
+# The audit workflow (.github/workflows/audit.yml) gates the result.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /apps/cli/rust
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      cli-rust-patch:
+        update-types: [patch]
+
+  - package-ecosystem: cargo
+    directory: /apps/platform
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      platform-rust-patch:
+        update-types: [patch]
+
+  - package-ecosystem: npm
+    directory: /apps/cli/website
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      website-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /apps/platform
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+
+  # Keeps the full-SHA action pins (and their version comments) current.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /apps/platform
+    schedule:
+      interval: weekly

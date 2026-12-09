@@ -2,6 +2,7 @@
 name = "vaultly-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Vaultly MCP server — 38 agent-safe tools, no raw secret exposure"
 
@@ -11,9 +12,13 @@ chrono.workspace = true
 dirs.workspace = true
 rpassword.workspace = true
 zeroize.workspace = true
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+# Test builds use the fast, test-only KDF (1,000 PBKDF2 rounds) for new
+# stores; release binaries never enable this feature (11.2).
+vaultly-core = { path = "../vaultly-core", features = ["insecure-test-kdf"] }
 tempfile = "3"

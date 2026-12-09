@@ -1,0 +1,51 @@
+import type { Metadata } from "next";
+
+export const SITE_URL = "https://vaultly.gateandtech.in";
+export const SITE_NAME = "Vaultly";
+export const REPO_URL = "https://github.com/Growth-Club/vaultly";
+export const HOME_DESCRIPTION =
+  "Use Vaultly CLI to give coding agents approved access to credentials. Run Vaultly Platform on your own infrastructure for service status and team audit events.";
+
+/** Every content route, with the trailing slash that `trailingSlash: true` serves. */
+export const ROUTES = [
+  "/",
+  "/docs/",
+  "/self-hosted/",
+  "/self-hosted/cloudflare/",
+  "/security/",
+  "/compare/",
+  "/pricing/",
+  "/changelog/",
+] as const;
+
+export type Route = (typeof ROUTES)[number];
+
+const OG_IMAGE = { url: "/og.png", width: 1200, height: 630, alt: "Vaultly: credentials for AI agents" };
+
+/**
+ * Per-page metadata. Next merges metadata shallowly, so each page sets the
+ * whole openGraph and twitter objects, including the shared image.
+ */
+export function pageMetadata({ title, description, path }: { title?: string; description: string; path?: Route }): Metadata {
+  const fullTitle = title ? `${title} | ${SITE_NAME}` : `${SITE_NAME} | Credentials for AI agents`;
+  return {
+    ...(title ? { title } : {}),
+    description,
+    ...(path ? { alternates: { canonical: path } } : {}),
+    openGraph: {
+      type: "website",
+      siteName: SITE_NAME,
+      locale: "en_US",
+      ...(path ? { url: path } : {}),
+      title: fullTitle,
+      description,
+      images: [OG_IMAGE],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: fullTitle,
+      description,
+      images: [OG_IMAGE.url],
+    },
+  };
+}

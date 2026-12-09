@@ -5,37 +5,80 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs (tag in the trailing comment);
+# Dependabot (.github/dependabot.yml) keeps the pins current.
 jobs:
   rust-test:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: apps/cli/rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/cli/rust
       - name: Prepare runner-owned npm for deployment tests
         run: |
+          # npm is pinned with its integrity hash in .github/ci-tools.
           tools_dir="$RUNNER_TEMP/vaultly-test-tools"
-          npm install --prefix "$tools_dir" --ignore-scripts --no-audit --no-fund npm@10.9.4
+          mkdir -p "$tools_dir"
+          cp "$GITHUB_WORKSPACE/.github/ci-tools/package.json" "$GITHUB_WORKSPACE/.github/ci-tools/package-lock.json" "$tools_dir/"
+          npm ci --prefix "$tools_dir" --ignore-scripts --no-audit --no-fund
           chmod 755 "$tools_dir/node_modules/npm/bin/npm-cli.js"
           echo "$tools_dir/node_modules/.bin" >> "$GITHUB_PATH"
+          # The image's node may be group-writable or owned by another user,
+          # which Vaultly's executable check rightly refuses; give the tests
+          # a runner-owned 0755 copy.
+          mkdir -p "$tools_dir/bin"
+          cp "$(command -v node)" "$tools_dir/bin/node"
+          chmod 755 "$tools_dir/bin/node"
+          echo "$tools_dir/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
-      - run: cargo test --workspace
+      - run: cargo test --locked --workspace
+      # The end-to-end CLI suite needs the test-only human-mode hook, which
+      # release binaries never contain.
+      - run: cargo test --locked -p vaultly --features test-hooks
       - name: Repeat target maintenance path regressions 100 times
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 100); do
+          for _ in $(seq 1 100); do
             cargo test --locked -q -p vaultly-core target_script_workdir
           done
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  # The workspace declares rust-version = "1.89" (forced by secret-service and
+  # zbus). Check that it still builds there, tests included; clippy stays on
+  # stable only because lint sets differ between compiler versions.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/cli/rust
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
+        with:
+          toolchain: "1.89"
+      - run: cargo check --locked --workspace --all-targets --all-features

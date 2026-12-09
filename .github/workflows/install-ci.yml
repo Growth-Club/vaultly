@@ -1,0 +1,88 @@
+name: Install scripts CI
+
+# Lints and exercises the installers and the Homebrew formula, which no other
+# workflow runs.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/cli/install.sh"
+      - "apps/cli/setup.sh"
+      - "apps/cli/scripts/**"
+      - "Formula/**"
+      - ".github/workflows/install-ci.yml"
+  pull_request:
+    paths:
+      - "apps/cli/install.sh"
+      - "apps/cli/setup.sh"
+      - "apps/cli/scripts/**"
+      - "Formula/**"
+      - ".github/workflows/install-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs (tag in the trailing comment);
+# Dependabot (.github/dependabot.yml) keeps the pins current.
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: shellcheck apps/cli/install.sh apps/cli/setup.sh apps/cli/scripts/*.sh
+
+  install-smoke:
+    # Runs install.sh from this checkout in a throwaway HOME and install root,
+    # then re-runs it to check the "already installed" exit.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
+        with:
+          toolchain: stable
+      - name: Install into a throwaway HOME
+        run: |
+          set -euo pipefail
+          sandbox="$RUNNER_TEMP/install-smoke"
+          mkdir -p "$sandbox/home" "$sandbox/root/bin"
+          export CARGO_INSTALL_ROOT="$sandbox/root" VAULTLY_DIR="$sandbox/vault"
+          export PATH="$sandbox/root/bin:$PATH"
+          # RUSTUP_HOME and CARGO_HOME keep the runner's toolchain; only the
+          # install destination and the user's files move.
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          HOME="$sandbox/home" SHELL=/bin/bash bash apps/cli/install.sh
+          expected=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' apps/cli/rust/Cargo.toml | head -n 1)
+          test "$("$sandbox/root/bin/vaultly" version)" = "$expected"
+          HOME="$sandbox/home" SHELL=/bin/bash bash apps/cli/install.sh | tee "$sandbox/rerun.log"
+          grep -q "is already installed" "$sandbox/rerun.log"
+
+  formula:
+    # Builds the formula's pinned tag archive, so it checks the formula file
+    # itself (url, sha256, build path), not this checkout's source.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install, test and audit the formula from a local tap
+        run: |
+          set -euo pipefail
+          brew tap-new --no-git vaultly-ci/local
+          cp Formula/vaultly.rb "$(brew --repository)/Library/Taps/vaultly-ci/homebrew-local/Formula/vaultly.rb"
+          brew install --build-from-source vaultly-ci/local/vaultly
+          brew test vaultly-ci/local/vaultly
+          brew audit --strict vaultly-ci/local/vaultly

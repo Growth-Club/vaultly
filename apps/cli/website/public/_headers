@@ -1,0 +1,20 @@
+# Cloudflare Pages response headers. `next build` copies this file into out/.
+# Pages already adds X-Content-Type-Options: nosniff and
+# Referrer-Policy: strict-origin-when-cross-origin.
+#
+# The static export inlines its hydration data as <script> tags and uses inline
+# style attributes, and static hosting cannot issue nonces, so script-src and
+# style-src need 'unsafe-inline'. Everything else loads from this origin.
+/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), clipboard-write=(self)
+  Cross-Origin-Opener-Policy: same-origin
+
+# Keep the pages.dev aliases (production and preview deployments) out of search results.
+https://:project.pages.dev/*
+  X-Robots-Tag: noindex
+
+https://:version.:project.pages.dev/*
+  X-Robots-Tag: noindex

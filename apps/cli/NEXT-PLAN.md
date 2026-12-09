@@ -1,6 +1,11 @@
 # Vaultly — Next Phase Plan
 
-## Status: Historical plan. Current suite has 240 passing tests, 1 ignored.
+> **Archived.** This plan is complete and kept for history only. Its counts
+> and file references describe the code at the time. Current behaviour is in
+> [README.md](README.md), [ARCHITECTURE.md](ARCHITECTURE.md) and
+> [CHANGELOG.md](CHANGELOG.md); open work is tracked in GitHub issues.
+
+## Status: Historical plan (completed).
 
 ---
 

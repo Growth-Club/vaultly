@@ -14,6 +14,57 @@ case "$(uname -s)/$(uname -m)" in
 esac
 
 name="vaultly-$target-$tag"
+repo=Growth-Club/vaultly
+signer_workflow="$repo/.github/workflows/release.yml"
+
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+
+# True when dotted version $1 >= $2.
+version_ge() {
+  local -a a b
+  local i
+  IFS=. read -ra a <<< "$1"
+  IFS=. read -ra b <<< "$2"
+  for i in 0 1 2; do
+    (( ${a[i]:-0} > ${b[i]:-0} )) && return 0
+    (( ${a[i]:-0} < ${b[i]:-0} )) && return 1
+  done
+  return 0
+}
+
+# The .sha256 file comes from the same release as the archive, so it only
+# detects corruption. Authenticity comes from the build-provenance attestation
+# that the release workflow signs with its own OIDC identity (v1.2.4+).
+verify_provenance() {
+  local file=$1
+  if [[ -n "${VAULTLY_RELEASE_DIR:-}" && -z "${VAULTLY_REQUIRE_ATTESTATION:-}" ]]; then
+    warn "Release provenance not verified: installing from a local release directory."
+    return 0
+  fi
+  if ! version_ge "${tag#v}" 1.2.4; then
+    warn "Release provenance not verified: $tag predates signed release attestations (v1.2.4+)."
+    return 0
+  fi
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    if ! gh attestation verify "$file" --repo "$repo" --signer-workflow "$signer_workflow" >/dev/null; then
+      echo "Vaultly release provenance check failed for $file. Do not install this archive." >&2
+      exit 1
+    fi
+    echo "Verified build provenance: $file was built by $signer_workflow."
+    return 0
+  fi
+  if [[ -n "${VAULTLY_REQUIRE_ATTESTATION:-}" ]]; then
+    echo 'VAULTLY_REQUIRE_ATTESTATION is set but the GitHub CLI (gh) is missing or not logged in.' >&2
+    exit 1
+  fi
+  warn '*****************************************************************'
+  warn 'Release provenance NOT verified: the GitHub CLI (gh) is missing or'
+  warn 'not logged in. The checksum only proves the download is intact, not'
+  warn 'that the release workflow built it. To verify, install gh, run'
+  warn '"gh auth login", and re-run with VAULTLY_REQUIRE_ATTESTATION=1.'
+  warn '*****************************************************************'
+}
+
 bin_dir=${VAULTLY_BIN_DIR:-"$HOME/.local/bin"}
 mkdir -p "$bin_dir"
 work=$(mktemp -d "$bin_dir/.vaultly-install.XXXXXXXX")
@@ -37,9 +88,18 @@ done
     echo 'Vaultly archive checksum mismatch.' >&2
     exit 1
   fi
+  verify_provenance "$name.tar.gz"
   tar -xzOf "$name.tar.gz" "$name/vaultly" > vaultly
   chmod 755 vaultly
-  [[ "$(./vaultly version)" == "${tag#v}" ]] || { echo 'Vaultly version mismatch.' >&2; exit 1; }
+  if ! reported=$(./vaultly version); then
+    echo "The Vaultly $tag binary for $target cannot run on this system." >&2
+    if [[ "$target" == *-linux-gnu ]]; then
+      echo 'Linux release binaries need glibc 2.34 or newer (RHEL 9, Debian 12, Ubuntu 22.04 or later).' >&2
+    fi
+    echo 'Build from source instead: https://github.com/Growth-Club/vaultly#quickstart' >&2
+    exit 1
+  fi
+  [[ "$reported" == "${tag#v}" ]] || { echo 'Vaultly version mismatch.' >&2; exit 1; }
 )
 [[ ! -d "$bin_dir/vaultly" ]] || { echo 'Install destination is a directory.' >&2; exit 1; }
 mv -f "$work/vaultly" "$bin_dir/vaultly"

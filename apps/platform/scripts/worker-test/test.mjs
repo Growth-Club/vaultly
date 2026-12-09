@@ -5,11 +5,23 @@ function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+const securityHeaders = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+};
+
 export default {
   async test(_controller, env) {
     function call(path, token, options = {}, config = env) {
       const headers = token ? { Authorization: "Bearer " + token } : {};
       return api.fetch(new Request("https://example.test" + path, { headers, ...options }), config);
+    }
+    function raw(path, authorization, options = {}) {
+      const headers = authorization === undefined ? {} : { Authorization: authorization };
+      return api.fetch(new Request("https://example.test" + path, { headers, ...options }), env);
     }
     const viewer = env.PLATFORM_TOKEN;
     const admin = env.PLATFORM_ADMIN_TOKEN;
@@ -37,5 +49,74 @@ export default {
     check((await (await call("/v1/status", viewer)).json()).persistence, "persisted status");
     check((await call("/v1/admin/events?limit=-3", admin)).status === 400, "invalid pagination");
     check((await call("/health", undefined, { method: "POST" })).status === 405, "method");
+
+    // Configuration: published placeholders and unprintable tokens never serve.
+    for (const config of [
+      { ...env, PLATFORM_TOKEN: "replace-with-a-long-random-viewer-token" },
+      { ...env, PLATFORM_ADMIN_TOKEN: "replace-with-a-different-long-random-admin-token" },
+      { ...env, PLATFORM_ADMIN_TOKEN: "" },
+      { ...env, PLATFORM_TOKEN: "has space" },
+      { ...env, PLATFORM_TOKEN: undefined },
+    ]) {
+      check((await call("/health", undefined, {}, config)).status === 503, "unsafe configuration");
+    }
+
+    // Routing, methods and the full security-header set.
+    const missing = await call("/nope", viewer);
+    check(missing.status === 404, "unknown route");
+    const notAllowed = await call("/v1/admin/record", admin);
+    check(notAllowed.status === 405 && notAllowed.headers.get("Allow") === "POST", "405 Allow for POST route");
+    check((await call("/health", undefined, { method: "DELETE" })).headers.get("Allow") === "GET, HEAD", "405 Allow for GET route");
+    for (const response of [health, unauthorized, missing, notAllowed, await call("/v1/me", viewer)]) {
+      for (const [name, value] of Object.entries(securityHeaders)) {
+        check(response.headers.get(name) === value, "security header " + name);
+      }
+    }
+    const head = await call("/health", undefined, { method: "HEAD" });
+    check(head.status === 200 && (await head.text()) === "", "HEAD /health");
+
+    // Authorization header parsing.
+    for (const authorization of [undefined, "", "Basic " + btoa(viewer), "Bearer", "Bearer ", viewer]) {
+      const response = await raw("/v1/me", authorization);
+      check(response.status === 401 && response.headers.get("WWW-Authenticate") === "Bearer", "rejected authorization " + authorization);
+    }
+    for (const scheme of ["bearer", "BEARER", "BeArEr"]) {
+      check((await raw("/v1/me", scheme + " " + viewer)).status === 200, "case-insensitive scheme " + scheme);
+    }
+
+    // Record body validation.
+    const post = body => call("/v1/admin/record", admin, { method: "POST", body });
+    check((await post("{not json")).status === 400, "invalid JSON");
+    check((await post("")).status === 400, "empty body");
+    check((await post(new Uint8Array([0x7b, 0xff, 0x7d]))).status === 400, "invalid UTF-8");
+    for (const body of ['{"label":42}', '{"label":""}', '{"label":null}', "{}", '{"label":"\\ud800"}']) {
+      check((await post(body)).status === 400, "invalid label " + body);
+    }
+
+    // Concurrent appends all land, each with its own id.
+    const burst = await Promise.all(Array.from({ length: 20 }, (_, index) => record("burst-" + index, admin)));
+    check(burst.every(response => response.status === 201), "concurrent appends");
+    const all = await (await call("/v1/admin/events?limit=1000", admin)).json();
+    check(all.length === 22 && new Set(all.map(event => event.id)).size === 22, "concurrent appends persisted");
+    check(all.every((event, index) => event.id === index + 1), "ids are sequential");
+
+    // Pagination: offsets past the end, cursors, caps and duplicates.
+    const page = async query => {
+      const response = await call("/v1/admin/events?" + query, admin);
+      return { status: response.status, body: response.status === 200 ? await response.json() : await response.text() };
+    };
+    check((await page("offset=500")).body.length === 0, "offset past the end");
+    check((await page("offset=1000000")).status === 200, "offset at the cap");
+    const cursor = await page("after=20&limit=5");
+    check(cursor.body.length === 2 && cursor.body[0].id === 21, "after cursor");
+    check((await page("after=22")).body.length === 0, "cursor at the end");
+    for (const query of ["offset=1000001", "offset=1&after=1", "limit=1&limit=2", "after=-1", "limit=", "offset=9007199254740992"]) {
+      const response = await page(query);
+      check(response.status === 400 && response.body === "Invalid pagination", "rejected pagination " + query);
+    }
+    check((await page("limit=0")).body.length === 1, "limit clamps up to 1");
+    const audit = env.AUDIT.getByName("platform");
+    for (let index = 0; index < 1000; index++) await audit.append("bulk-" + index);
+    check((await page("limit=5000")).body.length === 1000, "limit clamps down to 1000");
   },
 };

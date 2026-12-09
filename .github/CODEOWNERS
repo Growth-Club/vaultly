@@ -1,0 +1,32 @@
+# Review routing for security-critical paths. CODEOWNERS only requests
+# reviews; enforcement needs the main-branch ruleset's "Require review from
+# Code Owners" rule (with an admin bypass while there is one maintainer).
+# Later matching lines take precedence over earlier ones.
+
+# Release pipeline, CI and supply chain
+/.github/                                   @Patel230
+/Formula/                                   @Patel230
+/deny.toml                                  @Patel230
+/apps/cli/install.sh                        @Patel230
+/apps/cli/setup.sh                          @Patel230
+/apps/cli/scripts/                          @Patel230
+/apps/cli/rust/Cargo.toml                   @Patel230
+/apps/cli/rust/Cargo.lock                   @Patel230
+
+# Agent contract and security policy
+/AGENTS.md                                  @Patel230
+/SECURITY.md                                @Patel230
+/apps/cli/docs/threat-model.md              @Patel230
+
+# Credential boundary: crypto, policy, scrubbing, keychain, vault, engine
+/apps/cli/rust/crates/vaultly-core/src/crypto.rs          @Patel230
+/apps/cli/rust/crates/vaultly-core/src/policy.rs          @Patel230
+/apps/cli/rust/crates/vaultly-core/src/scrubber.rs        @Patel230
+/apps/cli/rust/crates/vaultly-core/src/keychain*.rs       @Patel230
+/apps/cli/rust/crates/vaultly-core/src/vault.rs           @Patel230
+/apps/cli/rust/crates/vaultly-core/src/engine.rs          @Patel230
+/apps/cli/rust/crates/vaultly-core/src/deploy.rs          @Patel230
+/apps/cli/rust/crates/vaultly-mcp/src/lib.rs              @Patel230
+
+# Platform service
+/apps/platform/                             @Patel230

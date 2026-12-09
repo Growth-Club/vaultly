@@ -74,7 +74,7 @@ pub fn unlock_setup_hint() -> &'static str {
     if keychain_inert() {
         "This custom vault store has OS auto-unlock disabled. The owner can configure its credential store with VAULTLY_ALLOW_KEYCHAIN=1, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     } else if cfg!(target_os = "linux") {
-        "Configure Linux Secret Service with `vaultly keychain store` as the owner in the desktop session, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
+        "Linux Secret Service auto-unlock is an explicit owner opt-in: run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in the desktop session and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     } else if cfg!(target_os = "macos") {
         "Configure macOS Keychain with `vaultly keychain store` as the owner, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     } else {
@@ -102,9 +102,12 @@ pub fn is_keychain_available() -> bool {
 }
 
 // ── Credential identity ────────────────────────────────────────────────────
-// Both backends derive the identity from the canonical vault-store directory,
-// so a custom store can never read the default store's credential (or vice
-// versa), including through symlink aliases of the same directory.
+// Both backends derive the identity of every Vaultly item (master password,
+// platform token, owner approval) from the canonical vault-store directory,
+// so a custom store can never read the default store's items (or vice versa),
+// including through symlink aliases of the same directory. Items written by
+// releases before this scoping are "legacy": they are migrated (default store
+// only, after verification) or deleted, never trusted for another store.
 
 fn store_dir() -> Option<PathBuf> {
     std::env::var_os("VAULTLY_DIR")
@@ -125,31 +128,139 @@ fn scope() -> Option<String> {
     scope_for(&store_dir()?)
 }
 
+fn default_store_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".vaultly"))
+}
+
+/// Whether the selected store is the user's default `~/.vaultly`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_default_store() -> bool {
+    match std::env::var_os("VAULTLY_DIR") {
+        None => true,
+        Some(dir) => {
+            let Some(default) = default_store_dir() else {
+                return false;
+            };
+            match (PathBuf::from(dir).canonicalize(), default.canonicalize()) {
+                (Ok(dir), Ok(default)) => dir == default,
+                _ => false,
+            }
+        }
+    }
+}
+
+// ── Linux auto-unlock opt-in ───────────────────────────────────────────────
+// Secret Service has no per-application access control: while the login
+// keyring is unlocked, every process of the same user on the session bus can
+// read the stored master password, including build scripts that a deploy runs.
+// Reading it for non-interactive (agent/MCP) unlock is therefore an explicit
+// owner decision, recorded by human-mode `vaultly keychain store` after a plain
+// warning, and bound to the canonical store directory.
+
+const AUTO_UNLOCK_MARKER: &str = "keychain-auto-unlock.json";
+
+/// Plain-language warning shown before a Linux owner opts in.
+pub const LINUX_SAME_USER_WARNING: &str = "Linux Secret Service has no per-application access control. While your login keyring is unlocked, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user or in a sandbox without access to your session bus.";
+
+/// Whether this platform requires the owner's explicit opt-in before the
+/// stored master password is used for non-interactive unlock.
+pub fn auto_unlock_requires_opt_in() -> bool {
+    cfg!(target_os = "linux")
+}
+
+fn auto_unlock_marker_path() -> Option<PathBuf> {
+    store_dir().map(|dir| dir.join(AUTO_UNLOCK_MARKER))
+}
+
+/// Whether the owner opted this store into credential-store auto-unlock.
+/// Always true where no opt-in is required (macOS Keychain has per-app ACLs).
+pub fn auto_unlock_opted_in() -> bool {
+    if !auto_unlock_requires_opt_in() {
+        return true;
+    }
+    let (Some(path), Some(scope)) = (auto_unlock_marker_path(), scope()) else {
+        return false;
+    };
+    marker_matches(&path, &scope)
+}
+
+fn marker_matches(path: &Path, scope: &str) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("store").and_then(|s| s.as_str()).map(str::to_owned))
+        .map(|stored| stored == scope)
+        .unwrap_or(false)
+}
+
+/// Record (or withdraw) the owner's auto-unlock opt-in for this store. Only
+/// human-mode `keychain store`/`init` set it; remove and kill clear it.
+pub fn set_auto_unlock_opt_in(enabled: bool) -> KeychainResult<()> {
+    let path = auto_unlock_marker_path().ok_or_else(no_scope)?;
+    if !enabled {
+        return match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(op("cannot remove the auto-unlock opt-in", e)),
+        };
+    }
+    let scope = scope().ok_or_else(no_scope)?;
+    write_marker(&path, &scope)
+}
+
+fn write_marker(path: &Path, scope: &str) -> KeychainResult<()> {
+    use std::io::Write as _;
+    let body = serde_json::json!({
+        "backend": backend_name(),
+        "store": scope,
+        "acknowledged": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "warning": LINUX_SAME_USER_WARNING,
+    });
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&tmp)?;
+        file.write_all(body.to_string().as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| op("cannot record the auto-unlock opt-in", e))
+}
+
+/// Whether agents and the MCP server may unlock from the OS credential store:
+/// a backend is usable and (on Linux) the owner opted in.
+pub fn auto_unlock_enabled() -> bool {
+    is_keychain_available() && auto_unlock_opted_in()
+}
+
 /// macOS identifies a generic password by service + account. Linux carries
 /// the same hash in a `vaultly-store` attribute; encoding it in the account
 /// gives macOS the same separation without weakening the service name.
 #[cfg(target_os = "macos")]
 fn scoped_account(scope: &str) -> String {
     format!("{ACCOUNT_NAME}-{scope}")
-}
-
-#[cfg(target_os = "macos")]
-fn is_default_store() -> bool {
-    match std::env::var_os("VAULTLY_DIR") {
-        None => true,
-        Some(dir) => {
-            let Some(home) = dirs::home_dir() else {
-                return false;
-            };
-            match (
-                PathBuf::from(dir).canonicalize(),
-                home.join(".vaultly").canonicalize(),
-            ) {
-                (Ok(dir), Ok(default)) => dir == default,
-                _ => false,
-            }
-        }
-    }
 }
 
 /// Strip exactly one trailing LF (emitted by `security find-generic-password
@@ -163,15 +274,32 @@ fn strip_one_trailing_lf(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// Decode an item written by the current code: returned verbatim (a password
+/// that really ends in LF must survive the round trip).
 #[cfg(any(test, target_os = "macos"))]
 fn decode_credential(bytes: &[u8]) -> KeychainResult<String> {
-    let bytes = strip_one_trailing_lf(bytes);
     if bytes.is_empty() {
         return Err(KeychainError::Absent);
     }
     std::str::from_utf8(bytes)
         .map(str::to_owned)
         .map_err(|e| op("credential is not valid UTF-8", e))
+}
+
+/// Candidate passwords for a legacy unscoped item: the raw bytes first, then
+/// the form without one trailing LF (the legacy CLI round trip added one).
+/// The caller proves a candidate by verifying it against the store.
+#[cfg(any(test, target_os = "macos"))]
+fn legacy_candidates(bytes: &[u8]) -> Vec<zeroize::Zeroizing<String>> {
+    let mut out: Vec<zeroize::Zeroizing<String>> = Vec::new();
+    for candidate in [bytes, strip_one_trailing_lf(bytes)] {
+        if let Ok(text) = decode_credential(candidate) {
+            if !out.iter().any(|existing| existing.as_str() == text) {
+                out.push(zeroize::Zeroizing::new(text));
+            }
+        }
+    }
+    out
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -209,6 +337,10 @@ pub fn get_from_keychain_result() -> KeychainResult<String> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Never read the Linux item unless the owner opted this store in.
+        if !auto_unlock_opted_in() {
+            return Err(KeychainError::Unavailable);
+        }
         linux::get_result()
     }
     #[cfg(target_os = "macos")]
@@ -235,7 +367,10 @@ pub fn delete_from_keychain_result() -> KeychainResult<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::remove_result()
+        // Withdraw the opt-in together with the credential.
+        let marker = set_auto_unlock_opt_in(false);
+        let removed = linux::remove_result();
+        marker.and(removed)
     }
     #[cfg(target_os = "macos")]
     {
@@ -249,6 +384,23 @@ pub fn delete_from_keychain_result() -> KeychainResult<()> {
 
 pub fn keychain_entry_exists() -> bool {
     keychain_entry_exists_result().unwrap_or(false)
+}
+
+/// Whether an unscoped master-password item from before per-store scoping is
+/// still present (macOS: `security add-generic-password -A` items that any
+/// application could read). Reported by `doctor` and `keychain status`.
+pub fn legacy_master_item_present() -> KeychainResult<bool> {
+    if keychain_inert() {
+        return Err(KeychainError::Unavailable);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::legacy_master_item_present()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(false)
+    }
 }
 
 pub fn keychain_entry_exists_result() -> KeychainResult<bool> {
@@ -270,7 +422,7 @@ pub fn keychain_entry_exists_result() -> KeychainResult<bool> {
 }
 
 /// Platform bearer tokens are kept in the OS credential store, never in a
-/// plaintext config file or a subprocess argument.
+/// plaintext config file or a subprocess argument. Scoped per store.
 #[cfg(target_os = "macos")]
 const PLATFORM_SERVICE_NAME: &str = "vaultly-platform-token";
 #[cfg(target_os = "macos")]
@@ -291,9 +443,7 @@ fn platform_store_result(token: &str) -> KeychainResult<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::platform_store(token).then_some(()).ok_or_else(|| {
-            KeychainError::Operational("Linux Secret Service token write failed".into())
-        })
+        linux::platform_store(token)
     }
     #[cfg(target_os = "macos")]
     {
@@ -316,7 +466,7 @@ fn platform_get_result() -> KeychainResult<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::platform_get().ok_or(KeychainError::Absent)
+        linux::platform_get()
     }
     #[cfg(target_os = "macos")]
     {
@@ -332,15 +482,21 @@ pub fn delete_platform_token() -> bool {
     platform_delete_result().is_ok()
 }
 
-fn platform_delete_result() -> KeychainResult<()> {
+/// Like [`delete_platform_token`], but tells "nothing to delete" (`Absent`,
+/// `Unavailable`) apart from a real failure (`Operational`).
+pub fn delete_platform_token_result() -> KeychainResult<()> {
+    platform_delete_result()
+}
+
+/// Delete this store's platform token. `Absent` means nothing was stored;
+/// `Operational` means a token may remain (locked item, failed delete).
+pub fn platform_delete_result() -> KeychainResult<()> {
     if keychain_inert() {
         return Err(KeychainError::Unavailable);
     }
     #[cfg(target_os = "linux")]
     {
         linux::platform_remove()
-            .then_some(())
-            .ok_or(KeychainError::Absent)
     }
     #[cfg(target_os = "macos")]
     {
@@ -352,8 +508,11 @@ fn platform_delete_result() -> KeychainResult<()> {
     }
 }
 
-/// Short-lived owner approval, minted by an interactive `vaultly human approve`
-/// and kept in the OS credential store. Human-only CLI operations require it.
+/// Owner approval, minted by an interactive `vaultly human approve` (master
+/// password typed at the terminal) and kept in the OS credential store. The
+/// stored token carries its own expiry (default 15 minutes) and a MAC keyed
+/// from the vault key; the CLI checks the expiry before granting owner mode
+/// and the MAC after unlock. Human-only CLI operations require it.
 #[cfg(target_os = "macos")]
 const HUMAN_APPROVAL_SERVICE_NAME: &str = "vaultly-human-approval";
 #[cfg(target_os = "macos")]
@@ -370,8 +529,6 @@ fn human_approval_store_result(token: &str) -> KeychainResult<()> {
     #[cfg(target_os = "linux")]
     {
         linux::human_approval_store(token)
-            .then_some(())
-            .ok_or_else(|| KeychainError::Operational("human approval write failed".into()))
     }
     #[cfg(target_os = "macos")]
     {
@@ -398,7 +555,7 @@ fn human_approval_get_result() -> KeychainResult<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::human_approval_get().ok_or(KeychainError::Absent)
+        linux::human_approval_get()
     }
     #[cfg(target_os = "macos")]
     {
@@ -414,15 +571,16 @@ pub fn delete_human_approval() -> bool {
     human_approval_delete_result().is_ok()
 }
 
-fn human_approval_delete_result() -> KeychainResult<()> {
+/// Revoke the owner approval of this store (and any legacy machine-wide
+/// approval). `Absent` means none existed; `Operational` means an approval
+/// may remain and the caller must report failure.
+pub fn human_approval_delete_result() -> KeychainResult<()> {
     if keychain_inert() {
         return Err(KeychainError::Unavailable);
     }
     #[cfg(target_os = "linux")]
     {
         linux::human_approval_remove()
-            .then_some(())
-            .ok_or(KeychainError::Absent)
     }
     #[cfg(target_os = "macos")]
     {
@@ -435,94 +593,233 @@ fn human_approval_delete_result() -> KeychainResult<()> {
 }
 
 // ── macOS: Security.framework backend ─────────────────────────────────────
-// `set_generic_password` uses SecItemAdd and falls back to SecItemUpdate on
-// duplicate items, with the secret supplied as in-memory CFData. No secret
-// bytes are ever handed to a child process.
+// Items are never updated in place: an existing item is deleted and a fresh
+// one is added with SecItemAdd, so an item another process pre-created with a
+// permissive ACL can never end up holding a Vaultly secret. The fresh item gets
+// the legacy keychain's default ACL, which trusts only the creating binary
+// (other applications such as `/usr/bin/security` must prompt the user). The
+// secret is supplied as in-memory CFData; no bytes reach a child process.
 
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
+    use core_foundation::data::CFData;
     use security_framework::base::Error as SecError;
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
-    };
-    use security_framework_sys::base::errSecItemNotFound;
+    use security_framework::item::{ItemAddOptions, ItemAddValue, ItemClass};
+    use security_framework::passwords::{delete_generic_password, get_generic_password};
+    use security_framework_sys::base::{errSecDuplicateItem, errSecItemNotFound};
     use zeroize::Zeroizing;
 
     fn not_found(err: &SecError) -> bool {
         err.code() == errSecItemNotFound
     }
 
+    fn scoped_platform_account(scope: &str) -> String {
+        format!("{PLATFORM_ACCOUNT_NAME}-{scope}")
+    }
+
+    fn scoped_approval_account(scope: &str) -> String {
+        format!("{HUMAN_APPROVAL_ACCOUNT_NAME}-{scope}")
+    }
+
+    /// Delete `service`/`account` if present. `Ok(true)` when deleted.
+    fn delete_item(service: &str, account: &str, what: &'static str) -> KeychainResult<bool> {
+        match delete_generic_password(service, account) {
+            Ok(()) => Ok(true),
+            Err(e) if not_found(&e) => Ok(false),
+            Err(e) => Err(op(what, e)),
+        }
+    }
+
+    fn add_once(service: &str, account: &str, secret: &[u8], label: &str) -> Result<(), SecError> {
+        let mut options = ItemAddOptions::new(ItemAddValue::Data {
+            class: ItemClass::generic_password(),
+            data: CFData::from_buffer(secret),
+        });
+        options
+            .set_service(service)
+            .set_account_name(account)
+            .set_label(label);
+        options.add()
+    }
+
+    /// Replace an item: delete, then add a fresh one, then verify by reading
+    /// it back. A duplicate during the add means another process raced us;
+    /// it is deleted and the add retried once, never updated.
+    fn replace_item(
+        service: &str,
+        account: &str,
+        secret: &[u8],
+        label: &str,
+        what: &'static str,
+    ) -> KeychainResult<()> {
+        delete_item(service, account, what)?;
+        match add_once(service, account, secret, label) {
+            Ok(()) => {}
+            Err(e) if e.code() == errSecDuplicateItem => {
+                delete_item(service, account, what)?;
+                add_once(service, account, secret, label).map_err(|e| op(what, e))?;
+            }
+            Err(e) => return Err(op(what, e)),
+        }
+        let stored =
+            Zeroizing::new(get_generic_password(service, account).map_err(|e| op(what, e))?);
+        if stored.as_slice() != secret {
+            return Err(KeychainError::Operational(format!(
+                "{what}: read-back mismatch"
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_item(
+        service: &str,
+        account: &str,
+        what: &'static str,
+    ) -> KeychainResult<Zeroizing<Vec<u8>>> {
+        match get_generic_password(service, account) {
+            Ok(bytes) => Ok(Zeroizing::new(bytes)),
+            Err(e) if not_found(&e) => Err(KeychainError::Absent),
+            Err(e) => Err(op(what, e)),
+        }
+    }
+
+    /// Resolve the legacy unscoped master-password item, whatever store is
+    /// selected: if it verifies against the default store, move it to that
+    /// store's scoped account (unless one exists already); then delete it.
+    /// Never deletes a legacy item that still unlocks the default store
+    /// without first migrating it.
+    fn retire_legacy_master_item() -> KeychainResult<()> {
+        let legacy = match read_item(
+            SERVICE_NAME,
+            ACCOUNT_NAME,
+            "macOS Keychain legacy lookup failed",
+        ) {
+            Ok(bytes) => bytes,
+            Err(KeychainError::Absent) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Some(default_dir) = default_store_dir() {
+            let store = crate::vault::VaultStore::with_dir(default_dir.clone());
+            if store.is_initialized() {
+                let verified = legacy_candidates(&legacy)
+                    .into_iter()
+                    .find(|candidate| store.password_matches(candidate).unwrap_or(false));
+                match (verified, scope_for(&default_dir)) {
+                    (Some(password), Some(scope)) => {
+                        let account = scoped_account(&scope);
+                        match read_item(SERVICE_NAME, &account, "macOS Keychain lookup failed") {
+                            Ok(_) => {}
+                            Err(KeychainError::Absent) => replace_item(
+                                SERVICE_NAME,
+                                &account,
+                                password.as_bytes(),
+                                "Vaultly master password",
+                                "macOS Keychain migration write failed",
+                            )?,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    (Some(_), None) => {
+                        // Cannot compute the default store's identity: keep
+                        // the item rather than lose the only copy.
+                        return Err(no_scope());
+                    }
+                    (None, _) => {}
+                }
+            }
+        }
+        delete_item(
+            SERVICE_NAME,
+            ACCOUNT_NAME,
+            "macOS Keychain legacy credential deletion failed",
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn legacy_master_item_present() -> KeychainResult<bool> {
+        match read_item(
+            SERVICE_NAME,
+            ACCOUNT_NAME,
+            "macOS Keychain legacy lookup failed",
+        ) {
+            Ok(_) => Ok(true),
+            Err(KeychainError::Absent) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn store_result(password: &str) -> KeychainResult<()> {
         let scope = scope().ok_or_else(no_scope)?;
         let account = scoped_account(&scope);
         let password = Zeroizing::new(password.to_owned());
-        set_generic_password(SERVICE_NAME, &account, password.as_bytes())
-            .map_err(|e| op("macOS Keychain write failed", e))?;
-        let stored = Zeroizing::new(
-            get_generic_password(SERVICE_NAME, &account)
-                .map_err(|e| op("macOS Keychain read-back failed", e))?,
-        );
-        if stored.as_slice() != password.as_bytes() {
-            return Err(KeychainError::Operational(
-                "macOS Keychain read-back mismatch".to_string(),
-            ));
-        }
-        // The scoped entry is verified: retire the unscoped legacy entry so a
-        // stale password cannot be picked up later. Never touch the legacy
-        // entry of the *default* store when operating on a custom store.
-        if is_default_store() {
-            let _ = delete_generic_password(SERVICE_NAME, ACCOUNT_NAME);
-        }
-        Ok(())
+        replace_item(
+            SERVICE_NAME,
+            &account,
+            password.as_bytes(),
+            "Vaultly master password",
+            "macOS Keychain write failed",
+        )?;
+        // The scoped entry is verified: retire the unscoped legacy entry,
+        // migrating it to the default store first when it belongs there.
+        retire_legacy_master_item()
     }
 
     pub(super) fn get_result() -> KeychainResult<String> {
         let scope = scope().ok_or_else(no_scope)?;
         let account = scoped_account(&scope);
-        match get_generic_password(SERVICE_NAME, &account) {
+        match read_item(SERVICE_NAME, &account, "macOS Keychain lookup failed") {
             Ok(bytes) => decode_credential(&bytes),
-            Err(e) if not_found(&e) => {
+            Err(KeychainError::Absent) => {
                 if !is_default_store() {
                     return Err(KeychainError::Absent);
                 }
-                let legacy = match get_generic_password(SERVICE_NAME, ACCOUNT_NAME) {
-                    Ok(bytes) => Zeroizing::new(bytes),
-                    Err(e) if not_found(&e) => return Err(KeychainError::Absent),
-                    Err(e) => return Err(op("macOS Keychain legacy lookup failed", e)),
-                };
-                let password = decode_credential(&legacy)?;
-                // Adopt the legacy credential only if it actually unlocks this
-                // store. A stale/wrong password must not be migrated.
-                if crate::vault::VaultStore::new().unlock(&password).is_err() {
+                let legacy = read_item(
+                    SERVICE_NAME,
+                    ACCOUNT_NAME,
+                    "macOS Keychain legacy lookup failed",
+                )?;
+                // Adopt the legacy credential only if it actually verifies
+                // against this store (raw bytes first, then without one
+                // trailing LF). A stale/wrong password must not be migrated.
+                let store = crate::vault::VaultStore::new();
+                let Some(password) = legacy_candidates(&legacy)
+                    .into_iter()
+                    .find(|candidate| store.password_matches(candidate).unwrap_or(false))
+                else {
                     return Err(KeychainError::Absent);
-                }
-                set_generic_password(SERVICE_NAME, &account, password.as_bytes())
-                    .map_err(|e| op("macOS Keychain migration write failed", e))?;
-                let _ = delete_generic_password(SERVICE_NAME, ACCOUNT_NAME);
-                Ok(password)
+                };
+                replace_item(
+                    SERVICE_NAME,
+                    &account,
+                    password.as_bytes(),
+                    "Vaultly master password",
+                    "macOS Keychain migration write failed",
+                )?;
+                delete_item(
+                    SERVICE_NAME,
+                    ACCOUNT_NAME,
+                    "macOS Keychain legacy credential deletion failed",
+                )?;
+                Ok(password.to_string())
             }
-            Err(e) => Err(op("macOS Keychain lookup failed", e)),
+            Err(e) => Err(e),
         }
     }
 
     pub(super) fn delete_result() -> KeychainResult<()> {
         let scope = scope().ok_or_else(no_scope)?;
         let account = scoped_account(&scope);
-        let mut deleted = false;
-        match delete_generic_password(SERVICE_NAME, &account) {
-            Ok(()) => deleted = true,
-            Err(e) if not_found(&e) => {}
-            Err(e) => return Err(op("macOS Keychain credential deletion failed", e)),
-        }
-        if is_default_store() {
-            match delete_generic_password(SERVICE_NAME, ACCOUNT_NAME) {
-                Ok(()) => deleted = true,
-                Err(e) if not_found(&e) => {}
-                Err(e) => return Err(op("macOS Keychain legacy credential deletion failed", e)),
-            }
-        }
-        if deleted {
+        let had_legacy = legacy_master_item_present()?;
+        let deleted = delete_item(
+            SERVICE_NAME,
+            &account,
+            "macOS Keychain credential deletion failed",
+        )?;
+        // Remove/kill retire the legacy item for every store type (migrating
+        // it to the default store first when it unlocks that store).
+        retire_legacy_master_item()?;
+        if deleted || (had_legacy && is_default_store()) {
             Ok(())
         } else {
             Err(KeychainError::Absent)
@@ -532,92 +829,121 @@ mod macos {
     pub(super) fn exists_result() -> KeychainResult<bool> {
         let scope = scope().ok_or_else(no_scope)?;
         let account = scoped_account(&scope);
-        match get_generic_password(SERVICE_NAME, &account) {
+        match read_item(SERVICE_NAME, &account, "macOS Keychain lookup failed") {
             Ok(_) => Ok(true),
-            Err(e) if not_found(&e) => {
-                if is_default_store() {
-                    match get_generic_password(SERVICE_NAME, ACCOUNT_NAME) {
-                        Ok(_) => Ok(true),
-                        Err(e) if not_found(&e) => Ok(false),
-                        Err(e) => Err(op("macOS Keychain legacy lookup failed", e)),
-                    }
-                } else {
-                    Ok(false)
-                }
-            }
-            Err(e) => Err(op("macOS Keychain lookup failed", e)),
+            Err(KeychainError::Absent) if is_default_store() => legacy_master_item_present(),
+            Err(KeychainError::Absent) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
     pub(super) fn platform_store_result(token: &str) -> KeychainResult<()> {
+        let scope = scope().ok_or_else(no_scope)?;
         let token = Zeroizing::new(token.to_owned());
-        set_generic_password(
+        replace_item(
             PLATFORM_SERVICE_NAME,
-            PLATFORM_ACCOUNT_NAME,
+            &scoped_platform_account(&scope),
             token.as_bytes(),
-        )
-        .map_err(|e| op("macOS Keychain platform token write failed", e))?;
-        let stored = Zeroizing::new(
-            get_generic_password(PLATFORM_SERVICE_NAME, PLATFORM_ACCOUNT_NAME)
-                .map_err(|e| op("macOS Keychain platform token read-back failed", e))?,
-        );
-        if stored.as_slice() != token.as_bytes() {
-            return Err(KeychainError::Operational(
-                "macOS Keychain platform token read-back mismatch".to_string(),
-            ));
+            "Vaultly platform token",
+            "macOS Keychain platform token write failed",
+        )?;
+        if is_default_store() {
+            delete_item(
+                PLATFORM_SERVICE_NAME,
+                PLATFORM_ACCOUNT_NAME,
+                "macOS Keychain legacy platform token deletion failed",
+            )?;
         }
         Ok(())
     }
 
     pub(super) fn platform_get_result() -> KeychainResult<String> {
-        let bytes = Zeroizing::new(
-            get_generic_password(PLATFORM_SERVICE_NAME, PLATFORM_ACCOUNT_NAME)
-                .map_err(|e| op("macOS Keychain platform token lookup failed", e))?,
-        );
-        decode_credential(&bytes)
+        let scope = scope().ok_or_else(no_scope)?;
+        let account = scoped_platform_account(&scope);
+        match read_item(
+            PLATFORM_SERVICE_NAME,
+            &account,
+            "macOS Keychain platform token lookup failed",
+        ) {
+            Ok(bytes) => decode_credential(&bytes),
+            // Tokens from before per-store scoping belong to the default store
+            // only; move them to its scoped account on first use.
+            Err(KeychainError::Absent) if is_default_store() => {
+                let legacy = read_item(
+                    PLATFORM_SERVICE_NAME,
+                    PLATFORM_ACCOUNT_NAME,
+                    "macOS Keychain platform token lookup failed",
+                )?;
+                let token = decode_credential(&legacy)?;
+                platform_store_result(&token)?;
+                Ok(token)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) fn platform_delete_result() -> KeychainResult<()> {
-        match delete_generic_password(PLATFORM_SERVICE_NAME, PLATFORM_ACCOUNT_NAME) {
-            Ok(()) => Ok(()),
-            Err(e) if not_found(&e) => Err(KeychainError::Absent),
-            Err(e) => Err(op("macOS Keychain platform token deletion failed", e)),
+        let scope = scope().ok_or_else(no_scope)?;
+        let mut deleted = delete_item(
+            PLATFORM_SERVICE_NAME,
+            &scoped_platform_account(&scope),
+            "macOS Keychain platform token deletion failed",
+        )?;
+        if is_default_store() {
+            deleted |= delete_item(
+                PLATFORM_SERVICE_NAME,
+                PLATFORM_ACCOUNT_NAME,
+                "macOS Keychain legacy platform token deletion failed",
+            )?;
+        }
+        if deleted {
+            Ok(())
+        } else {
+            Err(KeychainError::Absent)
         }
     }
 
     pub(super) fn human_approval_store_result(token: &str) -> KeychainResult<()> {
+        let scope = scope().ok_or_else(no_scope)?;
         let token = Zeroizing::new(token.to_owned());
-        set_generic_password(
+        replace_item(
             HUMAN_APPROVAL_SERVICE_NAME,
-            HUMAN_APPROVAL_ACCOUNT_NAME,
+            &scoped_approval_account(&scope),
             token.as_bytes(),
+            "Vaultly human approval",
+            "macOS Keychain human approval write failed",
         )
-        .map_err(|e| op("macOS Keychain human approval write failed", e))?;
-        let stored = Zeroizing::new(
-            get_generic_password(HUMAN_APPROVAL_SERVICE_NAME, HUMAN_APPROVAL_ACCOUNT_NAME)
-                .map_err(|e| op("macOS Keychain human approval read-back failed", e))?,
-        );
-        if stored.as_slice() != token.as_bytes() {
-            return Err(KeychainError::Operational(
-                "macOS Keychain human approval read-back mismatch".to_string(),
-            ));
-        }
-        Ok(())
     }
 
     pub(super) fn human_approval_get_result() -> KeychainResult<String> {
-        let bytes = Zeroizing::new(
-            get_generic_password(HUMAN_APPROVAL_SERVICE_NAME, HUMAN_APPROVAL_ACCOUNT_NAME)
-                .map_err(|e| op("macOS Keychain human approval lookup failed", e))?,
-        );
+        // Scoped only: an approval minted for another store (or a legacy
+        // machine-wide approval) never authorizes this one.
+        let scope = scope().ok_or_else(no_scope)?;
+        let bytes = read_item(
+            HUMAN_APPROVAL_SERVICE_NAME,
+            &scoped_approval_account(&scope),
+            "macOS Keychain human approval lookup failed",
+        )?;
         decode_credential(&bytes)
     }
 
     pub(super) fn human_approval_delete_result() -> KeychainResult<()> {
-        match delete_generic_password(HUMAN_APPROVAL_SERVICE_NAME, HUMAN_APPROVAL_ACCOUNT_NAME) {
-            Ok(()) => Ok(()),
-            Err(e) if not_found(&e) => Err(KeychainError::Absent),
-            Err(e) => Err(op("macOS Keychain human approval deletion failed", e)),
+        let scope = scope().ok_or_else(no_scope)?;
+        let scoped = delete_item(
+            HUMAN_APPROVAL_SERVICE_NAME,
+            &scoped_approval_account(&scope),
+            "macOS Keychain human approval deletion failed",
+        )?;
+        // Revocation also removes any legacy machine-wide approval.
+        let legacy = delete_item(
+            HUMAN_APPROVAL_SERVICE_NAME,
+            HUMAN_APPROVAL_ACCOUNT_NAME,
+            "macOS Keychain legacy human approval deletion failed",
+        )?;
+        if scoped || legacy {
+            Ok(())
+        } else {
+            Err(KeychainError::Absent)
         }
     }
 }
@@ -684,21 +1010,67 @@ mod tests {
     }
 
     #[test]
-    fn decoded_credential_preserves_whitespace_and_classifies_absence() {
+    fn decoded_credential_is_verbatim_and_classifies_absence() {
+        // Items written by the current code round-trip exactly, including a
+        // password that really ends in LF (2.7).
         assert_eq!(
             decode_credential(b" leading and trailing \n").as_deref(),
-            Ok(" leading and trailing ")
+            Ok(" leading and trailing \n")
         );
         assert_eq!(
-            decode_credential(b"line1\nline2\n").as_deref(),
+            decode_credential(b"line1\nline2").as_deref(),
             Ok("line1\nline2")
         );
-        assert_eq!(decode_credential(b"\n"), Err(KeychainError::Absent));
         assert_eq!(decode_credential(b""), Err(KeychainError::Absent));
         assert!(matches!(
             decode_credential(&[0xff, b'\n']),
             Err(KeychainError::Operational(_))
         ));
+    }
+
+    #[test]
+    fn legacy_candidates_try_raw_bytes_first_then_without_one_lf() {
+        let candidates = legacy_candidates(b"secret\n");
+        let texts: Vec<&str> = candidates.iter().map(|c| c.as_str()).collect();
+        assert_eq!(texts, vec!["secret\n", "secret"]);
+        let candidates = legacy_candidates(b"secret");
+        assert_eq!(candidates.len(), 1);
+        assert!(legacy_candidates(b"\n").iter().all(|c| c.as_str() == "\n"));
+        assert!(legacy_candidates(b"").is_empty());
+    }
+
+    #[test]
+    fn linux_opt_in_marker_is_bound_to_the_store_and_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(AUTO_UNLOCK_MARKER);
+        let scope = scope_for(dir.path()).unwrap();
+        assert!(!marker_matches(&path, &scope));
+        write_marker(&path, &scope).unwrap();
+        assert!(marker_matches(&path, &scope));
+        // Another store's scope does not match.
+        assert!(!marker_matches(&path, &"0".repeat(64)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "marker must be private");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                !marker_matches(&path, &scope),
+                "group/other-writable marker is ignored"
+            );
+            std::fs::remove_file(&path).unwrap();
+            // A symlink is never followed.
+            let real = dir.path().join("real.json");
+            write_marker(&real, &scope).unwrap();
+            std::os::unix::fs::symlink(&real, &path).unwrap();
+            assert!(!marker_matches(&path, &scope));
+        }
+        assert!(
+            LINUX_SAME_USER_WARNING.contains("same")
+                || LINUX_SAME_USER_WARNING.contains("ANY process")
+        );
+        assert_eq!(auto_unlock_requires_opt_in(), cfg!(target_os = "linux"));
     }
 
     #[test]
@@ -713,26 +1085,41 @@ mod tests {
             .contains("denied"));
     }
 
+    /// Opt-in only (11.1): writes one synthetic, temp-store-scoped item to
+    /// the login keychain. Run with
+    /// `cargo test -p vaultly-core -- --ignored macos_keychain_roundtrip`.
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "opt-in test creates and removes one synthetic, temporary-store keychain entry"]
     fn macos_keychain_roundtrip_uses_a_scoped_synthetic_entry() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        // Declared before the guard so the guard drops first: scope_for()
+        // canonicalizes the directory, which must still exist for cleanup.
         let dir = tempfile::tempdir().unwrap();
+        struct Cleanup(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = macos::delete_result();
+                for (key, value) in [
+                    ("VAULTLY_DIR", &self.0),
+                    ("VAULTLY_ALLOW_KEYCHAIN", &self.1),
+                ] {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _cleanup = Cleanup(
+            std::env::var_os("VAULTLY_DIR"),
+            std::env::var_os("VAULTLY_ALLOW_KEYCHAIN"),
+        );
         std::env::set_var("VAULTLY_DIR", dir.path());
         std::env::set_var("VAULTLY_ALLOW_KEYCHAIN", "1");
-        let password = "vaultly-macos-synthetic-password";
-        let result = (|| {
-            store_in_keychain_result(password)?;
-            let read = get_from_keychain_result()?;
-            assert_eq!(read, password);
-            delete_from_keychain_result()
-        })();
-        std::env::remove_var("VAULTLY_DIR");
-        std::env::remove_var("VAULTLY_ALLOW_KEYCHAIN");
-        assert!(
-            result.is_ok(),
-            "macOS Keychain round trip failed: {result:?}"
-        );
+        let password = "vaultly-macos-synthetic-password\n";
+        store_in_keychain_result(password).expect("store");
+        assert_eq!(get_from_keychain_result().as_deref(), Ok(password));
+        delete_from_keychain_result().expect("delete");
+        assert_eq!(get_from_keychain_result(), Err(KeychainError::Absent));
     }
 }

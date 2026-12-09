@@ -1,0 +1,38 @@
+# cargo-deny policy for both Rust workspaces (apps/cli/rust and apps/platform).
+# cargo-deny finds this file by walking up from each workspace's manifest.
+#
+#   cargo deny --manifest-path apps/cli/rust/Cargo.toml check advisories bans sources
+#   cargo deny --manifest-path apps/platform/Cargo.toml check advisories bans sources
+#
+# CI (.github/workflows/audit.yml) runs the same checks on every push, pull
+# request and nightly, so newly published advisories turn the gate red even
+# when the code did not change.
+
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities and unsound advisories always fail. Yanked crates fail too.
+yanked = "deny"
+# Only flag unmaintained crates that Vaultly depends on directly; transitive
+# ones are the direct dependency's call.
+unmaintained = "workspace"
+ignore = [
+  # chrono is unmaintained (no vulnerability). It formats audit and expiry
+  # timestamps; moving to `time` or `jiff` is planned work and must keep the
+  # on-disk RFC 3339 formats unchanged.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration tracked separately" },
+]
+
+[bans]
+# The syn 2/3 and windows-sys lines cannot be deduplicated, so duplicates are
+# reported but do not fail the gate.
+multiple-versions = "warn"
+wildcards = "warn"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

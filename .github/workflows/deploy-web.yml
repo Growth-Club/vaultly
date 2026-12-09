@@ -14,16 +14,26 @@ concurrency:
   group: pages-production
   cancel-in-progress: true
 
+# Two jobs so the website's third-party toolchain and the published release
+# binary never share a runner with the Cloudflare token: `build` holds no
+# secrets, and `deploy` only downloads the built site and runs a pinned
+# wrangler. Actions are pinned to full commit SHAs (tag in the trailing
+# comment); Dependabot keeps the pins current.
 jobs:
-  deploy:
+  build:
     if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name != 'workflow_run' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - id: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: "22" }
       - name: Select the published installer
         env:
@@ -36,24 +46,56 @@ jobs:
         if: env.VAULTLY_RELEASE_TAG != ''
         env:
           VAULTLY_BIN_DIR: ${{ runner.temp }}/vaultly-release-bin
+          # Releases from v1.2.4 on must carry a valid build-provenance
+          # attestation; the installer verifies it with gh.
+          VAULTLY_REQUIRE_ATTESTATION: "1"
+          GH_TOKEN: ${{ github.token }}
         working-directory: ${{ runner.temp }}
         run: |
           curl -fsSL "https://github.com/Growth-Club/vaultly/releases/download/$VAULTLY_RELEASE_TAG/install-release.sh" -o install-release.sh
+          # Releases from v1.2.4 on attest the installer too.
+          if [ "$(printf '%s\n' v1.2.4 "$VAULTLY_RELEASE_TAG" | sort -V | head -n1)" = v1.2.4 ]; then
+            gh attestation verify install-release.sh --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          fi
           bash install-release.sh "$VAULTLY_RELEASE_TAG"
           test "$("$VAULTLY_BIN_DIR/vaultly" version)" = "${VAULTLY_RELEASE_TAG#v}"
       - run: cd apps/cli/website && npm ci && npm run build
-      - name: Ensure the Pages project exists
-        uses: cloudflare/wrangler-action@v3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          name: website
+          path: apps/cli/website/out
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Protected environment: its secrets and rules apply instead of
+    # repository-level secrets.
+    environment: production
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: "22" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: website
+          path: out
+      - name: Ensure the Pages project exists
+        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
+        with:
+          wranglerVersion: "3.90.0" # the action's default, made explicit
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages project create vaultly-web --production-branch=main
         continue-on-error: true # already exists on subsequent runs
-      - uses: cloudflare/wrangler-action@v3
+      - uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
+          wranglerVersion: "3.90.0" # the action's default, made explicit
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/cli/website/out --project-name=vaultly-web --commit-dirty=true
+          command: pages deploy out --project-name=vaultly-web --branch=main --commit-hash=${{ needs.build.outputs.commit }} --commit-dirty=true
       # Runs after the deploy so a DNS-permission problem can never block the
       # website itself. Keep this last: a red run means the custom domain is
       # not being managed, while the site is already updated.

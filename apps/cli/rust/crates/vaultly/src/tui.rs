@@ -7,7 +7,51 @@ use input::{read_key, Key};
 use palette::Action;
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 use std::io::{self, IsTerminal, Write};
+use unicode_width::UnicodeWidthChar;
 use vaultly_core::VaultEngine;
+
+/// Terminal columns one character occupies (control characters count 0).
+fn char_columns(c: char) -> usize {
+    c.width().unwrap_or(0)
+}
+
+/// Drop control characters and cut `text` to at most `width` terminal
+/// columns, so wide (CJK, emoji) text is clipped by display width.
+fn fit_width(text: &str, width: usize) -> String {
+    let mut used = 0;
+    let mut out = String::new();
+    for c in text.chars().filter(|c| !c.is_control()) {
+        let w = char_columns(c);
+        if used + w > width {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
+}
+
+/// Drop control characters and split `text` into rows of at most `width`
+/// terminal columns.
+fn wrap_width(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for c in text.chars().filter(|c| !c.is_control()) {
+        let w = char_columns(c);
+        if used + w > width && !row.is_empty() {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        used += w;
+        row.push(c);
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
 
 struct Terminal {
     saved: Termios,
@@ -77,7 +121,7 @@ impl Browser {
         self.view = View::Vaults;
         self.confirm_status = false;
         self.load(
-            engine.list_vaults(target_context().as_ref()),
+            engine.list_vaults(&target_context()),
             "No local vaults yet.",
         );
     }
@@ -99,7 +143,7 @@ impl Browser {
             }
         }
         self.load(
-            engine.list_keys(&name, target_context().as_ref()),
+            engine.list_keys(&name, &target_context()),
             "This vault has no keys.",
         );
     }
@@ -146,7 +190,7 @@ impl Browser {
                 engine.audit(
                     "PLATFORM_STATUS",
                     &format!("url={url} httpStatus={}", http_status.as_u16()),
-                    None,
+                    &target_context(),
                 );
                 self.rows = vec![
                     format!("Service   {url}"),
@@ -190,8 +234,7 @@ impl Browser {
             ));
         }
         if !self.notice.is_empty() {
-            let safe: Vec<char> = self.notice.chars().filter(|c| !c.is_control()).collect();
-            lines.extend(safe.chunks(width).map(|chunk| chunk.iter().collect()));
+            lines.extend(wrap_width(&self.notice, width));
         }
         let body_len = lines.len();
         lines.resize(body_len.max(height.saturating_sub(3)), String::new());
@@ -208,13 +251,11 @@ impl Browser {
             );
         }
         let mut out = io::stdout().lock();
-        write!(out, "\x1b[H\x1b[2J")?;
+        // Autowrap off: a row that is still too wide (an ambiguous-width
+        // glyph) is clipped instead of wrapping and scrolling the title away.
+        write!(out, "\x1b[?7l\x1b[H\x1b[2J")?;
         for (i, line) in lines.into_iter().take(height).enumerate() {
-            let safe: String = line
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(width)
-                .collect();
+            let safe = fit_width(&line, width);
             if i > 0 {
                 write!(out, "\r\n")?;
             }
@@ -226,6 +267,7 @@ impl Browser {
                 write!(out, "{safe}")?;
             }
         }
+        write!(out, "\x1b[?7h")?;
         out.flush()
     }
 }
@@ -345,4 +387,19 @@ pub async fn run(no_color: bool) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fit_width, wrap_width};
+
+    #[test]
+    fn truncation_counts_terminal_columns_not_chars() {
+        // Each CJK character is two columns wide.
+        assert_eq!(fit_width("終わり終わり", 5), "終わ");
+        assert_eq!(fit_width("abc\u{7}def", 4), "abcd");
+        assert_eq!(fit_width("vault", 0), "");
+        assert_eq!(wrap_width("終わり終", 4), vec!["終わ", "り終"]);
+        assert_eq!(wrap_width("abcdef", 4), vec!["abcd", "ef"]);
+    }
 }

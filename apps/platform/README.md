@@ -26,18 +26,30 @@ the loopback URL printed by Wrangler.
 
 To launch both the website and Platform from your desktop, sign in with the
 GitHub CLI and run this command from `apps/platform/` with Python 3.
-It fills missing Actions secrets, starts both workflows, and waits for their
-results. Enter the Cloudflare account ID, scoped deployment token, and a viewer
-token saved in your password manager when prompted.
+It fills missing secrets in the `production` environment (it never writes
+repository-level secrets, which a workflow on any branch could read), starts
+both workflows, and waits for their results. It warns about any
+repository-level `CLOUDFLARE_*` copies left from earlier versions; delete them
+with `gh secret delete <NAME> --repo Growth-Club/vaultly`. Enter the
+Cloudflare account ID, scoped deployment token, and a viewer token saved in
+your password manager when prompted.
 
 ```sh
 python3 scripts/launch-cloudflare.py
 ```
 
+The script targets the repository of the current checkout (from `gh repo
+view`); pass `--repo OWNER/NAME` to choose another one, such as a fork.
+
 If the Cloudflare credentials are already in Vaultly, append
-`--vault <vault-name>` to sync them directly. This uses the vault's
-`github_sync` permission and desktop unlock. The viewer token can also be
-synced from the same vault.
+`--vault <vault-name>` to sync them directly with `vaultly cf
+sync-github-secret`. The viewer token can also be synced from the same vault.
+Run the script at your own terminal after `VAULTLY_HUMAN_MODE=1 vaultly human
+approve` with `VAULTLY_HUMAN_MODE=1` set, or grant the agent-mode CLI
+`github_sync` with one sync rule per key, for example
+`VAULTLY_HUMAN_MODE=1 vaultly policy grant cli-agent --op github_sync --vault
+<vault-name> --sync-key CLOUDFLARE_API_TOKEN --sync-dest Growth-Club/vaultly
+--sync-env production`.
 
 To deploy only Platform from GitHub, set the production environment secrets
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `PLATFORM_TOKEN` in
@@ -45,6 +57,17 @@ this repository (create the `production` environment if it does not exist).
 Use a random printable viewer token and keep a copy for your
 desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
 Run **Deploy Platform to Cloudflare** from the Actions tab on `main`.
+Tokens must be visible ASCII without spaces, and published example values
+(such as those starting with `replace-with-`) are refused: the release fails
+and a Worker configured with one answers every request with 503.
+
+To rotate a token, update the environment secret and run the workflow again.
+To revoke admin access, delete the `PLATFORM_ADMIN_TOKEN` environment secret
+and run the workflow again: the release deletes the admin secret from the
+Worker (`wrangler deploy` alone would keep it) and fails unless the Worker's
+bound secret names match the release environment. For a workstation release,
+leave `PLATFORM_ADMIN_TOKEN` unset to the same effect, or run
+`npx wrangler secret delete PLATFORM_ADMIN_TOKEN` yourself.
 
 For a workstation release, select your intended account in Wrangler and supply
 the same viewer token through your secret manager. The release command uploads
@@ -71,8 +94,21 @@ deployment tooling.
 ## Self-hosted
 
 ```bash
-cp .env.example .env       # set strong, DIFFERENT viewer/admin tokens
+cp .env.example .env       # set PLATFORM_TOKEN (and optionally a DIFFERENT PLATFORM_ADMIN_TOKEN)
 docker compose up -d
+```
+
+The service refuses to start while `PLATFORM_TOKEN` is empty, while either
+token contains spaces or non-ASCII characters, still has an example value
+(for example one starting with `replace-with-`), or when the two tokens are
+equal. Generate tokens with `openssl rand -hex 32`.
+
+Without Compose, publish the port on loopback only; the image already listens
+on all container interfaces (`PLATFORM_BIND=0.0.0.0`):
+
+```bash
+docker build -t vaultly-platform .
+docker run -d --env-file .env -p 127.0.0.1:8080:8080 -v platform-data:/data vaultly-platform
 ```
 
 The service exposes:
@@ -82,12 +118,29 @@ The service exposes:
 | `GET /health` | public | liveness/version probe |
 | `GET /v1/me` | viewer or admin | identity, plan, and role |
 | `GET /v1/status` | viewer or admin | service status |
-| `GET /v1/admin/events?limit=100&offset=0` | admin only | audit events as a JSON array (stored as JSONL); `limit` is clamped to 1–1000 |
+| `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` (stored as JSONL) |
 | `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
+
+`/v1/admin/events` pagination: `limit` (default 100) is clamped to 1–1000.
+Page with the `after` cursor, passing the `id` of the last event already
+received; an empty page means you have read everything. `offset` is still
+accepted but must be at most 1,000,000 and cannot be combined with `after`.
+Each parameter may appear once and must be a non-negative integer; anything
+else returns `400 Invalid pagination` (after authentication, so anonymous
+callers still get 401 and viewers 403). The Docker service and the Worker
+apply the same rules.
 
 By default the container publishes only on `127.0.0.1:8080`. For remote access,
 put a TLS-terminating reverse proxy in front and change the port mapping
 deliberately — do not expose the plain HTTP port directly to the internet.
+Rate limiting (429 with `Retry-After`) belongs in that proxy or in a
+Cloudflare rate-limiting rule; leave `/health` outside it. The service itself
+closes connections that do not send a complete request head within 10
+seconds (this also ends idle keep-alive connections), answers `408` when a
+request takes longer than 30 seconds, serves at most 256 connections at once,
+and on `SIGTERM` (`docker stop`) stops accepting and drains open requests for
+up to 8 seconds. Internal errors return a generic `500` body with a reference
+that matches the server log entry.
 
 All API responses carry `Cache-Control: no-store`, `X-Content-Type-Options:
 nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a
@@ -108,9 +161,16 @@ VAULTLY_HUMAN_MODE=1 vaultly platform status
 | `PLATFORM_TOKEN` | **yes** | — | Viewer bearer token for `/v1/me` and `/v1/status` |
 | `PLATFORM_ADMIN_TOKEN` | no | — | Admin bearer token for `/v1/admin/*`; endpoints disabled when unset |
 | `PLATFORM_DATA_DIR` | no | `/data` | Directory for the persistent `events.jsonl` audit log |
-| `PLATFORM_BIND` | no | `127.0.0.1` | Bind address |
+| `PLATFORM_BIND` | no | `127.0.0.1` (`0.0.0.0` in the image) | Bind address: an IPv4 or IPv6 literal (`::`, `::1` and `[::1]` all work) |
 | `PLATFORM_PORT` | no | `8080` | Bind port |
-| `RUST_LOG` | no | `info` | Log level |
+| `RUST_LOG` | no | `info` | One log level: `error`, `warn`, `info`, `debug`, `trace` or `off` |
+
+At `info` the service logs startup, rejected requests (401/403, with method,
+path and peer address) and the causes of internal errors; `debug` adds one
+line per request. It never logs the `Authorization` header or request bodies.
+
+The container health check runs `vaultly-platform healthcheck`, which probes
+`/health` on the configured `PLATFORM_BIND`/`PLATFORM_PORT`.
 
 Tokens are loaded once at startup and compared with a constant-time byte loop.
 The admin token must differ from the viewer token. Docker Compose reads `.env`
@@ -130,9 +190,14 @@ curl -X POST -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" \
   -d '{"label":"manual-check"}' http://localhost:8080/v1/admin/record
 ```
 
-`cargo test` runs unit tests for token handling, roles, address parsing,
-persistence, and response payloads. CI additionally builds the service and
-runs an HTTP smoke check covering the 401/403 paths and event persistence.
+`cargo test` runs unit tests for token handling, address parsing and
+persistence, plus in-process router tests for RBAC, security headers,
+pagination, body validation, 404/405/HEAD and error bodies. CI additionally
+builds the service and runs an HTTP smoke check covering the 401/403 paths and
+event persistence, and runs the container image under the Compose hardening
+(`scripts/ci-image-smoke.sh`) to check its health check, user and shutdown.
+`npm run test:worker` runs the same contract cases against the Worker in
+workerd.
 
 ## Continuous integration
 

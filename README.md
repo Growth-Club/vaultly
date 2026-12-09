@@ -44,6 +44,20 @@ export PATH="$HOME/.local/bin:$PATH"
 vaultly
 ```
 
+Then, at your own terminal, set up the owner side in this order:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly init             # create the master password
+VAULTLY_HUMAN_MODE=1 vaultly human approve    # typed password; valid for 15 minutes
+VAULTLY_HUMAN_MODE=1 vaultly keychain store   # let agents unlock (Linux: explicit opt-in)
+```
+
+Agents can list key names and write credentials by default; deploys,
+maintenance scripts, Cloudflare changes and outbound sync each need an owner
+grant (`vaultly policy grant`). v1.2.3 trusts a distrusted TLS root
+(RUSTSEC-2026-0381): upgrade to v1.2.4 once it is released, and read the
+upgrade checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md).
+
 Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
 
 ## The two apps
@@ -56,8 +70,11 @@ Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
 ## Security
 
 Vaultly holds credentials in AES-256-GCM encrypted vaults and gives agents
-approved operations without ever exposing stored values. See the
+approved operations without ever exposing stored values. It is not an
+isolation boundary between programs running as the same OS user; run
+untrusted agents as a separate user or in a sandbox. See the
 [threat model](apps/cli/docs/threat-model.md) and the [agent contract](AGENTS.md).
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Contributing
 

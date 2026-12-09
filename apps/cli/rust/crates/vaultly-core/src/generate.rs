@@ -3,18 +3,45 @@
 
 use rand::Rng;
 
-/// Characters that are safe in URL query strings and shell-quoted contexts
-/// (excludes quotes, backslash, and characters with high ambiguity).
 const ALPHANUMERIC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-const SYMBOLS: &[u8] = b"!@#$%^&*()-_=+[]{};:,.<>?";
+/// Symbol mode adds only RFC 3986 "unreserved" punctuation, so a generated
+/// secret can be pasted into a URL (for example `postgres://u:${PW}@host`),
+/// a query string or a shell single-quoted string without escaping.
+const SYMBOLS: &[u8] = b"-._~";
 
-/// Generate a random secret of `length` characters.
+/// Shortest secret a caller may request. Shorter values are rejected by
+/// [`try_generate_secret`] instead of being silently produced.
+pub const MIN_LENGTH: usize = 16;
+/// Longest secret a caller may request.
+pub const MAX_LENGTH: usize = 4096;
+
+/// Validate a caller-requested length.
+pub fn check_length(length: usize) -> Result<usize, String> {
+    if (MIN_LENGTH..=MAX_LENGTH).contains(&length) {
+        Ok(length)
+    } else {
+        Err(format!(
+            "secret length must be between {MIN_LENGTH} and {MAX_LENGTH} characters (got {length})"
+        ))
+    }
+}
+
+/// Generate a secret of exactly `length` characters, or explain why the
+/// length is not allowed. Use this for any length that comes from a user or
+/// an agent.
+pub fn try_generate_secret(length: usize, use_symbols: bool) -> Result<String, String> {
+    check_length(length).map(|length| generate_secret(length, use_symbols))
+}
+
+/// Generate a random secret of `length` characters, clamped to
+/// [`MIN_LENGTH`]..=[`MAX_LENGTH`]. Intended for fixed internal lengths;
+/// caller-supplied lengths go through [`try_generate_secret`].
 ///
 /// Uses the cryptographic RNG from `rand` (thread_rng → OS entropy).
-/// When `use_symbols` is true, the result includes punctuation but never
-/// characters that break shell single-quoting or URL parsing.
+/// When `use_symbols` is true, the pool also includes `-._~`, which never
+/// need quoting in URLs or shell single quotes.
 pub fn generate_secret(length: usize, use_symbols: bool) -> String {
-    let length = length.clamp(1, 4096);
+    let length = length.clamp(MIN_LENGTH, MAX_LENGTH);
     let mut rng = rand::thread_rng();
     if use_symbols {
         let mut pool = Vec::with_capacity(ALPHANUMERIC.len() + SYMBOLS.len());
@@ -38,7 +65,7 @@ pub fn generate_secret(length: usize, use_symbols: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_secret;
+    use super::{generate_secret, try_generate_secret, MAX_LENGTH, MIN_LENGTH};
 
     #[test]
     fn generates_requested_length() {
@@ -48,8 +75,31 @@ mod tests {
 
     #[test]
     fn clamps_extreme_lengths() {
-        assert_eq!(generate_secret(0, false).len(), 1);
-        assert_eq!(generate_secret(10_000, true).len(), 4096);
+        assert_eq!(generate_secret(0, false).len(), MIN_LENGTH);
+        assert_eq!(generate_secret(10_000, true).len(), MAX_LENGTH);
+    }
+
+    #[test]
+    fn rejects_out_of_range_requested_lengths() {
+        assert!(try_generate_secret(0, false).is_err());
+        assert!(try_generate_secret(MIN_LENGTH - 1, true).is_err());
+        assert!(try_generate_secret(MAX_LENGTH + 1, false).is_err());
+        assert_eq!(
+            try_generate_secret(MIN_LENGTH, false).unwrap().len(),
+            MIN_LENGTH
+        );
+    }
+
+    #[test]
+    fn symbols_are_url_unreserved() {
+        for _ in 0..50 {
+            let s = generate_secret(256, true);
+            assert!(
+                s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b)),
+                "{s}"
+            );
+        }
     }
 
     #[test]
