@@ -4,7 +4,7 @@ export const SITE_URL = "https://usevaultly.dev";
 export const SITE_NAME = "Vaultly";
 export const REPO_URL = "https://github.com/Growth-Club/vaultly";
 export const HOME_DESCRIPTION =
-  "Vaultly is the credential boundary for AI work. Agents request approved operations over MCP while keys stay encrypted on your machine. Completely free and open source (MIT), self-hostable, local-first, and write-only by design.";
+  "Vaultly lets AI agents use your keys without seeing them. Free forever, open source (MIT), and easy to self-host. Your keys stay encrypted on your computer.";
 
 /** Every content route, with the trailing slash that `trailingSlash: true` serves. */
 export const ROUTES = [

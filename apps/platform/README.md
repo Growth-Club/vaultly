@@ -1,10 +1,29 @@
 # Vaultly Platform
 
-Self-hostable platform services for Vaultly (team control plane).
+Free-forever (MIT), self-hostable platform services for Vaultly (team
+control plane). No account, no paid tiers — run it on your own machine.
 
 This app lives in the Vaultly monorepo under `apps/platform/`. Run the
 commands below from that directory (or prefix npm commands with
 `npm --prefix apps/platform`).
+
+## Self-host with Docker (one command)
+
+Anyone can self-host the Platform — no account, nothing to buy. With Docker
+Engine and Compose v2 installed:
+
+```sh
+git clone https://github.com/Growth-Club/vaultly.git
+cd vaultly/apps/platform
+./self-host.sh
+```
+
+The script generates random viewer/admin tokens into `.env` (mode `600`) on
+first run, builds and starts the service on `http://127.0.0.1:8080`, waits
+for `/health`, and prints the CLI login commands. Re-running it reuses the
+existing `.env`. The service binds loopback only; put a TLS-terminating
+reverse proxy in front for remote access. Prefer to configure everything by
+hand? See [Self-hosted](#self-hosted) below.
 
 ## Cloudflare Workers
 
