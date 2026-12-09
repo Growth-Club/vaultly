@@ -1,32 +1,56 @@
-import Nav from "@/components/Nav";
-import Footer from "@/components/Footer";
+import Link from "next/link";
+import { Tag } from "lucide-react";
+import PageHead from "@/components/PageHead";
+import { REPO_URL, pageMetadata } from "@/lib/site";
+
+export const metadata = pageMetadata({
+  title: "Pricing",
+  description: "Vaultly CLI and Vaultly Platform are free, MIT-licensed and self-hosted. Team features such as shared vaults and SSO are on the roadmap, with no pricing yet.",
+  path: "/pricing/",
+});
+
+const tiers = [
+  {
+    name: "Vaultly CLI", price: "Free", desc: "MIT licensed. Runs on your machine with unlimited vaults and secrets.",
+    items: ["AES-256-GCM local vaults", "CLI and MCP server", "Policy-scoped agent operations", "Cloudflare deployment targets", "Hash-chained audit log", "Secret versioning and trash"],
+    cta: { href: "/docs/", label: "Install the CLI" },
+  },
+  {
+    name: "Vaultly Platform", price: "Free", desc: "MIT licensed. Self-host it with Docker Compose or on Cloudflare Workers.",
+    items: ["Service health and version", "Viewer token for status checks", "Admin token for team audit events", "Persistent audit event log"],
+    cta: { href: "/self-hosted/", label: "Set up Platform" },
+  },
+  {
+    name: "Roadmap", price: "Not available", desc: "Ideas under consideration. Nothing here ships today and there is no pricing.",
+    items: ["Shared team vaults", "Change approvals", "Longer audit retention", "SSO, SCIM and SAML", "Managed hosting"],
+    cta: { href: `${REPO_URL}/issues`, label: "Discuss on GitHub" },
+    roadmap: true,
+  },
+];
 
 export default function Pricing() {
-  const tiers = [
-    { name: "Community", price: "Free", desc: "MIT licensed, self-hosted, unlimited vaults and secrets.", featured: false, items: ["AES-256-GCM vaults","CLI + MCP server","Cloudflare integration","Hash-chained audit","Secret versioning + trash","Self-hosted by default"] },
-    { name: "Team", price: "$8", unit: "/user/mo", desc: "Managed control plane (coming).", featured: true, items: ["Shared vaults","Change approvals","Audit retention 90 days","SSO","Priority support"] },
-    { name: "Enterprise", price: "Custom", desc: "Self-host or dedicated, compliance, SLAs.", featured: false, items: ["Compliance support (roadmap)","SCIM + SAML (roadmap)","Custom retention","Dedicated support","On-prem deployment"] },
-  ];
   return (
-    <main className="min-h-screen bg-bg text-fg">
-      <Nav />
-      <div className="pagehead"><h1>Pricing</h1><p>Free and open source. Paid cloud later.</p></div>
-      <div className="container py-12">
-        <div className="grid md:grid-cols-3 gap-6 max-w-5xl mx-auto">
-          {tiers.map((t) => (
-            <div key={t.name} className={`rounded-2xl p-8 border ${t.featured ? "border-emerald-500/40 bg-gradient-to-b from-white/[0.04] to-emerald-500/5 scale-105" : "border-white/8 bg-white/[0.02]"}`}>
-              <h3 className="text-sm font-semibold text-muted uppercase tracking-widest mb-2">{t.name}</h3>
-              <div className="text-5xl font-black tracking-tight mb-1">{t.price}<span className="text-lg text-muted font-medium">{t.unit}</span></div>
-              <p className="text-muted text-sm mb-6">{t.desc}</p>
-              <ul className="space-y-2 mb-8">
-                {t.items.map((i) => <li key={i} className="text-sm text-muted flex items-start gap-2"><span className="text-emerald-400 font-bold">✓</span>{i}</li>)}
-              </ul>
-              <a href={t.name === "Enterprise" ? "mailto:hello@vaultly.dev" : "https://github.com/Growth-Club/vaultly"} className={`btn w-full text-center ${t.featured ? "btn-primary" : ""}`}>{t.name === "Community" ? "Get started" : t.name === "Team" ? "Join waitlist" : "Contact sales"}</a>
-            </div>
-          ))}
+    <>
+      <PageHead eyebrow={<><Tag size={17} aria-hidden="true" />Pricing</>} title="Free and open source." intro="Everything Vaultly ships today is free to use and self-host." />
+      <div className="guide-paper">
+        <div className="frame page-body">
+          <div className="card-grid">
+            {tiers.map((t) => (
+              <article key={t.name} className="paper-card">
+                <h2>{t.name}</h2>
+                <p className="price">{t.price}</p>
+                <p>{t.desc}</p>
+                <ul className={t.roadmap ? "plain-list" : "check-list"}>
+                  {t.items.map((i) => <li key={i}>{i}{t.roadmap && <span className="sr-only"> (roadmap)</span>}</li>)}
+                </ul>
+                {t.cta.href.startsWith("/")
+                  ? <Link className="text-link" href={t.cta.href}>{t.cta.label}</Link>
+                  : <a className="text-link" href={t.cta.href}>{t.cta.label}</a>}
+              </article>
+            ))}
+          </div>
         </div>
       </div>
-      <Footer />
-    </main>
+    </>
   );
 }

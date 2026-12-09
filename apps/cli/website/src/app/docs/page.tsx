@@ -1,6 +1,8 @@
+import Link from "next/link";
 import Quickstart from "@/components/Quickstart";
+import { pageMetadata } from "@/lib/site";
 
-export const metadata = { title: "Vaultly CLI quickstart", description: "Install Vaultly, create a local vault, and list a sample key from your coding agent." };
+export const metadata = pageMetadata({ title: "Vaultly CLI quickstart", description: "Install Vaultly, create a local vault, and list a sample key from your coding agent.", path: "/docs/" });
 
 export default function Docs() {
   const tag = process.env.VAULTLY_RELEASE_TAG;
@@ -10,7 +12,7 @@ export default function Docs() {
       product="CLI"
       title="Give your agent a local vault."
       summary="Install the CLI, create a sample credential, and ask your agent which keys it can use."
-      prerequisites={<>Use {release ? "an Intel or Apple silicon Mac, or x86-64 Linux with glibc, with curl and Bash" : "a macOS or Linux desktop with Git and Rust 1.89 or newer"}. Unlock macOS Keychain or Linux Secret Service. Run the setup commands in your own interactive terminal.</>}
+      prerequisites={<>Use {release ? "an Intel or Apple silicon Mac, or x86-64 Linux with glibc 2.34 or newer (for example Ubuntu 22.04, Debian 12 or RHEL 9), with curl and Bash" : "a macOS or Linux desktop with Git and Rust 1.89 or newer"}. Unlock macOS Keychain or Linux Secret Service. Run the setup commands in your own interactive terminal.</>}
       steps={[
         {
           id: "install", title: "Install the CLI",
@@ -19,14 +21,14 @@ export default function Docs() {
         },
         {
           id: "initialize", title: "Initialize your vault",
-          body: "Approve owner operations, then create a master password. Accept the prompt to store it in your OS credential store so the agent can unlock the vault. If you already have a vault, skip initialization and keep your existing store.",
-          code: "VAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly init",
-          result: <>If you skipped the credential-store prompt, run <code>VAULTLY_HUMAN_MODE=1 vaultly keychain store</code> before continuing.</>,
+          body: "Create a master password, then approve owner operations by typing it again, then store it in your OS credential store so the agent can unlock the vault. Run the three commands in this order; if you accepted the credential-store question during init, the last command simply stores it again. If you already have a vault, skip init and keep your existing store.",
+          code: "VAULTLY_HUMAN_MODE=1 vaultly init\nVAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly keychain store",
+          result: <>The approval lasts 15 minutes; run <code>human approve</code> again when a later owner command asks for it. On Linux, <code>keychain store</code> asks you to opt in after a warning: other programs running as your OS user can read a stored master password. See the <Link href="/security/#master-password">security model</Link>.</>,
         },
         {
           id: "sample-key", title: "List a sample key",
-          body: "Add this disposable sample to a demo vault. Run the list command in default agent mode to see what your agent can discover.",
-          code: "VAULTLY_HUMAN_MODE=1 vaultly add demo -k EXAMPLE_TOKEN -v sample-only\nvaultly list demo --json",
+          body: "Add a disposable sample to a demo vault. Vaultly asks for the value at a hidden prompt; type any placeholder, such as sample-only. Then run the list command in default agent mode to see what your agent can discover.",
+          code: "VAULTLY_HUMAN_MODE=1 vaultly add demo EXAMPLE_TOKEN\nvaultly list demo --json",
           result: <>Look for <code>EXAMPLE_TOKEN</code> in the returned <code>keys</code> array. Run <code>vaultly</code> to open the interactive prompt. Press <code>/</code> to browse commands or type <code>/list demo --json</code> and press Enter.</>,
         },
         {
