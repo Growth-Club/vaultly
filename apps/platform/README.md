@@ -212,6 +212,11 @@ mapping can reach it; the audit log is stored in the `platform-data` volume.
 
 ## Development
 
+The crate declares `rust-version = "1.99"` (see `Cargo.toml`), in step with the
+Docker builder image (`rust:1.99.1-slim-trixie`). An older toolchain fails
+with a clear "requires rustc 1.99" error; use a `1.99` or newer toolchain
+(`rustup toolchain install 1.99`).
+
 ```bash
 export PLATFORM_TOKEN=local-viewer-token PLATFORM_ADMIN_TOKEN=local-admin-token
 export PLATFORM_DATA_DIR=./data
