@@ -5087,68 +5087,68 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         // strip `nodejs_compat` from the deployment and break the Nitro
         // worker (which imports node builtins at module scope).
         let build = |source: &serde_json::Map<String, Value>| -> serde_json::Map<String, Value> {
-                let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
-                if let Some(date) = &target.compatibility_date {
-                    out.insert(
-                        "compatibility_date".to_string(),
-                        Value::String(date.clone()),
-                    );
-                } else if let Some(v) = source.get("compatibility_date") {
-                    out.insert("compatibility_date".to_string(), v.clone());
-                }
-                if !target.compatibility_flags.is_empty() {
-                    out.insert(
-                        "compatibility_flags".to_string(),
-                        Value::Array(
-                            target
-                                .compatibility_flags
-                                .iter()
-                                .map(|f| Value::String(f.clone()))
-                                .collect(),
-                        ),
-                    );
-                } else if let Some(flags) = source
-                    .get("compatibility_flags")
-                    .and_then(Value::as_array)
-                    .filter(|flags| !flags.is_empty())
-                {
-                    out.insert(
-                        "compatibility_flags".to_string(),
-                        Value::Array(flags.clone()),
-                    );
-                }
-                if let Some(v) = source
-                    .get("always_use_latest_compatibility_date")
-                    .filter(|v| !v.is_null())
-                {
-                    out.insert(
-                        "always_use_latest_compatibility_date".to_string(),
-                        v.clone(),
-                    );
-                }
-                if let Some(v) = source.get("fail_open").filter(|v| !v.is_null()) {
-                    out.insert("fail_open".to_string(), v.clone());
-                }
-                if let Some(v) = source.get("usage_model").filter(|v| !v.is_null()) {
-                    out.insert("usage_model".to_string(), v.clone());
-                }
-                if let Some(v) = source.get("env_vars").filter(|v| !v.is_null()) {
-                    out.insert("env_vars".to_string(), v.clone());
-                }
-                let mut d1: serde_json::Map<String, Value> = source
-                    .get("d1_databases")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for binding in &bindings {
-                    d1.insert(
-                        binding.binding.clone(),
-                        serde_json::json!({ "id": binding.database_id }),
-                    );
-                }
-                out.insert("d1_databases".to_string(), Value::Object(d1));
-                out
-            };
+            let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
+            if let Some(date) = &target.compatibility_date {
+                out.insert(
+                    "compatibility_date".to_string(),
+                    Value::String(date.clone()),
+                );
+            } else if let Some(v) = source.get("compatibility_date") {
+                out.insert("compatibility_date".to_string(), v.clone());
+            }
+            if !target.compatibility_flags.is_empty() {
+                out.insert(
+                    "compatibility_flags".to_string(),
+                    Value::Array(
+                        target
+                            .compatibility_flags
+                            .iter()
+                            .map(|f| Value::String(f.clone()))
+                            .collect(),
+                    ),
+                );
+            } else if let Some(flags) = source
+                .get("compatibility_flags")
+                .and_then(Value::as_array)
+                .filter(|flags| !flags.is_empty())
+            {
+                out.insert(
+                    "compatibility_flags".to_string(),
+                    Value::Array(flags.clone()),
+                );
+            }
+            if let Some(v) = source
+                .get("always_use_latest_compatibility_date")
+                .filter(|v| !v.is_null())
+            {
+                out.insert(
+                    "always_use_latest_compatibility_date".to_string(),
+                    v.clone(),
+                );
+            }
+            if let Some(v) = source.get("fail_open").filter(|v| !v.is_null()) {
+                out.insert("fail_open".to_string(), v.clone());
+            }
+            if let Some(v) = source.get("usage_model").filter(|v| !v.is_null()) {
+                out.insert("usage_model".to_string(), v.clone());
+            }
+            if let Some(v) = source.get("env_vars").filter(|v| !v.is_null()) {
+                out.insert("env_vars".to_string(), v.clone());
+            }
+            let mut d1: serde_json::Map<String, Value> = source
+                .get("d1_databases")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for binding in &bindings {
+                d1.insert(
+                    binding.binding.clone(),
+                    serde_json::json!({ "id": binding.database_id }),
+                );
+            }
+            out.insert("d1_databases".to_string(), Value::Object(d1));
+            out
+        };
         let configs = current
             .data
             .get("result")
