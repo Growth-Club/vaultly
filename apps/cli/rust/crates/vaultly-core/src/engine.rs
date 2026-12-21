@@ -2434,6 +2434,13 @@ impl VaultEngine {
         // publish, so first deploys succeed without manual setup.
         self.bootstrap_target_storage(target, ctx).await?;
 
+        // Pages deploys upload files only; sync the D1 bindings declared in
+        // the Wrangler config into the project's deployment_configs so the
+        // worker actually receives env.DB.
+        if target.provider == DeploymentProvider::Pages {
+            self.sync_pages_d1_bindings(target, ctx).await?;
+        }
+
         match target.provider {
             DeploymentProvider::Pages => {
                 let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
@@ -4352,6 +4359,15 @@ deploy script and Wrangler config.",
             form = form.text("branch", branch.clone());
         }
         form = form.text("pages_build_output_dir", target.output_dir.clone());
+        for name in ["_routes.json", "_headers", "_redirects"] {
+            if let Some(bytes) = read_regular_file(&output_dir.join(name), PAGES_MAX_FILE_BYTES)? {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    VaultError::Policy(format!("Pages '{name}' is not valid UTF-8"))
+                })?;
+                form = form.text(name, text);
+            }
+        }
+        // The worker bundle goes last, matching Wrangler's upload order.
         if let Some(js) = &worker_js {
             let (boundary, bundle) = build_pages_worker_bundle(
                 js,
@@ -4367,14 +4383,6 @@ deploy script and Wrangler config.",
                     .map_err(VaultError::CloudflareRequest)?,
             );
         }
-        for name in ["_routes.json", "_headers", "_redirects"] {
-            if let Some(bytes) = read_regular_file(&output_dir.join(name), PAGES_MAX_FILE_BYTES)? {
-                let text = String::from_utf8(bytes).map_err(|_| {
-                    VaultError::Policy(format!("Pages '{name}' is not valid UTF-8"))
-                })?;
-                form = form.text(name, text);
-            }
-        }
         // Deployment creation is a multipart POST and reqwest cannot clone
         // multipart request bodies for retry. It also creates a new remote
         // deployment, so retrying it automatically could create duplicates.
@@ -4387,7 +4395,7 @@ deploy script and Wrangler config.",
         .await?;
         let status = response.status();
         let data: Value = response.json().await?;
-        if !status.is_success() {
+        if !status.is_success() || data.get("success").and_then(Value::as_bool) == Some(false) {
             return Err(VaultError::CloudflareResponse(format!(
                 "Pages deployment failed with HTTP {}: {}",
                 status.as_u16(),
@@ -4395,6 +4403,23 @@ deploy script and Wrangler config.",
             )));
         }
         let result = data.get("result").cloned().unwrap_or_default();
+        if std::env::var("VAULTLY_DEBUG_DEPLOY").is_ok() {
+            eprintln!(
+                "[deploy-debug] status={} success={:?} uses_functions={:?} latest_stage={:?}",
+                status.as_u16(),
+                data.get("success"),
+                result.get("uses_functions"),
+                result.get("latest_stage")
+            );
+            if let Some(errors) = data.get("errors") {
+                eprintln!("[deploy-debug] errors={}", errors);
+            }
+        }
+        if result.is_null() {
+            return Err(VaultError::CloudflareResponse(
+                "Pages deployment returned no result".into(),
+            ));
+        }
         let deployment_id = result.get("id").and_then(Value::as_str).map(str::to_string);
         let url = result
             .get("url")
@@ -5009,6 +5034,182 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         .iter()
         .filter_map(|k| secrets.get(*k).and_then(|v| v.as_str()))
         .collect()
+    }
+
+    /// Sync the D1 bindings declared in a Pages target's Wrangler config
+    /// into the Pages project's production `deployment_configs`. Vaultly's
+    /// file deploy uploads the worker and assets but never touches
+    /// bindings — without this, `event.context.cloudflare.env.DB` is
+    /// undefined and every request 522s. Only D1 bindings declared in the
+    /// target's own config (top level, with a real database_id) are
+    /// written; existing env_vars are preserved and the API's secret
+    /// sentinel is passed through untouched.
+    pub async fn sync_pages_d1_bindings(
+        &mut self,
+        target: &DeploymentTarget,
+        ctx: &CallerContext,
+    ) -> Result<()> {
+        let Some(config_path) = Self::target_config_path(target) else {
+            return Ok(());
+        };
+        let bindings: Vec<_> = wrangler_d1_bindings(&config_path)
+            .map_err(VaultError::Policy)?
+            .into_iter()
+            .filter(|b| b.env.is_none() && !b.database_id.is_empty() && !b.database_name.is_empty())
+            .collect();
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let account_id = self.cf_account_id(&target.vault)?;
+        let path = format!(
+            "/accounts/{}/pages/projects/{}",
+            urlencode(&account_id),
+            path_segment(&target.project)?
+        );
+        let current = self
+            .cloudflare_api(&target.vault, "GET", &path, None, ctx)
+            .await?;
+        if !(200..300).contains(&current.status) {
+            return Err(VaultError::CloudflareResponse(format!(
+                "Pages project lookup failed with HTTP {}",
+                current.status
+            )));
+        }
+        // Build fresh production and preview configs from only writable
+        // fields: the API rejects read-only echoes such as
+        // `build_image_major_version` and `env_vars: null`. Existing
+        // env_vars are carried over verbatim (secret entries keep their
+        // sentinel), and any pre-existing d1_databases entries are
+        // preserved. The API requires `fail_open` to match across both.
+        // Compatibility date/flags come from the target's Wrangler config:
+        // the stored config has been rewritten by Vaultly's sync to
+        // today's date with empty flags, and writing those back would
+        // strip `nodejs_compat` from the deployment and break the Nitro
+        // worker (which imports node builtins at module scope).
+        let build = |source: &serde_json::Map<String, Value>| -> serde_json::Map<String, Value> {
+                let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
+                if let Some(date) = &target.compatibility_date {
+                    out.insert(
+                        "compatibility_date".to_string(),
+                        Value::String(date.clone()),
+                    );
+                } else if let Some(v) = source.get("compatibility_date") {
+                    out.insert("compatibility_date".to_string(), v.clone());
+                }
+                if !target.compatibility_flags.is_empty() {
+                    out.insert(
+                        "compatibility_flags".to_string(),
+                        Value::Array(
+                            target
+                                .compatibility_flags
+                                .iter()
+                                .map(|f| Value::String(f.clone()))
+                                .collect(),
+                        ),
+                    );
+                } else if let Some(flags) = source
+                    .get("compatibility_flags")
+                    .and_then(Value::as_array)
+                    .filter(|flags| !flags.is_empty())
+                {
+                    out.insert(
+                        "compatibility_flags".to_string(),
+                        Value::Array(flags.clone()),
+                    );
+                }
+                if let Some(v) = source
+                    .get("always_use_latest_compatibility_date")
+                    .filter(|v| !v.is_null())
+                {
+                    out.insert(
+                        "always_use_latest_compatibility_date".to_string(),
+                        v.clone(),
+                    );
+                }
+                if let Some(v) = source.get("fail_open").filter(|v| !v.is_null()) {
+                    out.insert("fail_open".to_string(), v.clone());
+                }
+                if let Some(v) = source.get("usage_model").filter(|v| !v.is_null()) {
+                    out.insert("usage_model".to_string(), v.clone());
+                }
+                if let Some(v) = source.get("env_vars").filter(|v| !v.is_null()) {
+                    out.insert("env_vars".to_string(), v.clone());
+                }
+                let mut d1: serde_json::Map<String, Value> = source
+                    .get("d1_databases")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for binding in &bindings {
+                    d1.insert(
+                        binding.binding.clone(),
+                        serde_json::json!({ "id": binding.database_id }),
+                    );
+                }
+                out.insert("d1_databases".to_string(), Value::Object(d1));
+                out
+            };
+        let configs = current
+            .data
+            .get("result")
+            .and_then(|r| r.get("deployment_configs"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let production_source = configs
+            .get("production")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let preview_source = configs
+            .get("preview")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "deployment_configs".to_string(),
+            serde_json::json!({
+                "production": Value::Object(build(&production_source)),
+                "preview": Value::Object(build(&preview_source)),
+            }),
+        );
+        let res = self
+            .cloudflare_api(
+                &target.vault,
+                "PATCH",
+                &path,
+                Some(Value::Object(body)),
+                ctx,
+            )
+            .await?;
+        if !(200..300).contains(&res.status) {
+            return Err(VaultError::CloudflareResponse(format!(
+                "Pages bindings sync failed with HTTP {}: {}",
+                res.status,
+                res.data
+                    .get("errors")
+                    .and_then(|e| e.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("Cloudflare API error")
+            )));
+        }
+        self.audit(
+            "PAGES_BINDINGS_SYNC",
+            &format!(
+                "project={} bindings={}",
+                target.project,
+                bindings
+                    .iter()
+                    .map(|b| b.binding.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            ctx,
+        );
+        Ok(())
     }
 
     /// One authorized Cloudflare API call. Charges `cf_api`; a mutating
@@ -7402,20 +7603,20 @@ fn build_pages_worker_bundle(
     });
     let mut body = Vec::with_capacity(js.len() + 512);
     body.extend_from_slice(
-        format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{}\r\n",
-            metadata,
-            b = boundary
-        )
-        .as_bytes(),
-    );
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{}\r\n",
+                metadata,
+                b = boundary
+            )
+            .as_bytes(),
+        );
     body.extend_from_slice(
-        format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: application/javascript\r\n\r\n",
-            b = boundary
-        )
-        .as_bytes(),
-    );
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"index.js\"; filename=\"index.js\"\r\nContent-Type: text/javascript\r\n\r\n",
+                b = boundary
+            )
+            .as_bytes(),
+        );
     body.extend_from_slice(js);
     body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
     Ok((boundary, body))

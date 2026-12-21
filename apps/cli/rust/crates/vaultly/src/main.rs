@@ -1096,6 +1096,13 @@ enum CfCommand {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
+    /// List the bindings and env vars of one Pages project (names/ids only, never secret values)
+    PagesBindings {
+        name: String,
+        project: String,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
     /// List D1 databases in a CF account
     D1 {
         name: String,
@@ -1977,6 +1984,11 @@ async fn main() {
                 delete,
             } => cmd_cf_secrets(&name, &script_name, list, set, value, value_stdin, delete).await,
             CfCommand::Pages { name, json } => cmd_cf_pages(&name, json).await,
+            CfCommand::PagesBindings {
+                name,
+                project,
+                json,
+            } => cmd_cf_pages_bindings(&name, &project, json).await,
             CfCommand::D1 { name, json } => cmd_cf_storage(&name, StorageListing::D1, json).await,
             CfCommand::R2 { name, json } => cmd_cf_storage(&name, StorageListing::R2, json).await,
             CfCommand::Kv { name, json } => cmd_cf_storage(&name, StorageListing::Kv, json).await,
@@ -4147,6 +4159,86 @@ async fn cmd_cf_pages(name: &str, json: bool) {
             for n in &names {
                 println!("  - {}", n.green());
             }
+        }
+        Err(e) => {
+            eprintln!("{} Failed: {}", "✗".red(), e);
+            exit(1);
+        }
+    }
+}
+
+/// Show a Pages project's bindings (`/pages/projects/{name}/bindings`):
+/// binding names, kinds and non-secret values. Secret bindings are reported
+/// by name only — their values are never fetched or printed.
+async fn cmd_cf_pages_bindings(name: &str, project: &str, json: bool) {
+    let vault_name = cf_vault(name);
+    let mut engine = require_unlock();
+    let account_id = match engine.cf_account_id(&vault_name) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{} Failed: {}", "✗".red(), e);
+            exit(1);
+        }
+    };
+    let path = format!(
+        "/accounts/{}/pages/projects/{}/bindings",
+        vaultly_core::urlencode(&account_id),
+        vaultly_core::urlencode(project)
+    );
+    match engine
+        .cloudflare_api(&vault_name, "GET", &path, None, &target_context())
+        .await
+    {
+        Ok(res) if (200..300).contains(&res.status) => {
+            let data = res.data.get("result").cloned().unwrap_or_default();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap());
+                return;
+            }
+            if !quiet() {
+                println!("☁️  Pages project '{}' bindings:", project);
+            }
+            for (kind, items) in data.as_object().into_iter().flatten() {
+                let Some(items) = items.as_array() else {
+                    println!("  {}: (non-array)", kind);
+                    continue;
+                };
+                for item in items {
+                    let item = item.as_object().map(|m| m.to_owned()).unwrap_or_default();
+                    let binding = item.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                    let id = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let value = item
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let mut line = format!("  {}: {}={}", kind, binding, id.unwrap_or(""));
+                    if let Some(v) = value {
+                        line.push_str(&format!(" value={v}"));
+                    }
+                    if item.get("is_secret").and_then(|v| v.as_bool()) == Some(true) {
+                        line.push_str(" (secret)");
+                    }
+                    println!("{}", line.green());
+                }
+            }
+        }
+        Ok(res) => {
+            eprintln!(
+                "{} Failed: HTTP {} {}",
+                "✗".red(),
+                res.status,
+                res.data
+                    .get("errors")
+                    .and_then(|e| e.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("Cloudflare API error")
+            );
+            exit(1);
         }
         Err(e) => {
             eprintln!("{} Failed: {}", "✗".red(), e);
