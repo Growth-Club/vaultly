@@ -269,6 +269,14 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         description:
             "Delete the repository's synthetic check identities behind their own assertions (Cloudflare credentials only; run backup:d1 first)",
     },
+    ApprovedTargetScript {
+        name: "wrangler:pages-deploy",
+        mutating: true,
+        confirm_word: Some("DEPLOY"),
+        backup_keys: false,
+        description:
+            "Deploy the project's built dist via Wrangler's Pages deployer (diagnostic comparison against Vaultly's upload; Cloudflare credentials only)",
+    },
 ];
 
 /// Look up an approved script by exact name.
