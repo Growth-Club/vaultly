@@ -137,6 +137,24 @@ fn human_only_commands(scratch: &Path) -> Vec<Vec<String>> {
         vec!["policy", "grant", "--op", "run", "cli-agent"],
         vec!["policy", "revoke", "--op", "list", "cli-agent"],
         vec!["policy", "seal"],
+        vec!["policy", "deny", "*", "--op", "deploy"],
+        vec!["policy", "deny", "*", "--op", "deploy", "--remove"],
+        vec!["policy", "validate"],
+        vec!["policy", "validate", &env_file],
+        vec!["approvals", "approve", "apr-1"],
+        vec!["approvals", "approve", "apr-1", "--for", "1h"],
+        vec!["approvals", "deny", "apr-1"],
+        vec!["approvals", "revoke", "--all"],
+        vec![
+            "agent",
+            "add",
+            "bot",
+            "--profile",
+            "deployer",
+            "--all-vaults",
+        ],
+        vec!["agent", "block", "*"],
+        vec!["agent", "unblock", "cli-agent"],
         vec!["trash", "purge", VAULT, "--yes"],
         vec!["unlock"],
         vec!["kill"],
@@ -337,7 +355,7 @@ fn seal_policy(dir: &Path, json: &str) {
     let mut engine = VaultEngine::with_dir(None, dir.to_path_buf());
     engine.load_default_policy_file().expect("load policy");
     engine.unlock(PASSWORD).expect("unlock");
-    engine.update_owner_policy(|_| Ok(())).expect("seal policy");
+    engine.seal_owner_policy().expect("seal policy");
 }
 
 #[test]
@@ -355,7 +373,7 @@ fn human_approve_is_refused_in_agent_mode() {
 }
 
 #[test]
-fn block_message_names_human_approve_when_human_mode_is_requested() {
+fn human_mode_without_a_terminal_is_refused_and_says_who_can_run_it() {
     let dir = seeded_store();
     let out = agent_cmd(dir.path())
         .env("VAULTLY_HUMAN_MODE", "1")
@@ -363,7 +381,12 @@ fn block_message_names_human_approve_when_human_mode_is_requested() {
         .output()
         .expect("spawn vaultly");
     let (_, stderr) = text(&out);
-    assert!(stderr.contains("vaultly human approve"), "{stderr}");
+    assert!(
+        !out.status.success()
+            && stderr.contains("no interactive terminal")
+            && stderr.contains("An owner runs it at a terminal"),
+        "{stderr}"
+    );
     assert_no_leak(&out);
 }
 
@@ -492,4 +515,26 @@ fn agents_can_inspect_but_not_change_executable_pins() {
         "--show must not write pins"
     );
     assert_no_leak(&out);
+}
+
+/// `vaultly … | head` ends quietly instead of printing a crash report.
+#[cfg(unix)]
+#[test]
+fn a_closed_pipe_is_not_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    for args in [["capabilities", "--json"], ["completions", "bash"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vaultly"))
+            .args(args)
+            .env("VAULTLY_DIR", dir.path())
+            .stdout(writer.try_clone().unwrap())
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && shown.is_empty(),
+            "{args:?}: {shown}"
+        );
+    }
 }

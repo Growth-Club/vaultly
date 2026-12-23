@@ -9,6 +9,17 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$("$binary" version)" != "${tag#
   echo 'Tag must match the packaged binary version.' >&2
   exit 1
 fi
+if [[ "$target" == *-linux-gnu ]]; then
+  # The documented minimum. A newer requirement, optional ones included, stops
+  # the release here instead of failing on users' machines.
+  max_glibc=2.34
+  newest=$(objdump -T "$binary" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
+  newest=${newest#GLIBC_}
+  if [[ -z "$newest" || "$(printf '%s\n%s\n' "$newest" "$max_glibc" | sort -V | tail -n 1)" != "$max_glibc" ]]; then
+    echo "The binary needs glibc ${newest:-(unknown)}, but the documented minimum is $max_glibc." >&2
+    exit 1
+  fi
+fi
 name="vaultly-$target-$tag"
 mkdir -p "$out"
 work=$(mktemp -d "$out/.package.XXXXXXXX")

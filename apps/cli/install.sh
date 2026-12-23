@@ -121,7 +121,7 @@ command -v vaultly >/dev/null 2>&1 || die "Install succeeded but 'vaultly' is no
 
 log "Installed: $(command -v vaultly)"
 
-# ── Install shell completions ───────────────────────────────────
+# ── Next steps ──────────────────────────────────────────────────
 SHELL_NAME="$(basename -- "${SHELL:-}")"
 case "$SHELL_NAME" in
   bash)   COMP_SHELL="bash" ;;
@@ -129,34 +129,15 @@ case "$SHELL_NAME" in
   fish)   COMP_SHELL="fish" ;;
   *)      COMP_SHELL="" ;;
 esac
-if [ -n "$COMP_SHELL" ]; then
-  log "Installing ${COMP_SHELL} completions..."
-  # Owner-only: blocked until `vaultly human approve` has run on this machine,
-  # which a fresh machine has not done yet; never let completions abort the
-  # install (stdin is closed so the owner prompt cannot hang it).
-  if ! VAULTLY_HUMAN_MODE=1 vaultly completions "$COMP_SHELL" --install </dev/null; then
-    warn "Completions were not installed (owner approval needed). After step 2 below, run:"
-    warn "  VAULTLY_HUMAN_MODE=1 vaultly completions $COMP_SHELL --install"
-    COMP_SHELL=""
-  fi
-else
-  warn "Could not detect your shell. Install completions manually, e.g.:"
-  warn "  VAULTLY_HUMAN_MODE=1 vaultly completions bash --install   (after human approve)"
-fi
-
-# ── Next steps ──────────────────────────────────────────────────
 say ""
 log "✅ Vaultly installed successfully!"
 say ""
 say "Next steps:"
-say "  1. Initialize:  VAULTLY_HUMAN_MODE=1 vaultly init"
-say "  2. Approve owner commands (interactive terminal, 15 min):  VAULTLY_HUMAN_MODE=1 vaultly human approve"
-say "  3. Store in OS credential store:  VAULTLY_HUMAN_MODE=1 vaultly keychain store"
-say "  4. Add Cloudflare accounts:  VAULTLY_HUMAN_MODE=1 vaultly cf add <name>"
-say "  5. Connect your AI tool (MCP config):"
-say '     { "vaultly": { "command": "vaultly", "args": ["mcp"] } }'
-say ""
+say "  1. See it work with made-up credentials:  vaultly demo"
+say "  2. Create your store:                     VAULTLY_HUMAN_MODE=1 vaultly init"
+say "  3. Store a credential:                    VAULTLY_HUMAN_MODE=1 vaultly add <vault> <KEY>"
+say "  4. Connect your AI tool:                  vaultly mcp install --client <client>"
 if [ -n "$COMP_SHELL" ]; then
-  say "  Restart your shell (or open a new terminal) to enable completions."
+  say "  Optional, shell completions:              VAULTLY_HUMAN_MODE=1 vaultly completions $COMP_SHELL --install"
 fi
 say ""

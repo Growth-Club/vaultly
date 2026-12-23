@@ -1,0 +1,19 @@
+[package]
+name = "vaultly-bench"
+description = "Reproducible scenarios about Vaultly's behaviour and speed, on made-up data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# Not part of any release. The dependencies have no test features, so stores
+# use the real key derivation.
+[dependencies]
+vaultly-core = { path = "../vaultly-core" }
+vaultly-mcp = { path = "../vaultly-mcp" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tempfile = "3"

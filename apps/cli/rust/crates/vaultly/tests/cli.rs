@@ -103,6 +103,17 @@ fn run(args: &[&str]) -> Output {
     bin().args(args).output().expect("spawn vaultly binary")
 }
 
+/// Run without owner mode and without a terminal, like an agent.
+fn run_as_agent(args: &[&str]) -> Output {
+    bin()
+        .env_remove("VAULTLY_HUMAN_MODE")
+        .env_remove("VAULTLY_ALLOW_NON_TTY_HUMAN")
+        .stdin(std::process::Stdio::null())
+        .args(args)
+        .output()
+        .expect("spawn vaultly binary")
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -305,6 +316,11 @@ fn rotate_expired_rotates_and_clears_expiry() {
     // clears it explicitly.
     let rotated = run(&["rotate", VAULT, "--expired", "--no-expiry"]);
     assert_ok(&rotated);
+    assert!(
+        stdout(&rotated).contains("Only Vaultly's copy changed"),
+        "a local replacement is not an upstream rotation: {}",
+        stdout(&rotated)
+    );
     let out = stdout(&rotated);
     assert!(
         out.contains(OLD),
@@ -324,6 +340,34 @@ fn rotate_expired_rotates_and_clears_expiry() {
         "stdout: {}",
         stdout(&again)
     );
+}
+
+#[test]
+fn a_credential_its_provider_issued_is_never_replaced_with_a_random_value() {
+    let _env = VaultlyEnv::new();
+    assert_ok(&run(&["init"]));
+    for key in ["CLOUDFLARE_API_TOKEN", "VERCEL_TOKEN", "SESSION_KEY"] {
+        let expired = ["--expires", "2000-01-01T00:00:00Z"];
+        assert_ok(&run(&[
+            &["add", "cf-app", "-k", key, "-v", SECRET],
+            &expired[..],
+        ]
+        .concat()));
+    }
+    let one = run(&["rotate", "cf-app", "CLOUDFLARE_API_TOKEN"]);
+    assert_fails(&one);
+    assert!(stderr(&one).contains("comes from Cloudflare"));
+
+    // The bulk form replaces the others, names what it left, and is not a
+    // success: those credentials are still expired.
+    let all = run(&["rotate", "cf-app", "--expired", "--no-expiry"]);
+    assert_fails(&all);
+    assert!(stdout(&all).contains("cf-app/SESSION_KEY rotated"));
+    assert!(stderr(&all).contains("cf-app/VERCEL_TOKEN is expired and was left alone"));
+    let value = run(&["get", "cf-app", "CLOUDFLARE_API_TOKEN"]);
+    assert_eq!(stdout(&value).trim(), SECRET);
+    let health = run(&["health", "cf-app", "--json"]);
+    assert_eq!(stdout(&health).matches("\"expired\"").count(), 2);
 }
 
 // ─── doctor ─────────────────────────────────────────────────
@@ -1100,20 +1144,11 @@ fn killswitch_survives_agent_unlock_until_the_owner_reopens() {
     assert_ok(&out);
     assert!(stdout(&out).contains("vaultly unlock"), "{}", stdout(&out));
 
-    let agent = |args: &[&str]| {
-        bin()
-            .env_remove("VAULTLY_HUMAN_MODE")
-            .env_remove("VAULTLY_ALLOW_NON_TTY_HUMAN")
-            .stdin(std::process::Stdio::null())
-            .args(args)
-            .output()
-            .expect("spawn vaultly binary")
-    };
     // An agent that holds the password cannot lift the killswitch.
-    let out = agent(&["list", "app"]);
+    let out = run_as_agent(&["list", "app"]);
     assert_fails(&out);
     assert!(stderr(&out).contains("vaultly unlock"), "{}", stderr(&out));
-    let out = agent(&["list", "app"]);
+    let out = run_as_agent(&["list", "app"]);
     assert_fails(&out);
 
     let out = run(&["unlock"]);
@@ -1123,7 +1158,7 @@ fn killswitch_survives_agent_unlock_until_the_owner_reopens() {
         "{}",
         stdout(&out)
     );
-    assert_ok(&agent(&["list", "app"]));
+    assert_ok(&run_as_agent(&["list", "app"]));
 }
 
 #[test]
@@ -1174,13 +1209,18 @@ fn schedule_print_emits_cron_and_systemd_without_values() {
     assert_ok(&run(&["init"]));
     assert_ok(&run(&["add", "personal", "-k", "TOKEN", "-v", SECRET]));
 
-    let out = run(&["schedule", "print", "--format", "cron", "--at", "04:05"]);
+    // A vault is always named: replacing every expired credential with a
+    // random value would break the ones a provider issued.
+    assert_fails(&run(&["schedule", "print"]));
+    let cron = ["--vault", "personal", "--format", "cron", "--at", "04:05"];
+    let out = run(&[&["schedule", "print"], &cron[..]].concat());
     assert_ok(&out);
+    assert!(stdout(&out).contains("the provider never learns the new value"));
     assert!(stdout(&out).contains("5 4 * * *"), "{}", stdout(&out));
     assert!(stdout(&out).contains("rotate personal --expired"));
     assert!(!stdout(&out).contains(SECRET));
 
-    let out = run(&["schedule", "print", "--format", "systemd"]);
+    let out = run(&["schedule", "print", "--vault", "personal"]);
     assert_ok(&out);
     assert!(stdout(&out).contains("OnCalendar=*-*-* 03:15:00"));
     assert!(stdout(&out).contains("ExecStart="));
@@ -1191,10 +1231,12 @@ fn mcp_install_prints_and_writes_client_config() {
     let env = VaultlyEnv::new();
     let out = run(&["mcp", "install", "--client", "vscode"]);
     assert_ok(&out);
-    assert!(stdout(&out).contains("\"servers\""));
+    assert!(stdout(&out).contains(".copilot/mcp-config.json"));
+    assert!(stdout(&out).contains("\"mcpServers\""));
     assert!(stdout(&out).contains("\"vaultly\""));
 
-    let path = env.dir().join("vscode-mcp.json");
+    // The workspace file older VS Code versions read keeps its own format.
+    let path = env.dir().join(".vscode/mcp.json");
     let out = run(&[
         "mcp",
         "install",
@@ -1208,6 +1250,41 @@ fn mcp_install_prints_and_writes_client_config() {
     let parsed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(parsed["servers"]["vaultly"]["args"][0], "mcp");
+
+    // Clients that can add a server themselves get that command first.
+    let out = run(&["mcp", "install", "--client", "claude-code"]);
+    assert_ok(&out);
+    assert!(
+        stdout(&out).contains("claude mcp add --scope user vaultly"),
+        "{}",
+        stdout(&out)
+    );
+    // The server finds the same store the command was run with.
+    assert!(stdout(&out).contains("VAULTLY_DIR"), "{}", stdout(&out));
+
+    // A file Vaultly cannot merge safely stays as it is.
+    let path = env.dir().join("settings.json");
+    let original = "// my settings\n{\"theme\": \"dark\"}\n";
+    std::fs::write(&path, original).unwrap();
+    let out = run(&[
+        "mcp",
+        "install",
+        "--client",
+        "zed",
+        "--write",
+        "--path",
+        path.to_str().unwrap(),
+    ]);
+    assert_fails(&out);
+    assert!(stderr(&out).contains("context_servers"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let out = run(&["mcp", "install", "--client", "codex", "--write"]);
+    assert_fails(&out);
+    assert!(
+        stderr(&out).contains("[mcp_servers.vaultly]"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -1520,6 +1597,25 @@ fn destructive_commands_report_not_found_and_errors() {
     assert!(!std::fs::read_to_string(kept[0].path())
         .unwrap()
         .contains(SECRET));
+
+    // It comes back with its values, and the store still trusts its files.
+    assert_fails(&run(&["trash", "restore", "never-existed"]));
+    assert!(stdout(&run(&["trash", "list"])).contains("app"));
+    assert_ok(&run(&["trash", "restore", "app"]));
+    assert_eq!(stdout(&run(&["get", "app", "TOKEN"])).trim(), SECRET);
+    assert_ok(&run(&["integrity"]));
+    assert_eq!(
+        std::fs::read_dir(env.dir().join("deleted-vaults"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // A vault that exists is never replaced by an old copy.
+    assert_ok(&run_stdin(&["delete", "app"], "y\n"));
+    assert_ok(&run(&["add", "app", "-k", "NEWER", "-v", SECRET]));
+    let refused = run(&["trash", "restore", "app"]);
+    assert_fails(&refused);
+    assert!(stderr(&refused).contains("exists"), "{}", stderr(&refused));
 }
 
 #[test]
@@ -1662,11 +1758,22 @@ fn init_reset_needs_typed_confirmation_and_spares_unknown_files() {
     assert!(stderr(&out).contains("notes.txt"), "{}", stderr(&out));
     assert!(env.dir().join("vaults/app.vault").exists());
 
-    // With only Vaultly's own files, the reset starts over.
+    // With only Vaultly's own files, the reset starts over. That includes what
+    // a store collects when an owner and an agent use it.
     std::fs::remove_file(env.dir().join("notes.txt")).unwrap();
+    assert_ok(&run(&["policy", "grant", "mcp-agent", "--op", "deploy"]));
+    assert_ok(&run_as_agent(&["list", "app"]));
+    std::fs::write(env.dir().join("executable-pins.json"), "{}").unwrap();
+    let export = env.dir().join("exports/app.vaultly");
+    std::fs::create_dir(env.dir().join("exports")).unwrap();
+    std::fs::write(&export, "encrypted").unwrap();
+    let used = ["rate-limit.json", "agent-policy.json.mac"].map(|name| env.dir().join(name));
+    assert!(used.iter().all(|file| file.exists()));
     let out = run_stdin(&["init"], &format!("y\n{dir}\n"));
     assert_ok(&out);
     assert!(!env.dir().join("vaults/app.vault").exists());
+    assert!(!used.iter().any(|file| file.exists()));
+    assert!(export.exists());
     assert!(!stdout(&out).contains("NEVER stored"), "{}", stdout(&out));
 }
 
@@ -1706,7 +1813,7 @@ fn kill_points_to_the_real_recovery_procedure() {
     let out = run_stdin(&["kill"], "y\n");
     assert_ok(&out);
     let text = stdout(&out);
-    assert!(text.contains("vaultly human approve"), "{text}");
+    assert!(text.contains("vaultly unlock"), "{text}");
     assert!(!text.contains("re-enable: vaultly init"), "{text}");
 }
 

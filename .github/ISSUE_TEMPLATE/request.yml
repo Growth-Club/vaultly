@@ -1,0 +1,23 @@
+name: An operation or provider is missing
+description: Something you would like an agent to do without getting the credential.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: job
+    attributes:
+      label: What should the agent be able to do?
+      description: The job, not the design. For example "put a new API key into my Fly.io app".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+      description: Tools and commands, and where the credential ends up.
+    validations:
+      required: true
+  - type: textarea
+    id: limits
+    attributes:
+      label: What should it never do?
+      description: What would be the worst outcome if an agent used it wrongly?

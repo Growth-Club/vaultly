@@ -1,0 +1,31 @@
+{
+  "version": 4,
+  "salt": "6ef2eb30e461ebf36cb896ad1a3dbf23bb818ac0485a9254418d4b831b3327df",
+  "verifier": {
+    "iv": "bcec383acec95e75bcd04aa865823532",
+    "authTag": "d872eacd069dfdecbe0eab729e9b3db3",
+    "ciphertext": "517a1d342d09b263a878"
+  },
+  "createdAt": "2026-12-22T21:55:57.070Z",
+  "kdf": {
+    "algorithm": "pbkdf2-sha256",
+    "iterations": 600000
+  },
+  "vaultSet": {
+    "entries": {
+      "history/demo": {
+        "generation": 1797976559135
+      },
+      "trash/demo": {
+        "generation": 1797976559142
+      },
+      "vault/cf-old": {
+        "generation": 1797976559170
+      },
+      "vault/demo": {
+        "generation": 1797976559149
+      }
+    },
+    "mac": "6225a40fc1393960dac2510fc235318b2bce0786138fc86c830dbf6d3c3320ae"
+  }
+}

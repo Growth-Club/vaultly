@@ -1,118 +1,245 @@
 # Vaultly CLI reference
 
-Vaultly is a local encrypted credential store for personal credentials and
-Cloudflare. Agent mode is the default. Human-only commands require
-`VAULTLY_HUMAN_MODE=1`; agents never receive raw secret values.
+Vaultly keeps credentials encrypted on this machine and uses them for you and
+for AI agents. Without `VAULTLY_HUMAN_MODE=1` every command runs as an agent
+would run it: no prompts, and no stored value in any answer.
+
+This page describes the source tree. [CHANGELOG.md](../CHANGELOG.md) lists what
+is newer than the latest release.
 
 ## Interactive terminal
 
-Run `vaultly` to open an interactive command session on macOS or Linux. Press `/` to search
-the CLI command tree or type a full command, such as `/target list --json`.
-Use ↑/↓ to highlight a suggestion and Tab to insert it. Type `-` after a
-command to see its options. For example, `/target list --j` completes to
-`/target list --json`. You can also move the cursor back and complete a flag
-while keeping the arguments after it. Enter submits the command. If an argument
-is missing, its name appears beneath the draft so you can fill it in.
-Ctrl-W erases the preceding word, Ctrl-U erases to the start of the line, and
-Ctrl-K erases to the end. Esc clears the draft.
-Use `/help <command>` for arguments and options, and `/quit` to exit.
-Use `/vaults` to open the metadata browser and Esc to return to the prompt.
-Command output stays in terminal scrollback. For a running `/mcp` stdio server,
-press Ctrl-D on an empty line to close its input and return. Explicit `vaultly tui` also opens the session. With redirected input or
-output, bare `vaultly` prints CLI help.
+Run `vaultly` on macOS or Linux to open a session. Type `/` to search commands,
+or type one, such as `/target list --json`. ↑/↓ choose a suggestion, Tab
+inserts it, Enter runs it, `/help <command>` explains it and `/quit` leaves.
+Ctrl-W erases a word, Ctrl-U to the start of the line, Ctrl-K to its end. The
+output stays in the terminal's scrollback. While `/mcp` runs, Ctrl-D on an empty
+line ends it. With redirected input or output, `vaultly` prints its help.
 
-## Human setup
+`/vaults` opens a full-screen browser. It shows names, dates and states, never
+a stored value.
 
-```bash
-VAULTLY_HUMAN_MODE=1 vaultly init            # an empty store; no approval needed yet
-VAULTLY_HUMAN_MODE=1 vaultly human approve   # typed password; expires after 15 min (--minutes N, max 1440)
-VAULTLY_HUMAN_MODE=1 vaultly keychain store  # Linux: confirms the same-user auto-unlock opt-in
-VAULTLY_HUMAN_MODE=1 vaultly add personal EXAMPLE_TOKEN   # value from a hidden prompt
-```
+| Key | View |
+|---|---|
+| `v` | Vaults. Enter shows a vault's credential names and expiry dates |
+| `a` | Approval requests. Enter reads one, `y` approves, `n` denies, `x` takes an approval back |
+| `l` | Activity: what agents and you did, newest first. Enter shows the receipt |
+| `h` | Credentials that expire soon or have expired |
+| `t` | Deployment targets. Enter runs the read-only preflight |
+| `p` | The connected Platform |
 
-`VAULTLY_HUMAN_MODE=1` grants owner mode only with an unexpired approval for
-this store and a terminal; otherwise the command is blocked and the message
-names `vaultly human approve`. `human approve` itself is refused in agent mode
-and asks for the master password typed at the terminal. `get`, `env`,
-plaintext `export`, `run`, `backup`, `policy grant/revoke/seal` and `unlock`
-also need the typed password (never the OS credential-store copy or
-`VAULTLY_MASTER_PASSWORD`); `delete <vault>`, `cf remove` and `restore` ask
-for it too.
+`j`/`k` or the arrows move, `f` filters, `r` refreshes, `u` unlocks with the
+typed master password, `/` returns to the commands and Esc goes back. A new
+request rings the terminal's bell and shows up in every view. The browser only
+looks; an action runs the ordinary command, with the same proof as below.
 
-## Agent grants
-
-MCP tool calls run as `mcp-agent`; the agent-mode CLI runs as `cli-agent`.
-The owner can run an MCP server under its own identity with
-`vaultly mcp --agent <name>` (`vaultly mcp install --agent <name>` writes it
-into the client configuration); entries under that name then apply. Named
-entries must state `allowed_vaults` (a sealed entry without it gets no
-vaults); `"forbid_global_key": true` refuses Cloudflare calls, deploy and exec
-for that agent when only the global API key and email are available.
-The default allows `list`, `read_keys`, `write`, `delete` and `cf_api`
-(read-only Cloudflare calls). Everything else is an owner grant: `deploy`
-(target adoption, preflight, deploy), `cf_write` (Worker secret set/delete,
-DNS upsert/delete), `run` (every `exec` script), `export_encrypted`,
-`github_sync`/`secret_sync` (with an exact `--sync-*` rule) and
-`delete_vault`. `policy grant`/`revoke`/`seal` seal `agent-policy.json`; an
-unsealed file only narrows the default. `VAULTLY_AGENT_POLICY` can only
-narrow these grants.
+## Set up
 
 ```bash
-VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
-VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op cf_write --vault cf-example
-VAULTLY_HUMAN_MODE=1 vaultly policy grant cli-agent --op run --vault cf-example
-VAULTLY_HUMAN_MODE=1 vaultly policy revoke mcp-agent --op deploy
-VAULTLY_HUMAN_MODE=1 vaultly policy seal     # sign a hand-edited agent-policy.json
-vaultly policy list
+VAULTLY_HUMAN_MODE=1 vaultly init                        # choose the master password
+VAULTLY_HUMAN_MODE=1 vaultly add my-app API_TOKEN        # the value comes from a hidden prompt
+vaultly mcp install --client claude-code                 # connect an agent (see clients.md)
 ```
 
-`vaultly kill` (human mode) writes the killswitch marker, clears the OS
-credential-store entry and revokes the approval. Agent unlocks are refused
-until the owner re-opens the vault at a terminal:
+`init` offers to store the master password in the operating system's
+credential store, so that agents can unlock without it. You can do that later
+with `VAULTLY_HUMAN_MODE=1 vaultly keychain store`. `vaultly status` shows what
+is set up, and `vaultly demo` plays the whole workflow on a made-up project
+without touching anything of yours.
+
+## Who runs a command
+
+Without `VAULTLY_HUMAN_MODE=1` a command runs as the agent identity
+`cli-agent`: it never prompts, and it sees and does only what the policy
+allows.
+
+`VAULTLY_HUMAN_MODE=1` asks for owner mode. It also needs a terminal and proof
+that you are the owner:
+
+| Command | Proof |
+|---|---|
+| Reading a value, changing permissions or credentials, most owner commands | The master password, typed at the terminal |
+| Taking access away: `kill`, `approvals deny`, `approvals revoke`, `keychain remove`, `human revoke` | At most a `y`, so that it works in a hurry |
+| Looking at requests, receipts and `status` | Nothing: they show names and never a value |
+
+To skip typing the password for a while, run
+`VAULTLY_HUMAN_MODE=1 vaultly human approve`. It asks for the password once and
+lasts 15 minutes (`--minutes`, at most 1440). `get`, `env`, plaintext `export`,
+`run`, `backup`, `delete <vault>`, `cf remove`, `restore`, and everything that
+changes what agents may do ask for the typed password even then.
+`VAULTLY_MASTER_PASSWORD` and the stored copy never count as proof.
+
+## Agents and their permissions
+
+MCP tools run as `mcp-agent`, or as the name in `vaultly mcp --agent <name>`.
+The agent-mode CLI runs as `cli-agent`. By default an agent may list vaults and
+credential names, store, rotate and delete credentials, and read Cloudflare
+resources. It can never read a value.
 
 ```bash
-VAULTLY_HUMAN_MODE=1 vaultly human approve
-VAULTLY_HUMAN_MODE=1 vaultly unlock            # typed password
-VAULTLY_HUMAN_MODE=1 vaultly keychain store    # for agent auto-unlock again
+export VAULTLY_HUMAN_MODE=1                              # in your own terminal only
+
+vaultly agent add claude-code --profile deployer --vault acme-staging
+vaultly policy grant claude-code --op deploy --target acme-web-staging --for 8h
+vaultly policy grant claude-code --op cf_write --vault acme-staging --dry-run
+vaultly policy deny '*' --op delete_vault                # wins over every grant and approval
+vaultly policy revoke claude-code --op deploy
+vaultly agent block claude-code                          # stops it at once; `unblock` undoes it
 ```
 
-Never use `vaultly init` to recover: on an existing store it deletes every
+| Profile | Permissions |
+|---|---|
+| `read-only` | See names, expiry dates and cloud resources |
+| `developer` | The same, and store, rotate and delete credentials (the default) |
+| `deployer` | Read-only, plus deploy registered targets |
+| `ci` | Deployer, plus the approved maintenance scripts |
+
+To see what a policy means:
+
+```bash
+vaultly agent list                                       # every identity
+vaultly agent inspect claude-code                        # its permissions, vault by vault
+vaultly policy explain deploy_target --agent claude-code --target acme-web
+vaultly policy validate                                  # errors, and rules that may surprise you
+```
+
+`policy grant` changes nothing with `--dry-run`. `--vault` limits a grant to one
+vault, `--target` to one deployment target, and `--for` ends it. Outbound sync
+also needs an exact rule (`--sync-key`, `--sync-dest`, and `--sync-name`,
+`--sync-env` or `--sync-team`). The policy file and its seal are described in
+[config.md](config.md#agent-policy-grants).
+
+### Approvals
+
+An agent without a grant can ask for one operation. Over MCP it calls
+`approval_request`; in the CLI:
+
+```bash
+vaultly approvals request --reason "release 2.4" deploy acme-web
+```
+
+You decide at a terminal:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly approvals                   # what is waiting
+VAULTLY_HUMAN_MODE=1 vaultly approvals show <ID>         # exactly what it would do
+VAULTLY_HUMAN_MODE=1 vaultly approvals approve <ID>      # once, within 60 minutes
+VAULTLY_HUMAN_MODE=1 vaultly approvals approve <ID> --for 2h
+VAULTLY_HUMAN_MODE=1 vaultly approvals deny <ID> --reason "after the freeze"
+VAULTLY_HUMAN_MODE=1 vaultly approvals revoke <ID>       # or --all
+```
+
+An approval covers only the operation it shows. If the target, account,
+project, branch, directory, build command, Git revision or script is different
+when the agent acts, the approval does not apply. A request waits for 24 hours.
+In the interactive terminal, press `a` in `/vaults` to see new requests as they
+arrive.
+
+## Projects and environments
+
+`vaultly.json` in the root of a repository says which vault belongs to which
+environment and which credentials it needs. It holds names only, so commit it:
+
+```json
+{
+  "project": "acme",
+  "required": ["DATABASE_URL"],
+  "environments": {
+    "staging": { "vault": "acme-staging", "targets": ["acme-web-staging"] },
+    "production": {
+      "vault": "acme-production",
+      "required": ["STRIPE_SECRET_KEY"],
+      "targets": ["acme-web", "acme-api"]
+    }
+  }
+}
+```
+
+```bash
+vaultly project init --env staging=acme-staging --env production=acme-production
+vaultly project check                                    # what is missing or expired, by environment
+vaultly project check production --json                  # exit code 1 when something is missing
+vaultly project diff staging production                  # credential names only one of them has
+```
+
+`project init` takes the required names from `.env.example`, `.env.sample` or
+`.env.template`, never the values. The file grants nothing. There is no default
+environment, so no command picks production for you. Agents get the same check
+from `project_check`, and a preflight reports missing credentials of the
+target's environment.
+
+## Health, copies and receipts
+
+```bash
+vaultly health                                           # expired and expiring, and what uses each one
+vaultly sync status                                      # copies that are older than the vault
+vaultly receipts --since 7d --state failed
+vaultly receipts show <OPERATION_ID>
+vaultly audit --verify
+```
+
+`health` shows a credential that expires within 14 days as expiring soon.
+Vaultly replaces its own copy only: get the new value from the provider, store
+it, sync the copies again and revoke the old value at the provider.
+
+A receipt says what a deploy, script, copy, Worker secret change, encrypted
+export or vault deletion did, what allowed it, what the provider confirmed and
+whether it is safe to run again. Its states are in
+[mcp-tools.md](mcp-tools.md#results). Receipts are part of the audit log on
+this machine and reach as far back as that log.
+
+## Killswitch
+
+`VAULTLY_HUMAN_MODE=1 vaultly kill` stops every Vaultly process, removes the
+stored master password and revokes the owner approval. Nothing unlocks until
+you re-open the vault:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly unlock                      # typed master password
+VAULTLY_HUMAN_MODE=1 vaultly keychain store              # lets agents unlock again
+```
+
+Never run `vaultly init` to recover: on an existing store it deletes every
 vault.
 
-Human-only operations include initialization, plaintext reads/exports,
-deletion, Cloudflare account registration, and legacy explicit target
-registration. Agents manage credentials through the write-only MCP tools and
-use dynamic target adoption. The OS credential store (macOS Keychain / Linux
-Secret Service) is the preferred unlock bridge for agents.
-
-## Core commands
+## Credentials in detail
 
 | Command | Purpose |
 |---|---|
-| `vaultly init` | Create the local encrypted store |
-| `vaultly add <VAULT> <KEY>` | Store or update a credential from a hidden prompt (`--ttl`/`--expires` optional). `-k/--key` still works; `-v` warns because argv values land in shell history and the process list. `--value-stdin` reads the value from the first stdin line; owner presence and every confirmation then use the controlling terminal, so it works from an owner's shell (`pass show x | VAULTLY_HUMAN_MODE=1 vaultly add app KEY --value-stdin`) but not from a process without a terminal |
-| `vaultly get <VAULT> <KEY>` | Read a credential in human mode only |
-| `vaultly list [VAULT] [--json]` | List vaults or credential names |
-| `vaultly inspect <VAULT>` | Show metadata and credential names |
-| `vaultly stats` | Show aggregate metadata |
-| `vaultly status` | Show lock/session status |
-| `vaultly delete <VAULT> [KEY]` | Delete a credential (to the trash) or a whole vault (typed password; an encrypted copy goes to `deleted-vaults/`) |
-| `vaultly env <VAULT> [--keys A,B]` | Print shell `export` lines (human-only, typed password). Keys that are not shell identifiers or that name code-executing variables (`PATH`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, ...) are skipped unless named with `--keys` |
-| `vaultly run <VAULT> [--keys A,B] -- <CMD>` | Run a command with injected values (human-only, typed password; same name filtering as `env`; injected and skipped names go to stderr) |
+| `vaultly add <VAULT> <KEY>` | Store or update a credential from a hidden prompt (`--ttl`/`--expires` optional). `-k/--key` still works; `-v` warns because argv values land in shell history and the process list. `--value-stdin` reads the value from the first stdin line; the password and every confirmation then use the controlling terminal, so it works from an owner's shell (`pass show x \| VAULTLY_HUMAN_MODE=1 vaultly add app KEY --value-stdin`) but not from a process without a terminal |
+| `vaultly get <VAULT> <KEY>` | Read a credential (owner only) |
+| `vaultly delete <VAULT> [KEY]` | Delete a credential (to the trash) or a whole vault (an encrypted copy is kept; `trash restore <VAULT>` brings it back) |
+| `vaultly env <VAULT> [--keys A,B]` | Print shell `export` lines (owner only). Keys that are not shell identifiers or that name code-executing variables (`PATH`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, ...) are skipped unless named with `--keys` |
+| `vaultly run <VAULT> [--keys A,B] -- <CMD>` | Run a command with injected values (owner only; same name filtering as `env`; injected and skipped names go to stderr) |
 | `vaultly import <FILE> [--vault NAME]` | Import personal credentials (.env, .json, .yaml, .csv; `--encrypted` for an export blob) |
-| `vaultly export <VAULT> <FILE> [--encrypted] [--force]` | Plaintext export (human-only, typed password) or an encrypted portable blob; refuses an existing file unless `--force` |
+| `vaultly export <VAULT> <FILE> [--encrypted] [--force]` | Plaintext export (owner only) or an encrypted portable blob; refuses an existing file unless `--force` |
 | `vaultly generate [-l N] [-s]` (alias `gen`) | Print a fresh random value (16–4096 characters) in any mode; it is not stored. Agents should use `vault_generate`/`vault_rotate`, which never return the value |
-| `vaultly rotate <VAULT> <KEY>` / `--expired` | Replace an existing credential without displaying it. Never creates a key unless `--create`; the old value goes to history; the credential keeps its lifetime unless `--ttl`/`--expires`/`--no-expiry` |
-| `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle (typed password) / restore it (human-only; asks for the password; restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
-| `vaultly integrity [--json]` | Owner-only: check the vault-set seal (rolled-back, reappearing or missing files); exits 1 on issues. `--accept --confirm ACCEPT` (human-only, typed password) re-seals the files as they are |
-| `vaultly policy list\|grant\|revoke\|seal` | Inspect or change the sealed agent policy |
-| `vaultly human approve\|revoke\|status` | Mint, revoke or show the expiring owner approval |
-| `vaultly keychain store\|remove\|status` | Manage OS credential-store auto-unlock (macOS Keychain / Linux Secret Service) |
-| `vaultly kill` | Killswitch: stop every Vaultly process, clear the credential-store entry, revoke the approval |
-| `vaultly unlock` | Re-open the vault after `kill` (owner, typed password) |
-| `vaultly completions <SHELL> [--install]` | Print or install shell completions (bash/zsh/fish) |
-| `vaultly doctor [--json]` | Diagnose local setup |
-| `vaultly version` | Print the installed version |
+| `vaultly rotate <VAULT> <KEY>` / `--expired` | Replace an existing credential without displaying it. Changes only Vaultly's copy, not the credential at its provider. Never creates a key unless `--create`; the old value goes to history; the credential keeps its lifetime unless `--ttl`/`--expires`/`--no-expiry` |
+| `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle / restore it (restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. On a new machine, restore into an empty store with the backup's password; no `init` first. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
+| `vaultly backup --check <FILE>` | Open a backup with its password and count what it holds, without restoring it. See [recovery.md](recovery.md) |
+| `vaultly trash list [VAULT]` / `trash restore <VAULT> [KEY]` / `trash purge <VAULT>` | List, bring back or finally delete what `delete` removed. Without a key, `restore` brings back a whole deleted vault |
+| `vaultly integrity [--json]` | Check the vault-set seal (rolled-back, reappearing or missing files); exits 1 on issues. `--accept --confirm ACCEPT` (owner only) re-seals the files as they are |
+
+### Moving from another tool
+
+Every tool below can write a `.env` file, and `vaultly import` reads it. Look first
+with `--dry-run`, which prints the names it found and stores nothing:
+
+```bash
+umask 077                                            # the file is readable by you only
+doppler secrets download --no-file --format env > move.env   # Doppler
+infisical export > move.env                                  # Infisical
+bws secret list --output env > move.env                      # Bitwarden Secrets Manager
+
+export VAULTLY_HUMAN_MODE=1
+vaultly import move.env --vault app-staging --dry-run
+vaultly import move.env --vault app-staging --delete-after
+```
+
+`--delete-after` overwrites and removes the file, but only if every line was
+understood. A name that already exists gets the new value and keeps the old one in its
+history. Run the first command yourself, not through an agent: until the file is
+gone, anything that runs as you can read it.
 
 ## Cloudflare commands
 
@@ -122,6 +249,7 @@ vaultly cf list
 vaultly cf remove <NAME>
 vaultly cf zones <NAME>
 vaultly cf pages <NAME>
+vaultly cf pages-bindings <NAME> <PROJECT>  # names and resource ids, never values
 vaultly cf d1 <NAME>
 vaultly cf r2 <NAME>
 vaultly cf kv <NAME>
@@ -129,23 +257,26 @@ vaultly cf secrets <NAME> <SCRIPT> [--list|--set <SECRET> --value-stdin|--delete
 vaultly cf versions <NAME> <SCRIPT>
 vaultly cf dns list|upsert|delete ...       # upsert updates with PATCH; --no-proxied
 vaultly cf sync-github-secret --from-vault <VAULT> --from-key <KEY> --repo <OWNER/NAME> --secret <NAME>
-vaultly cf sync-vercel-env --from-vault <VAULT> --from-key <KEY> --project <PROJECT> [--target production]
+vaultly cf sync-vercel-env --from-vault <VAULT> --from-key <KEY> --project <PROJECT> --target production
 ```
 
-Worker secret set/delete and DNS upsert/delete are provider-side changes:
-agents need the owner-granted `cf_write` operation. Listings use the default
-read-only `cf_api`.
+Listings use the read-only `cf_api`, which agents have by default. Setting or
+deleting a Worker secret and changing DNS need `cf_write`.
 
-Copy one vault credential into a GitHub Actions repository secret. The value
-travels vault -> `gh` only (via the human's existing `gh` login) and is never
-shown, logged, or placed on a command line. Repo must be `owner/name`;
-secret names are `A-Z, 0-9, _`. Agents may use it: authorization is enforced
-by the `github_sync` policy op, which is denied by default and must be granted
-by the owner together with an exact sync rule
-(`policy grant cli-agent --op github_sync --vault <VAULT> --sync-key <KEY> --sync-dest <OWNER/NAME>`).
+`sync-github-secret` copies one credential to a GitHub Actions secret of a
+repository (`--env` for an environment secret). It uses your existing `gh`
+login. `sync-vercel-env` copies one to a Vercel environment with the
+`VERCEL_TOKEN` of the same vault; without `--target` it warns and uses
+production. Neither shows the value or puts it on a command line. An agent
+needs `github_sync` or `secret_sync` with a rule for that exact copy, or an
+approval:
 
-Cloudflare credentials are stored in normal Vaultly vaults using the `cf-`
-prefix. Account/project selection for deployments is never taken from agent
+```bash
+vaultly policy grant cli-agent --op github_sync --vault <VAULT> --sync-key <KEY> --sync-dest <OWNER/NAME>
+```
+
+A vault that starts with `cf-` holds Cloudflare credentials. For a deployment
+the account and project come from the registered target, never from an agent's
 arguments.
 
 ## Target-bound deployment
@@ -166,19 +297,23 @@ VAULTLY_HUMAN_MODE=1 vaultly target add <ID> \
 ```
 
 Then an agent may run only the following. Preflight and deploy need the
-owner-granted `deploy` operation, and `exec` needs `run`:
+`deploy` operation, and `exec` needs `run`, from a grant or an approval:
 
 ```bash
 vaultly target list --json
 vaultly preflight <ID> --json
 vaultly deploy <ID> --json
-# Maintenance scripts (needs human-granted `run` op + typed confirm):
+# Maintenance scripts; one that changes something also needs its confirm word:
 vaultly exec <ID> migrate:apply --confirm APPLY --json
 ```
 
+`deploy` exits with 0 when the provider confirmed the result, with 3 when the
+provider had not finished yet (`"status": "submitted"`) and with 1 when it
+failed. After 3, look at the provider before you deploy again.
+
 ### Agent-safe dynamic adoption
 
-An agent with the `deploy` grant can derive a target from a local Wrangler
+An agent with the `deploy` operation can derive a target from a local Wrangler
 config without receiving or choosing a Cloudflare account ID:
 
 ```bash
@@ -286,11 +421,18 @@ vaultly preflight <ID> --json
 vaultly exec <ID> <script> [--confirm WORD] --json
 ```
 
-`preflight` is read-only but needs the `deploy` grant: worker existence, worker
-secret names, and per-D1-database applied/pending migrations with safety
-verdicts. Run it before any deploy or migration. An inconclusive preflight
-(an API or migration-listing error) sets `complete: false`, lists `errors`,
-and exits 1.
+`preflight` changes nothing, and needs `deploy` because it reads the same
+account and repository. It answers "can this be deployed now": permission,
+repository pins, required credentials, the Cloudflare token, the project or
+Worker, required Worker secrets, and each D1 database with its pending
+migrations and their safety verdicts. Run it before any deploy or migration.
+
+| `readiness` | Meaning | Exit code |
+|---|---|---|
+| `ready` | A deploy would go ahead | 0 |
+| `needs_attention` | It would go ahead, but read the marked checks first, such as pending migrations | 0 |
+| `credential_expired`, `missing_configuration`, `blocked` | A deploy would be refused. `nextActions` says what to do and who can do it | 1 |
+| `incomplete` | A check could not be made, so nothing is established. `errors` lists which | 1 |
 
 `exec` reads `package.json` and runs npm in the registered target's
 `project_dir`. The target must remain inside the workspace, which for agents
@@ -298,17 +440,24 @@ must be a repository root (`.git` or `package.json`). Scripts
 defined only in a parent package are not used; expose the intended maintenance
 entry point in the target package.
 
-The approved scripts (`check:migrations`, `backup:d1`, `backup:verify`,
-`migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts`) run with the target's Cloudflare scope
-(one auth method plus the account ID) plus `D1_BACKUP_*` keys for
-`backup:d1`, `backup:verify`, `migrate:apply` and `watchdog` when the vault
-holds them; `purge:test-accounts`, `check:migrations` and `smoke` get the
-Cloudflare scope only (run `backup:d1` before a purge). Every script, read-only
-or not, needs the `run` operation (default-deny for agents; the owner grants
-it with `policy grant`). Mutating scripts also require the typed confirmation
-(`APPLY` for `migrate:apply`, `BACKUP` for `backup:d1`, `PURGE` for
-`purge:test-accounts`) and fail closed on unsafe or unverifiable migration
-state. Migration backup keys are added once by a human:
+| Script | Confirm word | `D1_BACKUP_*` credentials |
+|---|---|---|
+| `check:migrations` | - | no |
+| `backup:d1` | `BACKUP` | yes |
+| `backup:verify` | - | yes |
+| `migrate:apply` | `APPLY` | yes |
+| `watchdog` | - | yes |
+| `smoke` | - | no |
+| `purge:test-accounts` | `PURGE` | no: run `backup:d1` first |
+| `wrangler:pages-deploy` | `DEPLOY` | no |
+
+Every script runs repository code with the target's Cloudflare credentials (one
+authentication method and the account ID), so each one needs the `run`
+operation. A script with a confirm word changes something: it is refused while
+a pending migration is destructive without a guard, or when the migration state
+cannot be read. `wrangler:pages-deploy` publishes, so it also needs `deploy`,
+and Vaultly scans the build output for stored values first. The owner adds the
+backup credentials once:
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly add <cf-vault> D1_BACKUP_R2_BUCKET
@@ -318,7 +467,7 @@ VAULTLY_HUMAN_MODE=1 vaultly add <cf-vault> D1_BACKUP_PASSPHRASE
 ## Agent unlock
 
 For local agents, run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` once
-(after `init` and `human approve`). On Linux that is an explicit opt-in after a
+(after `init`). On Linux that is an explicit opt-in after a
 warning: while the keyring is unlocked, any process of your user can read the
 stored master password, so use it only when agents run as a different user or
 in a sandbox. For isolated CI, set `VAULTLY_MASTER_PASSWORD` in the process
@@ -329,3 +478,113 @@ In agent mode the CLI ignores `VAULTLY_TRUSTED_PATH` and the proxy variables
 (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) for provider and
 Platform requests; set them in the MCP client configuration or a human-mode
 shell.
+
+## All commands
+
+Generated from the program. `vaultly <command> --help` lists the options.
+
+<!-- generated: commands -->
+
+| Command | What it does |
+|---|---|
+| `vaultly tui` | Browse local vault metadata and connected Platform status in a terminal |
+| `vaultly init` | Initialize Vaultly with a master password |
+| `vaultly add` | Add or update a secret in a vault. Without --value the value is read from a hidden prompt (or stdin with --value-stdin) |
+| `vaultly get` | Get a secret value (blocked in agent mode) |
+| `vaultly list` | List all vaults, or keys in a specific vault |
+| `vaultly delete` | Delete a secret key, or an entire vault if no key given |
+| `vaultly env` | Output shell export statements for a vault (blocked in agent mode). Keys that are not shell identifiers, or that name code-executing variables (NODE_OPTIONS, BASH_ENV, LD_*, ...), are skipped unless named with --keys |
+| `vaultly trash list` | List trashed (soft-deleted) secrets |
+| `vaultly trash restore` | Restore a trashed secret, or a whole deleted vault |
+| `vaultly trash purge` | Permanently delete all trashed secrets for a vault, including their history versions (they cannot be rolled back afterwards) |
+| `vaultly platform login` | Store platform URL and token (connects this CLI to vaultly-platform) |
+| `vaultly platform status` | Show connection status and platform health |
+| `vaultly platform logout` | Remove stored platform credentials |
+| `vaultly history` | Show version history for a credential (metadata only; no values) |
+| `vaultly rollback` | Restore a previous version of a credential (human-only) |
+| `vaultly diff` | Compare two vaults' credential key sets and metadata (read-only; no values) |
+| `vaultly run` | Run a command with secrets from a vault injected as environment variables (human-only; agents must use approved deploy/exec flows) |
+| `vaultly import` | Import secrets from a file (.env, .json, .yaml, .csv, or encrypted export) |
+| `vaultly audit` | Read the hash-chained audit trail, optionally verifying its integrity |
+| `vaultly backup` | Back up all vaults as an encrypted bundle (no plaintext) |
+| `vaultly restore` | Restore an encrypted backup bundle |
+| `vaultly integrity` | Check every vault, history and trash file against the store's authenticated record (detects a file swapped for an older copy) |
+| `vaultly passwd` | Change the master password (re-encrypts every vault) |
+| `vaultly policy list` | Show the effective agent policy (no secret values) |
+| `vaultly policy grant` | Grant one operation to an agent, optionally scoped to one vault. Agent identities: `mcp-agent` (MCP tools), `cli-agent` (agent-mode CLI), `*` (default for any other agent) |
+| `vaultly policy deny` | Forbid one operation, whatever else is granted or approved |
+| `vaultly policy explain` | Say whether an operation or MCP tool is allowed, why, and what would change that |
+| `vaultly policy validate` | Check the policy file: does it load, is it sealed, and does it say what you think it says |
+| `vaultly policy revoke` | Revoke one operation from an agent (agent-wide and on every vault) |
+| `vaultly policy seal` | Seal the current agent-policy.json with the vault key, so its grants take effect (an unsealed file can only narrow the default) |
+| `vaultly approvals list` | List requests: open ones, or every one still on file with --all |
+| `vaultly approvals show` | Show exactly what one request asks for |
+| `vaultly approvals approve` | Approve a request: one use by default, or any number for a while |
+| `vaultly approvals deny` | Deny a request |
+| `vaultly approvals revoke` | Take back an approval that is still valid |
+| `vaultly approvals cancel` | Withdraw your own request |
+| `vaultly approvals request` | Ask the owner to approve one command (for agents without the grant) |
+| `vaultly approvals` | See and decide what agents ask for (agents: `approvals request`) |
+| `vaultly agent list` | List agent identities and what each may do |
+| `vaultly agent inspect` | Show the effective permissions of one agent, vault by vault |
+| `vaultly agent add` | Give a new agent identity a ready-made set of permissions |
+| `vaultly agent block` | Stop an agent at once: every operation is refused until `unblock` |
+| `vaultly agent unblock` | Give a blocked agent its permissions back |
+| `vaultly receipts show` | Show one receipt in full |
+| `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
+| `vaultly health` | Show expired and expiring credentials, and what uses each one |
+| `vaultly broker serve` | Serve MCP on a socket. Run it as the user that owns the store |
+| `vaultly broker connect` | Join an agent's MCP client (stdio) to a broker |
+| `vaultly demo` | Watch agents and an owner work on a made-up project (nothing real is touched) |
+| `vaultly project init` | Write a vaultly.json that names each environment's vault |
+| `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |
+| `vaultly project diff` | Compare the credential names of two environments |
+| `vaultly sync status` | Show which copies are older than the credential in the vault |
+| `vaultly capabilities` | List every MCP tool with the permission it needs |
+| `vaultly expire` | List expired credentials and those expiring soon |
+| `vaultly schedule print` | Print a ready-to-install cron or systemd schedule |
+| `vaultly deploy` | Deploy a validated target (agent-safe; no arbitrary account/project args) |
+| `vaultly exec` | Execute an approved maintenance script against a validated target (every script needs the human-granted `run` operation; script allowlist + typed confirmation for mutations) |
+| `vaultly preflight` | Read-only preflight for a validated target (no mutations; agents need the owner-granted deploy operation) |
+| `vaultly target add` | Register or replace a deployment target |
+| `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config. Account and project identity are resolved from the selected Cloudflare vault and live API |
+| `vaultly target pin` | Pin credential-receiving executables (npm, npx, gh and their interpreter, e.g. node) by path and SHA-256. Owner only; agents are refused a credentialed spawn of a program that no longer matches |
+| `vaultly target list` | List registered deployment targets (never includes secret values) |
+| `vaultly target remove` | Remove a deployment target |
+| `vaultly mcp install` | Print or write the MCP client configuration |
+| `vaultly mcp` | Start MCP server for AI agents (or install its client config) |
+| `vaultly cf add` | Add a Cloudflare account (API token OR global API key) |
+| `vaultly cf list` | List all Cloudflare accounts |
+| `vaultly cf remove` | Remove a Cloudflare account |
+| `vaultly cf zones` | List zones (domains) for a CF account |
+| `vaultly cf secrets` | Manage secrets for a deployed Worker (list, set, delete) |
+| `vaultly cf pages` | List Cloudflare Pages projects |
+| `vaultly cf pages-bindings` | List the bindings and variables of one Pages project (names and ids, never a value) |
+| `vaultly cf d1` | List D1 databases in a CF account |
+| `vaultly cf r2` | List R2 buckets in a CF account |
+| `vaultly cf kv` | List Workers KV namespaces in a CF account |
+| `vaultly cf versions` | List deployment versions of a Worker |
+| `vaultly cf dns list` | List DNS records in a zone |
+| `vaultly cf dns upsert` | Create or update a DNS record (looked up by type + name) |
+| `vaultly cf dns delete` | Delete a DNS record by id |
+| `vaultly cf sync-vercel-env` | Copy one vault credential into a Vercel project environment variable |
+| `vaultly cf sync-github-secret` | Copy one vault credential into a GitHub Actions repository secret. The value travels vault -> `gh` only; it is never shown |
+| `vaultly human approve` | Mint an expiring owner approval in the OS credential store (master password typed at the terminal) |
+| `vaultly human revoke` | Revoke the owner approval immediately |
+| `vaultly human status` | Show whether an owner approval exists |
+| `vaultly keychain store` | Store master password in the OS credential store for auto-unlock |
+| `vaultly keychain remove` | Remove master password from the OS credential store |
+| `vaultly keychain status` | Check OS credential-store status |
+| `vaultly kill` | Emergency killswitch: lock vault + clear the OS credential-store entry |
+| `vaultly unlock` | Re-open the vault after `vaultly kill` (owner-only; the master password must be typed at the terminal) |
+| `vaultly status` | Show vault status: vaults, OS credential store, platform |
+| `vaultly version` | Print version and exit |
+| `vaultly completions` | Generate or install shell completions for vaultly |
+| `vaultly generate` | Generate a random secret |
+| `vaultly rotate` | Rotate an existing secret in place (overwrite with a new random value), or rotate every expired secret with --expired. The secret keeps its lifetime unless --ttl/--expires/--no-expiry says otherwise (agent-safe: never prints values) |
+| `vaultly inspect` | Show metadata about a vault (never secret values) |
+| `vaultly export` | Export all secrets from a vault to a file (blocked in agent mode) |
+| `vaultly stats` | Show aggregated usage stats (vault/key counts, meta only) |
+| `vaultly doctor` | Run environment diagnostics (init, permissions, keychain, config) |
+
+<!-- end: commands -->

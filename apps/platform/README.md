@@ -1,7 +1,14 @@
 # Vaultly Platform
 
-Free-forever (MIT), self-hostable platform services for Vaultly (team
-control plane). No account, no paid tiers — run it on your own machine.
+An optional, self-hosted service for teams that want one shared place for
+audit events and vault names. Free forever (MIT). No account, no paid tiers —
+run it on your own machine.
+
+**You do not need it to use Vaultly.** The CLI and the MCP server work on their
+own. It is early: today the CLI can sign in and show the service's status, and
+nothing is sent to it by itself. Events and vault names are recorded through
+the HTTP API below. It stores labels, times and names. There is no endpoint for
+a credential value.
 
 This app lives in the Vaultly monorepo under `apps/platform/`. Run the
 commands below from that directory (or prefix npm commands with
@@ -28,7 +35,7 @@ hand? See [Self-hosted](#self-hosted) below.
 ## Cloudflare Workers
 
 The Worker implements the same five core HTTP endpoints as the Docker service,
-plus an optional D1 metadata plane. One SQLite-backed Durable Object per Worker
+plus a list of vault names in D1. One SQLite-backed Durable Object per Worker
 environment stores the manual audit log; a new deployment starts with an empty
 log. CLI vaults stay local.
 
@@ -154,6 +161,36 @@ The service exposes:
 | `GET /v1/vaults` | viewer or admin | list registered vault names (Worker + D1 only) |
 | `PUT /v1/admin/vaults` with `{"name":"..."}` | admin only | register or update vault metadata (Worker + D1 only) |
 
+### Docker service or Worker
+
+`npm run test:contract` runs one list of HTTP cases against either of them. They
+answer alike, with these differences:
+
+| | Docker service | Cloudflare Worker |
+|---|---|---|
+| Runs | On your machine, without any account | In your Cloudflare account |
+| Vault names (`/v1/vaults`, `/v1/admin/vaults`) | 404 | Yes, in D1 |
+| Events are stored in | `events.jsonl` in the `platform-data` volume | A Durable Object, with an index in D1 |
+| Unsafe or missing tokens | Refuses to start | Answers 503 to every request |
+| Internal error | 500 with a reference to the log entry | 503 |
+| TLS | Your reverse proxy | Cloudflare |
+| Backup | Copy the volume, see below | Export D1 with Wrangler; read the events through the API |
+
+### Back up, restore and upgrade the Docker service
+
+```bash
+docker compose stop
+docker run --rm -v platform_platform-data:/data -v "$PWD":/backup debian:trixie-slim \
+  tar -czf /backup/platform-data.tar.gz -C /data .
+docker compose start
+```
+
+Compose prefixes the volume with the project's directory name (`docker volume
+ls` shows it). To restore, unpack the archive into an empty volume with the
+same ownership (`tar -xpzf`, uid 10001) before the first start. To upgrade,
+pull the new source and run `./self-host.sh` again: it rebuilds the image and
+keeps `.env` and the volume.
+
 `/v1/admin/events` pagination: `limit` (default 100) is clamped to 1–1000.
 Page with the `after` cursor, passing the `id` of the last event already
 received; an empty page means you have read everything. `offset` is still
@@ -234,8 +271,10 @@ pagination, body validation, 404/405/HEAD and error bodies. CI additionally
 builds the service and runs an HTTP smoke check covering the 401/403 paths and
 event persistence, and runs the container image under the Compose hardening
 (`scripts/ci-image-smoke.sh`) to check its health check, user and shutdown.
-`npm run test:worker` runs the same contract cases against the Worker in
-workerd.
+`npm run test:worker` runs the Worker's own cases in workerd.
+`npm run test:contract -- binary|image|worker` holds the service, the image and
+the Worker (with a local D1 database) to one list of cases, restart included.
+Each run starts its own instance on the loopback interface with random tokens.
 
 ## Continuous integration
 

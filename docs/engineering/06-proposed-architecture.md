@@ -1,0 +1,172 @@
+# 06. Decisions and proposed architecture
+
+Each record says what was decided, what else was considered, and what would change
+the decision. **Built** means it is in this source tree. **Proposed** means nobody
+should rely on it yet. State: 23 December 2026.
+
+| Record | Decision | State |
+|---|---|---|
+| [ADR 1](#adr-1-isolation) | Same user stays the default and is named as such; a broker for separate OS users is opt-in | Broker built, experimental |
+| [ADR 2](#adr-2-an-approval-covers-an-operation) | An approval covers one described operation | Built |
+| [ADR 3](#adr-3-operations-not-a-proxy) | Named operations, no general request proxy | Built; revisit with user evidence |
+| [ADR 4](#adr-4-one-registry-for-agent-tools) | One registry describes every agent tool | Built |
+| [ADR 5](#adr-5-approving-from-another-device) | A paired device signs; the relay is not trusted | Proposed |
+| [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built; its client is proposed |
+| [ADR 7](#adr-7-no-sdk-for-now) | The CLI's JSON and MCP are the interface for programs | Built |
+
+## ADR 1: Isolation
+
+**Problem.** The MCP server runs as the owner's OS user, and so does the agent. An
+agent that can run programs can therefore read the encrypted store, on Linux also the
+stored master password while the keyring is unlocked. No check inside Vaultly
+changes that. The operating system has to separate the two.
+
+**Options.**
+
+| | What it stops | What it costs | Deployments |
+|---|---|---|---|
+| A. Same user (today) | An agent that uses only Vaultly's interfaces | Nothing | Yes |
+| B. The store belongs to another OS user; a broker serves the agent through a socket | Reading the store, the password and Vaultly's memory | One more OS user and a service. Owner commands run as that user | Not yet: repository code must not run as the store's user |
+| C. B, plus a third user that runs repository code | The same, for deployments too | Two more OS users; uploads must not need repository code | Pages: possible, because its build already runs without credentials. Workers: only if Vaultly uploads a finished bundle itself |
+| D. The agent runs in a container or sandbox, the MCP server outside | The same as B, if home directory, keyring, session bus and Docker socket stay outside | The user's own setup | Yes |
+| E. The operating system asks the person (Touch ID, polkit) before a stored key is used | Silent use of the stored password | On macOS a signed binary, so an Apple developer account | Yes |
+
+**Decision.** A stays the default, because it needs no setup and most people run
+agents that way. Vaultly must say so: `vaultly doctor` names the active mode, and the
+threat model starts with it. B is built for Linux as an experiment (`vaultly broker`).
+D is documented. Nothing creates OS users, installs services or asks for root.
+
+**What the prototype shows.** `apps/cli/scripts/isolation-check.sh` runs it with three
+real users in a container without network: the agent's user can use the tools through
+the broker, cannot read the store, the password or the broker's memory, and cannot
+claim another agent's name, because the kernel reports who is connected. A third user
+is refused.
+
+**Compared with others.** 1Password protects its store with a signed app and a
+biometric prompt (E). KeyValet describes a separate service user with a root daemon on
+macOS and TPM support on Linux (B and E). BlindVault has a local broker. All
+three hand a credential to a request; none has to run a repository's deploy script,
+which is what makes C necessary here.
+
+**Before B can be called supported.**
+
+1. A systemd unit that gets the password through `LoadCredential`, and a launchd job
+   on macOS, both tested on real installations. The password is typed or passed in the
+   environment today.
+2. The macOS side tested with two users. The code compiles there; nothing else is
+   known.
+3. Owner commands that reach the store without `sudo -u`, and a time limit for the
+   broker's unlocked session.
+4. C for Pages, so that the mode can deploy at all.
+
+**What would change this.** A supported way to sandbox agents that most clients share
+would make D the better default.
+
+## ADR 2: An approval covers an operation
+
+**Decision.** The owner approves a description that the engine built, and the engine
+builds it again before the operation changes anything. Details in
+[05](05-trust-and-authorization-model.md#approvals).
+
+**Considered.** A time window for everything, like `sudo`: simple, and it lets an agent
+do anything until it ends. A password prompt in the middle of an agent's call: it
+blocks the client, trains people to type the password on demand, and tells them
+nothing. A question through the MCP client: the client is the controlled program.
+
+**Consequence.** The agent has to file a request and come back. The owner's inbox is a
+command and a screen of the terminal interface, not a pop-up.
+
+## ADR 3: Operations, not a proxy
+
+**Problem.** Infisical Agent Vault, Varlock and KeyValet accept any HTTP request and add
+the credential. That works with every API on the first day. Vaultly needs code for each
+provider.
+
+**Decision.** Stay with operations. A proxy decides about host, method and path; it
+cannot say "this publishes 3 migrations and commit X to production", cannot check
+afterwards whether that worked, and has to break into TLS connections with its own
+certificate. Those are the things Vaultly is for.
+
+**Consequence.** Vaultly is useless for an API it does not know. That has to be said on
+the website, and it decides the order of new providers
+([09](09-provider-integrations.md)).
+
+**What would change this.** Several users who ask for the same "just call this API"
+case. The first step then would be named requests that the owner writes down (method,
+fixed host and path, typed parameters), not a proxy.
+
+## ADR 4: One registry for agent tools
+
+**Decision.** `capability.rs` describes every tool: permission, effect, credential
+handling, audit events, errors, input and output. `tools/list`, `vaultly capabilities`,
+the documentation tables and the contract tests come from it. A tool that is missing
+there does not exist; a document that disagrees fails the tests.
+
+**Consequence.** Changing a tool means changing its contract first. Before, four lists were
+kept by hand, and the website's was missing 9 of the tools that existed.
+
+## ADR 5: Approving from another device
+
+**Status: proposed, not built.** Useful when an agent works for an hour while its owner
+is elsewhere.
+
+**Sketch.** The owner pairs a phone or second computer at the terminal; it keeps its
+own signing key. Vaultly publishes the request (names, no values) to a relay, for
+example the owner's own Platform. The device shows it, signs the decision over the
+digest of the operation, and the engine checks that signature like it checks the seal
+today. The relay can delay or drop a request. It cannot approve one.
+
+**Open.** Whether people want it enough to run a relay; how a lost phone is removed; and
+whether a browser with a passkey is enough, so that no app is needed. Ask users before
+building it.
+
+## ADR 6: The Platform stays optional and blind
+
+**Decision.** Everything works without the Platform. It stores users, roles, vault names
+and event labels, and has no field for a credential value.
+
+**Gap.** The CLI signs in and reads the status, but nothing sends events, so an activity
+view is empty unless somebody calls the API. The missing part is small: an explicit
+command that sends the receipts since the last time, with a preview of what leaves the
+machine. It should be built when a team asks for it, not before.
+
+## ADR 7: No SDK for now
+
+**Decision.** No TypeScript, Python or Rust library. Programs use `--json` and the exit
+codes, agents use MCP. `vaultly-core` is an internal crate without a stable interface.
+
+**Reason.** An SDK would have three languages to maintain and one likely use: reading a
+value into a program, which is what Vaultly refuses to agents. SecretSpec and the cloud
+providers' own libraries do that well.
+
+**What would change this.** A framework that needs to offer Vaultly's operations as native
+functions and cannot use MCP.
+
+## Where this leads
+
+```mermaid
+flowchart LR
+    subgraph agentuser["OS user: agent"]
+        agent["Agent"]
+    end
+    subgraph builduser["OS user: builder (proposed)"]
+        build["Repository build,<br/>no credentials"]
+    end
+    subgraph storeuser["OS user: vaultly"]
+        broker["Broker (experimental)"]
+        engine["Engine"]
+        store[("Store")]
+    end
+    owner["Owner's terminal"]
+    device["Paired device (proposed)"]
+    cf["Provider"]
+
+    agent -- "operation" --> broker --> engine --> store
+    engine -- "source" --> build -- "output, scanned" --> engine
+    engine -- "credential, finished build" --> cf
+    owner -- "typed password" --> engine
+    device -. "signed decision through a relay" .-> engine
+```
+
+Nothing in this picture is needed for today's default mode, and today's stores,
+policies and clients keep working in it.

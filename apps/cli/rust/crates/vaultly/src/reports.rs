@@ -1,0 +1,422 @@
+//! Read-only reports: receipts, credential health, outbound copies and the
+//! list of agent tools. Names, dates and states only.
+
+use std::fmt::Write as _;
+
+use clap::{Args, Subcommand};
+use colored::Colorize;
+use serde_json::json;
+use vaultly_core::capability::{
+    Capability, Category, Effect, CAPABILITIES, ERROR_CODES, UNRELEASED,
+};
+use vaultly_core::engine::health::{CopyState, CredentialHealth, ExpiryState};
+use vaultly_core::receipt::{OperationState, Receipt, ReceiptEntry, ReceiptFilter, RetryAdvice};
+
+use crate::{
+    agent_mode, engine, exit, fail, hint_agent_view, print_json, quiet, reader, target_context,
+    unlock_for_report,
+};
+
+// ─── Receipts ─────────────────────────────────────────────
+
+#[derive(Args)]
+pub struct ReceiptsArgs {
+    #[command(subcommand)]
+    command: Option<ReceiptsCommand>,
+    #[arg(
+        short = 'n',
+        long,
+        default_value_t = 20,
+        help = "How many, newest first"
+    )]
+    limit: usize,
+    #[arg(long, help = "Only this agent identity, or `owner`")]
+    agent: Option<String>,
+    #[arg(long, help = "Only this vault")]
+    vault: Option<String>,
+    #[arg(long, help = "Only this deployment target")]
+    target: Option<String>,
+    #[arg(long, help = "Only this operation, e.g. deploy, run, github_sync")]
+    operation: Option<String>,
+    #[arg(
+        long,
+        value_parser = OperationState::ALL.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        help = "Only this outcome"
+    )]
+    state: Option<String>,
+    #[arg(long, value_name = "DURATION", value_parser = crate::access::parse_minutes, help = "Only the last e.g. 30m, 8h or 7d")]
+    since: Option<i64>,
+    #[arg(long, help = "Output as JSON")]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum ReceiptsCommand {
+    /// Show one receipt in full
+    Show {
+        operation_id: String,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+}
+
+pub fn receipts(args: ReceiptsArgs) {
+    let mut engine = engine();
+    if !engine.is_initialized() {
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
+        exit(1);
+    }
+    hint_agent_view("receipts");
+    let ctx = reader();
+    if let Some(ReceiptsCommand::Show { operation_id, json }) = args.command {
+        let filter = ReceiptFilter {
+            operation_id: Some(operation_id.clone()),
+            ..Default::default()
+        };
+        let log = match engine.receipts(&ctx, &filter, 1) {
+            Ok(log) => log,
+            Err(e) => fail(&e, json),
+        };
+        let Some(entry) = log.entries.first() else {
+            eprintln!(
+                "{} No operation with that id in the audit log{}.",
+                "✗".red(),
+                log.history_starts_at
+                    .map(|at| format!(", which starts on {at}"))
+                    .unwrap_or_default()
+            );
+            exit(1);
+        };
+        if json {
+            return print_json(entry);
+        }
+        return print_receipt(entry);
+    }
+    let filter = ReceiptFilter {
+        operation_id: None,
+        vault: args.vault,
+        target: args.target,
+        operation: args.operation,
+        caller: args.agent,
+        state: args.state.as_deref().and_then(OperationState::parse),
+        since: args
+            .since
+            .map(|minutes| engine.now() - chrono::Duration::minutes(minutes)),
+    };
+    let log = match engine.receipts(&ctx, &filter, args.limit) {
+        Ok(log) => log,
+        Err(e) => fail(&e, args.json),
+    };
+    if args.json {
+        return print_json(&log);
+    }
+    if log.entries.is_empty() {
+        println!("No matching operations.");
+    }
+    for entry in &log.entries {
+        println!(
+            "  {}  {:<11}  {:<20}  {}",
+            entry.at[..entry.at.len().min(16)].replace('T', " "),
+            colored_state(entry.state),
+            entry.operation_id.as_deref().unwrap_or("-"),
+            entry.summary
+        );
+        println!("  {:<18}{}", "", format!("by {}", entry.caller).dimmed());
+    }
+    if !log.chain_intact {
+        eprintln!(
+            "{} The audit log does not verify, so this list may be incomplete or altered. Run: vaultly audit --verify",
+            "⚠".yellow()
+        );
+    }
+    if !quiet() {
+        if let Some(at) = &log.history_starts_at {
+            println!(
+                "\n{}",
+                format!("The audit log on this machine starts on {at}.").dimmed()
+            );
+        }
+    }
+}
+
+fn colored_state(state: OperationState) -> colored::ColoredString {
+    let text = state.as_str();
+    match state {
+        OperationState::Succeeded => text.green(),
+        OperationState::Submitted | OperationState::Unverified | OperationState::Unknown => {
+            text.yellow()
+        }
+        OperationState::Failed | OperationState::Denied => text.red(),
+    }
+}
+
+fn print_receipt(entry: &ReceiptEntry) {
+    println!("{}  {}", entry.summary.bold(), colored_state(entry.state));
+    let Some(receipt) = &entry.receipt else {
+        println!("  {:<18} {}", "by", entry.caller);
+        println!("  {:<18} {}", "at", entry.at);
+        if entry.state == OperationState::Unknown {
+            println!(
+                "  No outcome was recorded: the process ended before it could write one. Check the provider before you retry."
+            );
+        }
+        return;
+    };
+    let mut rows = vec![
+        ("operation id", receipt.operation_id.clone()),
+        ("by", entry.caller.clone()),
+        ("vault", receipt.vault.clone()),
+    ];
+    rows.extend(receipt.target.clone().map(|target| ("target", target)));
+    rows.extend(
+        receipt
+            .details
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone())),
+    );
+    rows.push((
+        "allowed by",
+        match &receipt.approval_id {
+            Some(id) => format!("approval {id}"),
+            None => receipt.allowed_by.as_str().replace('_', " "),
+        },
+    ));
+    rows.push(("started", receipt.started_at.clone()));
+    rows.push(("took", format!("{} ms", receipt.duration_ms)));
+    rows.extend(
+        receipt
+            .provider_reference
+            .clone()
+            .map(|id| ("provider id", id)),
+    );
+    rows.extend(receipt.url.clone().map(|url| ("url", url)));
+    rows.extend(
+        receipt
+            .verification
+            .map(|v| ("verified", v.as_str().replace('_', " "))),
+    );
+    rows.extend(receipt.error_code.clone().map(|code| ("error code", code)));
+    for (name, value) in rows {
+        println!("  {name:<18} {value}");
+    }
+    for check in &receipt.unverified {
+        println!("  {} not verified: {check}", "!".yellow());
+    }
+    if let Some(advice) = retry_advice(receipt) {
+        println!("  {advice}");
+    }
+}
+
+/// Whether it is safe to run the operation again, in words.
+pub fn retry_advice(receipt: &Receipt) -> Option<&'static str> {
+    match receipt.retry? {
+        RetryAdvice::Safe => Some("Safe to run again."),
+        RetryAdvice::CheckFirst => Some(
+            "The provider may already have acted: check its current state before you run it again.",
+        ),
+    }
+}
+
+// ─── Credential health and copies ─────────────────────────
+
+pub fn health(vault: Option<&str>, all: bool, json: bool) {
+    let mut engine = unlock_for_report("health");
+    let ctx = target_context();
+    let credentials = match engine.credential_health(&ctx, vault) {
+        Ok(credentials) => credentials,
+        Err(e) => fail(&e, json),
+    };
+    if json {
+        return print_json(&json!({ "credentials": credentials }));
+    }
+    let count = |state| credentials.iter().filter(|c| c.state == state).count();
+    println!(
+        "{} credential(s): {} expired, {} expiring soon, {} without an expiry date",
+        credentials.len(),
+        count(ExpiryState::Expired),
+        count(ExpiryState::ExpiringSoon),
+        count(ExpiryState::NoExpiry),
+    );
+    let urgent =
+        |c: &&CredentialHealth| matches!(c.state, ExpiryState::Expired | ExpiryState::ExpiringSoon);
+    let shown: Vec<&CredentialHealth> = credentials.iter().filter(|c| all || urgent(c)).collect();
+    for credential in &shown {
+        let when = expiry_text(credential);
+        let when = match credential.state {
+            ExpiryState::Expired => when.red(),
+            ExpiryState::ExpiringSoon => when.yellow(),
+            ExpiryState::Valid => when.normal(),
+            ExpiryState::NoExpiry => when.dimmed(),
+        };
+        let age = credential
+            .age_days
+            .map(|days| format!(", stored {days} day(s) ago"))
+            .unwrap_or_default();
+        println!(
+            "\n  {}/{}  {when}{}",
+            credential.vault,
+            credential.key.bold(),
+            age.dimmed()
+        );
+        for user in &credential.used_by {
+            println!("    used by {user}");
+        }
+    }
+    if quiet() {
+        return;
+    }
+    if !all && credentials.len() > shown.len() {
+        println!("\n{}", "Every credential: vaultly health --all".dimmed());
+    }
+    if credentials.iter().any(|c| urgent(&c)) {
+        println!(
+            "\n{}",
+            "Get the new value from the provider, then store it with `vaultly add`. Vaultly replaces its own copy only: revoke the old value at the provider, and sync the copies again (vaultly sync status).".dimmed()
+        );
+    }
+}
+
+pub fn expiry_text(credential: &CredentialHealth) -> String {
+    match (credential.state, credential.days_left) {
+        (ExpiryState::Expired, Some(days)) => format!("expired {} day(s) ago", days.abs()),
+        (ExpiryState::Expired, None) => "expired (its date cannot be read)".into(),
+        (_, Some(days)) => format!("expires in {days} day(s)"),
+        (_, None) => "no expiry date".into(),
+    }
+}
+
+pub fn sync_status(json: bool) {
+    let mut engine = unlock_for_report("sync status");
+    let copies = match engine.copy_status(&target_context()) {
+        Ok(copies) => copies,
+        Err(e) => fail(&e, json),
+    };
+    if json {
+        return print_json(&json!({ "copies": copies }));
+    }
+    if copies.is_empty() {
+        println!("No copies outside Vaultly are known. A copy is known once a sync rule names it or a sync succeeded.");
+        return;
+    }
+    for copy in &copies {
+        let state = match copy.state {
+            CopyState::UpToDate => "up to date".green(),
+            CopyState::OutOfDate => "out of date".red(),
+            CopyState::NoRecord => "never copied, as far as the log shows".yellow(),
+            CopyState::SourceMissing => "source deleted from the vault".yellow(),
+        };
+        println!(
+            "  {}/{}  →  {}  {state}",
+            copy.vault,
+            copy.key.bold(),
+            copy.destination
+        );
+        if let (CopyState::OutOfDate, Some(copied), Some(changed)) =
+            (copy.state, &copy.last_copied_at, &copy.source_changed_at)
+        {
+            println!(
+                "    {}",
+                format!("copied {copied}, changed {changed}").dimmed()
+            );
+        }
+    }
+    if !quiet() {
+        println!(
+            "\n{}",
+            "This compares dates in Vaultly's own log. Providers do not let anyone read a stored secret back, so a change made there is not visible here.".dimmed()
+        );
+    }
+}
+
+// ─── The agent contract ───────────────────────────────────
+
+pub fn capabilities(json: bool, markdown: bool) {
+    if markdown {
+        return print!(
+            "{}### Error codes\n\n{}",
+            capabilities_markdown(),
+            error_codes_markdown()
+        );
+    }
+    if json {
+        let tools: Vec<_> = CAPABILITIES.iter().map(Capability::summary).collect();
+        return print_json(&json!({ "version": env!("CARGO_PKG_VERSION"), "tools": tools }));
+    }
+    for category in Category::ALL {
+        println!("\n{}", category.title().bold());
+        for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
+            let permission = if tool.allowed_by_default() {
+                "default".green()
+            } else {
+                permission(tool).yellow()
+            };
+            println!("  {:<26} {:<28} {permission}", tool.tool, tool.title);
+        }
+    }
+    if !quiet() {
+        println!(
+            "\n{} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need{}.",
+            CAPABILITIES.len(),
+            if agent_mode() { "" } else { " (vaultly policy grant)" }
+        );
+    }
+}
+
+fn permission(tool: &Capability) -> String {
+    tool.operation.map_or("none", |op| op.as_str()).to_string()
+}
+
+/// The generated part of the documentation. Tests compare the committed
+/// files with this text.
+pub fn capabilities_markdown() -> String {
+    let mut out = String::new();
+    for category in Category::ALL {
+        let _ = writeln!(out, "### {}\n", category.title());
+        out.push_str("| Tool | What it does | Permission | Changes |\n|---|---|---|---|\n");
+        for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
+            let mut needs = match tool.operation {
+                None => "none".to_string(),
+                Some(op) if tool.allowed_by_default() => format!("`{}` (default)", op.as_str()),
+                Some(op) => format!("`{}`", op.as_str()),
+            };
+            for (what, op) in tool.also {
+                let _ = write!(needs, ", `{}` for {what}", op.as_str());
+            }
+            if tool.approvable {
+                needs.push_str("; or one approval");
+            }
+            let changes = match (tool.effect, tool.destructive) {
+                (Effect::None, _) => "nothing",
+                (Effect::Local, false) => "this machine",
+                (Effect::Local, true) => "this machine, can remove or replace",
+                (Effect::Provider, false) => "the provider",
+                (Effect::Provider, true) => "the provider, can remove or replace",
+            };
+            let since = if tool.since == UNRELEASED {
+                " *(unreleased)*"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "| `{}`{since} | {} | {needs} | {changes} |",
+                tool.tool,
+                tool.description.replace('|', "\\|")
+            );
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn error_codes_markdown() -> String {
+    let mut out = String::from("| Code | Meaning |\n|---|---|\n");
+    for (codes, meaning) in ERROR_CODES {
+        let codes: Vec<String> = codes.iter().map(|code| format!("`{code}`")).collect();
+        let _ = writeln!(out, "| {} | {meaning} |", codes.join(", "));
+    }
+    out
+}

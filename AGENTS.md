@@ -1,235 +1,174 @@
 # Vaultly agent contract
 
-Vaultly is the credential boundary for human and AI work. Agents may request
-approved operations, but they must never receive a stored credential, master
-password, or arbitrary credential-injected child process.
+Vaultly is the credential boundary for human and AI work. Agents request
+approved operations. They never receive a stored credential, the master
+password, or a process of their choice with credentials in it.
 
-This repository is a monorepo: the CLI and MCP server live in `apps/cli/`,
-the website in `apps/web/`, the self-hostable Platform service in
-`apps/platform/`, and the shared Drizzle/D1 schema in `packages/db/`.
+This repository is a monorepo: the CLI and MCP server are in `apps/cli/`, the
+website in `apps/web/`, the self-hostable Platform in `apps/platform/`, and the
+shared D1 schema in `packages/db/`.
 
-## Agent-visible MCP surface
-
-The server advertises 38 tools:
-
-- Vault metadata and lifecycle: `vault_list`, `vault_keys`, `vault_meta`,
-  `vault_status`, `vault_audit`, `vault_lock`, `vault_unlock`,
-  `vault_trash_list`, `vault_trash_restore`, `vault_history`, `vault_rollback`.
-- Write-only credentials: `vault_add`, `vault_delete`, `vault_generate`,
-  `vault_rotate`, `vault_import`, `vault_export_encrypted`,
-  `vault_import_encrypted`. Encrypted export needs the owner-granted
-  `export_encrypted` operation, and agents may import a blob only back into
-  the vault it came from.
-- Cloudflare discovery and write-only secret management: `cf_accounts`,
-  `cf_account_label`, `cf_health`, `cf_zones`, `cf_pages_projects`,
-  `cf_workers_list`, `cf_d1_list`, `cf_r2_list`, `cf_kv_list`, `cf_dns_list`,
-  `cf_worker_versions`, `cf_secrets`.
-- Approved deployment: `deploy_targets`, `deploy_target_adopt`, `deploy_target`.
-  A Pages deploy is refused (fixed message, no paths) when the build output,
-  including `.gz`/`.br` assets, holds a stored value; only the owner can
-  override. An adopted Worker deploy fails when the post-deploy API check
-  finds the Worker, a route or a custom domain not matching the pinned config.
-  Credentialed spawns (`npm`, `npx`, `gh`, their interpreter) are refused when
-  the program differs from the owner's pin (`vaultly target pin`); report the
-  error and let the owner re-pin.
-  Adoption and deployment need the owner-granted `deploy` operation.
-- Read-only target preflight: `deploy_target_preflight` (worker existence,
-  secret names, per-D1-database applied/pending migrations with safety
-  verdicts — no mutations). It is part of the deployment workflow and also
-  needs the `deploy` grant.
-- Approved maintenance execution: `deploy_target_exec` runs one allowlisted
-  repository script (`check:migrations`, `backup:d1`, `backup:verify`,
-  `migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts`) resolved from
-  the repo's own `package.json`. Every script, read-only or not, needs the
-  human-granted `run` operation, because each one runs repository code with
-  Cloudflare credentials; the default agent policy denies it
-  (`policy_denied`). Mutating scripts also need the typed confirm word
-  (`APPLY`, `BACKUP`, `PURGE`). `D1_BACKUP_*` keys reach only `backup:d1`,
-  `backup:verify`, `migrate:apply` and `watchdog`. There is deliberately no
-  generic run: the agent supplies only target ID + script name, never a
-  command.
-- Value-blind outbound sync: `github_secret_sync` copies one vault credential
-  into a GitHub Actions repository secret via the human's `gh` login, and
-  `vercel_env_sync` copies one into a Vercel environment. Both are denied by
-  default and require an explicit owner grant; the value is never returned,
-  logged, or placed on a command line.
-- Policy: `policy_info` (effective operations, caller identity and whether
-  the owner's policy file is sealed).
-- Resources (metadata only): `vaultly://policy` and `vaultly://status` via
-  `resources/list` / `resources/read`.
-- Protocol errors (malformed JSON-RPC, unknown methods, tools or resources,
-  invalid params) count against the agent rate limit and are audited.
-
-`vault_run`, generic Cloudflare API calls, arbitrary Pages deployment, and all
-unrelated Cloudflare product APIs are not exposed. Compatibility calls for
-retired deploy/run names are rejected.
-
-## Deployment protocol
-
-Legacy fallback: a human may register a fully explicit target once:
-
-```bash
-VAULTLY_HUMAN_MODE=1 vaultly target add <ID> \
-  --provider pages --vault cf-example \
-  --account-id <ACCOUNT_ID> --project <PROJECT> \
-  --project-dir <DIR> --build-command 'npm run build' \
-  --output-dir <DIST> --branch main
-```
-
-Agents granted `deploy` may also adopt a target dynamically from a Wrangler
-config in the current workspace. The selected Cloudflare vault is the only
-account source; the project name is read from the config and verified against
-that account:
-
-```bash
-vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --json
-# First-time provisioning (resource does not exist yet):
-vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --create --json
-```
-
-With `--create` (MCP: `allowCreate`), adoption registers a provisioning
-target and the first deploy creates it end to end: the Worker via the
-repository's own `npm run deploy`, plus any missing D1 databases / R2
-buckets declared in the config's own bindings (new D1 ids patched back into
-the config). Only config-declared names in the vault-bound account can ever
-be created.
-
-For Workers, adoption requires an `npm run deploy` script so repository
-predeploy guards run with Vaultly's scoped Cloudflare environment. Pages and
-Workers are both supported, and adoption is idempotent. D1/R2 creation
-requires a target adopted with `--create`.
-
-Adoption pins the digests of `package.json`, `.npmrc` and the nearest
-lockfile. If they change, agent `deploy` and `exec` refuse to run npm with
-credentials until the owner re-adopts in human mode
-(`VAULTLY_HUMAN_MODE=1 vaultly target adopt ...`). An agent re-adoption
-refreshes the config digest, compatibility settings and `--create` flag but
-never re-pins. Targets saved before pinning existed need one human
-re-adoption before agents can deploy or exec them. Agents then use:
-
-```bash
-vaultly target list --json
-vaultly preflight <ID> --json
-vaultly deploy <ID> --json
-# Maintenance (needs human-granted `run` op + typed confirm):
-vaultly exec <ID> migrate:apply --confirm APPLY --json
-```
-
-Recommended agent order for a production release: preflight first (shows
-exactly which migrations are pending and their safety verdicts), then exec
-the guarded maintenance script when migrations are pending, then deploy.
-`preflight` is read-only but, like adoption and `deploy`, returns
-`policy_denied` until a human grants the `deploy` operation; `exec` needs the
-`run` operation. Both grants are scoped to the Cloudflare vault
-(`VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault
-cf-example`). Worker secret set/delete and DNS changes likewise need the
-`cf_write` grant; reads use the default `cf_api`.
-
-The target record remains the authorization. Dynamic adoption cannot accept an
-account ID, project name, arbitrary command, or path outside the current
-workspace. It verifies the live Pages project or Worker exists in the selected
-vault's account before saving metadata (unless `--create`). Pages builds
-receive an empty environment; Vaultly performs the authenticated Cloudflare
-upload internally. Worker deploys run the repository's fixed `npm run deploy`
-script with only the scoped Cloudflare credentials.
-
-Run CLI/MCP from the target repository root: agent adoption, deploy and exec
-refuse a working directory without `.git` or `package.json` (and `/` or the
-home directory). Agent deployments require exact registered
-metadata and a canonical target directory inside that root; Worker targets need
-dynamic adoption and exactly one default Wrangler config. `Deploy` permits the
-fixed deployment subprocess without enabling generic `Run`; `Exec` permits only
-the closed maintenance-script allowlist (still gated on the separately granted
-`run` operation plus typed confirmations for mutations). Vaultly rechecks
-permissions, registration, config and account after building. Expired selected
-credentials are rejected. Keep repository scripts and deployment dependencies
-reviewed: scoped subprocess credentials are available to that code. The pins
-cover `package.json`, `.npmrc` and the lockfile, not files those scripts call
-or `node_modules`, so whoever can edit the workspace can still change what a
-deploy runs; grant `deploy` and `run` only for reviewed repositories.
-
-## Secret rules
+## Rules
 
 - Never call `vaultly get`, `vaultly env`, plaintext export, or arbitrary shell
   execution to inspect credentials.
-- Credential writes are write-only and must never be repeated in output.
-- Use `vault_keys` for names and expiry metadata only.
-- Use `cf_health` to validate credentials without exposing them.
-- Report operation, target ID, status, and safe error details clearly to the
-  next agent. Do not copy secrets into messages, logs, or issue comments.
-- If dynamic adoption is rejected, stop and report the validation or live
-  discovery error; do not invent account IDs, project names, or credentials.
-- If a call returns `integrity_violation` (a vault file is older than the
-  store's seal records, or a removed file reappeared), stop and report it.
-  Only the owner can inspect and accept the files (`vaultly integrity`).
+- Credential writes are write-only. Never repeat a value in output, messages,
+  logs or issue comments.
+- Use `vault_keys` for names and expiry dates, and `cf_health` to check that a
+  credential works.
+- Never ask for the master password, turn on owner mode
+  (`VAULTLY_HUMAN_MODE=1`), run an owner command, or edit the policy. Your
+  permissions change only when the owner changes them.
+- If something is refused, report it. Do not look for a way around it.
 
-## Unlock and communication
+## What agents can do
 
-The human configures the OS credential store once (macOS Keychain or Linux Secret Service) with:
+The MCP server has 43 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
+has the generated table with the permission each one needs. The ones marked
+*unreleased* there are in the source tree only.
+
+| Purpose | Tools |
+|---|---|
+| Who am I, what may I do | `policy_info` (pass a `tool` to ask about one call), `project_check` |
+| Look | `vault_list`, `vault_keys`, `vault_meta`, `vault_status`, `vault_audit`, `vault_history`, `vault_trash_list`, `receipt_list`, `deploy_targets` |
+| Store and replace credentials | `vault_add`, `vault_generate`, `vault_rotate`, `vault_import` |
+| Undo and recover | `vault_delete` (moves to the trash), `vault_trash_restore`, `vault_rollback`, `vault_export_encrypted`, `vault_import_encrypted` (only back into the vault it came from) |
+| Session | `vault_unlock`, `vault_lock` |
+| Ask the owner for one operation | `approval_request`, `approval_list`, `approval_cancel` |
+| Read Cloudflare | `cf_health`, `cf_accounts`, `cf_zones`, `cf_pages_projects`, `cf_workers_list`, `cf_worker_versions`, `cf_d1_list`, `cf_r2_list`, `cf_kv_list`, `cf_dns_list`; `cf_account_label` names an account locally |
+| Worker secrets | `cf_secrets` (lists names; sets and deletes) |
+| Deploy | `deploy_target_adopt`, `deploy_target_preflight`, `deploy_target`, `deploy_target_exec` |
+| Copy one credential outward | `github_secret_sync`, `vercel_env_sync` |
+
+There is no tool that reads a value, runs a command you supply, or sends an
+arbitrary provider request. The retired names `vault_run`, `cf_deploy` and
+`cf_pages_deploy` are refused and name their replacement.
+
+The CLI without `VAULTLY_HUMAN_MODE=1` follows the same policy as the MCP
+server, under the identity `cli-agent`.
+
+## Permissions
+
+Agents may by default `list`, `read_keys`, `write`, `delete` and use the
+read-only `cf_api`. The owner grants the rest:
+
+| Operation | Needed for |
+|---|---|
+| `deploy` | Adopting a target, preflight and deploy |
+| `cf_write` | Setting or deleting Worker secrets, DNS changes |
+| `run` | Every `deploy_target_exec` script, read-only ones too |
+| `github_sync`, `secret_sync` | Outbound copies, each also with a rule for that exact copy |
+| `export_encrypted` | An encrypted export file |
+
+A `policy_denied` error names the operation, the reason and what would help.
+Then either report it, or, when it says an approval can help, file one:
+`approval_request` with the exact tool call and a short, honest `reason`. A
+request grants nothing. The owner decides at a terminal. Tell the user that a
+request is waiting and give its id, check `approval_list` later, and withdraw a
+request you no longer need with `approval_cancel`. An approval covers exactly
+the call it shows, so file it when target and commit are final.
+
+## Deploying
+
+A deployment target is a registered record: provider, account, project,
+directory, build command, branch. You supply only its id. If the project has no
+target yet, adopt it from its Wrangler config:
 
 ```bash
-VAULTLY_HUMAN_MODE=1 vaultly init             # first run only; no approval needed
-VAULTLY_HUMAN_MODE=1 vaultly human approve    # typed password; expires after 15 min
-VAULTLY_HUMAN_MODE=1 vaultly keychain store
+vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --json
+# When the Worker, Pages project, D1 database or R2 bucket does not exist yet:
+vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --create --json
 ```
 
-On Linux, `keychain store` asks the owner to opt in to agent auto-unlock after
-a warning: Secret Service lets any process of the same user read the stored
-master password while the keyring is unlocked. Without that opt-in, agent CLI
-and MCP processes do not read it.
+The account comes from the vault and the names from the config. If adoption is
+rejected, stop and report the error. Do not invent account ids, project names
+or credentials. Then, in this order:
 
-Agent operations beyond the default (`list`, `read_keys`, `write`, `delete`,
-read-only `cf_api`) are owner grants in `agent-policy.json`: `deploy`
-(adoption, preflight, deploy), `cf_write` (Worker secret set/delete, DNS
-changes), `run` (every `exec` script), `export_encrypted`,
-`github_sync`/`secret_sync` (plus an exact sync rule) and `delete_vault`.
-`policy grant`/`revoke` seal the file with an HMAC keyed from the vault key;
-after a hand edit the owner runs `VAULTLY_HUMAN_MODE=1 vaultly policy seal`.
-An unsealed file can only narrow the default, and a bad seal denies every
-agent. `VAULTLY_AGENT_POLICY` can only narrow the owner's grants, in the CLI
-and in MCP. MCP calls run as `mcp-agent` (or the identity the owner set with
-`vaultly mcp --agent <name>` in the client configuration; agents cannot
-change it), the agent-mode CLI as `cli-agent`. Named entries must state
-`allowed_vaults`, and `forbid_global_key` refuses Cloudflare calls, deploy
-and exec when only the global API key is available:
+1. **Preflight.** `deploy_target_preflight`, or `vaultly preflight <ID> --json`.
+   Follow `nextActions` when `readiness` is not `ready`. It lists pending D1
+   migrations with a safety verdict for each.
+2. **Migrate**, when migrations are pending: `deploy_target_exec` with
+   `migrate:apply` and `confirm: APPLY`. The scripts are `check:migrations`,
+   `backup:d1` (`BACKUP`), `backup:verify`, `migrate:apply` (`APPLY`),
+   `watchdog`, `smoke`, `purge:test-accounts` (`PURGE`) and
+   `wrangler:pages-deploy` (`DEPLOY`). There is no way to run anything else.
+3. **Deploy.** `deploy_target`, or `vaultly deploy <ID> --json`.
+4. **Report the receipt**, not a guess. `succeeded` means the provider confirmed
+   it. `submitted` means it is not finished: say so, and check the provider
+   before you deploy again. `unverified` names what could not be checked. When
+   `retry` is `check_first`, or the state is `unknown`, the provider may already
+   have acted: look at its current state before you repeat anything.
+
+Work from the target repository's root (with `.git` or `package.json`); `/` and
+the home directory are refused. These refusals are for the owner, so report
+them: the lockfile, `package.json` or `.npmrc` changed since the target was
+adopted; `npm` or `gh` no longer matches the program the owner pinned; the
+build output contains a stored value; the vault has only the global API key and
+the policy forbids using it.
+
+Repository code that runs with credentials can read them. That is true of a
+Worker's `npm run deploy` and of every script. Keep deployment scripts and
+their dependencies reviewed.
+
+## When something stops you
+
+| Error code | Do this |
+|---|---|
+| `locked` | Call `vault_unlock` once. If that fails, ask the owner to unlock |
+| `policy_denied` with the killswitch message | Stop. The owner has halted all work, and only the owner re-opens the vault |
+| `integrity_violation` | Stop and report it. A vault file is older than it should be, or a removed one is back. Only the owner can inspect and accept the files |
+| `credential_expired` | Report which credential. The owner gets a new value from the provider |
+| `rate_limit` | Wait a minute, and make fewer calls |
+| `redaction_unavailable` | The answer was withheld because it could not be checked for secrets. Report it |
+| `preflight_incomplete` | Something could not be checked. That is not "nothing pending" |
+
+Every code is explained in
+[mcp-tools.md](apps/cli/docs/mcp-tools.md#errors). Report in structured terms:
+operation, target id, status, deployment id, URL and error code. Every
+operation is recorded in a local audit log.
+
+## Owner commands
+
+For reference. Agents never run these. Each needs `VAULTLY_HUMAN_MODE=1`, a
+terminal and the typed master password. Only `kill` and taking back an approval
+work without the password.
 
 ```bash
+VAULTLY_HUMAN_MODE=1 vaultly init                 # once
+VAULTLY_HUMAN_MODE=1 vaultly keychain store       # lets agents unlock without a password
+VAULTLY_HUMAN_MODE=1 vaultly approvals            # requests waiting for a decision
 VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
+VAULTLY_HUMAN_MODE=1 vaultly target adopt ...     # also accepts changed package files
+VAULTLY_HUMAN_MODE=1 vaultly target pin           # accepts a new npm or gh
+VAULTLY_HUMAN_MODE=1 vaultly integrity            # inspect, then --accept
+VAULTLY_HUMAN_MODE=1 vaultly kill                 # stop everything; `unlock` re-opens
 ```
 
-A `policy_denied` error names the grant the owner needs. Do not ask for the
-master password or try to obtain a grant yourself; report the denial.
+The policy is sealed with a key derived from the vault key: an edited file can
+only narrow the default until the owner seals it again, and a wrong seal denies
+every agent. `VAULTLY_AGENT_POLICY` can only narrow it too. MCP calls run as
+`mcp-agent`, or as the name the owner set with `vaultly mcp --agent <name>`;
+agents cannot change it.
 
-Owner approvals (`human approve`) expire after 15 minutes by default, need
-the master password typed at the terminal, and are refused in agent mode.
-`get`, `env`, plaintext `export`, `run`, `backup`, `policy grant/revoke/seal`
-and `unlock` also need the typed password. Agents never run these.
+**Same-user trust.** An agent that runs code as the owner's OS user can reach
+what that user can reach, including the stored master password on Linux while
+the keyring is unlocked. The policy limits what goes through Vaultly; it is not
+a sandbox. Run an agent you do not trust as another OS user, in a container, or
+behind the experimental `vaultly broker`. See the
+[threat model](apps/cli/docs/threat-model.md).
 
-If an operation fails with the killswitch message, stop and report it. Only
-the owner re-opens the vault, at a terminal:
-`VAULTLY_HUMAN_MODE=1 vaultly human approve`, then
-`VAULTLY_HUMAN_MODE=1 vaultly unlock`.
+## Working on this repository
 
-MCP and agent-mode CLI processes then unlock through the OS credential store
-without asking the agent for the password. In CI, `VAULTLY_MASTER_PASSWORD`
-may be supplied to the Vaultly process only. Vaultly never forwards the master
-password to a build or returns it over MCP. The agent-mode CLI ignores
-`VAULTLY_TRUSTED_PATH` and proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`,
-`ALL_PROXY`, `NO_PROXY`); the owner sets those in the MCP client configuration.
-
-Same-UID trust: an agent that runs code as the owner's OS user, with a
-terminal or the desktop session bus, is a trusted operator. The approval MAC
-and the sealed policy raise the bar but do not stop a process that can read
-the stored master password. Run untrusted agents as a separate OS user or in
-a sandbox (see `apps/cli/docs/threat-model.md`).
-
-Every operation is audited locally. Agents should communicate in structured
-terms: `targetId`, `provider`, `status`, `deploymentId`, `url`, and safe error
-code (for example `policy_denied`, `locked`, `rate_limit`, `cloudflare_error`,
-`provider_error`, `command_failed`, `preflight_incomplete`,
-`redaction_unavailable`, `stale_key`, `store_busy`; the full list is in
-`apps/cli/docs/mcp-tools.md`). Raw token values are never valid communication
-data.
-
-
-Linux (since 1.2.2) uses encrypted Secret Service sessions and a canonical-store identity. Custom stores still require explicit `VAULTLY_ALLOW_KEYCHAIN=1`. Agent reads never unlock a locked desktop keyring. Default tests must not touch real credential stores; the separately opted-in ignored Linux round-trip test uses only a synthetic key scoped to a temporary directory. Use `cargo +stable` (Linux dependencies require Rust 1.89+) and leave the user's global toolchain unchanged.
+- Use `cargo +stable` (the Linux dependencies need Rust 1.89 or newer) and leave
+  the user's global toolchain unchanged.
+- Default tests must not touch a real credential store. The ignored Linux
+  round-trip test uses one synthetic key in a temporary directory; run it only
+  when the owner asks. A custom store needs `VAULTLY_ALLOW_KEYCHAIN=1` to use
+  the OS credential store at all.
+- Use made-up values, temporary directories and simulated providers. Never test
+  against a real vault or account.
+- Tool contracts live in `apps/cli/rust/crates/vaultly-core/src/capability.rs`.
+  After changing one, or a command, run
+  `UPDATE_DOCS=1 cargo +stable test -p vaultly docs::` in `apps/cli/rust` to
+  write the tables again. The tests fail when a document names a tool that does
+  not exist, misses one, or states a wrong count.

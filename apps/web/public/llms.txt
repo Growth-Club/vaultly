@@ -1,13 +1,14 @@
 # Vaultly
 
-> The credential boundary for human and AI work. Agents request approved operations over MCP; secret values stay encrypted on the owner's machine and are never returned to the agent.
+> A local credential manager for AI coding agents. Agents request operations over MCP, Vaultly uses the credential itself, and no tool returns a stored value.
 
-Vaultly is a completely free forever, open-source (MIT), self-hostable credential manager (no paid tiers, nothing to buy) with a Rust CLI, an MCP server with 38 agent tools, and a Platform service that anyone can run on Cloudflare Workers or Docker. It is local-first: vaults are AES-256-GCM encrypted files on the owner's machine, and agents operate through a sealed owner policy that grants operations, never values. There is no hosted account requirement: fork the MIT source, self-host the CLI and Platform on your own infrastructure, and keep custody of your keys.
+Vaultly is free forever and open source (MIT), with no paid tiers and no account. It is a Rust command line program with an MCP server of 38 agent tools. Vaults are AES-256-GCM encrypted files on the owner's machine. What an agent may do is set in a policy that only the owner can change; it grants operations, never values. An optional Platform service for teams runs on Docker or Cloudflare Workers.
 
 ## Products
 
 - [Vaultly CLI](https://usevaultly.dev/docs/): encrypted local vault, agent policy engine, MCP server, Cloudflare deployment targets.
-- [Vaultly Platform](https://usevaultly.dev/self-hosted/): self-hostable team control plane with audit events, status, and a D1 metadata registry.
+- [Vaultly Platform](https://usevaultly.dev/self-hosted/): optional self-hosted service for a shared event log and, on Cloudflare, a list of vault names. The CLI does not need it.
+- [Comparison](https://usevaultly.dev/compare/): what an agent gets from Vaultly and from other tools, with sources and dates.
 - [Agent quickstart](https://usevaultly.dev/agents/): connect an agent over MCP and the rules it must follow.
 
 ## Supported platforms
@@ -16,7 +17,8 @@ Vaultly is a completely free forever, open-source (MIT), self-hostable credentia
 - Linux (x86-64, glibc 2.34+ such as Ubuntu, Debian, RHEL): Vaultly CLI.
 - Docker (any machine with Docker): Vaultly Platform, via ./self-host.sh.
 - Cloudflare (Workers, Pages, D1 free tier): Vaultly Platform and this website.
-- AI agents: Claude Code, Cursor, Codex, or any MCP client.
+- AI agents: Claude Code, Codex, Cursor, or any MCP client that starts a local server.
+- Not available: Windows, Linux on ARM64.
 
 ## Key facts
 
@@ -26,6 +28,7 @@ Vaultly is a completely free forever, open-source (MIT), self-hostable credentia
 - Cryptography: AES-256-GCM, 16-byte nonce, PBKDF2-SHA256 at 600k iterations.
 - Audit: hash-chained local log; Platform keeps a Durable Object SQLite log and a D1 index.
 - Never exposed to agents: vault values, the master password, generic shell execution, arbitrary deployment commands.
+- Limit: Vaultly is not a sandbox. A program that runs as the owner's OS user can reach what that user can reach. A Worker's own deploy script runs with that project's Cloudflare credentials.
 - License: MIT. Source: https://github.com/Growth-Club/vaultly
 
 ## Docs and machine-readable entry points
@@ -34,6 +37,7 @@ Vaultly is a completely free forever, open-source (MIT), self-hostable credentia
 - [Sitemap](https://usevaultly.dev/sitemap.xml)
 - [Security model](https://usevaultly.dev/security/): protections and threat-model limits.
 - [MCP tools](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md)
+- [Client setup](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/clients.md)
 - [CLI reference](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cli-reference.md)
 - [Agent contract](https://github.com/Growth-Club/vaultly/blob/main/AGENTS.md)
 - [Threat model](https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/threat-model.md)
@@ -43,5 +47,5 @@ Vaultly is a completely free forever, open-source (MIT), self-hostable credentia
 1. Read key names with `vault_keys`; never request values.
 2. Validate Cloudflare credentials with `cf_health` instead of printing them.
 3. If an operation returns `policy_denied`, report the named grant to the owner; do not try to obtain it.
-4. If the vault is `locked` or the killswitch fired, stop and ask the owner to unlock it at a terminal.
+4. If the vault is `locked`, call `vault_unlock` once. If that fails, or the killswitch fired, stop and ask the owner to unlock it at a terminal.
 5. Report structured results: operation, target ID, status, safe error code.

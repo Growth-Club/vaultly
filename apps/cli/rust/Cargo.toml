@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vaultly-core", "crates/vaultly", "crates/vaultly-mcp"]
+members = ["crates/vaultly-core", "crates/vaultly", "crates/vaultly-mcp", "crates/vaultly-bench"]
 
 [workspace.package]
 version = "1.2.4"

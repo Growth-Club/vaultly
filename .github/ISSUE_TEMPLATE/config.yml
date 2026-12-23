@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/Growth-Club/vaultly/security/advisories/new
+    about: Privately, please. Anything that lets an agent read a stored value or widen its permissions belongs here.

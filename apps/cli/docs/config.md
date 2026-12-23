@@ -8,7 +8,9 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── config.json                 # store format, salt, verifier, KDF, idle auto-lock
 ├── agent-policy.json           # owner-managed per-agent operation grants
 ├── agent-policy.json.mac       # its seal (HMAC keyed from the vault key)
-├── audit.log                   # hash-chained metadata-only audit log
+├── approvals.json              # approval requests and your sealed decisions
+├── agent-identities.json       # names given out with `mcp install --agent`
+├── audit.log                   # hash-chained audit log; receipts are part of it
 ├── audit.log.1 … audit.log.5   # rotated generations (each chains to the next)
 ├── audit.anchor                # head anchor, HMAC keyed from the master key
 ├── deployment-targets.json     # non-secret validated deployment targets
@@ -20,8 +22,12 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── vaults/                     # encrypted credential files
 ├── history/                    # encrypted previous versions (100 per key, 2,000 per vault)
 ├── trash/                      # encrypted soft-deleted secrets (500 per vault)
-├── deleted-vaults/             # encrypted copies of vaults removed with `delete <vault>`
-└── exports/                    # MCP encrypted export/import files
+├── deleted-vaults/             # encrypted copies for `trash restore <vault>`
+├── exports/                    # MCP encrypted export/import files; a reset keeps them
+├── .write.lock, .queue.lock    # empty: one process writes, one is next, the rest line up
+├── .provision.lock             # empty: one process at a time creates cloud resources
+├── agent-policy.lock, approvals.lock, agent-identities.lock   # empty: one change at a time
+└── broker.lock                 # the running broker, if there is one (experimental)
 ```
 
 `config.json` holds `version` (store format, currently 4), `salt`,
@@ -66,7 +72,10 @@ new restores and rekeys until it is resolved.
 
 `agent-policy.json` is the owner-managed grant mechanism: per-agent
 operation allowlists, optionally scoped to specific vaults. Both the CLI
-and the MCP server load it automatically on startup.
+and the MCP server load it automatically, and running servers follow a change
+at once. You rarely need to edit it: `agent add`, `agent block`,
+`policy grant`, `policy deny` and `policy revoke` write it, `agent inspect` and
+`policy explain` say what it means, and `policy validate` finds mistakes in it.
 
 Agent identities: every MCP tool call runs as `mcp-agent`, every agent-mode
 CLI call as `cli-agent`, and the `*` entry is the default for both. The owner
@@ -77,6 +86,27 @@ can give one MCP server its own identity with `vaultly mcp --agent <name>`
 selects a policy entry and is not authentication (a same-user process can
 start a server under any name). An entry under any other name applies to no
 caller (`policy grant`, `policy list` and `doctor` warn).
+
+An entry can hold:
+
+| Field | Meaning |
+|---|---|
+| `allowed_vaults` | `"*"` or a list of vault names |
+| `allowed_operations` | `"*"` or a list, for every allowed vault |
+| `vault_operations` | Extra operations for one vault: `{"cf-example": ["deploy"]}` |
+| `scoped_grants` | Narrower grants: `operation`, `vault`, and optionally `targets` and `expires_at` |
+| `denied_operations` | Operations refused in a vault, or in every vault under `"*"`. A deny rule wins over every grant and approval. Rules in the `*` entry apply to every agent |
+| `blocked` | `true` stops this agent. In the `*` entry it stops every agent |
+| `sync_rules`, `allowed_sync_keys`, `allowed_sync_destinations` | The exact outbound copies `github_sync` and `secret_sync` may make |
+| `roles`, `vault_roles` | A named set of operations, and the vaults it limits |
+| `max_ops_per_minute` | The rate limit; it can only be lowered |
+| `forbid_global_key` | See below |
+
+An unknown field makes the file invalid, and an invalid file denies every
+agent. Vaultly 1.2.4 and older do not know `scoped_grants`,
+`denied_operations` and `blocked`, so they refuse a file that uses them instead
+of ignoring a rule. [agent-policy.example.json](agent-policy.example.json)
+shows a complete file.
 
 Every named entry (not `*`) must state `allowed_vaults` (`"*"` or a list).
 `policy grant` always writes it: a new entry inherits the `*` entry's value,
@@ -97,8 +127,9 @@ refusal is audited as a `DENY` entry; the owner is never affected.
 The built-in default (`*`) allows `list`, `read_keys`, `write`, `delete`
 and `cf_api` (read-only Cloudflare API calls). These need an explicit grant:
 `deploy` (target adoption, preflight and deploy), `cf_write` (Worker secret set/delete, DNS upsert/delete),
-`run` (maintenance `exec`), `export_encrypted`, `github_sync`/`secret_sync`,
-and `delete_vault`.
+`run` (maintenance `exec`), `export_encrypted` and
+`github_sync`/`secret_sync`. (`delete_vault` is a valid name too, for deny
+rules, but no agent tool or command deletes a vault.)
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
@@ -116,7 +147,10 @@ from the vault key to `agent-policy.json.mac`. The seal is verified when the
 vault is unlocked and again whenever the file changes. A file without a seal
 (hand-edited or written before 1.2.4) can only narrow the built-in default, and
 agents are warned until the owner runs `VAULTLY_HUMAN_MODE=1 vaultly policy
-seal`. A file whose seal does not match denies every agent operation. A
+seal`. A file whose seal does not match denies every agent operation. In both
+cases `policy seal` is the only command that accepts the file: `policy grant`
+and the others refuse, so that they never turn somebody else's edit into your
+grant. Read the file first (`vaultly policy list`). A
 malformed, group/other-writable or symlinked file is refused. These commands
 need the master password typed at the terminal.
 
@@ -124,10 +158,9 @@ need the master password typed at the terminal.
 operation must be allowed by both, so an agent cannot grant itself anything by
 pointing the variable at its own file.
 
-This is how a human grants the `run` operation so approval-gated
-maintenance scripts work (`vaultly exec <ID> migrate:apply --confirm
-APPLY`): the grant plus the per-run typed confirmation word together
-record owner approval.
+A confirm word, as in `vaultly exec <ID> migrate:apply --confirm APPLY`, guards
+against a slip. It is not an approval: the agent types it. The permission comes
+from the `run` grant, or from an approval for that one script.
 
 The agent rate limit (default 60 operations per minute, per agent) is a
 sliding window. In the agent-mode CLI it is shared across invocations through
@@ -139,7 +172,7 @@ sliding window. In the agent-mode CLI it is shared across invocations through
 |---|---|
 | `VAULTLY_DIR` | Override the local store directory. Must be a non-empty absolute UTF-8 path; any other value is a fatal error (exit 2) |
 | `VAULTLY_MASTER_PASSWORD` | Non-interactive process-only unlock source (removed from the environment at startup; never inherited by children) |
-| `VAULTLY_HUMAN_MODE=1` | Enable human-only CLI operations for one process. Needs an unexpired `vaultly human approve` for this store and a terminal. |
+| `VAULTLY_HUMAN_MODE=1` | Ask for owner mode in one command. It also needs a terminal and the typed master password, or an unexpired `vaultly human approve` for the commands that accept one |
 | `VAULTLY_AGENT_MODE=0` | Compatibility opt-out; human mode is clearer |
 | `VAULTLY_ALLOW_KEYCHAIN=1` | Explicitly allow the OS credential store with custom `VAULTLY_DIR` |
 | `VAULTLY_MAX_OPS_PER_MINUTE` | Lower the agent rate limit (it cannot raise the default of 60; values that are not a positive integer are ignored) |
@@ -164,7 +197,7 @@ non-default `test-hooks` Cargo feature; release builds ignore it.
 
 Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.
 
-The owner runs `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in a desktop terminal (after `init` and `human approve`) and enters the existing vault's master password at Vaultly's hidden prompt. A custom store also needs its exact `VAULTLY_DIR` and the explicit `VAULTLY_ALLOW_KEYCHAIN=1` opt-in on that command and subsequent CLI/MCP launches. This does not change the master password, recreate the vault, or grant deployment/maintenance permissions.
+The owner runs `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in a desktop terminal (after `init`) and enters the existing vault's master password at Vaultly's hidden prompt. A custom store also needs its exact `VAULTLY_DIR` and the explicit `VAULTLY_ALLOW_KEYCHAIN=1` opt-in on that command and subsequent CLI/MCP launches. This does not change the master password, recreate the vault, or grant deployment/maintenance permissions.
 
 Because Secret Service has no per-application access control, storing the key on Linux is an explicit owner opt-in: `keychain store` (and `init`) shows a same-user warning and records the opt-in only after the owner confirms. While the login keyring is unlocked, any process running as the owner's user, including build/deploy scripts and agent-started commands, can read the saved master password. Use it only where agents and untrusted build code run as a different user or in a sandbox without session-bus access. Without the opt-in, agent CLI/MCP processes do not read the saved key; `vaultly keychain status` and `vaultly doctor` show the current state, and `vaultly keychain remove` withdraws it.
 

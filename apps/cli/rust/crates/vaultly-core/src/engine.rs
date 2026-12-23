@@ -12,26 +12,57 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
 
+use crate::approval::OperationScope;
 use crate::crypto::SecretMeta;
 use crate::deploy::{
-    approved_target_script, compare_worker_deployment, current_workspace, d1_migration_query_sql,
-    discover_deployment_spec, extract_secret_names, list_migration_files, migration_safety_verdict,
-    parse_d1_migration_query, patch_d1_database_id, pending_migrations, pin_package_files,
-    pinned_file_drift, read_declared_worker, resolved_npm_scripts, target_exec_allowed_keys_for,
-    target_script_workdir, wrangler_d1_bindings, wrangler_r2_bindings, ConfigFormat, D1Preflight,
-    DeploymentProvider, DeploymentResult, DeploymentTarget, ObservedWorker, TargetExecResult,
-    TargetPreflight, APPROVED_TARGET_SCRIPTS, DEFAULT_MIGRATIONS_TABLE, DEFAULT_WRANGLER_CONFIGS,
-    R2_JURISDICTIONS,
+    approved_target_script, check_config_account, compare_worker_deployment, current_workspace,
+    d1_migration_query_sql, discover_deployment_spec, extract_secret_names, list_migration_files,
+    migration_safety_verdict, parse_d1_migration_query, patch_d1_database_id, pending_migrations,
+    pin_package_files, pinned_file_drift, read_declared_worker, resolved_npm_scripts,
+    target_exec_allowed_keys_for, target_script_workdir, wrangler_d1_bindings,
+    wrangler_r2_bindings, ApprovedTargetScript, ConfigFormat, D1Preflight, DeploymentProvider,
+    DeploymentResult, DeploymentTarget, ObservedWorker, TargetExecResult, APPROVED_TARGET_SCRIPTS,
+    DEFAULT_MIGRATIONS_TABLE, DEFAULT_WRANGLER_CONFIGS, R2_JURISDICTIONS,
 };
 use crate::error::{Result, VaultError};
 use crate::policy::{CallerContext, Operation, PolicyEngine};
+use crate::receipt::{OperationState, Verification};
 use crate::scrubber::{scrub_output, SecretDetector};
 use crate::vault::VaultStore;
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod health;
+mod operations;
+pub mod pages;
+pub mod preflight;
+pub mod project;
+
+pub use operations::{
+    printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
+};
+use operations::{Outcome, Purpose};
+
 /// Detail for `MissingAccountId`: names only the missing key, never the
 /// vault's other key names.
 const MISSING_ACCOUNT_ID_HINT: &str = "Store the account id as CLOUDFLARE_ACCOUNT_ID";
+
+/// Vault keys that authenticate Cloudflare requests or name their account.
+const CF_CREDENTIAL_KEYS: &[&str] = &[
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_EMAIL",
+    "CLOUDFLARE_API_KEY",
+    "CLOUDFLARE_ACCOUNT_ID",
+];
+
+/// Who issues the credentials that Vaultly presents to a provider itself. A
+/// random value in their place cannot work, so rotation refuses them.
+pub fn credential_issuer(key: &str) -> Option<&'static str> {
+    match key {
+        "VERCEL_TOKEN" => Some("Vercel"),
+        _ if CF_CREDENTIAL_KEYS.contains(&key) => Some("Cloudflare"),
+        _ => None,
+    }
+}
 
 /// Who issues a Cloudflare request, for the `cf_write` gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,8 +405,12 @@ pub struct CfAccountInfo {
     /// Optional human-readable alias (set via cf_account_label).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Whether the current agent may perform Cloudflare API calls on this vault.
+    /// Whether the current agent may read from the Cloudflare API with this
+    /// vault.
     pub cf_api: bool,
+    /// Whether it may also change Worker secrets and DNS records.
+    #[serde(default)]
+    pub cf_write: bool,
     /// Whether the current agent may deploy (run) on this vault.
     pub deploy: bool,
 }
@@ -409,6 +444,12 @@ pub struct AuditEntry {
     /// it by equality, never by substring.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
+    /// Id shared by every entry of one consequential operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    /// The operation's outcome, on its `RECEIPT` entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::receipt::Receipt>,
 }
 
 /// Value-free view of one trashed secret (`list_trash`).
@@ -501,6 +542,15 @@ pub struct VaultEngine {
     /// Canonical vault of the operation in progress, recorded in its audit
     /// entry's `vault` field.
     op_vault: Option<String>,
+    /// The deploy, script, copy or other consequential operation in
+    /// progress (see `operations.rs`).
+    active: Option<operations::ActiveOperation>,
+    /// Receipt of the operation that ended last.
+    last_receipt: Option<crate::receipt::Receipt>,
+    /// Why the last agent call was refused, until a front end takes it.
+    last_denial: Option<Denial>,
+    /// Pauses between status checks of a Pages deployment.
+    pub(crate) pages_status_waits: Vec<Duration>,
     /// DENY audit throttle: last entry per (agent, op, vault) and the number
     /// of denials suppressed since, so an agent cannot flood the log.
     deny_audit: std::collections::HashMap<String, Instant>,
@@ -549,6 +599,10 @@ impl VaultEngine {
             trusted_system_dirs: Self::default_trusted_system_dirs(),
             owner_policy: OwnerPolicyState::default(),
             op_vault: None,
+            active: None,
+            last_receipt: None,
+            last_denial: None,
+            pages_status_waits: pages::STATUS_WAITS.to_vec(),
             deny_audit: std::collections::HashMap::new(),
             deny_suppressed: 0,
             protocol_suppressed: 0,
@@ -584,6 +638,26 @@ impl VaultEngine {
             None => current_workspace(),
         }
         .map_err(VaultError::Policy)
+    }
+
+    /// Send every provider request to a fake on this machine, do not wait
+    /// between status checks, and find `npm`, `npx` and `gh` only in
+    /// `programs` (tests and benchmarks). Only a loopback address is
+    /// accepted, so a credential cannot be sent anywhere else.
+    pub fn use_fake_provider(&mut self, url: &str, programs: Option<PathBuf>) -> Result<()> {
+        let port = url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|port| port.parse::<u16>().ok())
+            .ok_or_else(|| {
+                VaultError::InvalidRequest("a test provider must be http://127.0.0.1:<port>".into())
+            })?;
+        self.cf_base = format!("http://127.0.0.1:{port}");
+        self.vercel_base = self.cf_base.clone();
+        self.pages_status_waits.fill(Duration::ZERO);
+        if let Some(programs) = programs {
+            self.trust_only(vec![programs, "/usr/bin".into(), "/bin".into()]);
+        }
+        Ok(())
     }
 
     /// Explicit store directory (tests). Bypasses VAULTLY_DIR.
@@ -733,7 +807,7 @@ impl VaultEngine {
 
     fn killswitch_error() -> VaultError {
         VaultError::Policy(
-            "🚨 Killswitch active — the owner has stopped all vault operations. Agents: stop and report this; do not try to re-open the vault. Owner recovery, at a terminal with the master password typed: VAULTLY_HUMAN_MODE=1 vaultly human approve, then VAULTLY_HUMAN_MODE=1 vaultly unlock".to_string(),
+            "🚨 Killswitch active — the owner has stopped all vault operations. Agents: stop and report this; do not try to re-open the vault. Owner recovery, at a terminal with the master password typed: VAULTLY_HUMAN_MODE=1 vaultly unlock".to_string(),
         )
     }
 
@@ -745,6 +819,8 @@ impl VaultEngine {
         let key = self.store.unlock(password)?;
         let was_killed = self.store.is_killed();
         if was_killed {
+            // Approvals from before the emergency stop never come back.
+            self.void_approvals()?;
             self.store.clear_killed()?;
         }
         self.key = Some(key);
@@ -791,6 +867,11 @@ impl VaultEngine {
         self.session_started_at = self.unlocked_at;
         self.last_activity = Instant::now();
         self.reload_owner_policy();
+        // Approvals are signed with the old key, so none verifies any more;
+        // record them as ended instead of leaving them looking usable.
+        if let Err(e) = self.void_approvals() {
+            eprintln!("⚠ Vaultly: old approvals could not be marked as ended: {e}");
+        }
         Ok(count)
     }
 
@@ -828,6 +909,12 @@ impl VaultEngine {
                 ctx,
             );
             return Err(e);
+        }
+        // The marker already stops every operation; this ends the approvals
+        // themselves. `reopen_after_killswitch` repeats it, so a failure here
+        // cannot let one survive.
+        if let Err(e) = self.void_approvals() {
+            eprintln!("⚠ Vaultly: approvals could not be ended yet: {e}");
         }
         let keychain = if self.manages_keychain {
             match crate::keychain::delete_from_keychain_result() {
@@ -1043,10 +1130,44 @@ impl VaultEngine {
         &mut self,
         f: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<T>,
     ) -> Result<T> {
+        self.write_owner_policy(true, f)
+    }
+
+    /// Owner-only: seal the policy file as it is on disk, edits made outside
+    /// Vaultly included. Returns the number of agent entries.
+    pub fn seal_owner_policy(&mut self) -> Result<usize> {
+        self.write_owner_policy(false, |agents| Ok(agents.len()))
+    }
+
+    /// With `sealed_only`, a file changed outside Vaultly is refused: writing
+    /// a new seal would turn that edit into the owner's grant unseen.
+    fn write_owner_policy<T>(
+        &mut self,
+        sealed_only: bool,
+        f: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<T>,
+    ) -> Result<T> {
         let key = self.require_unlocked_copy()?;
         let path = self.owner_policy_path();
         let out = crate::policy::with_policy_lock(&path, || {
             let mut agents = crate::policy::load_policy_object(&path)?;
+            if sealed_only && path.exists() {
+                let bytes = fs::read(&path)?;
+                let sealed =
+                    fs::read_to_string(crate::policy::policy_mac_path(&path)).is_ok_and(|mac| {
+                        crate::policy::verify_owner_mac(
+                            &key,
+                            crate::policy::POLICY_MAC_PURPOSE,
+                            &bytes,
+                            &mac,
+                        )
+                    });
+                if !sealed {
+                    return Err(VaultError::Policy(format!(
+                        "'{}' was edited outside Vaultly, so nothing was changed. Read it (`vaultly policy list`), correct it, and accept it with `VAULTLY_HUMAN_MODE=1 vaultly policy seal`; then run this again",
+                        path.display()
+                    )));
+                }
+            }
             let out = f(&mut agents)?;
             let bytes = crate::policy::policy_object_bytes(&agents)?;
             crate::policy::parse_policy_bytes(&bytes, &path.display().to_string())?;
@@ -1061,6 +1182,53 @@ impl VaultEngine {
         self.owner_policy.enabled = true;
         self.reload_owner_policy();
         Ok(out)
+    }
+
+    /// What `f` would do to the owner policy, without writing anything:
+    /// the entries before and after.
+    pub fn preview_owner_policy(
+        &self,
+        f: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<()>,
+    ) -> Result<(
+        Vec<crate::policy::AgentPolicy>,
+        Vec<crate::policy::AgentPolicy>,
+    )> {
+        let path = self.owner_policy_path();
+        let mut agents = crate::policy::load_policy_object(&path)?;
+        let parse = |agents: &serde_json::Map<String, Value>| {
+            let bytes = crate::policy::policy_object_bytes(agents)?;
+            crate::policy::parse_policy_bytes(&bytes, &path.display().to_string())
+        };
+        let before = parse(&agents)?;
+        f(&mut agents)?;
+        Ok((before, parse(&agents)?))
+    }
+
+    /// Problems in the owner policy file that loading it does not report:
+    /// entries no caller has, names that do not exist, grants without
+    /// effect, and grants wider than they need to be.
+    pub fn review_policy(&mut self, ctx: &CallerContext) -> Result<Vec<crate::review::Finding>> {
+        self.owner_only(ctx, "review the policy file")?;
+        let path = self.owner_policy_path();
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let label = path.display().to_string();
+        let (agents, unscoped) = crate::policy::parse_policy_bytes_report(&raw, &label)?;
+        let vaults = self.list_vaults(ctx)?;
+        let targets = self.store.load_deployment_targets()?;
+        Ok(crate::review::review(
+            &agents,
+            &unscoped,
+            &crate::review::Known {
+                identities: &crate::policy::configured_agent_identities(self.store.dir()),
+                vaults: &vaults,
+                targets: &targets,
+                now: self.now(),
+            },
+        ))
     }
 
     /// HMAC of `data` keyed from the vault key (purpose-separated). Only a
@@ -1124,26 +1292,8 @@ impl VaultEngine {
     /// [`op`](Self::op) without the rate-limit charge, for a second check
     /// inside an operation that has already been charged.
     fn gate(&mut self, ctx: &CallerContext, op: Operation, vault: &str) -> Result<()> {
-        self.op_vault = None;
-        if self.store.is_killed() {
-            // Another process pulled the killswitch: drop every secret this
-            // process holds, not just refuse the operation, so removing the
-            // marker later cannot silently resume it.
-            self.wipe_session();
-            return Err(Self::killswitch_error());
-        }
-        // Reject aliases: the store maps every character outside
-        // [A-Za-z0-9_-] to '-', so 'cf.prod' would open cf-prod's file while
-        // policy and audit saw a different name.
-        if !crate::policy::is_canonical_vault_name(vault) {
-            return Err(VaultError::InvalidVaultName(vault.to_string()));
-        }
-        self.enforce_auto_lock();
-        self.last_activity = Instant::now();
-        if Self::is_agent(ctx) {
-            self.refresh_owner_policy();
-        }
-        if let Err(e) = self.policy.authorize(ctx, op, vault) {
+        self.enter(ctx, vault)?;
+        if let Err(e) = self.authorize_step(ctx, op, vault) {
             return Err(self.audit_denial(ctx, op, vault, e));
         }
         self.op_vault = Some(vault.to_string());
@@ -1170,6 +1320,7 @@ impl VaultEngine {
         if !Self::is_agent(ctx) {
             return error;
         }
+        self.last_denial = self.describe_denial(ctx, op, vault, &error);
         let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
         let now = Instant::now();
         let window = Duration::from_secs(60);
@@ -1276,25 +1427,6 @@ impl VaultEngine {
             "🚫 Permission denied: the owner policy forbids agent '{agent}' the Cloudflare global API key (forbid_global_key), and vault '{vault_name}' has no scoped CLOUDFLARE_API_TOKEN. The owner can add one with: VAULTLY_HUMAN_MODE=1 vaultly add {vault_name} CLOUDFLARE_API_TOKEN"
         ));
         Err(self.audit_denial(ctx, Operation::CfApi, vault_name, error))
-    }
-
-    /// `forbid_global_key` also covers copying the global API key out of a
-    /// vault: an agent the owner keeps off that key cannot sync it into CI.
-    fn reject_global_key_sync(
-        &mut self,
-        vault_name: &str,
-        key: &str,
-        op: Operation,
-        ctx: &CallerContext,
-    ) -> Result<()> {
-        if key != "CLOUDFLARE_API_KEY" || !self.policy.forbids_global_key(ctx) {
-            return Ok(());
-        }
-        let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
-        let error = VaultError::Policy(format!(
-            "🚫 Permission denied: the owner policy forbids agent '{agent}' the Cloudflare global API key (forbid_global_key); it cannot be synced out of vault '{vault_name}'. Sync a scoped CLOUDFLARE_API_TOKEN instead."
-        ));
-        Err(self.audit_denial(ctx, op, vault_name, error))
     }
 
     /// Charge one protocol error of an agent front end (malformed JSON-RPC,
@@ -1435,7 +1567,9 @@ impl VaultEngine {
         Ok(values)
     }
 
-    /// Current values of every vault under the in-memory key (no lock checks).
+    /// Values of every vault, history and trash included, under the in-memory
+    /// key (no lock checks). Skips what it cannot read: where that would show
+    /// a value to an agent, use [`redaction_values`](Self::redaction_values).
     fn collect_secret_values(&self) -> Vec<String> {
         let Some(key) = self.key.as_ref() else {
             return Vec::new();
@@ -1450,6 +1584,7 @@ impl VaultEngine {
                         .map(str::to_owned),
                 );
             }
+            values.extend(self.store.sidecar_values(&vault, key).unwrap_or_default());
         }
         values
     }
@@ -1636,17 +1771,19 @@ impl VaultEngine {
                 .require_unlocked_copy()
                 .and_then(|key| self.store.get_vault_label(&vault, &key))
                 .unwrap_or(None);
-            let cf_api = self.policy.authorize(ctx, Operation::CfApi, &vault).is_ok();
-            let deploy = self
-                .policy
-                .authorize(ctx, Operation::Deploy, &vault)
-                .is_ok();
+            let may = |op| self.policy.authorize(ctx, op, &vault).is_ok();
+            let (cf_api, cf_write, deploy) = (
+                may(Operation::CfApi),
+                may(Operation::CfWrite),
+                may(Operation::Deploy),
+            );
             accounts.push(CfAccountInfo {
                 vault,
                 auth,
                 has_account_id,
                 label,
                 cf_api,
+                cf_write,
                 deploy,
             });
         }
@@ -1712,6 +1849,8 @@ impl VaultEngine {
         label: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<()> {
+        // The label is shown with the credential names, so it needs both.
+        self.gate(ctx, Operation::ReadKeys, vault_name)?;
         self.op(ctx, Operation::Write, vault_name)?;
         // The label is authenticated by the vault file's AAD: re-sealed.
         let key = self.require_unlocked_copy()?;
@@ -1775,10 +1914,12 @@ impl VaultEngine {
         )
     }
 
-    /// WRITE-ONLY: replace an existing secret with a new value (rotation).
-    /// Never creates a vault or key, carries the previous lifetime forward
-    /// unless told otherwise, keeps the old version in history and is
-    /// audited as ROTATE. Returns the rotated secret's expiry.
+    /// WRITE-ONLY: replace an existing secret with a new random value
+    /// (rotation). Only Vaultly's copy changes, so a credential that its
+    /// provider issues is refused. Never creates a vault or key, carries the
+    /// previous lifetime forward unless told otherwise, keeps the old version
+    /// in history and is audited as ROTATE. Returns the rotated secret's
+    /// expiry.
     pub fn rotate_secret(
         &mut self,
         vault_name: &str,
@@ -1788,6 +1929,11 @@ impl VaultEngine {
         ctx: &CallerContext,
     ) -> Result<Option<String>> {
         self.op(ctx, Operation::Write, vault_name)?;
+        if let Some(issuer) = credential_issuer(secret_key) {
+            return Err(VaultError::InvalidRequest(format!(
+                "'{secret_key}' comes from {issuer}, where a random value would not work. Create a new one at {issuer} and store it under the same name."
+            )));
+        }
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "ROTATE",
@@ -1838,8 +1984,7 @@ impl VaultEngine {
     }
 
     /// Agent-safe: the names of secrets in `vault` that have expired (empty if
-    /// none). Used by `rotate --expired` and to refuse `run` on expired
-    /// secrets — never returns values.
+    /// none). Used to refuse `run` on expired secrets — never returns values.
     pub fn expired_keys(&mut self, vault_name: &str, ctx: &CallerContext) -> Result<Vec<String>> {
         let meta = self.list_keys_meta(vault_name, ctx)?;
         Ok(meta
@@ -1847,6 +1992,19 @@ impl VaultEngine {
             .filter(|m| m.expired)
             .map(|m| m.key)
             .collect())
+    }
+
+    /// Expired credentials in `vault`: those a new random value can replace,
+    /// and those only their provider can renew.
+    pub fn expired_by_remedy(
+        &mut self,
+        vault_name: &str,
+        ctx: &CallerContext,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let expired = self.expired_keys(vault_name, ctx)?;
+        Ok(expired
+            .into_iter()
+            .partition(|key| credential_issuer(key).is_none()))
     }
 
     /// Agent-safe version history (timestamps + version index, no values).
@@ -1999,12 +2157,18 @@ impl VaultEngine {
     }
 
     pub fn delete_vault(&mut self, vault_name: &str, ctx: &CallerContext) -> Result<bool> {
-        self.op(ctx, Operation::DeleteVault, vault_name)?;
+        let scope = OperationScope::delete_vault(vault_name);
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
         // Removal is recorded in the authenticated vault-set seal.
-        let key = self.require_unlocked_copy()?;
-        self.audited_change("DELETE_VAULT", vault_name, ctx, |engine| {
-            engine.store.delete_vault(vault_name, &key)
-        })
+        let result = self
+            .spend_approval(ctx)
+            .and_then(|()| self.require_unlocked_copy())
+            .and_then(|key| {
+                self.audited_change("DELETE_VAULT", vault_name, ctx, |engine| {
+                    engine.store.delete_vault(vault_name, &key)
+                })
+            });
+        self.finish_operation(ctx, guard, result, |_| Outcome::succeeded(None))
     }
 
     /// Read a raw secret value. Human-only — agents are blocked by policy (read_value).
@@ -2085,15 +2249,24 @@ impl VaultEngine {
     ) -> Result<()> {
         let key = self.require_unlocked_copy()?;
         let meta = self.store.get_secret_meta(vault_name, &key)?;
-        let expired = meta.iter().any(|(name, m)| {
-            m.expired && keys.contains(&name.as_str()) && secrets.contains_key(name)
-        });
-        if expired {
-            return Err(VaultError::Policy(
-                "An approved credential has expired".into(),
-            ));
+        match meta.iter().find(|(name, m)| {
+            m.expired && keys.contains(&name.as_str()) && secrets.contains_key(name.as_str())
+        }) {
+            Some((name, m)) => Err(Self::expired_error(vault_name, name, m)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The caller is authorized for the vault by now, so naming the key is
+    /// no more than `vault_keys` shows it.
+    fn expired_error(vault: &str, name: &str, meta: &SecretMeta) -> VaultError {
+        VaultError::CredentialExpired(format!(
+            "'{name}' in vault '{vault}' expired{}. Replace it with a new one from the provider; updating only the date does not renew it there",
+            meta.expires_at
+                .as_deref()
+                .map(|at| format!(" on {at}"))
+                .unwrap_or_default()
+        ))
     }
 
     // ─── Command Execution (with scrubbing) ───────────────
@@ -2128,16 +2301,7 @@ impl VaultEngine {
     ) -> Result<RunResult> {
         let vault_exists = self.store.vault_exists(vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
-        self.reject_expired_keys(
-            vault_name,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
+        self.reject_expired_keys(vault_name, &secrets, CF_CREDENTIAL_KEYS)?;
         // `allowed_keys` restricts which secrets are injected into the child
         // (env allowlist). None = inject every key that is a plain shell
         // identifier and not a code-executing variable (NODE_OPTIONS, BASH_ENV,
@@ -2149,21 +2313,20 @@ impl VaultEngine {
             None => crate::env_names::injectable_by_default(key),
         };
         let key = self.require_unlocked_copy()?;
-        if self
+        if let Some((name, meta)) = self
             .store
             .get_secret_meta(vault_name, &key)?
             .iter()
-            .any(|(name, meta)| allowed(name) && meta.expired)
+            .find(|(name, meta)| allowed(name) && meta.expired)
         {
-            return Err(VaultError::Policy(
-                "An approved subprocess credential has expired".into(),
-            ));
+            return Err(Self::expired_error(vault_name, name, meta));
         }
         let secret_keys: Vec<String> = secrets.keys().filter(|k| allowed(k)).cloned().collect();
         // Redact every value of every vault (not only the injected keys: a
         // child can print any credential that also lives in a repository
         // file), plus the resolved values actually injected below.
-        let mut redaction: Vec<String> = self.collect_secret_values();
+        // An incomplete set is an error here, before anything runs.
+        let mut redaction = self.redaction_values()?;
         redaction.extend(
             secrets
                 .iter()
@@ -2171,12 +2334,6 @@ impl VaultEngine {
                 .filter_map(|(_, v)| v.as_str())
                 .map(str::to_owned),
         );
-        redaction.extend(
-            crate::master_password::redaction_values()
-                .into_iter()
-                .map(|v| v.to_string()),
-        );
-        let redaction = Zeroizing::new(redaction);
 
         if secret_keys.is_empty() {
             return Err(if vault_exists {
@@ -2233,6 +2390,7 @@ impl VaultEngine {
         secret_values.extend(resolved);
 
         self.enforce_executable_pins(command, ctx)?;
+        self.note_provider_change();
         let result = self
             .spawn(
                 command,
@@ -2315,6 +2473,12 @@ impl VaultEngine {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+        // The build gets no credentials, but repository files (a committed
+        // `.env`, a config) can hold the same values as a vault. Failure and
+        // timeout tails reach the agent, so redact every value the store
+        // knows, old ones included (3.11). Read before the build, which may
+        // outlive the session; an incomplete set stops it here.
+        let values = self.redaction_values()?;
         self.audit_required(
             "BUILD",
             &format!(
@@ -2335,16 +2499,6 @@ impl VaultEngine {
                 None,
             )
             .await?;
-        // The build gets no credentials, but repository files (a committed
-        // `.env`, a config) can hold the same values as a vault. Failure and
-        // timeout tails reach the agent, so redact every vault value (3.11).
-        let mut values = self.collect_secret_values();
-        values.extend(
-            crate::master_password::redaction_values()
-                .into_iter()
-                .map(|v| v.to_string()),
-        );
-        let values = Zeroizing::new(values);
         let refs: Vec<&str> = values.iter().map(String::as_str).collect();
         let stdout = scrub_output(&result.stdout, &refs);
         let stderr = scrub_output(&result.stderr, &refs);
@@ -2352,6 +2506,13 @@ impl VaultEngine {
         result.stdout = stdout;
         result.stderr = stderr;
         Ok(result)
+    }
+
+    /// Resolve programs from `dirs` only, so the sandbox's stand-ins win over
+    /// installed tools.
+    pub(crate) fn trust_only(&mut self, dirs: Vec<PathBuf>) {
+        self.trusted_system_dirs = Vec::new();
+        self.trusted_extra_dirs = dirs;
     }
 
     /// Deploy a registered target. The caller supplies only the target
@@ -2382,7 +2543,30 @@ impl VaultEngine {
         }
         target.validate().map_err(VaultError::Policy)?;
         Self::verify_target_config_digest(target)?;
-        self.op(ctx, Operation::Deploy, &target.vault)?;
+        let guard = self.begin_operation(ctx, OperationScope::deploy(target), Purpose::Perform)?;
+        let result = self.deploy_authorized(target, options, ctx).await;
+        self.finish_operation(ctx, guard, result, |deployed| Outcome {
+            state: match deployed.verification {
+                Some(Verification::Confirmed) => OperationState::Succeeded,
+                Some(Verification::Pending) => OperationState::Submitted,
+                _ => OperationState::Unverified,
+            },
+            verification: deployed.verification,
+            unverified: deployed.unverified.clone(),
+            provider_reference: deployed.deployment_id.clone(),
+            url: deployed.url.clone(),
+            error_code: None,
+        })
+    }
+
+    async fn deploy_authorized(
+        &mut self,
+        target: &DeploymentTarget,
+        options: DeployOptions,
+        ctx: &CallerContext,
+    ) -> Result<DeploymentResult> {
+        // Before the build: the pipeline reads the account as well.
+        self.gate(ctx, Operation::CfApi, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
         if target.worker_package_deploy {
             // Fail before the build; checked again right before the spawn.
@@ -2420,7 +2604,8 @@ impl VaultEngine {
             ));
         }
 
-        // A build may outlive the unlock or change local target metadata.
+        // A build may outlive the unlock, the grant or the approval, or
+        // change local target metadata.
         self.op(ctx, Operation::Deploy, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
         if self.cf_account_id(&target.vault)? != target.account_id {
@@ -2430,25 +2615,21 @@ impl VaultEngine {
         }
         Self::verify_target_config_digest(target)?;
 
-        // End-to-end provisioning: declared D1/R2 storage exists before
-        // publish, so first deploys succeed without manual setup.
-        self.bootstrap_target_storage(target, ctx).await?;
-
-        // Pages deploys upload files only; sync the D1 bindings declared in
-        // the Wrangler config into the project's deployment_configs so the
-        // worker actually receives env.DB.
-        if target.provider == DeploymentProvider::Pages {
-            self.sync_pages_d1_bindings(target, ctx).await?;
-        }
-
         match target.provider {
             DeploymentProvider::Pages => {
                 let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
-                self.publish_target(target, &output_dir, options, ctx).await
+                self.deploy_pages_files(target, &output_dir, options, ctx)
+                    .await
             }
             DeploymentProvider::Worker => {
-                self.publish_target(target, &project_dir, options, ctx)
-                    .await
+                self.spend_approval(ctx)?;
+                // Declared D1/R2 storage exists before the first publish.
+                let mut target = target.clone();
+                if let Some(digest) = self.bootstrap_target_storage(&target, ctx).await? {
+                    // It wrote the new database id into the pinned config.
+                    target.config_digest = Some(digest);
+                }
+                self.deploy_worker(&target, &project_dir, ctx).await
             }
         }
     }
@@ -2587,102 +2768,84 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         ])
     }
 
-    async fn publish_target(
+    /// Dynamically adopted Workers run the repository's fixed package deploy
+    /// script. This preserves package predeploy guards (remote migrations and
+    /// required secret checks) while Vaultly injects only the approved
+    /// Cloudflare credentials. Legacy human targets retain the old fixed
+    /// Wrangler path. `project_dir` is canonical.
+    async fn deploy_worker(
         &mut self,
         target: &DeploymentTarget,
-        output_dir: &Path,
-        options: DeployOptions,
+        project_dir: &Path,
         ctx: &CallerContext,
     ) -> Result<DeploymentResult> {
-        match target.provider {
-            DeploymentProvider::Pages => {
-                self.deploy_pages_files(target, output_dir, options, ctx)
-                    .await
-            }
-            DeploymentProvider::Worker => {
-                // Dynamically adopted Workers run the repository's fixed
-                // package deploy script. This preserves package predeploy
-                // guards (remote migrations and required secret checks) while
-                // Vaultly injects only the approved Cloudflare credentials.
-                // Legacy human targets retain the old fixed Wrangler path.
-                // `output_dir` is the canonical project directory here.
-                let allowed_keys = self.cf_subprocess_auth_keys(target, ctx)?;
-                let cwd = output_dir.to_string_lossy().to_string();
-                let started = chrono::Utc::now();
-                let result = if target.worker_package_deploy {
-                    Self::verify_agent_package_pins(target, ctx)?;
-                    self.audit(
-                        "DEPLOY_SCRIPTS",
-                        &format!(
-                            "target={} npm=[{}]",
-                            target.id,
-                            resolved_npm_scripts(output_dir, "deploy")
-                                .unwrap_or_default()
-                                .join(",")
-                        ),
-                        ctx,
-                    );
-                    self.run_with_secrets(
-                        &target.vault,
-                        "npm",
-                        &npm_run_args("deploy"),
-                        &RunOptions {
-                            cwd: Some(&cwd),
-                            timeout_ms: Some(1_800_000),
-                            allowed_keys: Some(&allowed_keys),
-                        },
-                        ctx,
-                        "DEPLOY_RUN",
-                    )
-                    .await?
-                } else {
-                    let args = vec![
-                        "wrangler".to_string(),
-                        "deploy".to_string(),
-                        "--name".to_string(),
-                        target.project.clone(),
-                    ];
-                    self.run_with_secrets(
-                        &target.vault,
-                        "npx",
-                        &args,
-                        &RunOptions {
-                            cwd: Some(&cwd),
-                            timeout_ms: Some(1_800_000),
-                            allowed_keys: Some(&allowed_keys),
-                        },
-                        ctx,
-                        "DEPLOY_RUN",
-                    )
-                    .await?
-                };
-                if result.code != 0 {
-                    return Err(VaultError::CommandFailed(
-                        format!("Worker deployment for target '{}'", target.id),
-                        result.code,
-                        failure_output_detail(&result.stdout, &result.stderr),
-                    ));
-                }
-                // The script and its hooks ran outside Vaultly's control:
-                // confirm through the API that what is live matches the
-                // pinned config (adopted targets only).
-                self.verify_worker_deployment(target, started, ctx).await?;
-                self.audit(
-                    "DEPLOY",
-                    &format!("target={} provider=worker status=success", target.id),
-                    ctx,
-                );
-                Ok(DeploymentResult {
-                    target: target.id.clone(),
-                    provider: DeploymentProvider::Worker,
-                    status: "success".into(),
-                    deployment_id: None,
-                    url: None,
-                    files: 0,
-                    skipped_source_maps: 0,
-                })
-            }
+        let allowed_keys = self.cf_subprocess_auth_keys(target, ctx)?;
+        let cwd = project_dir.to_string_lossy().to_string();
+        let started = chrono::Utc::now();
+        let (command, args) = if target.worker_package_deploy {
+            Self::verify_agent_package_pins(target, ctx)?;
+            self.audit(
+                "DEPLOY_SCRIPTS",
+                &format!(
+                    "target={} npm=[{}]",
+                    target.id,
+                    resolved_npm_scripts(project_dir, "deploy")
+                        .unwrap_or_default()
+                        .join(",")
+                ),
+                ctx,
+            );
+            ("npm", npm_run_args("deploy"))
+        } else {
+            let args = ["wrangler", "deploy", "--name", &target.project];
+            ("npx", args.map(str::to_string).to_vec())
+        };
+        let result = self
+            .run_with_secrets(
+                &target.vault,
+                command,
+                &args,
+                &RunOptions {
+                    cwd: Some(&cwd),
+                    timeout_ms: Some(1_800_000),
+                    allowed_keys: Some(&allowed_keys),
+                },
+                ctx,
+                "DEPLOY_RUN",
+            )
+            .await?;
+        if result.code != 0 {
+            return Err(VaultError::CommandFailed(
+                format!("Worker deployment for target '{}'", target.id),
+                result.code,
+                failure_output_detail(&result.stdout, &result.stderr),
+            ));
         }
+        // The script and its hooks ran outside Vaultly's control: confirm
+        // through the API that what is live matches the pinned config.
+        let (verification, unverified) =
+            self.verify_worker_deployment(target, started, ctx).await?;
+        self.audit(
+            "DEPLOY",
+            &format!(
+                "target={} provider=worker status=success verification={}",
+                target.id,
+                verification.as_str()
+            ),
+            ctx,
+        );
+        Ok(DeploymentResult {
+            target: target.id.clone(),
+            provider: DeploymentProvider::Worker,
+            status: "success".into(),
+            verification: Some(verification),
+            unverified,
+            environment: None,
+            deployment_id: None,
+            url: None,
+            files: 0,
+            skipped_source_maps: 0,
+        })
     }
 
     /// Post-deploy check for an adopted Worker target (4.8): the deploy
@@ -2692,29 +2855,32 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
     /// Worker list, the Worker's custom domains and the routes of each
     /// declared zone, and compare with [`compare_worker_deployment`]. A
     /// contradiction fails the deploy with a `DEPLOY status=failed` audit
-    /// entry; a check the token cannot read is recorded as unverified.
-    /// Legacy targets without a pinned config are not checked.
+    /// entry; a check the token cannot read is returned (and recorded) as
+    /// unverified. Legacy targets without a pinned config are not checked.
     async fn verify_worker_deployment(
         &mut self,
         target: &DeploymentTarget,
         started: chrono::DateTime<chrono::Utc>,
         ctx: &CallerContext,
-    ) -> Result<()> {
+    ) -> Result<(Verification, Vec<String>)> {
         let Some(config_path) = target.config_path.as_deref() else {
-            return Ok(());
+            return Ok((
+                Verification::NotChecked,
+                vec!["the target has no pinned Wrangler config to compare the live Worker with; re-adopt it with `vaultly target adopt`".into()],
+            ));
         };
         let declared = match Self::verify_target_config_digest(target).and_then(|()| {
             read_declared_worker(Path::new(config_path)).map_err(VaultError::Policy)
         }) {
             Ok(declared) => declared,
             Err(e) => {
-                return self.worker_verification_failed(
+                return Err(self.worker_verification_failed(
                     target,
                     &[format!(
                         "the pinned Wrangler config changed or became unreadable during the deploy ({e})"
                     )],
                     ctx,
-                )
+                ))
             }
         };
         let account = urlencode(&target.account_id);
@@ -2801,7 +2967,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         }
         let check = compare_worker_deployment(&target.project, &declared, &observed, started);
         if !check.mismatches.is_empty() {
-            return self.worker_verification_failed(target, &check.mismatches, ctx);
+            return Err(self.worker_verification_failed(target, &check.mismatches, ctx));
         }
         self.audit_required(
             "DEPLOY_VERIFY",
@@ -2818,7 +2984,11 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             ),
             ctx,
         )?;
-        Ok(())
+        Ok(if check.unverified.is_empty() {
+            (Verification::Confirmed, Vec::new())
+        } else {
+            (Verification::Partial, check.unverified)
+        })
     }
 
     fn worker_verification_failed(
@@ -2826,22 +2996,24 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
         target: &DeploymentTarget,
         mismatches: &[String],
         ctx: &CallerContext,
-    ) -> Result<()> {
+    ) -> VaultError {
         let detail = mismatches.join("; ");
-        self.audit_required(
+        if let Err(e) = self.audit_required(
             "DEPLOY",
             &format!(
                 "target={} provider=worker status=failed reason=post_deploy_mismatch mismatches=[{detail}]",
                 target.id
             ),
             ctx,
-        )?;
-        Err(VaultError::Policy(format!(
+        ) {
+            return e;
+        }
+        VaultError::Policy(format!(
             "Worker deployment for target '{}' failed post-deploy verification: {detail}. \
 The deploy script ran; the owner should review the live Worker and the repository's \
 deploy script and Wrangler config.",
             target.id
-        )))
+        ))
     }
 
     /// GET a fixed, read-only Cloudflare path inside an authorized deploy
@@ -2928,12 +3100,28 @@ deploy script and Wrangler config.",
     ) -> Result<TargetExecResult> {
         target.validate().map_err(VaultError::Policy)?;
         Self::verify_target_config_digest(target)?;
-        self.op(ctx, Operation::Run, &target.vault)?;
-        self.validate_agent_target(target, ctx)?;
+        let scope = OperationScope::exec(target, script_name);
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
+        let result = self
+            .exec_authorized(target, script_name, confirm, ctx)
+            .await;
+        self.finish_operation(ctx, guard, result, |_| {
+            Outcome::succeeded(Some(Verification::ExitCodeOnly))
+        })
+    }
 
-        // Fail fast on unknown scripts and missing confirmations BEFORE
-        // touching credentials or the network.
-        let approved = approved_target_script(script_name).ok_or_else(|| {
+    /// Describe a maintenance run for an approval request, refusing scripts
+    /// outside the approved list.
+    pub fn exec_scope(target: &DeploymentTarget, script_name: &str) -> Result<OperationScope> {
+        Self::approved_script(target, script_name)?;
+        Ok(OperationScope::exec(target, script_name))
+    }
+
+    fn approved_script(
+        target: &DeploymentTarget,
+        script_name: &str,
+    ) -> Result<ApprovedTargetScript> {
+        approved_target_script(script_name).ok_or_else(|| {
             VaultError::Policy(format!(
                 "Script '{}' is not an approved target maintenance script for '{}'. Approved: {}",
                 script_name,
@@ -2944,7 +3132,21 @@ deploy script and Wrangler config.",
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
-        })?;
+        })
+    }
+
+    async fn exec_authorized(
+        &mut self,
+        target: &DeploymentTarget,
+        script_name: &str,
+        confirm: Option<&str>,
+        ctx: &CallerContext,
+    ) -> Result<TargetExecResult> {
+        self.validate_agent_target(target, ctx)?;
+
+        // Fail fast on unknown scripts and missing confirmations BEFORE
+        // touching credentials or the network.
+        let approved = Self::approved_script(target, script_name)?;
         if approved.mutating {
             if let Some(expected) = approved.confirm_word {
                 if confirm != Some(expected) {
@@ -2952,7 +3154,7 @@ deploy script and Wrangler config.",
                         "Script '{}' mutates production. Re-run with confirm=\"{}\" to record intent.",
                         script_name, expected
                     );
-                    return Err(VaultError::Policy(msg));
+                    return Err(VaultError::InvalidRequest(msg));
                 }
             }
         }
@@ -2964,6 +3166,20 @@ deploy script and Wrangler config.",
                 "Deployment target '{}' is bound to a different Cloudflare account",
                 target.id
             )));
+        }
+        if approved.publishes {
+            // The script puts the build online without Vaultly's own upload,
+            // so the same permission and the same scan apply here.
+            if target.provider != DeploymentProvider::Pages {
+                return Err(VaultError::InvalidRequest(format!(
+                    "Script '{script_name}' publishes a Pages build, and '{}' is not a Pages target",
+                    target.id
+                )));
+            }
+            self.gate(ctx, Operation::Deploy, &target.vault)?;
+            let project_dir = fs::canonicalize(&target.project_dir)?;
+            let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
+            self.check_pages_build(target, &output_dir, ctx)?;
         }
 
         // Repository root is the server working directory (run CLI/MCP from
@@ -3050,6 +3266,7 @@ deploy script and Wrangler config.",
             ctx,
         );
         let script_dir_str = script_dir.to_string_lossy().to_string();
+        self.spend_approval(ctx)?;
         let result = self
             .run_with_secrets(
                 &target.vault,
@@ -3086,97 +3303,6 @@ deploy script and Wrangler config.",
             code: 0,
             injected_keys: result.secrets_injected,
             scrubbed: result.scrubbed,
-        })
-    }
-
-    /// Read-only preflight for a deployment target: worker existence, worker
-    /// secret names, and per-D1-database applied/pending migrations with
-    /// safety verdicts. No mutations, no credential values. Gated on the
-    /// `Deploy` operation since preflight is part of the deployment
-    /// workflow. A check that cannot be performed is reported in `errors`
-    /// with `complete: false`, never as an empty "nothing pending" result.
-    pub async fn preflight_target(
-        &mut self,
-        target: &DeploymentTarget,
-        ctx: &CallerContext,
-    ) -> Result<TargetPreflight> {
-        target.validate().map_err(VaultError::Policy)?;
-        Self::verify_target_config_digest(target)?;
-        self.op(ctx, Operation::Deploy, &target.vault)?;
-        self.validate_agent_target(target, ctx)?;
-
-        let account_id = self.cf_account_id(&target.vault)?;
-        if account_id != target.account_id {
-            return Err(VaultError::Policy(format!(
-                "Deployment target '{}' is bound to a different Cloudflare account",
-                target.id
-            )));
-        }
-
-        let mut errors = Vec::new();
-        let worker_found = match self.list_workers(&target.vault, ctx).await {
-            Ok((_id, workers)) => workers.iter().any(|w| w == &target.project),
-            Err(e) => {
-                errors.push(format!("worker lookup: {e}"));
-                false
-            }
-        };
-        let worker_secret_names = if worker_found {
-            match self
-                .worker_secrets(&target.vault, &target.project, "list", None, None, ctx)
-                .await
-            {
-                Ok(r) if (200..300).contains(&r.status) => extract_secret_names(&r.data),
-                Ok(r) => {
-                    errors.push(format!(
-                        "worker secrets: {}",
-                        Self::cf_failure_detail("worker secrets", r.status, &r.data)
-                    ));
-                    Vec::new()
-                }
-                Err(e) => {
-                    errors.push(format!("worker secrets: {e}"));
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let databases = match self.target_d1_verdicts(target, ctx).await {
-            Ok(databases) => databases,
-            Err(e) => {
-                errors.push(format!("D1 migrations: {e}"));
-                Vec::new()
-            }
-        };
-        for db in &databases {
-            if let Some(err) = &db.error {
-                errors.push(format!("D1 '{}': {err}", db.database_name));
-            }
-        }
-        let mut maintenance_scripts = Vec::new();
-        if let Ok(dir) = fs::canonicalize(&target.project_dir) {
-            for script in APPROVED_TARGET_SCRIPTS {
-                if let Ok(resolved) = resolved_npm_scripts(&dir, script.name) {
-                    if resolved
-                        .iter()
-                        .any(|s| s.starts_with(&format!("{}#", script.name)))
-                    {
-                        maintenance_scripts.extend(resolved);
-                    }
-                }
-            }
-        }
-
-        Ok(TargetPreflight {
-            target: target.id.clone(),
-            account_id,
-            worker_found,
-            worker_secret_names,
-            databases,
-            maintenance_scripts,
-            complete: errors.is_empty(),
-            errors,
         })
     }
 
@@ -3264,6 +3390,9 @@ deploy script and Wrangler config.",
                 "binding '{}' has no database_id (provisioned by Wrangler); its migrations cannot be verified",
                 binding.binding
             ));
+        }
+        if Self::is_placeholder_d1_id(&binding.database_id) {
+            return blank("the database does not exist yet (its id is a placeholder)".into());
         }
         // 1. Local migration files, confined to the workspace for agents.
         let migrations_dir = binding.migrations_dir.as_deref().unwrap_or("migrations");
@@ -3391,7 +3520,7 @@ deploy script and Wrangler config.",
                 path.display()
             )));
         }
-        Ok(())
+        check_config_account(path, &target.account_id).map_err(VaultError::Policy)
     }
 
     /// Whether a D1 `database_id` is an explicit provisioning placeholder.
@@ -3453,14 +3582,14 @@ deploy script and Wrangler config.",
         &mut self,
         target: &DeploymentTarget,
         ctx: &CallerContext,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let Some(config_path) = Self::target_config_path(target) else {
-            return Ok(());
+            return Ok(None);
         };
         if target.config_path.is_none() && target.provider != DeploymentProvider::Worker {
             // Legacy Pages targets keep their prior behavior untouched.
             if Self::default_wrangler_config(&target.project_dir).is_none() {
-                return Ok(());
+                return Ok(None);
             }
         }
         let d1: Vec<_> = wrangler_d1_bindings(&config_path)
@@ -3496,7 +3625,7 @@ deploy script and Wrangler config.",
             }
         }
         if d1.is_empty() && wanted.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let _provision_guard = PROVISION_LOCK.lock().await;
         let _cross_process_lock = acquire_provision_lock(&self.store).await?;
@@ -3504,6 +3633,7 @@ deploy script and Wrangler config.",
         // ── D1 ──
         let format = ConfigFormat::of(&config_path);
         let mut raw: Option<String> = None;
+        let mut digest = None;
         for binding in &d1 {
             if !Self::is_placeholder_d1_id(&binding.database_id) {
                 // A real id: Wrangler binds by id, so verify exactly that.
@@ -3599,7 +3729,7 @@ deploy script and Wrangler config.",
         }
         if let Some(text) = raw {
             atomic_write_text(&config_path, &text)?;
-            self.refresh_target_config_digest(target, &config_path, ctx)?;
+            digest = self.refresh_target_config_digest(target, &config_path, ctx)?;
         }
 
         // ── R2 ──
@@ -3669,7 +3799,7 @@ deploy script and Wrangler config.",
                 ctx,
             );
         }
-        Ok(())
+        Ok(digest)
     }
 
     /// After Vaultly's own provisioning patch, record the new config digest
@@ -3680,9 +3810,9 @@ deploy script and Wrangler config.",
         target: &DeploymentTarget,
         config_path: &Path,
         ctx: &CallerContext,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if target.config_digest.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let digest = blake3::hash(&fs::read(config_path)?).to_hex().to_string();
         let mut targets = self.store.load_deployment_targets()?;
@@ -3704,7 +3834,7 @@ deploy script and Wrangler config.",
                 ctx,
             );
         }
-        Ok(())
+        Ok(Some(digest))
     }
 
     /// Discover and idempotently register a deployment target from a local
@@ -3726,8 +3856,10 @@ deploy script and Wrangler config.",
     ) -> Result<DeploymentTarget> {
         self.op(ctx, Operation::Deploy, vault_name)?;
         let account_id = self.cf_account_id(vault_name)?;
-        let spec = discover_deployment_spec(config_path, &self.workspace()?)
-            .map_err(VaultError::Policy)?;
+        let workspace = self.workspace()?;
+        let config_path = &workspace.join(config_path);
+        let spec = discover_deployment_spec(config_path, &workspace).map_err(VaultError::Policy)?;
+        check_config_account(config_path, &account_id).map_err(VaultError::Policy)?;
 
         let resource_exists = match spec.provider {
             DeploymentProvider::Pages => {
@@ -3904,7 +4036,7 @@ deploy script and Wrangler config.",
     fn reject_published_secrets(
         &mut self,
         target: &DeploymentTarget,
-        output_dir: &Path,
+        rules: &[(&'static str, String)],
         files: &[DeployFile],
         worker_js: Option<(&str, &[u8])>,
         options: DeployOptions,
@@ -3920,13 +4052,20 @@ deploy script and Wrangler config.",
             )
         })?;
         for vault in vaults {
-            let secrets = self.store.get_secrets(&vault, &key).map_err(|_| {
+            let unreadable = |_| {
                 VaultError::Policy(
                     "Pages deployment refused: a vault could not be read for the \
                      pre-publication secret scan"
                         .into(),
                 )
-            })?;
+            };
+            let secrets = self.store.get_secrets(&vault, &key).map_err(unreadable)?;
+            // A replaced value may still be valid at its provider.
+            let old = self
+                .store
+                .sidecar_values(&vault, &key)
+                .map_err(unreadable)?;
+            values.extend(old.into_iter().map(Zeroizing::new));
             for (_, value) in secrets {
                 if let Value::String(text) = value {
                     values.push(Zeroizing::new(text));
@@ -3943,7 +4082,7 @@ deploy script and Wrangler config.",
                 continue;
             };
             if pages_asset_hash(&file.relative, &bytes) != file.hash {
-                return Err(VaultError::Policy(format!(
+                return Err(VaultError::InvalidRequest(format!(
                     "Pages asset '{}' changed during the pre-publication scan",
                     file.relative
                 )));
@@ -3962,11 +4101,9 @@ deploy script and Wrangler config.",
                 findings.push((name.to_string(), ScanFinding::StoredValue));
             }
         }
-        for name in ["_routes.json", "_headers", "_redirects"] {
-            if let Some(bytes) = read_regular_file(&output_dir.join(name), PAGES_MAX_FILE_BYTES)? {
-                if detector.contains(&bytes) {
-                    findings.push((name.to_string(), ScanFinding::StoredValue));
-                }
+        for (name, text) in rules {
+            if detector.contains(text.as_bytes()) {
+                findings.push((name.to_string(), ScanFinding::StoredValue));
             }
         }
         if findings.is_empty() {
@@ -4125,328 +4262,6 @@ deploy script and Wrangler config.",
             );
         }
         Ok(removed.is_some())
-    }
-
-    async fn deploy_pages_files(
-        &mut self,
-        target: &DeploymentTarget,
-        output_dir: &Path,
-        options: DeployOptions,
-        ctx: &CallerContext,
-    ) -> Result<DeploymentResult> {
-        if !output_dir.is_dir() {
-            return Err(VaultError::Policy(format!(
-                "Pages output directory does not exist for target '{}'",
-                target.id
-            )));
-        }
-        // Advanced-mode Pages workers (e.g. Nitro's API) live outside the
-        // static asset manifest and must be attached to the deployment call.
-        let worker = collect_pages_worker(output_dir)?;
-        let bundle_attached = worker.as_ref().is_some_and(|(_, bundle)| *bundle);
-        let worker_js = worker.map(|(bytes, _)| bytes);
-        let (files, skipped_source_maps) =
-            collect_deploy_files(output_dir, bundle_attached, !target.publishes_source_maps())?;
-        if skipped_source_maps > 0 {
-            self.audit_required(
-                "DEPLOY",
-                &format!(
-                    "target={} provider=pages skipped_source_maps={skipped_source_maps}",
-                    target.id
-                ),
-                ctx,
-            )?;
-        }
-        if files.is_empty() {
-            return Err(VaultError::Policy(format!(
-                "Pages output directory is empty for target '{}'",
-                target.id
-            )));
-        }
-
-        let secrets = self.read_secrets(&target.vault)?;
-        self.reject_expired_keys(
-            &target.vault,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
-        let worker_name = if bundle_attached {
-            "worker.bundle.js"
-        } else {
-            "_worker.js"
-        };
-        self.reject_published_secrets(
-            target,
-            output_dir,
-            &files,
-            worker_js.as_deref().map(|js| (worker_name, js)),
-            options,
-            ctx,
-        )?;
-        self.reject_forbidden_global_key(&target.vault, &secrets, ctx)?;
-        let api_headers = Self::build_cf_headers(&target.vault, &secrets)?;
-        let client = http_client()?;
-        let base = format!(
-            "{}/accounts/{}/pages/projects/{}",
-            self.cf_base,
-            urlencode(&target.account_id),
-            path_segment(&target.project)?
-        );
-
-        let token_response = send_with_retry(
-            client
-                .get(format!("{}/upload-token", base))
-                .headers(api_headers.clone()),
-        )
-        .await?;
-        let mut token_status = token_response.status();
-        let mut token_data: Value = token_response.json().await?;
-        if token_status.as_u16() == 404 {
-            // Target-bound first-boot: the registered target already authorizes
-            // this exact account + project (human-registered, validated), so
-            // create that Pages project before retrying — mirroring how a
-            // first Worker deploy creates the Worker. No arbitrary names:
-            // only target.project in target.account_id.
-            let create_body = serde_json::json!({
-                "name": target.project,
-                "production_branch": target.branch.clone().unwrap_or_else(|| "main".to_string()),
-            });
-            let create_res = self
-                .cloudflare_account_api_as(
-                    &target.vault,
-                    "POST",
-                    "/pages/projects",
-                    Some(create_body),
-                    CfUse::Pipeline,
-                    ctx,
-                )
-                .await?;
-            if !(200..300).contains(&create_res.status) {
-                return Err(VaultError::CloudflareResponse(format!(
-                    "Pages project auto-create failed with HTTP {}: {}",
-                    create_res.status,
-                    cloudflare_response_detail(&create_res.data)
-                )));
-            }
-            self.audit(
-                "DEPLOY",
-                &format!(
-                    "target={} provider=pages project_created={}",
-                    target.id, target.project
-                ),
-                ctx,
-            );
-            let retry_response = send_with_retry(
-                client
-                    .get(format!("{}/upload-token", base))
-                    .headers(api_headers.clone()),
-            )
-            .await?;
-            token_status = retry_response.status();
-            token_data = retry_response.json().await?;
-        }
-        if !token_status.is_success() {
-            return Err(VaultError::CloudflareResponse(format!(
-                "upload-token failed with HTTP {}",
-                token_status.as_u16()
-            )));
-        }
-        let jwt = token_data
-            .get("result")
-            .and_then(|r| r.get("jwt"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                VaultError::CloudflareResponse(
-                    "Cloudflare did not return a Pages upload token".into(),
-                )
-            })?;
-
-        let manifest: Map<String, Value> = files
-            .iter()
-            .map(|file| {
-                (
-                    format!("/{}", file.relative),
-                    Value::String(file.hash.clone()),
-                )
-            })
-            .collect();
-        let hashes: Vec<&str> = files.iter().map(|f| f.hash.as_str()).collect();
-        let missing_response = send_with_retry(
-            client
-                .post(format!("{}/pages/assets/check-missing", self.cf_base))
-                .bearer_auth(jwt)
-                .json(&serde_json::json!({"hashes": hashes})),
-        )
-        .await?;
-        if !missing_response.status().is_success() {
-            return Err(VaultError::CloudflareResponse(format!(
-                "asset check failed with HTTP {}",
-                missing_response.status().as_u16()
-            )));
-        }
-        let missing_data: Value = missing_response.json().await?;
-        let missing: std::collections::HashSet<String> = missing_data
-            .get("result")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-
-        let to_upload: Vec<&DeployFile> =
-            files.iter().filter(|f| missing.contains(&f.hash)).collect();
-        for batch in pages_upload_batches(&to_upload) {
-            // Read lazily, one batch at a time, and refuse content that
-            // changed after it was hashed into the manifest.
-            let mut body: Vec<Value> = Vec::with_capacity(batch.len());
-            for file in batch {
-                let bytes = read_regular_file(&file.path, PAGES_MAX_FILE_BYTES)?
-                    .filter(|bytes| pages_asset_hash(&file.relative, bytes) == file.hash)
-                    .ok_or_else(|| {
-                        VaultError::Policy(format!(
-                            "Pages asset '{}' changed during upload",
-                            file.relative
-                        ))
-                    })?;
-                body.push(serde_json::json!({
-                    "base64": true,
-                    "key": file.hash,
-                    "metadata": {"contentType": content_type(&file.relative)},
-                    "value": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                }));
-            }
-            let response = send_with_retry(
-                client
-                    .post(format!("{}/pages/assets/upload", self.cf_base))
-                    .bearer_auth(jwt)
-                    .json(&body),
-            )
-            .await?;
-            if !response.status().is_success() {
-                return Err(VaultError::CloudflareResponse(format!(
-                    "asset upload failed with HTTP {}",
-                    response.status().as_u16()
-                )));
-            }
-        }
-
-        // Wrangler registers the uploaded hashes before creating the
-        // deployment. Without this step, the deployment record can be
-        // accepted while its assets remain unavailable at the Pages URL.
-        let upsert_response = send_with_retry(
-            client
-                .post(format!("{}/pages/assets/upsert-hashes", self.cf_base))
-                .bearer_auth(jwt)
-                .json(&serde_json::json!({"hashes": hashes})),
-        )
-        .await?;
-        if !upsert_response.status().is_success() {
-            return Err(VaultError::CloudflareResponse(format!(
-                "asset hash registration failed with HTTP {}",
-                upsert_response.status().as_u16()
-            )));
-        }
-
-        let mut form =
-            reqwest::multipart::Form::new().text("manifest", serde_json::to_string(&manifest)?);
-        if let Some(branch) = &target.branch {
-            form = form.text("branch", branch.clone());
-        }
-        form = form.text("pages_build_output_dir", target.output_dir.clone());
-        for name in ["_routes.json", "_headers", "_redirects"] {
-            if let Some(bytes) = read_regular_file(&output_dir.join(name), PAGES_MAX_FILE_BYTES)? {
-                let text = String::from_utf8(bytes).map_err(|_| {
-                    VaultError::Policy(format!("Pages '{name}' is not valid UTF-8"))
-                })?;
-                form = form.text(name, text);
-            }
-        }
-        // The worker bundle goes last, matching Wrangler's upload order.
-        if let Some(js) = &worker_js {
-            let (boundary, bundle) = build_pages_worker_bundle(
-                js,
-                target.compatibility_date.as_deref(),
-                &target.compatibility_flags,
-            )?;
-            let mime = format!("multipart/form-data; boundary={}", boundary);
-            form = form.part(
-                "_worker.bundle",
-                reqwest::multipart::Part::bytes(bundle)
-                    .file_name("worker.bundle")
-                    .mime_str(&mime)
-                    .map_err(VaultError::CloudflareRequest)?,
-            );
-        }
-        // Deployment creation is a multipart POST and reqwest cannot clone
-        // multipart request bodies for retry. It also creates a new remote
-        // deployment, so retrying it automatically could create duplicates.
-        let response = send_once(
-            client
-                .post(format!("{}/deployments", base))
-                .headers(api_headers)
-                .multipart(form),
-        )
-        .await?;
-        let status = response.status();
-        let data: Value = response.json().await?;
-        if !status.is_success() || data.get("success").and_then(Value::as_bool) == Some(false) {
-            return Err(VaultError::CloudflareResponse(format!(
-                "Pages deployment failed with HTTP {}: {}",
-                status.as_u16(),
-                cloudflare_response_detail(&data)
-            )));
-        }
-        let result = data.get("result").cloned().unwrap_or_default();
-        if std::env::var("VAULTLY_DEBUG_DEPLOY").is_ok() {
-            eprintln!(
-                "[deploy-debug] status={} success={:?} uses_functions={:?} latest_stage={:?}",
-                status.as_u16(),
-                data.get("success"),
-                result.get("uses_functions"),
-                result.get("latest_stage")
-            );
-            if let Some(errors) = data.get("errors") {
-                eprintln!("[deploy-debug] errors={}", errors);
-            }
-        }
-        if result.is_null() {
-            return Err(VaultError::CloudflareResponse(
-                "Pages deployment returned no result".into(),
-            ));
-        }
-        let deployment_id = result.get("id").and_then(Value::as_str).map(str::to_string);
-        let url = result
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                result
-                    .get("aliases")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        self.audit(
-            "DEPLOY",
-            &format!("target={} provider=pages files={}", target.id, files.len()),
-            ctx,
-        );
-        Ok(DeploymentResult {
-            target: target.id.clone(),
-            provider: DeploymentProvider::Pages,
-            status: "success".into(),
-            deployment_id,
-            url,
-            files: files.len(),
-            skipped_source_maps,
-        })
     }
 
     // ─── Spawn (timeout + output cap) ─────────────────────
@@ -5036,182 +4851,6 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         .collect()
     }
 
-    /// Sync the D1 bindings declared in a Pages target's Wrangler config
-    /// into the Pages project's production `deployment_configs`. Vaultly's
-    /// file deploy uploads the worker and assets but never touches
-    /// bindings — without this, `event.context.cloudflare.env.DB` is
-    /// undefined and every request 522s. Only D1 bindings declared in the
-    /// target's own config (top level, with a real database_id) are
-    /// written; existing env_vars are preserved and the API's secret
-    /// sentinel is passed through untouched.
-    pub async fn sync_pages_d1_bindings(
-        &mut self,
-        target: &DeploymentTarget,
-        ctx: &CallerContext,
-    ) -> Result<()> {
-        let Some(config_path) = Self::target_config_path(target) else {
-            return Ok(());
-        };
-        let bindings: Vec<_> = wrangler_d1_bindings(&config_path)
-            .map_err(VaultError::Policy)?
-            .into_iter()
-            .filter(|b| b.env.is_none() && !b.database_id.is_empty() && !b.database_name.is_empty())
-            .collect();
-        if bindings.is_empty() {
-            return Ok(());
-        }
-        let account_id = self.cf_account_id(&target.vault)?;
-        let path = format!(
-            "/accounts/{}/pages/projects/{}",
-            urlencode(&account_id),
-            path_segment(&target.project)?
-        );
-        let current = self
-            .cloudflare_api(&target.vault, "GET", &path, None, ctx)
-            .await?;
-        if !(200..300).contains(&current.status) {
-            return Err(VaultError::CloudflareResponse(format!(
-                "Pages project lookup failed with HTTP {}",
-                current.status
-            )));
-        }
-        // Build fresh production and preview configs from only writable
-        // fields: the API rejects read-only echoes such as
-        // `build_image_major_version` and `env_vars: null`. Existing
-        // env_vars are carried over verbatim (secret entries keep their
-        // sentinel), and any pre-existing d1_databases entries are
-        // preserved. The API requires `fail_open` to match across both.
-        // Compatibility date/flags come from the target's Wrangler config:
-        // the stored config has been rewritten by Vaultly's sync to
-        // today's date with empty flags, and writing those back would
-        // strip `nodejs_compat` from the deployment and break the Nitro
-        // worker (which imports node builtins at module scope).
-        let build = |source: &serde_json::Map<String, Value>| -> serde_json::Map<String, Value> {
-            let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
-            if let Some(date) = &target.compatibility_date {
-                out.insert(
-                    "compatibility_date".to_string(),
-                    Value::String(date.clone()),
-                );
-            } else if let Some(v) = source.get("compatibility_date") {
-                out.insert("compatibility_date".to_string(), v.clone());
-            }
-            if !target.compatibility_flags.is_empty() {
-                out.insert(
-                    "compatibility_flags".to_string(),
-                    Value::Array(
-                        target
-                            .compatibility_flags
-                            .iter()
-                            .map(|f| Value::String(f.clone()))
-                            .collect(),
-                    ),
-                );
-            } else if let Some(flags) = source
-                .get("compatibility_flags")
-                .and_then(Value::as_array)
-                .filter(|flags| !flags.is_empty())
-            {
-                out.insert(
-                    "compatibility_flags".to_string(),
-                    Value::Array(flags.clone()),
-                );
-            }
-            if let Some(v) = source
-                .get("always_use_latest_compatibility_date")
-                .filter(|v| !v.is_null())
-            {
-                out.insert(
-                    "always_use_latest_compatibility_date".to_string(),
-                    v.clone(),
-                );
-            }
-            if let Some(v) = source.get("fail_open").filter(|v| !v.is_null()) {
-                out.insert("fail_open".to_string(), v.clone());
-            }
-            if let Some(v) = source.get("usage_model").filter(|v| !v.is_null()) {
-                out.insert("usage_model".to_string(), v.clone());
-            }
-            if let Some(v) = source.get("env_vars").filter(|v| !v.is_null()) {
-                out.insert("env_vars".to_string(), v.clone());
-            }
-            let mut d1: serde_json::Map<String, Value> = source
-                .get("d1_databases")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            for binding in &bindings {
-                d1.insert(
-                    binding.binding.clone(),
-                    serde_json::json!({ "id": binding.database_id }),
-                );
-            }
-            out.insert("d1_databases".to_string(), Value::Object(d1));
-            out
-        };
-        let configs = current
-            .data
-            .get("result")
-            .and_then(|r| r.get("deployment_configs"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let production_source = configs
-            .get("production")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let preview_source = configs
-            .get("preview")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut body = serde_json::Map::new();
-        body.insert(
-            "deployment_configs".to_string(),
-            serde_json::json!({
-                "production": Value::Object(build(&production_source)),
-                "preview": Value::Object(build(&preview_source)),
-            }),
-        );
-        let res = self
-            .cloudflare_api(
-                &target.vault,
-                "PATCH",
-                &path,
-                Some(Value::Object(body)),
-                ctx,
-            )
-            .await?;
-        if !(200..300).contains(&res.status) {
-            return Err(VaultError::CloudflareResponse(format!(
-                "Pages bindings sync failed with HTTP {}: {}",
-                res.status,
-                res.data
-                    .get("errors")
-                    .and_then(|e| e.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("Cloudflare API error")
-            )));
-        }
-        self.audit(
-            "PAGES_BINDINGS_SYNC",
-            &format!(
-                "project={} bindings={}",
-                target.project,
-                bindings
-                    .iter()
-                    .map(|b| b.binding.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            ctx,
-        );
-        Ok(())
-    }
-
     /// One authorized Cloudflare API call. Charges `cf_api`; a mutating
     /// method (anything but GET/HEAD) also needs `cf_write`, which the
     /// default agent policy does not grant.
@@ -5288,24 +4927,16 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         ctx: &CallerContext,
     ) -> Result<ApiResult> {
         let secrets = self.read_secrets(vault_name)?;
-        self.reject_expired_keys(
-            vault_name,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
+        self.reject_expired_keys(vault_name, &secrets, CF_CREDENTIAL_KEYS)?;
         self.reject_forbidden_global_key(vault_name, &secrets, ctx)?;
         let mut headers = Self::build_cf_headers(vault_name, &secrets)?;
         for (name, value) in extra_headers {
             headers.insert(
                 reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                    .map_err(|e| VaultError::Policy(format!("invalid header name: {e}")))?,
-                reqwest::header::HeaderValue::from_str(value)
-                    .map_err(|e| VaultError::Policy(format!("invalid header value: {e}")))?,
+                    .map_err(|e| VaultError::InvalidRequest(format!("invalid header name: {e}")))?,
+                reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+                    VaultError::InvalidRequest(format!("invalid header value: {e}"))
+                })?,
             );
         }
 
@@ -5315,6 +4946,11 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let intent = format!("{} {} (vault={})", method, api_path, vault_name);
         if mutating {
             self.audit_required("CF_API", &intent, ctx)?;
+            // D1's query endpoint is a POST, but the only query Vaultly
+            // sends lists applied migrations.
+            if !api_path.ends_with("/query") {
+                self.note_provider_change();
+            }
         } else {
             self.audit("CF_API", &intent, ctx);
         }
@@ -5323,7 +4959,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let client = http_client()?;
         let mut req = client.request(
             reqwest::Method::from_bytes(method.as_bytes())
-                .map_err(|e| VaultError::Policy(format!("invalid HTTP method: {e}")))?,
+                .map_err(|e| VaultError::InvalidRequest(format!("invalid HTTP method: {e}")))?,
             &url,
         );
         req = req.headers(headers);
@@ -5441,16 +5077,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     /// paths go through [`cloudflare_account_api`](Self::cloudflare_account_api).
     pub fn cf_account_id(&mut self, vault_name: &str) -> Result<String> {
         let secrets = self.read_secrets(vault_name)?;
-        self.reject_expired_keys(
-            vault_name,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
+        self.reject_expired_keys(vault_name, &secrets, CF_CREDENTIAL_KEYS)?;
         secrets
             .get("CLOUDFLARE_ACCOUNT_ID")
             .and_then(|v| v.as_str())
@@ -5511,16 +5138,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     ) -> Result<ApiResult> {
         self.authorize_cf(ctx, vault_name, method, CfUse::Direct)?;
         let secrets = self.read_secrets(vault_name)?;
-        self.reject_expired_keys(
-            vault_name,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
+        self.reject_expired_keys(vault_name, &secrets, CF_CREDENTIAL_KEYS)?;
         self.reject_forbidden_global_key(vault_name, &secrets, ctx)?;
         let headers = Self::build_cf_headers(vault_name, &secrets)?;
         let mutating = Self::is_mutating_method(method);
@@ -5533,7 +5151,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let url = format!("{}{}", self.cf_base, api_path);
         let client = http_client()?;
         let method = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|e| VaultError::Policy(format!("invalid HTTP method: {e}")))?;
+            .map_err(|e| VaultError::InvalidRequest(format!("invalid HTTP method: {e}")))?;
         let mut req = client.request(method.clone(), &url).headers(headers);
         if let Some(b) = body {
             req = req.body(b.to_string());
@@ -5648,18 +5266,18 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             "SVCB", "NAPTR", "DS", "DNSKEY",
         ];
         if !ALLOWED_TYPES.contains(&record_type.as_str()) {
-            return Err(VaultError::Policy(format!(
+            return Err(VaultError::InvalidRequest(format!(
                 "unsupported DNS record type '{record_type}'"
             )));
         }
         if name.trim().is_empty() || name.len() > 253 || name.chars().any(char::is_control) {
-            return Err(VaultError::Policy("invalid DNS record name".into()));
+            return Err(VaultError::InvalidRequest("invalid DNS record name".into()));
         }
         if name
             .chars()
             .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*' | '@')))
         {
-            return Err(VaultError::Policy(
+            return Err(VaultError::InvalidRequest(
                 "DNS record name contains unsupported characters".into(),
             ));
         }
@@ -5668,11 +5286,13 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             || content.contains('\n')
             || content.contains('\r')
         {
-            return Err(VaultError::Policy("invalid DNS record content".into()));
+            return Err(VaultError::InvalidRequest(
+                "invalid DNS record content".into(),
+            ));
         }
         if let Some(ttl) = ttl {
             if ttl != 1 && !(30..=86_400).contains(&ttl) {
-                return Err(VaultError::Policy(
+                return Err(VaultError::InvalidRequest(
                     "DNS TTL must be 1 (automatic) or between 30 and 86400".into(),
                 ));
             }
@@ -5720,24 +5340,46 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         if !(200..300).contains(&listed.status) {
             return Ok(listed);
         }
-        let existing_id = listed
+        let same_name: Vec<&Value> = listed
             .data
             .get("result")
-            .and_then(|r| r.as_array())
-            .and_then(|records| {
-                records.iter().find_map(|r| {
-                    let same_type = r.get("type").and_then(|v| v.as_str()) == Some(&record_type);
-                    let same_name = r
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|n| n.trim_end_matches('.').eq_ignore_ascii_case(&fqdn));
-                    if same_type && same_name {
-                        r.get("id").and_then(|v| v.as_str()).map(str::to_string)
-                    } else {
-                        None
-                    }
-                })
-            });
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|r| {
+                r.get("type").and_then(Value::as_str) == Some(&record_type)
+                    && r.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.trim_end_matches('.').eq_ignore_ascii_case(&fqdn))
+            })
+            .collect();
+        // Several records can share a name (SPF next to a verification TXT,
+        // round-robin addresses). Replacing one of them would be a guess.
+        let same_content = same_name.iter().find(|r| {
+            r.get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.trim_matches('"') == content.trim_matches('"'))
+        });
+        let existing = match (same_content, same_name.as_slice()) {
+            (Some(record), _) => Some(*record),
+            (None, []) => None,
+            (None, [record]) => Some(*record),
+            (None, several) => {
+                let ids: Vec<&str> = several
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(Value::as_str))
+                    .collect();
+                return Err(VaultError::InvalidRequest(format!(
+                    "{} {record_type} records are named '{fqdn}' and none has this content, so it is not clear which one to replace; nothing was changed. Delete the one that is out of date first. Record ids: {}",
+                    several.len(),
+                    ids.join(", ")
+                )));
+            }
+        };
+        let existing_id = existing
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
 
         let mut body = match existing_id {
             Some(_) => serde_json::json!({ "content": content }),
@@ -5791,7 +5433,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         };
         let apex = apex.trim_end_matches('.');
         if bare.is_empty() || bare.starts_with('.') || bare.contains("..") {
-            return Err(VaultError::Policy("invalid DNS record name".into()));
+            return Err(VaultError::InvalidRequest("invalid DNS record name".into()));
         }
         if bare == "@" {
             return Ok(apex.to_string());
@@ -5800,7 +5442,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             return Ok(bare);
         }
         if absolute {
-            return Err(VaultError::Policy(format!(
+            return Err(VaultError::InvalidRequest(format!(
                 "DNS record name '{name}' is outside zone '{apex}'"
             )));
         }
@@ -5817,7 +5459,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(VaultError::Policy(format!("invalid {label}")));
+            return Err(VaultError::InvalidRequest(format!("invalid {label}")));
         }
         Ok(v.to_string())
     }
@@ -5837,7 +5479,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         if ok {
             Ok(())
         } else {
-            Err(VaultError::Policy(format!(
+            Err(VaultError::InvalidRequest(format!(
                 "invalid Worker name '{name}': use lowercase letters, digits, '-' and '_'"
             )))
         }
@@ -5855,10 +5497,25 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         if ok {
             Ok(())
         } else {
-            Err(VaultError::Policy(format!(
+            Err(VaultError::InvalidRequest(format!(
                 "invalid Worker secret name '{name}': use letters, digits and '_'"
             )))
         }
+    }
+
+    /// List the Pages projects of the vault's account.
+    pub async fn list_pages_projects(
+        &mut self,
+        vault_name: &str,
+        ctx: &CallerContext,
+    ) -> Result<PagedList> {
+        // Before the account id is read: its absence is an answer too.
+        self.gate(ctx, Operation::CfApi, vault_name)?;
+        let path = format!(
+            "/accounts/{}/pages/projects",
+            urlencode(&self.cf_account_id(vault_name)?)
+        );
+        self.cloudflare_list_all(vault_name, &path, 10, ctx).await
     }
 
     pub async fn list_workers(
@@ -5988,6 +5645,9 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         path: &str,
         ctx: &CallerContext,
     ) -> Result<Vec<StorageResource>> {
+        // Before the account id is read and the entry is written: both are
+        // about a vault the caller may not be allowed to know.
+        self.gate(ctx, Operation::CfApi, vault_name)?;
         let account_id = self.cf_account_id(vault_name)?;
         self.audit(
             &format!("CF_{}", label),
@@ -6070,23 +5730,44 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         value: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<ApiResult> {
-        self.op(ctx, Operation::CfApi, vault_name)?;
-        if action != "list" {
-            // Changing a deployed Worker's secrets has no local undo.
-            self.gate(ctx, Operation::CfWrite, vault_name)?;
+        if action == "list" {
+            self.op(ctx, Operation::CfApi, vault_name)?;
+            return self
+                .worker_secrets_authorized(vault_name, script_name, action, name, value, ctx)
+                .await;
         }
-
-        if action != "list" && name.is_none() {
-            return Err(VaultError::RequiredField("name".into(), action.into()));
-        }
+        // Changing a deployed Worker's secrets has no local undo.
+        let scope = Self::worker_secret_scope(vault_name, action, script_name, name)?;
         if action == "set" && value.is_none() {
             return Err(VaultError::RequiredField("value".into(), "set".into()));
         }
-        // Names are validated before any URL is built (no `.`/`..` segments).
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
+        let result = match self.gate(ctx, Operation::CfApi, vault_name) {
+            Ok(()) => {
+                self.worker_secrets_authorized(vault_name, script_name, action, name, value, ctx)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.finish_operation(ctx, guard, result, |r| {
+            if (200..300).contains(&r.status) {
+                Outcome::succeeded(Some(Verification::Accepted))
+            } else {
+                Outcome::failed("cloudflare_error")
+            }
+        })
+    }
+
+    async fn worker_secrets_authorized(
+        &mut self,
+        vault_name: &str,
+        script_name: &str,
+        action: &str,
+        name: Option<&str>,
+        value: Option<&str>,
+        ctx: &CallerContext,
+    ) -> Result<ApiResult> {
         Self::validate_worker_name(script_name)?;
-        if let Some(name) = name {
-            Self::validate_worker_secret_name(name)?;
-        }
         let submitted_value = value.map(str::to_owned);
         let account_id = self.cf_account_id(vault_name)?;
 
@@ -6097,6 +5778,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             name.map(|n| format!("/{}", n)).unwrap_or_default(),
             vault_name
         );
+        self.spend_approval(ctx)?;
         self.audit_required("CF_SECRETS", &audit_subject, ctx)?;
 
         let base = format!(
@@ -6239,16 +5921,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     ) -> Result<(bool, String)> {
         self.op(ctx, Operation::CfApi, vault_name)?;
         let secrets = self.read_secrets(vault_name)?;
-        self.reject_expired_keys(
-            vault_name,
-            &secrets,
-            &[
-                "CLOUDFLARE_API_TOKEN",
-                "CLOUDFLARE_EMAIL",
-                "CLOUDFLARE_API_KEY",
-                "CLOUDFLARE_ACCOUNT_ID",
-            ],
-        )?;
+        self.reject_expired_keys(vault_name, &secrets, CF_CREDENTIAL_KEYS)?;
         let token = secrets.get("CLOUDFLARE_API_TOKEN").and_then(|v| v.as_str());
         let email = secrets.get("CLOUDFLARE_EMAIL").and_then(|v| v.as_str());
         let api_key = secrets.get("CLOUDFLARE_API_KEY").and_then(|v| v.as_str());
@@ -6312,7 +5985,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         };
         match repo.split_once('/') {
             Some((owner, name)) if valid_part(owner) && valid_part(name) => Ok(()),
-            _ => Err(VaultError::Policy(
+            _ => Err(VaultError::InvalidRequest(
                 "GitHub repo must look like 'owner/name' (letters, numbers, '-', '_', '.')".into(),
             )),
         }
@@ -6328,7 +6001,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         {
             Ok(())
         } else {
-            Err(VaultError::Policy(
+            Err(VaultError::InvalidRequest(
                 "GitHub secret name must be 1-64 chars of A-Z, 0-9, '_'".into(),
             ))
         }
@@ -6344,7 +6017,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         {
             Ok(())
         } else {
-            Err(VaultError::Policy(
+            Err(VaultError::InvalidRequest(
                 "GitHub environment must be 1-100 chars of letters, numbers, '-', '_'".into(),
             ))
         }
@@ -6412,6 +6085,103 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         ])
     }
 
+    /// Describe a GitHub Actions copy, refusing malformed input before any
+    /// authorization or approval request is based on it.
+    pub fn github_sync_scope(
+        source_vault: &str,
+        source_key: &str,
+        repo: &str,
+        secret_name: &str,
+        env: Option<&str>,
+    ) -> Result<OperationScope> {
+        Self::validate_github_repo(repo)?;
+        Self::validate_github_secret_name(secret_name)?;
+        // Environment secrets shadow repo secrets for jobs pinned to that
+        // environment; syncing the repo copy alone leaves CI broken.
+        if let Some(env) = env {
+            Self::validate_github_env(env)?;
+        }
+        Self::validate_source_key(source_key)?;
+        Ok(OperationScope::github_sync(
+            source_vault,
+            source_key,
+            repo,
+            secret_name,
+            env,
+        ))
+    }
+
+    /// [`github_sync_scope`](Self::github_sync_scope) for a Vercel copy.
+    pub fn vercel_sync_scope(
+        source_vault: &str,
+        source_key: &str,
+        project: &str,
+        env_name: &str,
+        target: &str,
+        team_id: Option<&str>,
+    ) -> Result<OperationScope> {
+        Self::validate_vercel_slug(project, "project")?;
+        if env_name.is_empty()
+            || env_name.len() > 128
+            || !env_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(VaultError::InvalidRequest(
+                "invalid Vercel environment name".into(),
+            ));
+        }
+        if !matches!(target, "production" | "preview" | "development") {
+            return Err(VaultError::InvalidRequest(
+                "Vercel target must be production, preview, or development".into(),
+            ));
+        }
+        if let Some(team) = team_id {
+            Self::validate_vercel_slug(team, "team id")?;
+        }
+        Self::validate_source_key(source_key)?;
+        Ok(OperationScope::vercel_sync(
+            source_vault,
+            source_key,
+            project,
+            env_name,
+            Some(target),
+            team_id,
+        ))
+    }
+
+    /// [`github_sync_scope`](Self::github_sync_scope) for setting or deleting
+    /// one Worker secret.
+    pub fn worker_secret_scope(
+        vault_name: &str,
+        action: &str,
+        script_name: &str,
+        name: Option<&str>,
+    ) -> Result<OperationScope> {
+        if !matches!(action, "set" | "delete") {
+            return Err(VaultError::UnknownSecretAction(action.to_string()));
+        }
+        let name = name.ok_or_else(|| VaultError::RequiredField("name".into(), action.into()))?;
+        // Names are validated before any URL is built (no `.`/`..` segments).
+        Self::validate_worker_name(script_name)?;
+        Self::validate_worker_secret_name(name)?;
+        Ok(OperationScope::worker_secret(
+            vault_name,
+            action,
+            script_name,
+            name,
+        ))
+    }
+
+    fn validate_source_key(key: &str) -> Result<()> {
+        if key.trim().is_empty() || key.chars().any(char::is_control) {
+            return Err(VaultError::InvalidRequest(
+                "source key name is invalid".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Copy one credential from a vault into a GitHub Actions repository
     /// secret. Returns names-only status; the value is never exposed.
     pub async fn sync_github_secret(
@@ -6423,39 +6193,33 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         env: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<String> {
-        self.op(ctx, Operation::GithubSync, source_vault)?;
-        self.reject_global_key_sync(source_vault, source_key, Operation::GithubSync, ctx)?;
-        Self::validate_github_repo(repo)?;
-        Self::validate_github_secret_name(secret_name)?;
-        // Environment secrets shadow repo secrets for jobs pinned to that
-        // environment; syncing the repo copy alone leaves CI broken.
-        if let Some(env) = env {
-            Self::validate_github_env(env)?;
-        }
-        if source_key.trim().is_empty() || source_key.chars().any(|c| c.is_control()) {
-            return Err(VaultError::Policy("source key name is invalid".into()));
-        }
-        self.policy.sync_allowed(
-            ctx,
-            &crate::policy::SyncRequest {
-                vault: source_vault,
-                key: source_key,
-                destination: repo,
-                name: secret_name,
-                environment: env,
-                team: None,
-            },
-        )?;
+        let scope = Self::github_sync_scope(source_vault, source_key, repo, secret_name, env)?;
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
+        let result = self
+            .github_sync_authorized(source_vault, source_key, repo, secret_name, env, ctx)
+            .await;
+        self.finish_operation(ctx, guard, result, |_| {
+            Outcome::succeeded(Some(Verification::Accepted))
+        })
+    }
+
+    async fn github_sync_authorized(
+        &mut self,
+        source_vault: &str,
+        source_key: &str,
+        repo: &str,
+        secret_name: &str,
+        env: Option<&str>,
+        ctx: &CallerContext,
+    ) -> Result<String> {
         let key = self.require_unlocked_copy()?;
-        if self
+        if let Some((name, meta)) = self
             .store
             .get_secret_meta(source_vault, &key)?
             .iter()
-            .any(|(name, meta)| name == source_key && meta.expired)
+            .find(|(name, meta)| name.as_str() == source_key && meta.expired)
         {
-            return Err(VaultError::Policy(
-                "The source credential has expired".into(),
-            ));
+            return Err(Self::expired_error(source_vault, name, meta));
         }
         let secrets = self.read_secrets(source_vault)?;
         let value = secrets
@@ -6463,7 +6227,9 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             .and_then(|v| v.as_str())
             .ok_or_else(|| VaultError::SecretNotFound(source_key.into(), source_vault.into()))?;
         if value.is_empty() {
-            return Err(VaultError::Policy("source credential is empty".into()));
+            return Err(VaultError::InvalidRequest(
+                "source credential is empty".into(),
+            ));
         }
         // Borrow as &str so the scrubber never clones the value.
         let secret_values = [value];
@@ -6475,6 +6241,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             env.unwrap_or("-"),
             secret_name
         );
+        self.spend_approval(ctx)?;
         // Mandatory intent entry: no outbound copy without its record.
         self.audit_required("GITHUB_SYNC", &audit_subject, ctx)?;
         // Invoke `gh` directly: validated names are argv values, and the
@@ -6497,6 +6264,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         // gh's traffic) is the owner's passwd home, not the caller's choice.
         let child_env = self.github_cli_env(Self::is_agent(ctx))?;
         self.enforce_executable_pins("gh", ctx)?;
+        self.note_provider_change();
         let result = match self
             .spawn("gh", &args, &child_env, None, 120_000, Some(value))
             .await
@@ -6570,52 +6338,46 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         team_id: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<String> {
-        self.op(ctx, Operation::SecretSync, source_vault)?;
-        self.reject_global_key_sync(source_vault, source_key, Operation::SecretSync, ctx)?;
-        let project = Self::validate_vercel_slug(project, "project")?;
+        let (project, target) = (project.trim(), target.trim());
         let env_name = env_name.unwrap_or(source_key);
-        if env_name.is_empty()
-            || env_name.len() > 128
-            || !env_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
-            return Err(VaultError::Policy("invalid Vercel environment name".into()));
-        }
-        let target = target.trim();
-        if !matches!(target, "production" | "preview" | "development") {
-            return Err(VaultError::Policy(
-                "Vercel target must be production, preview, or development".into(),
-            ));
-        }
-        if let Some(team) = team_id {
-            Self::validate_vercel_slug(team, "team id")?;
-        }
-        if source_key.trim().is_empty() || source_key.chars().any(char::is_control) {
-            return Err(VaultError::Policy("source key name is invalid".into()));
-        }
-        self.policy.sync_allowed(
-            ctx,
-            &crate::policy::SyncRequest {
-                vault: source_vault,
-                key: source_key,
-                destination: &project,
-                name: env_name,
-                environment: Some(target),
-                team: team_id,
-            },
-        )?;
+        let scope =
+            Self::vercel_sync_scope(source_vault, source_key, project, env_name, target, team_id)?;
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
+        let result = self
+            .vercel_sync_authorized(
+                source_vault,
+                source_key,
+                project,
+                env_name,
+                target,
+                team_id,
+                ctx,
+            )
+            .await;
+        self.finish_operation(ctx, guard, result, |_| {
+            Outcome::succeeded(Some(Verification::Accepted))
+        })
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn vercel_sync_authorized(
+        &mut self,
+        source_vault: &str,
+        source_key: &str,
+        project: &str,
+        env_name: &str,
+        target: &str,
+        team_id: Option<&str>,
+        ctx: &CallerContext,
+    ) -> Result<String> {
         let key = self.require_unlocked_copy()?;
-        if self
+        if let Some((name, meta)) = self
             .store
             .get_secret_meta(source_vault, &key)?
             .iter()
-            .any(|(name, meta)| name == source_key && meta.expired)
+            .find(|(name, meta)| name.as_str() == source_key && meta.expired)
         {
-            return Err(VaultError::Policy(
-                "The source credential has expired".into(),
-            ));
+            return Err(Self::expired_error(source_vault, name, meta));
         }
         let secrets = self.read_secrets(source_vault)?;
         let value = secrets
@@ -6630,7 +6392,9 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
                 VaultError::SecretNotFound("VERCEL_TOKEN".into(), source_vault.into())
             })?;
         if value.is_empty() {
-            return Err(VaultError::Policy("source credential is empty".into()));
+            return Err(VaultError::InvalidRequest(
+                "source credential is empty".into(),
+            ));
         }
         // The brokered bearer token is a credential too: an owner who marks it
         // expired has stopped its use.
@@ -6640,13 +6404,14 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             "vault={} key={} project={} env={} target={}",
             source_vault, source_key, project, env_name, target
         );
+        self.spend_approval(ctx)?;
         // Mandatory intent entry: no outbound copy without its record.
         self.audit_required("VERCEL_SYNC", &audit_subject, ctx)?;
 
         let mut url = format!(
             "{}/v10/projects/{}/env?upsert=true",
             self.vercel_base,
-            urlencode(&project)
+            urlencode(project)
         );
         if let Some(team) = team_id {
             url.push_str(&format!("&teamId={}", urlencode(team)));
@@ -6658,6 +6423,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             "target": [target],
         });
         let client = http_client()?;
+        self.note_provider_change();
         let res = match send_with_retry(client.post(&url).bearer_auth(token).json(&body)).await {
             Ok(res) => res,
             Err(e) => {
@@ -6670,21 +6436,24 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             }
         };
         let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        // Vercel can accept the request and still list the variable under
+        // `failed`; the project then keeps its old value.
+        let rejected = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|answer| answer.get("failed")?.as_array().map(|f| !f.is_empty()))
+            .unwrap_or(false);
+        let done = (200..300).contains(&status) && !rejected;
         self.audit(
             "VERCEL_SYNC_RESULT",
             &format!(
                 "{audit_subject} status={} http={status}",
-                if (200..300).contains(&status) {
-                    "success"
-                } else {
-                    "failed"
-                }
+                if done { "success" } else { "failed" }
             ),
             ctx,
         );
-        let text = res.text().await.unwrap_or_default();
         let scrubbed = scrub_output(&text, &[value, token]);
-        if !(200..300).contains(&status) {
+        if !done {
             let detail: String = scrubbed.chars().take(400).collect();
             return Err(VaultError::Provider(
                 "Vercel".into(),
@@ -6708,7 +6477,9 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            return Err(VaultError::Policy(format!("invalid Vercel {label}")));
+            return Err(VaultError::InvalidRequest(format!(
+                "invalid Vercel {label}"
+            )));
         }
         Ok(v.to_string())
     }
@@ -6871,7 +6642,18 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     ) -> Result<crate::crypto::EncryptedExport> {
         // The blob holds every value of the vault, so agents need the
         // dedicated `export_encrypted` grant, not the names-only `read_keys`.
-        self.op(ctx, Operation::ExportEncrypted, vault_name)?;
+        let scope = OperationScope::export_encrypted(vault_name);
+        let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
+        let result = self.export_authorized(vault_name, ctx);
+        self.finish_operation(ctx, guard, result, |_| Outcome::succeeded(None))
+    }
+
+    fn export_authorized(
+        &mut self,
+        vault_name: &str,
+        ctx: &CallerContext,
+    ) -> Result<crate::crypto::EncryptedExport> {
+        self.spend_approval(ctx)?;
         let key = self.require_unlocked_copy()?;
         let mut entries = self.store.get_secret_entries(vault_name, &key)?;
         if entries.is_empty() {
@@ -7103,6 +6885,18 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         detail: &str,
         ctx: &CallerContext,
     ) -> Result<()> {
+        let op = self.active_operation_id();
+        self.write_audit(action, detail, ctx, op, None)
+    }
+
+    fn write_audit(
+        &mut self,
+        action: &str,
+        detail: &str,
+        ctx: &CallerContext,
+        op: Option<String>,
+        receipt: Option<&crate::receipt::Receipt>,
+    ) -> Result<()> {
         let caller = match ctx.caller {
             crate::policy::Caller::Agent => "agent",
             crate::policy::Caller::Human => "human",
@@ -7116,12 +6910,16 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         // scrubbed by their caller with [`scrub_audit_field`](Self::scrub_audit_field).
         let detail = detail.to_string();
         let entry = AuditEntry {
-            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ts: self
+                .now()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             action: action.to_string(),
             detail,
             caller: caller.to_string(),
             agent: ctx.agent_name.clone(),
             vault: self.op_vault.clone(),
+            op,
+            receipt: receipt.cloned(),
         };
         // Serialize through AuditEntry, then append through the same chained,
         // rotation-aware writer used by the store so agent audit lines are
@@ -7318,7 +7116,7 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
         )));
     }
     if opened.len() > max_bytes {
-        return Err(VaultError::Policy(format!(
+        return Err(VaultError::InvalidRequest(format!(
             "Pages file '{}' exceeds the 25 MiB file limit",
             path.display()
         )));
@@ -7326,7 +7124,7 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::with_capacity(opened.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(VaultError::Policy(format!(
+        return Err(VaultError::InvalidRequest(format!(
             "Pages file '{}' exceeds the 25 MiB file limit",
             path.display()
         )));
@@ -7360,7 +7158,7 @@ fn collect_deploy_files(
     }
     let skipped = before - paths.len();
     if paths.len() > PAGES_MAX_FILES {
-        return Err(VaultError::Policy(
+        return Err(VaultError::InvalidRequest(
             "Pages deployment exceeds 20,000 files".into(),
         ));
     }
@@ -7369,14 +7167,14 @@ fn collect_deploy_files(
     for (relative, path) in paths {
         let size = fs::symlink_metadata(&path)?.len();
         if size > PAGES_MAX_FILE_BYTES {
-            return Err(VaultError::Policy(format!(
+            return Err(VaultError::InvalidRequest(format!(
                 "Pages asset '{}' exceeds the 25 MiB file limit",
                 relative
             )));
         }
         total += size;
         if total > PAGES_MAX_TOTAL_BYTES {
-            return Err(VaultError::Policy(
+            return Err(VaultError::InvalidRequest(
                 "Pages deployment exceeds the 2 GiB total size Vaultly uploads".into(),
             ));
         }
@@ -7385,7 +7183,7 @@ fn collect_deploy_files(
     let mut files = Vec::with_capacity(sized.len());
     for (relative, path, size) in sized {
         let bytes = read_regular_file(&path, PAGES_MAX_FILE_BYTES)?.ok_or_else(|| {
-            VaultError::Policy(format!(
+            VaultError::InvalidRequest(format!(
                 "Pages asset '{relative}' disappeared during collection"
             ))
         })?;
@@ -7650,7 +7448,7 @@ fn collect_pages_worker(output_dir: &Path) -> Result<Option<(Vec<u8>, bool)>> {
             // reimplementing esbuild; a pre-bundled single file is required.
             match read_regular_file(&bundle_path, PAGES_MAX_FILE_BYTES)? {
                 Some(bytes) => Ok(Some((bytes, true))),
-                None => Err(VaultError::Policy(
+                None => Err(VaultError::InvalidRequest(
                     "Pages output contains a _worker.js/ directory but no dist/worker.bundle.js. \
                      Add a build step that bundles the Nitro worker into a single ESM file."
                         .into(),
@@ -7659,7 +7457,7 @@ fn collect_pages_worker(output_dir: &Path) -> Result<Option<(Vec<u8>, bool)>> {
         }
         Some(_) => {
             if fs::symlink_metadata(&bundle_path).is_ok() {
-                return Err(VaultError::Policy(
+                return Err(VaultError::InvalidRequest(
                     "Pages output contains both a _worker.js file and worker.bundle.js; \
                      remove one so the deployed worker is unambiguous"
                         .into(),
@@ -7808,7 +7606,9 @@ fn npm_run_args(script: &str) -> Vec<String> {
 /// segments, which URL parsers collapse into a different path.
 pub fn path_segment(s: &str) -> Result<String> {
     if s.is_empty() || s == "." || s == ".." {
-        return Err(VaultError::Policy(format!("invalid path segment '{s}'")));
+        return Err(VaultError::InvalidRequest(format!(
+            "invalid path segment '{s}'"
+        )));
     }
     Ok(urlencode(s))
 }
@@ -8105,6 +7905,7 @@ mod tests {
             allowed_sync_destinations: None,
             forbid_global_key: false,
             created_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
         }]);
     }
 
@@ -8158,6 +7959,7 @@ mod tests {
             allowed_sync_destinations: None,
             forbid_global_key: false,
             created_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
         }]);
     }
 
@@ -8925,6 +8727,7 @@ mod tests {
             max_ops_per_minute: 60,
             forbid_global_key: false,
             created_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
         }]);
         engine
             .add_secret(
@@ -9224,6 +9027,7 @@ mod tests {
             allowed_sync_destinations: None,
             forbid_global_key: false,
             created_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
         }]);
 
         let args = vec![
@@ -9798,10 +9602,17 @@ mod tests {
                 CallerContext::owner(),
             )
             .unwrap();
+        // A replaced value may still work at its provider. This one is too
+        // short for the detector that finds unknown credentials.
+        for value in ["old-pw-77", "new-pw-88"] {
+            engine
+                .add_secret("app", "PASSWORD", value, CallerContext::owner())
+                .unwrap();
+        }
         let res = engine
             .run_without_secrets(
                 "site",
-                "sh -c 'echo repo-copy-secret-4242; echo repo-copy-secret-4242 >&2; exit 3'",
+                "sh -c 'echo repo-copy-secret-4242 old-pw-77; echo repo-copy-secret-4242 >&2; exit 3'",
                 &RunOptions {
                     cwd: Some(dir.to_str().unwrap()),
                     ..Default::default()
@@ -9813,6 +9624,7 @@ mod tests {
         assert_eq!(res.code, 3);
         assert!(res.scrubbed);
         assert!(!res.stdout.contains("repo-copy-secret-4242"));
+        assert!(!res.stdout.contains("old-pw-77"));
         assert!(!res.stderr.contains("repo-copy-secret-4242"));
         let joined = engine.get_audit_log(50).join("\n");
         assert!(joined.contains("\"action\":\"BUILD\""));
@@ -9960,8 +9772,9 @@ mod tests {
     #[tokio::test]
     async fn ttl_expiry_wipes_key_from_memory() {
         let (mut engine, _dir) = setup();
-        engine.session_ttl = Duration::from_millis(50);
         engine.add_secret("g", "K", "v", &agent_ctx()).unwrap();
+        // Only now: on a busy disk the write alone can take longer than this.
+        engine.session_ttl = Duration::from_millis(50);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let err = engine.list_keys("g", &agent_ctx()).unwrap_err();
         assert!(err.to_string().contains("expired"), "{}", err);
@@ -10304,6 +10117,7 @@ mod tests {
             allowed_sync_destinations: None,
             forbid_global_key: false,
             created_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
         }]);
 
         let accounts = engine.list_cf_accounts(&agent_ctx()).unwrap();
@@ -11516,6 +11330,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("confirm=\"APPLY\""), "got: {err}");
+        // The caller can correct this alone; it is not the owner's decision.
+        assert_eq!(err.code(), "invalid_request");
         let err = engine
             .exec_target_script(
                 &target,
@@ -11646,7 +11462,11 @@ mod tests {
         ));
         // Humans are unaffected; the owner re-seals and agents recover.
         assert!(engine.list_keys("cf-test", CallerContext::owner()).is_ok());
-        engine.update_owner_policy(|_| Ok(())).unwrap();
+        // Only `policy seal` accepts the edit: another change must not.
+        let err = engine.update_owner_policy(|_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("policy seal"), "{err}");
+        assert!(engine.list_keys("cf-test", &ctx).is_err());
+        engine.seal_owner_policy().unwrap();
         assert!(engine.policy.check(&ctx, Operation::Run, "other").is_ok());
         // A revocation reaches the running engine without a restart.
         engine
@@ -12411,7 +12231,7 @@ mod tests {
             .unwrap();
         assert!(target.allow_create);
         assert!(target.config_digest.is_some());
-        engine
+        let digest = engine
             .bootstrap_target_storage(&target, &agent_ctx())
             .await
             .unwrap();
@@ -12426,6 +12246,9 @@ mod tests {
         assert_ne!(stored.config_digest, target.config_digest);
         VaultEngine::verify_target_config_digest(&stored).unwrap();
         assert!(VaultEngine::verify_target_config_digest(&target).is_err());
+        // The running deploy goes on with the new digest, so its last check
+        // does not mistake Vaultly's own edit for somebody else's.
+        assert_eq!(digest, stored.config_digest);
         let _ = std::fs::remove_dir_all(&proj);
     }
 
@@ -12624,6 +12447,51 @@ mod tests {
         assert_eq!(reqs2[2].body, r#"{"content":"5.6.7.8"}"#);
     }
 
+    #[tokio::test]
+    async fn dns_upsert_never_guesses_which_of_several_records_to_replace() {
+        let (mut engine, _dir) = cf_setup();
+        dns_upsert_setup(&mut engine);
+        let (base, reqs) = spawn_cf_router(vec![
+            MockRoute {
+                method: "GET",
+                path_prefix: "/zones/zone-123/dns_records",
+                status: 200,
+                body: r#"{"success":true,"result":[
+                    {"id":"rec-spf","type":"TXT","name":"example.com","content":"\"v=spf1 -all\""},
+                    {"id":"rec-verify","type":"TXT","name":"example.com","content":"site-check=1"}]}"#,
+            },
+            ZONE_ROUTE,
+            MockRoute {
+                method: "PATCH",
+                path_prefix: "/zones/zone-123/dns_records/rec-verify",
+                status: 200,
+                body: r#"{"success":true,"result":{"id":"rec-verify"}}"#,
+            },
+        ])
+        .await;
+        engine.cf_base = base;
+        for (content, changes) in [("site-check=2", false), ("site-check=1", true)] {
+            let done = engine
+                .dns_upsert(
+                    "cf",
+                    "zone-123",
+                    "TXT",
+                    "@",
+                    content,
+                    None,
+                    Some(300),
+                    &agent_ctx(),
+                )
+                .await;
+            let patched = reqs.lock().unwrap().iter().any(|r| r.method == "PATCH");
+            assert_eq!((done.is_ok(), patched), (changes, changes), "{content}");
+            if let Err(e) = done {
+                let text = e.to_string();
+                assert!(text.contains("rec-spf, rec-verify"), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn dns_names_normalize_against_the_zone_apex() {
         let n = |name| VaultEngine::normalize_dns_name(name, "example.com");
@@ -12709,27 +12577,47 @@ mod tests {
             .unwrap();
         assert!(!msg.contains("postgres://"), "{msg}");
         assert!(msg.contains("DATABASE_URL"));
-        let reqs = reqs.lock().unwrap();
-        let req = &reqs[0];
-        assert_eq!(req.method, "POST");
-        assert!(
-            req.path.starts_with("/v10/projects/my-app/env?upsert=true"),
-            "{}",
-            req.path
-        );
-        assert_eq!(
-            req.header("authorization"),
-            Some("Bearer vercel-token-123456")
-        );
-        assert!(req.body.contains("\"key\":\"DATABASE_URL\""));
-        assert!(req.body.contains("\"target\":[\"production\"]"));
-        assert!(req.body.contains("postgres://user:pw@host/db"));
+        {
+            let reqs = reqs.lock().unwrap();
+            let req = &reqs[0];
+            assert_eq!(req.method, "POST");
+            assert!(
+                req.path.starts_with("/v10/projects/my-app/env?upsert=true"),
+                "{}",
+                req.path
+            );
+            assert_eq!(
+                req.header("authorization"),
+                Some("Bearer vercel-token-123456")
+            );
+            assert!(req.body.contains("\"key\":\"DATABASE_URL\""));
+            assert!(req.body.contains("\"target\":[\"production\"]"));
+            assert!(req.body.contains("postgres://user:pw@host/db"));
+        }
         // 5.25: intent and outcome entries, names and HTTP status only.
         let audit = std_fs::read_to_string(engine.store.audit_log_path()).unwrap();
         assert!(audit.contains("\"VERCEL_SYNC\""), "{audit}");
         assert!(audit.contains("VERCEL_SYNC_RESULT"), "{audit}");
         assert!(audit.contains("status=success http=200"), "{audit}");
         assert!(!audit.contains("postgres://"), "{audit}");
+
+        // Accepted by HTTP status, but the variable was not written.
+        let (base, _reqs) =
+            spawn_cf_server(r#"{"created":[],"failed":[{"error":{"code":"ENV_CONFLICT"}}]}"#).await;
+        engine.vercel_base = base;
+        let refused = engine
+            .sync_vercel_env(
+                "vercel",
+                "DATABASE_URL",
+                "my-app",
+                None,
+                "production",
+                None,
+                &agent_ctx(),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("ENV_CONFLICT"), "{refused}");
     }
 
     #[tokio::test]

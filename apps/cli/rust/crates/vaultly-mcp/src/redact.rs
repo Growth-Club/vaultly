@@ -25,6 +25,7 @@
 use std::path::Path;
 
 use serde_json::Value;
+use vaultly_core::pattern_index::{PatternIndex, MIN_LEN};
 use vaultly_core::scrubber::encoded_variants;
 use vaultly_core::{VaultEngine, VaultError};
 use zeroize::Zeroizing;
@@ -32,9 +33,6 @@ use zeroize::Zeroizing;
 pub(crate) const REDACTED: &str = "[REDACTED]";
 /// Shortest value (in characters) the final boundary will redact.
 pub(crate) const MIN_REDACT_CHARS: usize = 16;
-/// Number of first-8-byte hash buckets in the matcher index.
-const BUCKETS: usize = 4096;
-const PREFIX: usize = 8;
 
 /// True when a value is long and varied enough that an agent cannot
 /// realistically produce it by guessing, so redacting it reveals nothing.
@@ -111,13 +109,6 @@ fn fingerprint(dir: &Path) -> std::io::Result<Fingerprint> {
     Ok(out)
 }
 
-fn bucket(bytes: &[u8]) -> usize {
-    let mut word = [0u8; PREFIX];
-    word.copy_from_slice(&bytes[..PREFIX]);
-    let mixed = u64::from_le_bytes(word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed >> 52) as usize % BUCKETS
-}
-
 /// Why a response had to be withheld.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unavailable {
@@ -129,11 +120,11 @@ pub(crate) enum Unavailable {
 #[derive(Default)]
 pub(crate) struct Redactor {
     fingerprint: Option<Fingerprint>,
-    /// Every encoded form of every guess-resistant value seen this session.
-    /// Each pattern is at least 16 bytes long.
-    patterns: Vec<Zeroizing<String>>,
-    /// Bucket → pattern indexes, keyed by a 12-bit hash of the first 8 bytes.
-    index: Vec<Vec<u32>>,
+    /// Every value seen this session, sorted, so that a change to the store
+    /// costs no more than the values it brings.
+    known: Vec<Zeroizing<String>>,
+    /// Every encoded form of the guess-resistant ones.
+    patterns: PatternIndex<()>,
     unavailable: Option<Unavailable>,
 }
 
@@ -153,10 +144,7 @@ impl Redactor {
 
     /// Drop the cached set (zeroizing every pattern). Called on lock.
     pub(crate) fn wipe(&mut self) {
-        self.fingerprint = None;
-        self.patterns.clear();
-        self.index.clear();
-        self.unavailable = None;
+        *self = Self::default();
     }
 
     /// Bring the set up to date with the store. Locked → wiped (no snapshot);
@@ -189,42 +177,32 @@ impl Redactor {
 
     /// Add values to the set. The set only grows until the next lock, so a
     /// value displaced into history or trash, or purged, stays redacted.
-    pub(crate) fn absorb(&mut self, values: Vec<Zeroizing<String>>) {
-        for value in values {
-            if !guess_resistant(&value) {
-                continue;
-            }
-            for variant in encoded_variants(&value) {
-                let variant = Zeroizing::new(variant);
-                if variant.len() >= PREFIX {
-                    self.patterns.push(variant);
-                }
-            }
+    pub(crate) fn absorb(&mut self, mut values: Vec<Zeroizing<String>>) {
+        values.retain(|value| {
+            let known = |k: &Zeroizing<String>| k.as_str().cmp(value.as_str());
+            self.known.binary_search_by(known).is_err()
+        });
+        if values.is_empty() {
+            return;
         }
-        self.patterns
-            .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        self.patterns.dedup_by(|a, b| a.as_str() == b.as_str());
-        self.index = vec![Vec::new(); BUCKETS];
-        for (i, pattern) in self.patterns.iter().enumerate() {
-            self.index[bucket(pattern.as_bytes())].push(i as u32);
-        }
+        let forms = values
+            .iter()
+            .filter(|value| guess_resistant(value))
+            .flat_map(|value| encoded_variants(value))
+            .filter(|form| form.len() >= MIN_LEN)
+            .map(|form| (form.into_bytes(), ()));
+        self.patterns.add(forms);
+        self.known.extend(values);
+        self.known.sort_by(|a, b| a.as_str().cmp(b.as_str()));
     }
 
     /// Every byte range in `text` that holds a known pattern.
     fn matches(&self, text: &str) -> Vec<(usize, usize)> {
-        let bytes = text.as_bytes();
         let mut found = Vec::new();
-        if self.patterns.is_empty() || bytes.len() < PREFIX {
-            return found;
-        }
-        for start in 0..=bytes.len() - PREFIX {
-            for &i in &self.index[bucket(&bytes[start..])] {
-                let pattern = self.patterns[i as usize].as_bytes();
-                if bytes[start..].starts_with(pattern) {
-                    found.push((start, start + pattern.len()));
-                }
-            }
-        }
+        self.patterns.visit(text.as_bytes(), |start, end, ()| {
+            found.push((start, end));
+            false
+        });
         found
     }
 

@@ -25,8 +25,14 @@
 /apps/cli/rust/crates/vaultly-core/src/keychain*.rs       @Patel230
 /apps/cli/rust/crates/vaultly-core/src/vault.rs           @Patel230
 /apps/cli/rust/crates/vaultly-core/src/engine.rs          @Patel230
+/apps/cli/rust/crates/vaultly-core/src/engine/            @Patel230
+/apps/cli/rust/crates/vaultly-core/src/approval.rs        @Patel230
+/apps/cli/rust/crates/vaultly-core/src/capability.rs      @Patel230
+/apps/cli/rust/crates/vaultly-core/src/receipt.rs         @Patel230
+/apps/cli/rust/crates/vaultly-core/src/review.rs          @Patel230
 /apps/cli/rust/crates/vaultly-core/src/deploy.rs          @Patel230
-/apps/cli/rust/crates/vaultly-mcp/src/lib.rs              @Patel230
+/apps/cli/rust/crates/vaultly-mcp/src/                    @Patel230
+/apps/cli/rust/crates/vaultly/src/access.rs               @Patel230
 
 # Platform service
 /apps/platform/                             @Patel230

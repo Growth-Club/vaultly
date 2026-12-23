@@ -1,0 +1,534 @@
+//! Approvals, limited grants, agent identities, receipts and reports, driven
+//! through the compiled binary.
+//!
+//! Every test runs against the fictional company in `vaultly_core::sandbox`:
+//! a temporary store, a fake Cloudflare account on a loopback port, and
+//! stand-ins for `npm` and `gh`. `agent` runs a command the way an agent
+//! does; `owner` uses the test hook in place of a terminal and a typed
+//! password. Both fail the test if any stored value shows up.
+#![cfg(unix)]
+
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+use vaultly_core::sandbox::{secret_values, Workspace, PASSWORD};
+
+struct Acme {
+    ws: Workspace,
+    home: TempDir,
+    _dir: TempDir,
+}
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Acme {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("make tempdir");
+        Acme {
+            ws: Workspace::create(dir.path()).await.expect("make workspace"),
+            home: tempfile::tempdir().expect("make home"),
+            _dir: dir,
+        }
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
+        let out = Command::new(env!("CARGO_BIN_EXE_vaultly"))
+            .env_clear()
+            .env("VAULTLY_DIR", &self.ws.store)
+            .env("VAULTLY_MASTER_PASSWORD", PASSWORD)
+            .env("VAULTLY_TEST_PROVIDER", self.ws.cloud.base_url())
+            .env("VAULTLY_TEST_PROGRAMS", &self.ws.programs)
+            .env("HOME", self.home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("NO_COLOR", "1")
+            .envs(env.iter().copied())
+            .current_dir(&self.ws.project)
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .expect("spawn vaultly");
+        let ran = Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        for value in secret_values().chain([PASSWORD]) {
+            assert!(
+                !ran.stdout.contains(value) && !ran.stderr.contains(value),
+                "{args:?} printed a stored value\n{}{}",
+                ran.stdout,
+                ran.stderr
+            );
+        }
+        ran
+    }
+
+    fn agent(&self, args: &[&str]) -> Ran {
+        self.run(args, &[])
+    }
+
+    fn owner(&self, args: &[&str]) -> Ran {
+        self.run(
+            args,
+            &[
+                ("VAULTLY_HUMAN_MODE", "1"),
+                ("VAULTLY_ALLOW_NON_TTY_HUMAN", "1"),
+            ],
+        )
+    }
+
+    /// File a request as the agent and return its id.
+    fn request(&self, command: &[&str]) -> String {
+        let args = [
+            &["approvals", "request", "--reason", "release 2.4"],
+            command,
+        ]
+        .concat();
+        let asked = self.agent(&args).ok().json();
+        assert_eq!(asked["status"], "pending", "{asked}");
+        asked["id"].as_str().expect("request id").to_string()
+    }
+}
+
+impl Ran {
+    #[track_caller]
+    fn exits(self, code: i32) -> Self {
+        assert_eq!(
+            self.code,
+            Some(code),
+            "stdout: {}\nstderr: {}",
+            self.stdout,
+            self.stderr
+        );
+        self
+    }
+
+    #[track_caller]
+    fn ok(self) -> Self {
+        self.exits(0)
+    }
+
+    #[track_caller]
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("{e}\nstdout: {}\nstderr: {}", self.stdout, self.stderr))
+    }
+
+    #[track_caller]
+    fn says(self, text: &str) -> Self {
+        assert!(
+            self.stdout.contains(text) || self.stderr.contains(text),
+            "'{text}' is missing\nstdout: {}\nstderr: {}",
+            self.stdout,
+            self.stderr
+        );
+        self
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_request_allows_one_deployment() {
+    let acme = Acme::new().await;
+    let refused = acme.agent(&["deploy", "acme-web-staging"]).exits(1).json();
+    assert_eq!(refused["code"], "policy_denied", "{refused}");
+    assert_eq!(refused["denial"]["basis"], "not_granted", "{refused}");
+    assert_eq!(refused["denial"]["approvalCanHelp"], true, "{refused}");
+
+    let id = acme.request(&["deploy", "acme-web-staging"]);
+    acme.agent(&["approvals", "approve", &id])
+        .exits(1)
+        .says("blocked in agent mode");
+    acme.owner(&["approvals"])
+        .ok()
+        .says(&id)
+        .says("release 2.4");
+    acme.owner(&["approvals", "show", &id])
+        .ok()
+        .says("acme-web-staging")
+        .says("What it does");
+    acme.owner(&["approvals", "approve", &id]).ok().says("once");
+
+    let deployed = acme.agent(&["deploy", "acme-web-staging"]).ok().json();
+    assert_eq!(deployed["status"], "success", "{deployed}");
+    assert_eq!(deployed["environment"], "preview", "{deployed}");
+    assert_eq!(deployed["receipt"]["approvalId"], id.as_str(), "{deployed}");
+    // The approval is spent.
+    acme.agent(&["deploy", "acme-web-staging"])
+        .exits(1)
+        .says("policy_denied");
+    assert_eq!(acme.ws.cloud.account().deployment_count(), 1);
+
+    let log = acme.agent(&["receipts", "--json"]).ok().json();
+    let states: Vec<&str> = log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["denied", "succeeded", "denied"], "{log}");
+    let operation = deployed["receipt"]["operationId"].as_str().unwrap();
+    acme.owner(&["receipts", "show", operation])
+        .ok()
+        .says(&format!("approval {id}"))
+        .says("cli-agent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployment_still_running_at_the_provider_exits_with_3() {
+    let acme = Acme::new().await;
+    acme.ws.cloud.account().deployment_stages = vec![("deploy", "active")];
+    acme.owner(&["deploy", "acme-web-staging"])
+        .exits(3)
+        .says("not live yet");
+    let result = acme
+        .owner(&["deploy", "acme-web-staging", "--json"])
+        .exits(3)
+        .json();
+    assert_eq!(result["status"], "submitted", "{result}");
+    assert_eq!(result["receipt"]["state"], "submitted", "{result}");
+
+    acme.ws.cloud.account().deployment_stages = vec![("build", "failure")];
+    let failed = acme
+        .owner(&["deploy", "acme-web-staging", "--json"])
+        .exits(1)
+        .json();
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert_eq!(failed["receipt"]["state"], "failed", "{failed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owners_deny_revoke_and_agents_withdraw() {
+    let acme = Acme::new().await;
+    let denied = acme.request(&["deploy", "acme-web"]);
+    acme.owner(&[
+        "approvals",
+        "deny",
+        &denied,
+        "--reason",
+        "wait for the review",
+    ])
+    .ok();
+    acme.agent(&["approvals", "show", &denied])
+        .ok()
+        .says("wait for the review");
+    acme.owner(&["approvals", "approve", &denied]).exits(1);
+
+    let revoked = acme.request(&["deploy", "acme-web"]);
+    acme.owner(&["approvals", "approve", &revoked, "--for", "30m"])
+        .ok()
+        .says("30 minute");
+    acme.owner(&["approvals", "revoke", &revoked]).ok();
+    acme.agent(&["deploy", "acme-web"])
+        .exits(1)
+        .says("policy_denied");
+
+    let withdrawn = acme.request(&["exec", "acme-api", "smoke"]);
+    acme.agent(&["approvals", "cancel", &withdrawn]).ok();
+    acme.owner(&["approvals", "approve", &withdrawn]).exits(1);
+    acme.agent(&["approvals"]).ok().says("No open approval");
+
+    let mut last = acme.request(&["deploy", "acme-web"]);
+    acme.owner(&["approvals", "approve", &last]).ok();
+    last = acme.request(&["deploy", "acme-web-staging"]);
+    acme.owner(&["approvals", "revoke", "--all"])
+        .ok()
+        .says("Ended 2");
+    acme.owner(&["approvals", "approve", &last]).exits(1);
+    assert_eq!(acme.ws.cloud.account().deployment_count(), 0);
+
+    // Only commands an owner can weigh one by one can be asked for.
+    acme.agent(&["approvals", "request", "get", "acme-production", "KEY"])
+        .exits(2)
+        .says("one by one");
+    acme.owner(&["approvals", "request", "deploy", "acme-web"])
+        .exits(2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_can_be_limited_to_one_target_and_a_time() {
+    let acme = Acme::new().await;
+    let policy = acme.ws.store.join("agent-policy.json");
+    let grant = [
+        "policy",
+        "grant",
+        "cli-agent",
+        "--op",
+        "deploy",
+        "--target",
+        "acme-web-staging",
+        "--for",
+        "8h",
+    ];
+    acme.owner(&[&grant[..], &["--dry-run"]].concat())
+        .ok()
+        .says("Nothing was written")
+        .says("acme-web-staging");
+    assert!(!policy.exists());
+    acme.owner(&grant).ok();
+
+    acme.agent(&["deploy", "acme-web-staging"]).ok();
+    acme.agent(&["deploy", "acme-web"]).exits(1);
+    let why = acme
+        .agent(&[
+            "policy", "explain", "deploy", "--target", "acme-web", "--json",
+        ])
+        .ok()
+        .json();
+    assert_eq!(why["decisions"][0]["allowed"], false, "{why}");
+    acme.agent(&[
+        "policy",
+        "explain",
+        "deploy_target",
+        "--target",
+        "acme-web-staging",
+    ])
+    .ok()
+    .says("Until");
+
+    // A deny rule beats the grant until it is removed.
+    let deny = ["policy", "deny", "*", "--op", "deploy"];
+    acme.owner(&deny).ok();
+    acme.agent(&["deploy", "acme-web-staging"]).exits(1);
+    acme.owner(&[&deny[..], &["--remove"]].concat()).ok();
+    acme.agent(&["deploy", "acme-web-staging"]).ok();
+
+    for wrong in [
+        vec!["policy", "grant", "a", "--op", "deploy", "--for", "8h"],
+        vec![
+            "policy", "grant", "a", "--op", "write", "--target", "acme-web",
+        ],
+        vec![
+            "policy",
+            "grant",
+            "a",
+            "--op",
+            "deploy",
+            "--target",
+            "acme-web",
+            "--vault",
+            "acme-staging",
+        ],
+    ] {
+        acme.owner(&wrong).exits(2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_be_added_inspected_and_blocked() {
+    let acme = Acme::new().await;
+    let add = |name: &str, vault: &str| {
+        acme.owner(&[
+            "agent",
+            "add",
+            name,
+            "--profile",
+            "deployer",
+            "--vault",
+            vault,
+        ])
+    };
+    add("release-bot", "acme-staging").ok();
+    add("release-bot", "acme-staging").exits(1);
+    add("other-bot", "no-such-vault").exits(2);
+
+    let list = acme.owner(&["agent", "list", "--json"]).ok().json();
+    let bot = list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agent"] == "release-bot")
+        .unwrap();
+    assert_eq!(bot["vaults"], 1, "{list}");
+    assert_eq!(list["totalVaults"], 2, "{list}");
+    let seen = acme
+        .owner(&["agent", "inspect", "release-bot", "--json"])
+        .ok()
+        .json();
+    let staging = seen["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vault| vault["vault"] == "acme-staging")
+        .unwrap();
+    assert!(
+        staging["allowed"]
+            .as_array()
+            .unwrap()
+            .contains(&"deploy".into()),
+        "{seen}"
+    );
+
+    // An agent sees itself only.
+    let list = acme.agent(&["agent", "list", "--json"]).ok().json();
+    assert_eq!(list["agents"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["agents"][0]["agent"], "cli-agent", "{list}");
+    acme.agent(&["agent", "inspect", "release-bot"]).exits(2);
+    let own = acme.agent(&["policy", "list", "--json"]).ok().json();
+    assert_eq!(own.as_array().unwrap().len(), 1, "{own}");
+    // No entry of its own: the default one applies to it.
+    assert_eq!(own[0]["name"], "*", "{own}");
+
+    acme.agent(&["list"]).ok().says("acme-staging");
+    acme.owner(&["agent", "block", "cli-agent"]).ok();
+    acme.agent(&["list"]).exits(1);
+    acme.owner(&["agent", "block", "cli-agent"])
+        .ok()
+        .says("already");
+    acme.owner(&["agent", "unblock", "cli-agent"]).ok();
+    acme.agent(&["list"]).ok().says("acme-staging");
+
+    acme.owner(&["policy", "validate"]).ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_name_what_needs_attention() {
+    let acme = Acme::new().await;
+    acme.owner(&["health"])
+        .ok()
+        .says("SENTRY_AUTH_TOKEN  expired 3 day(s) ago")
+        .says("STRIPE_SECRET_KEY  expires in");
+    let health = acme
+        .agent(&["health", "acme-production", "--json"])
+        .ok()
+        .json();
+    assert_eq!(health["credentials"][0]["state"], "expired", "{health}");
+
+    acme.owner(&["sync", "status"]).ok().says("No copies");
+    acme.owner(&[
+        "cf",
+        "sync-github-secret",
+        "--from-vault",
+        "acme-production",
+        "--from-key",
+        "STRIPE_SECRET_KEY",
+        "--repo",
+        "acme/web",
+        "--secret",
+        "STRIPE_SECRET_KEY",
+    ])
+    .ok();
+    acme.owner(&["sync", "status"])
+        .ok()
+        .says("up to date")
+        .says("acme/web");
+
+    let preflight = acme.owner(&["preflight", "acme-api", "--json"]).ok().json();
+    assert_eq!(preflight["readiness"], "needs_attention", "{preflight}");
+    acme.owner(&["preflight", "acme-api"])
+        .ok()
+        .says("0002_order_status.sql");
+    // A deploy that would be refused is not a success, even when every check
+    // could be made: the script `preflight && deploy` stops here.
+    acme.owner(&[
+        "policy",
+        "grant",
+        "cli-agent",
+        "--op",
+        "deploy",
+        "--target",
+        "acme-api",
+    ])
+    .ok();
+    let package = acme.ws.project.join("api/package.json");
+    let reviewed = std::fs::read_to_string(&package).unwrap();
+    std::fs::write(&package, format!("{reviewed}\n")).unwrap();
+    let changed = acme.agent(&["preflight", "acme-api", "--json"]);
+    let changed = changed.exits(1).json();
+    assert_eq!(changed["readiness"], "blocked", "{changed}");
+    assert_eq!(changed["complete"], true, "{changed}");
+    std::fs::write(&package, reviewed).unwrap();
+
+    let tools = acme.agent(&["capabilities", "--json"]).ok().json();
+    assert_eq!(
+        tools["tools"].as_array().unwrap().len(),
+        vaultly_core::capability::CAPABILITIES.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_manifest_names_what_each_environment_lacks() {
+    let acme = Acme::new().await;
+    acme.owner(&["project", "check"])
+        .exits(1)
+        .says("missing DATABASE_URL")
+        .says("expired SENTRY_AUTH_TOKEN");
+    let staging = acme
+        .agent(&["project", "check", "staging", "--json"])
+        .ok()
+        .json();
+    assert_eq!(staging["complete"], true, "{staging}");
+    assert_eq!(staging["environments"].as_array().unwrap().len(), 1);
+    // No environment is assumed: a wrong name is an error that lists them.
+    acme.agent(&["project", "check", "prod"])
+        .exits(1)
+        .says("production, staging");
+    acme.owner(&["project", "diff", "staging", "production"])
+        .ok()
+        .says("Only in acme-staging")
+        .says("DATABASE_URL");
+
+    // The written manifest is the one that is read.
+    let init = [
+        "project",
+        "init",
+        "--name",
+        "acme",
+        "--env",
+        "staging=acme-staging",
+        "--env",
+        "production=acme-production",
+    ];
+    acme.owner(&init).exits(2).says("already exists");
+    std::fs::remove_file(acme.ws.project.join("vaultly.json")).unwrap();
+    std::fs::write(
+        acme.ws.project.join(".env.example"),
+        "CLOUDFLARE_API_TOKEN=paste-yours-here\n",
+    )
+    .unwrap();
+    acme.owner(&init).ok().says(".env.example");
+    let written = std::fs::read_to_string(acme.ws.project.join("vaultly.json")).unwrap();
+    assert!(!written.contains("paste-yours-here"), "{written}");
+    let status = acme.owner(&["project", "check", "--json"]).ok().json();
+    assert_eq!(status["complete"], true, "{status}");
+    assert_eq!(
+        status["environments"][0]["targets"],
+        serde_json::json!(["acme-web", "acme-api"]),
+        "{status}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_bindings_are_listed_without_values() {
+    let acme = Acme::new().await;
+    if let Some(project) = acme.ws.cloud.account().projects.get_mut("acme-web") {
+        project["deployment_configs"]["production"] = serde_json::json!({
+            "env_vars": {"MODE": {"type": "plain_text", "value": "marker-plain-text"}},
+            "d1_databases": {"DB": {"id": "db-1"}},
+        });
+    }
+    // `vaultly cf` commands name an account, which is a vault called cf-*.
+    for (key, value) in [
+        ("CLOUDFLARE_ACCOUNT_ID", "acedacedacedacedacedacedacedaced"),
+        ("CLOUDFLARE_API_TOKEN", "fake-cf-bindings-token"),
+    ] {
+        acme.owner(&["add", "cf-acme", "--key", key, "--value", value])
+            .ok();
+    }
+    let json = acme
+        .owner(&["cf", "pages-bindings", "acme", "acme-web", "--json"])
+        .ok();
+    assert_eq!(json.json()["bindings"].as_array().unwrap().len(), 2);
+    let text = acme
+        .owner(&["cf", "pages-bindings", "acme", "acme-web"])
+        .ok()
+        .says("db-1")
+        .says("MODE");
+    for out in [json.stdout, text.stdout] {
+        assert!(!out.contains("marker-plain-text"), "{out}");
+    }
+}

@@ -9,6 +9,7 @@ const columns = [
       { href: "/docs/", label: "Vaultly CLI" },
       { href: "/self-hosted/", label: "Vaultly Platform" },
       { href: "/pricing/", label: "Pricing" },
+      { href: "/compare/", label: "Compare" },
       { href: "/changelog/", label: "Changelog" },
     ],
   },
@@ -50,7 +51,7 @@ export default function Footer() {
             <Image src="/logo.svg" width={34} height={34} alt="" />
             <span>Vaultly</span>
           </Link>
-          <p>Vaultly lets AI agents use your keys without showing them. Free forever, open source, and easy to run yourself.</p>
+          <p>Vaultly lets AI agents work with your credentials without returning the values to them. Free forever and open source.</p>
           <div className="footer-badges" aria-label="Project attributes">
             <span>Completely free</span>
             <span>100% open source</span>

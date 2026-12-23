@@ -325,6 +325,20 @@ main:focus {
   color: var(--lime-deep);
 }
 
+.hero-limit {
+  max-width: 34rem;
+  margin-top: 1rem;
+  color: var(--text-dim);
+  font-size: 0.86rem;
+  line-height: 1.55;
+}
+
+.hero-limit a {
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 0.17rem;
+}
+
 /* ---------- 3D diagram ---------- */
 
 .diagram-panel {
@@ -860,6 +874,13 @@ main:focus {
     var(--bg-raised);
 }
 
+/* Long commands scroll inside their block instead of widening the page. */
+.cta-card > *,
+.guide-grid > *,
+.agent-grid > * {
+  min-width: 0;
+}
+
 .cta-card h2 {
   margin-bottom: 0.8rem;
   font-size: clamp(2rem, 3.4vw, 3.2rem);
@@ -1383,9 +1404,34 @@ main:focus {
   text-align: left;
 }
 
-.matrix td.ours {
-  color: #33530f;
-  font-weight: 700;
+.comparison {
+  min-width: 74rem;
+}
+
+.matrix.comparison th,
+.matrix.comparison td {
+  padding: 1rem 1.1rem;
+  line-height: 1.5;
+  text-align: left;
+  vertical-align: top;
+}
+
+.matrix.comparison td {
+  min-width: 11rem;
+}
+
+/* The product name stays in view while the table scrolls sideways. */
+.comparison th:first-child {
+  position: sticky;
+  left: 0;
+  min-width: 7.5rem;
+  background: var(--paper-raised);
+}
+
+.comparison .ours > *,
+.comparison .ours > th:first-child {
+  background: #f3f5df;
+  color: var(--ink);
 }
 
 .matrix tbody tr:last-child > * {

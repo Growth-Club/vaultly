@@ -29,14 +29,14 @@ export default function BoundaryDiagram() {
     <div className="diagram-panel" ref={panel} onPointerMove={tilt} onPointerLeave={rest}>
       <div className="diagram-head">
         <span className="diagram-dot" aria-hidden="true" />
-        <span>live architecture</span>
+        <span>how it works</span>
         <span className="diagram-badge">write-only</span>
       </div>
       <div className="diagram-scene">
         <svg viewBox="0 0 760 620" role="img" aria-labelledby="boundary-title boundary-desc">
           <title id="boundary-title">The Vaultly credential boundary</title>
           <desc id="boundary-desc">
-            An agent asks Vaultly for an operation. Vaultly applies the owner policy, unseals the vault only inside the boundary, and calls the provider. No credential path exists between the agent and the provider.
+            An agent asks Vaultly for an operation. Vaultly applies the owner’s policy, unlocks the vault and calls the provider. The agent gets the result. Vaultly gives it no credential to reach the provider with.
           </desc>
           <defs>
             <linearGradient id="scene-bg" x1="0" y1="0" x2="1" y2="1">
@@ -149,8 +149,8 @@ export default function BoundaryDiagram() {
             </animateMotion>
           </circle>
 
-          <text x="68" y="570" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">VALUES NEVER CROSS</text>
-          <text x="692" y="570" textAnchor="end" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">OPERATIONS DO</text>
+          <text x="68" y="570" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">REQUESTS IN</text>
+          <text x="692" y="570" textAnchor="end" fill="#7fa08b" fontSize="10.5" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" letterSpacing="1.2">RESULTS OUT, NO VALUES</text>
         </svg>
       </div>
       <div className="diagram-legend">

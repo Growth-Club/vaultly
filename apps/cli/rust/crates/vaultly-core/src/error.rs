@@ -8,7 +8,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum VaultError {
-    #[error("Vaultly is not initialized. Run `vaultly init` first.")]
+    #[error("Vaultly is not initialized. The owner runs VAULTLY_HUMAN_MODE=1 vaultly init first.")]
     NotInitialized,
 
     #[error("Vaultly is already initialized. Delete {0} to start over.")]
@@ -62,8 +62,13 @@ pub enum VaultError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("Policy denied: {0}")]
+    #[error("{}", policy_text(.0))]
     Policy(String),
+
+    /// A stored credential the operation needs is past its expiry date. No
+    /// grant helps: the credential has to be replaced.
+    #[error("Credential expired: {0}")]
+    CredentialExpired(String),
 
     #[error("Rate limit exceeded: {0}")]
     RateLimit(String),
@@ -140,9 +145,63 @@ impl From<shell_words::ParseError> for VaultError {
 
 pub type Result<T> = std::result::Result<T, VaultError>;
 
+/// Most refusals start with their own label.
+fn policy_text(message: &str) -> String {
+    match message.strip_prefix("🚫 ") {
+        Some(message) => message.to_string(),
+        None => format!("Policy denied: {message}"),
+    }
+}
+
 impl VaultError {
     pub fn into_string(self) -> String {
         self.to_string()
+    }
+
+    /// Stable, machine-readable code of this failure. MCP results, CLI JSON
+    /// errors and receipts all use it.
+    pub fn code(&self) -> &'static str {
+        use VaultError::*;
+        match self {
+            NotInitialized => "not_initialized",
+            AlreadyInitialized(_) => "already_initialized",
+            Locked => "locked",
+            SessionExpired => "session_expired",
+            WrongPassword => "wrong_password",
+            VaultNotFound(_) => "vault_not_found",
+            VaultEmpty(_) => "vault_empty",
+            SecretNotFound(_, _) => "secret_not_found",
+            InvalidVaultName(_) => "invalid_vault_name",
+            InvalidKeyName(_) => "invalid_key_name",
+            ValueTooLarge(_, _) => "value_too_large",
+            VaultCorrupt(_, _) => "vault_corrupt",
+            ConfigCorrupt(_) => "config_corrupt",
+            Crypto(_) => "crypto",
+            Decrypt(_) => "decrypt",
+            KeyDerivation(_) => "key_derivation",
+            Io(_) => "io",
+            Json(_) => "json",
+            Policy(_) => "policy_denied",
+            CredentialExpired(_) => "credential_expired",
+            RateLimit(_) => "rate_limit",
+            CloudflareRequest(_) => "cloudflare_error",
+            CloudflareResponse(_) => "cloudflare_error",
+            CloudflareCredentials(_, _) => "cf_credentials",
+            MissingAccountId(_, _) => "cf_missing_account_id",
+            CommandSpawn(_, _) => "command_spawn",
+            CommandFailed(_, _, _) => "command_failed",
+            UnknownSecretAction(_) => "unknown_secret_action",
+            RequiredField(_, _) => "required_field",
+            Audit(_) => "audit",
+            InvalidRequest(_) => "invalid_request",
+            Provider(_, _) => "provider_error",
+            StaleKey => "stale_key",
+            StoreBusy(_) => "store_busy",
+            BackupConflict(_) => "backup_conflict",
+            Tampered(_) => "integrity_violation",
+            RecoveryPending(_) => "recovery_pending",
+            InvalidStoreDir(_) => "invalid_store_dir",
+        }
     }
 }
 

@@ -33,9 +33,9 @@ export default function Docs() {
         },
         {
           id: "connect", title: "Connect your agent",
-          body: "In your MCP client, add a stdio server with command vaultly and argument mcp. Clients that use an mcpServers JSON object accept this entry. Use the absolute executable path if your client has a different PATH.",
-          code: '{\n  "mcpServers": {\n    "vaultly": { "command": "vaultly", "args": ["mcp"] }\n  }\n}', label: "MCP configuration",
-          result: <>Reconnect the client and ask, “Use Vaultly to list the key names in the demo vault.” The response should include <code>EXAMPLE_TOKEN</code>.</>,
+          body: <>Your client starts <code>vaultly mcp</code> itself; you do not run it. Use the line for your client. For Cursor, Gemini CLI, VS Code, OpenCode or Zed, see the <a href="https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/clients.md">client guide</a>. Use the absolute path of <code>vaultly</code> if the client has a different PATH.</>,
+          code: "claude mcp add --scope user vaultly -- vaultly mcp   # Claude Code\ncodex mcp add vaultly -- vaultly mcp                 # Codex",
+          result: <>Reconnect the client and ask, “Use Vaultly to list the key names in the demo vault.” The answer should include <code>EXAMPLE_TOKEN</code>. Reading names and storing keys is allowed from the start. For deployments, continue with the <a href="https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cloudflare.md">Cloudflare guide</a>.</>,
         },
       ]}
       resources={[
