@@ -17,6 +17,6 @@
     "db:migrate:remote": "wrangler d1 migrations apply vaultly-platform --remote"
   },
   "devDependencies": {
-    "wrangler": "4.172.1"
+    "wrangler": "4.176.0"
   }
 }
