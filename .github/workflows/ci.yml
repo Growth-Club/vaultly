@@ -17,8 +17,11 @@ concurrency:
 jobs:
   rust-test:
     strategy:
+      # A Mac type without a free machine must not cancel the other one.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # The Mac types that build the release (release.yml), one per chip.
+        os: [ubuntu-latest, macos-26, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
