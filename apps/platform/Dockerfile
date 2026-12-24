@@ -7,7 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --locked --release
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 COPY --from=builder /app/target/release/vaultly-platform /usr/local/bin/vaultly-platform
 # Run as an unprivileged user.
 RUN useradd --system --uid 10001 --home /nonexistent --shell /usr/sbin/nologin platform \
