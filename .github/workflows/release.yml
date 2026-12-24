@@ -94,7 +94,17 @@ jobs:
 
       # Built last and without the test-hooks feature, so the shipped binary
       # has no environment switch that skips the owner checks.
-      - run: cargo build --locked --release --package vaultly --target ${{ matrix.target }}
+      # Linux builds in a Debian 12 container, so that the runner's newer C
+      # library does not become a requirement for users.
+      - name: Build the shipped binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            ../scripts/build-linux-release.sh "$TARGET" "target/$TARGET/release/vaultly"
+          else
+            cargo build --locked --release --package vaultly --target "$TARGET"
+          fi
 
       - name: Package and install this target
         env:

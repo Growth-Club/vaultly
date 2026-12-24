@@ -19,14 +19,17 @@ apps/cli/
 ├── rust/
 │   ├── Cargo.toml              # workspace: version, shared deps, release profile
 │   └── crates/
-│       ├── vaultly-core/       # storage, crypto, policy, scrubber, Cloudflare API
+│       ├── vaultly-core/       # storage, crypto, policy, scrubber, providers
 │       ├── vaultly/            # CLI + unix-only interactive terminal (TUI)
-│       └── vaultly-mcp/        # MCP server (agent-safe tools over stdio)
+│       ├── vaultly-mcp/        # MCP server over stdio
+│       └── vaultly-bench/      # ten scenarios with made-up data; never released
 ├── docs/                       # user-facing reference docs & examples
-├── website/                    # marketing site (Next.js)
+├── scripts/                    # release packaging, installer, isolation check
 ├── ARCHITECTURE.md             # module map and design notes
 ├── CHANGELOG.md                # release notes; add entries under [Unreleased]
 └── PLAN.md, NEXT-PLAN.md       # archived, completed plans (history only)
+apps/web/                       # the website (Next.js)
+apps/platform/, packages/db/    # the optional team service and its schema
 ```
 
 Open work is tracked in GitHub issues, not in the plan files.
@@ -34,7 +37,7 @@ Open work is tracked in GitHub issues, not in the plan files.
 The repository-level [AGENTS.md](../../AGENTS.md) carries the agent contract.
 
 Version number lives in `rust/Cargo.toml` under `[workspace.package].version` and
-is shared by all three crates via `version.workspace = true`.
+is shared by all crates via `version.workspace = true`.
 
 ---
 
@@ -66,19 +69,22 @@ cargo +stable build --locked --release  # optimized (LTO + strip, see workspace 
 
 ```bash
 cd rust
-cargo +stable test --locked --workspace                   # unit tests, MCP e2e, agent_gate, secret_boundary
-cargo +stable test --locked -p vaultly --features test-hooks   # adds the end-to-end CLI suite
+cargo +stable test --locked --workspace                        # everything that needs no test feature
+cargo +stable test --locked -p vaultly --features test-hooks   # adds the end-to-end CLI suites
 ```
+
+To see the program work without a store of your own, run
+`cargo +stable run --locked -p vaultly -- demo`.
 
 Two Cargo features exist only for tests:
 
 - **`test-hooks`** (crate `vaultly`): compiles in `VAULTLY_ALLOW_NON_TTY_HUMAN`,
-  which lets the end-to-end CLI suite (`crates/vaultly/tests/cli.rs`) drive
-  human-only commands without a terminal or an owner approval. `cli.rs` has
-  `required-features = ["test-hooks"]`, so plain `cargo test` skips it. The
-  `agent_gate` suite runs in both configurations and checks that release
-  builds keep human-only commands blocked. Never build a binary you will run
-  with this feature.
+  which lets the end-to-end suites (`cli.rs`, `access.rs`) drive owner commands
+  without a terminal, and `VAULTLY_TEST_PROVIDER` / `VAULTLY_TEST_PROGRAMS`,
+  which point providers and programs at a simulation on the loopback
+  interface. Plain `cargo test` skips those suites. `agent_gate` and
+  `owner_terminal` run in both configurations and check the gates of a release
+  build. Never build a binary you will use with this feature.
 - **`insecure-test-kdf`** (crate `vaultly-core`): lowers the PBKDF2 iteration
   count of new stores to 1,000 so the integration tests that spawn the real
   binaries stay fast. It is enabled only through the `[dev-dependencies]` of
@@ -94,6 +100,19 @@ real credential stores: the Linux Secret Service round-trip test is
 Unit tests are colocated in each module under `#[cfg(test)]` and cover crypto
 round-trips, sanitization, audit-chain integrity, restore validation, fuzzing of
 malformed vaults, and cross-crate behavior.
+
+## Benchmarks
+
+`vaultly-bench` runs whole scenarios against a release build and compares each
+answer with the expected one. Run it before and after a change to storage, the
+output check or the policy. All of it needs about ten minutes, one scenario a few
+seconds to a minute:
+
+```bash
+cd rust
+cargo +stable build --release --locked -p vaultly -p vaultly-bench
+target/release/vaultly-bench --vaultly target/release/vaultly --only B03,B04
+```
 
 ## Lint
 
@@ -112,6 +131,33 @@ cd rust
 cargo +stable fmt --all -- --check      # CI check
 cargo +stable fmt --all                 # apply formatting
 ```
+
+## Documentation
+
+Tables between `<!-- generated: … -->` markers come from the code, and tests
+compare tool names, tool counts, error codes and every `vaultly …` command in
+the documents with the program. After changing a tool or a command:
+
+```bash
+cd rust
+UPDATE_DOCS=1 cargo +stable test -p vaultly docs::
+```
+
+---
+
+## Adding an agent tool
+
+1. Describe it in `vaultly-core/src/capability.rs`: permission, effect, how it
+   handles credentials, audit events, errors, input and output.
+2. Add its function to `vaultly-mcp/src/tools.rs`. The authorization belongs in
+   the engine, not there.
+3. Give `contract_tests.rs` an example call. The suite then checks that it is
+   refused without its permission, works with nothing else, writes its audit
+   events and returns no stored value.
+4. Write the documentation tables again, as above.
+
+No tool may return a stored value, or take a command, URL, header or request
+body.
 
 ---
 
@@ -132,22 +178,35 @@ cargo +stable fmt --all                 # apply formatting
 
 ---
 
+## Cutting a release
+
+For maintainers. Everything up to the tag is an ordinary pull request.
+
+1. Set `version` in `rust/Cargo.toml`, run `cargo +stable check` so that
+   `Cargo.lock` follows, and give the `[Unreleased]` section of the changelog
+   the version and date.
+2. After the merge, tag that commit of `main` as `vX.Y.Z` and push the tag. The
+   [release workflow](../../.github/workflows/release.yml) runs both test
+   suites on Linux and macOS, builds the archives with an explicit toolchain,
+   signs their provenance and publishes the release.
+3. When it is out: update the install command in the README and on the
+   website, the website's changelog, and `Formula/vaultly.rb` (the workflow's
+   summary shows the values). Empty `UNRELEASED` in
+   `vaultly-core/src/capability.rs` and write the documentation tables again.
+   A test fails while these name different releases.
+
+A published archive is never replaced. A mistake gets a new patch release.
+
+---
+
 ## Pull request checklist
 
 - [ ] `cd rust && cargo +stable test --locked --workspace` and
       `cargo +stable test --locked -p vaultly --features test-hooks` pass.
 - [ ] `cd rust && cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings` is clean.
 - [ ] `cd rust && cargo +stable fmt --all -- --check` is clean.
-- [ ] Website changes: `npm run lint` and `npm run build` pass in `website/`.
+- [ ] Website changes: `npm run lint` and `npm run build` pass in `apps/web/`.
 - [ ] No raw-secret logging/printing added; agent-safe invariants preserved.
 - [ ] Behavior/API changes covered by a test that fails on a plausible bug.
 - [ ] User-facing changes reflected in the relevant docs (README, docs/) if applicable.
 - [ ] `CHANGELOG.md` updated under `[Unreleased]`.
-
----
-
-## Running the gate
-
-The maintainer (`Main`) owns running the full workspace gate. After making
-changes, do **not** run `cargo test`/`clippy`/`fmt` if instructed otherwise —
-follow the task instructions for who runs verification.

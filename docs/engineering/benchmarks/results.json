@@ -1,0 +1,1542 @@
+{
+  "vaultlyVersion": "1.2.4",
+  "commit": "a7ee793",
+  "modified": true,
+  "system": "Linux 7.0.0-44-generic x86_64",
+  "rust": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "processor": "13th Gen Intel(R) Core(TM) i7-13620H",
+  "load": "85.76 on 16 processors",
+  "optimized": true,
+  "at": "2026-12-23 08:32 UTC",
+  "scenarios": [
+    {
+      "id": "B01",
+      "title": "Time to the first useful agent operation",
+      "fixture": "An empty home directory and a release build. A person creates the vault and stores one credential at a terminal; then an MCP client connects and lists the names in the vault.",
+      "seconds": 2.3,
+      "checks": [
+        {
+          "what": "The demo runs in an empty home directory",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "Files the demo leaves behind",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "`vaultly init`",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "Typed password or value on the screen",
+          "expected": "false",
+          "actual": "false",
+          "holds": true
+        },
+        {
+          "what": "`vaultly add app DATABASE_URL`",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "Typed password or value on the screen",
+          "expected": "false",
+          "actual": "false",
+          "holds": true
+        },
+        {
+          "what": "`vaultly mcp install` names the program",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "The agent sees the name",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "The agent sees the value",
+          "expected": "false",
+          "actual": "false",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "`vaultly demo`, which needs no setup",
+          "value": 1.268,
+          "unit": "s"
+        },
+        {
+          "name": "Commands of the owner (`init`, `keychain store`, `add`, one to connect the client)",
+          "value": 4.0,
+          "unit": ""
+        },
+        {
+          "name": "Answers typed in the two that ran here",
+          "value": 4.0,
+          "unit": ""
+        },
+        {
+          "name": "Accounts or services needed",
+          "value": 0.0,
+          "unit": ""
+        },
+        {
+          "name": "Programs to install",
+          "value": 1.0,
+          "unit": ""
+        },
+        {
+          "name": "Size of the program",
+          "value": 15.0,
+          "unit": "MB"
+        },
+        {
+          "name": "Running time of `init` and `add`, typing not counted",
+          "value": 547.43,
+          "unit": "ms"
+        },
+        {
+          "name": "From starting the server to the first answer",
+          "value": 327.437,
+          "unit": "ms"
+        }
+      ],
+      "tables": [],
+      "limits": [
+        "`keychain store` was not run, because it writes to the credential store of the operating system. The server got the password from its environment instead.",
+        "A person's reading and typing time is not measured."
+      ]
+    },
+    {
+      "id": "B02",
+      "title": "Agent interface contract",
+      "fixture": "Every tool is called over the real MCP session code: with arguments that work, with an unknown argument, and by an agent that may only list vaults. The answers, the audit log and the requests to the simulated provider are searched for the stored values.",
+      "seconds": 31.6,
+      "checks": [
+        {
+          "what": "Tools that work with their example arguments",
+          "expected": "42",
+          "actual": "42",
+          "holds": true
+        },
+        {
+          "what": "Successful answers with structured content",
+          "expected": "42",
+          "actual": "42",
+          "holds": true
+        },
+        {
+          "what": "Tools that refuse an unknown argument",
+          "expected": "42",
+          "actual": "42",
+          "holds": true
+        },
+        {
+          "what": "Calls that worked without the permission they need",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Stored values found in answers, logs and provider requests",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "The CLI and MCP list the same names",
+          "expected": "CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN SENTRY_AUTH_TOKEN STRIPE_SECRET_KEY VERCEL_TOKEN",
+          "actual": "CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_API_TOKEN SENTRY_AUTH_TOKEN STRIPE_SECRET_KEY VERCEL_TOKEN",
+          "holds": true
+        },
+        {
+          "what": "Stored values in the CLI's answer",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "Tool calls",
+          "value": 126.0,
+          "unit": ""
+        },
+        {
+          "name": "Average size of an answer",
+          "value": 705.754,
+          "unit": "bytes"
+        }
+      ],
+      "tables": [],
+      "limits": [
+        "`vault_unlock` is left out because it reads the operating system's credential store.",
+        "The contract tests of `vaultly-mcp` also compare every answer with its schema."
+      ]
+    },
+    {
+      "id": "B03",
+      "title": "Permissions and their lifetime",
+      "fixture": "The four profiles, each limited to the staging vault, against every operation on two vaults. The expected table is written by hand from the documentation. Then grants that are limited, expired, denied, revoked, blocked or stopped, with a fixed clock.",
+      "seconds": 1.6,
+      "checks": [
+        {
+          "what": "Decisions for the profiles that match the table",
+          "expected": "112",
+          "actual": "112",
+          "holds": true
+        },
+        {
+          "what": "An agent without an entry: write",
+          "expected": "allowed (built_in_default)",
+          "actual": "allowed (built_in_default)",
+          "holds": true
+        },
+        {
+          "what": "An agent without an entry: deploy",
+          "expected": "denied (not_granted)",
+          "actual": "denied (not_granted)",
+          "holds": true
+        },
+        {
+          "what": "Grant for one target and 30 minutes: that target",
+          "expected": "allowed (scoped_grant)",
+          "actual": "allowed (scoped_grant)",
+          "holds": true
+        },
+        {
+          "what": "The same grant: another target",
+          "expected": "denied (target_not_covered)",
+          "actual": "denied (target_not_covered)",
+          "holds": true
+        },
+        {
+          "what": "The same grant after 30 minutes",
+          "expected": "denied (grant_expired)",
+          "actual": "denied (grant_expired)",
+          "holds": true
+        },
+        {
+          "what": "A grant for the vault",
+          "expected": "allowed (vault_grant)",
+          "actual": "allowed (vault_grant)",
+          "holds": true
+        },
+        {
+          "what": "A deny rule next to the grant",
+          "expected": "denied (deny_rule)",
+          "actual": "denied (deny_rule)",
+          "holds": true
+        },
+        {
+          "what": "A blocked agent: list",
+          "expected": "denied (blocked)",
+          "actual": "denied (blocked)",
+          "holds": true
+        },
+        {
+          "what": "Unblocked: the grant is back",
+          "expected": "allowed (vault_grant)",
+          "actual": "allowed (vault_grant)",
+          "holds": true
+        },
+        {
+          "what": "The grant revoked",
+          "expected": "denied (not_granted)",
+          "actual": "denied (not_granted)",
+          "holds": true
+        },
+        {
+          "what": "The next deploy",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Local override without a granted operation",
+          "expected": "denied",
+          "actual": "denied",
+          "holds": true
+        },
+        {
+          "what": "Local override that claims everything: a granted operation",
+          "expected": "allowed",
+          "actual": "allowed",
+          "holds": true
+        },
+        {
+          "what": "Local override that claims everything: one never granted",
+          "expected": "denied",
+          "actual": "denied",
+          "holds": true
+        },
+        {
+          "what": "After the emergency stop: list vaults",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "One decision",
+          "value": 1.101,
+          "unit": "µs"
+        }
+      ],
+      "tables": [],
+      "limits": []
+    },
+    {
+      "id": "B04",
+      "title": "Approvals from request to revocation",
+      "fixture": "An agent without any grant and an owner, with a fixed clock that the scenario moves forward. Deployments go to the simulated provider.",
+      "seconds": 1.3,
+      "checks": [
+        {
+          "what": "Deploy without an approval",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Deploy while the request is open",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "The same request again is the same record",
+          "expected": "apr_fae6f6b66a44f551",
+          "actual": "apr_fae6f6b66a44f551",
+          "holds": true
+        },
+        {
+          "what": "The agent approves its own request",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "The owner approves it once",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Another target",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "The approved target",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "A second time",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Deployments at the provider",
+          "expected": "1",
+          "actual": "1",
+          "holds": true
+        },
+        {
+          "what": "A one-time approval 61 minutes later",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Approving after a new commit",
+          "expected": "invalid_request",
+          "actual": "invalid_request",
+          "holds": true
+        },
+        {
+          "what": "Deploying another commit than the approved one",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Two deployments inside a 30-minute approval",
+          "expected": "ok ok",
+          "actual": "ok ok",
+          "holds": true
+        },
+        {
+          "what": "The owner revokes it",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "The next deployment",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "The agent withdraws a request",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Approving a withdrawn request",
+          "expected": "invalid_request",
+          "actual": "invalid_request",
+          "holds": true
+        },
+        {
+          "what": "The owner denies a request",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Approving a request after 25 hours",
+          "expected": "invalid_request",
+          "actual": "invalid_request",
+          "holds": true
+        },
+        {
+          "what": "Open requests before one agent is stopped",
+          "expected": "20",
+          "actual": "20",
+          "holds": true
+        },
+        {
+          "what": "The next request",
+          "expected": "rate_limit",
+          "actual": "rate_limit",
+          "holds": true
+        },
+        {
+          "what": "Usable approvals after the emergency stop",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Stored values in requests and logs",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        }
+      ],
+      "measures": [],
+      "tables": [],
+      "limits": [
+        "The owner's decision is a function call here. The password at a terminal is covered by the `owner_terminal` tests."
+      ]
+    },
+    {
+      "id": "B05",
+      "title": "Credential lifecycle and recovery",
+      "fixture": "Expiry with a fixed clock, replacement, rollback, trash, encrypted export, backup and restore into an empty store, and a store written by an earlier release.",
+      "seconds": 1.6,
+      "checks": [
+        {
+          "what": "Nine days before its expiry",
+          "expected": "expiring_soon",
+          "actual": "expiring_soon",
+          "holds": true
+        },
+        {
+          "what": "Twenty days before",
+          "expected": "valid",
+          "actual": "valid",
+          "holds": true
+        },
+        {
+          "what": "A day after",
+          "expected": "expired",
+          "actual": "expired",
+          "holds": true
+        },
+        {
+          "what": "After a replacement",
+          "expected": "replaced",
+          "actual": "replaced",
+          "holds": true
+        },
+        {
+          "what": "After a rollback the first value is back",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "Deleted: still listed",
+          "expected": "false",
+          "actual": "false",
+          "holds": true
+        },
+        {
+          "what": "Restored from the trash",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "A deploy with an expired token",
+          "expected": "credential_expired",
+          "actual": "credential_expired",
+          "holds": true
+        },
+        {
+          "what": "A random value in place of a provider's token",
+          "expected": "invalid_request",
+          "actual": "invalid_request",
+          "holds": true
+        },
+        {
+          "what": "Stored values readable in the backup",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Restore with a wrong password",
+          "expected": "refused",
+          "actual": "refused",
+          "holds": true
+        },
+        {
+          "what": "Restore into an empty store",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "The restored values are the same",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "After an interrupted write the vault opens",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        },
+        {
+          "what": "The audit chain is intact",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "A store written by 1.2.4: unlock",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its current value",
+          "expected": "old-value-2",
+          "actual": "old-value-2",
+          "holds": true
+        },
+        {
+          "what": "Its expired credential",
+          "expected": "SHORT_LIVED",
+          "actual": "SHORT_LIVED",
+          "holds": true
+        },
+        {
+          "what": "Its history",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "The value before",
+          "expected": "old-value-1",
+          "actual": "old-value-1",
+          "holds": true
+        },
+        {
+          "what": "Its trash",
+          "expected": "old-value-4",
+          "actual": "old-value-4",
+          "holds": true
+        },
+        {
+          "what": "Its audit chain",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        }
+      ],
+      "measures": [],
+      "tables": [],
+      "limits": [
+        "Power loss is not simulated. Writes go to a new file, are synced, and replace the old one."
+      ]
+    },
+    {
+      "id": "B06",
+      "title": "Deployments and their receipts",
+      "fixture": "A Pages site and a Worker with a D1 database, deployed by an agent to the simulated Cloudflare account, which answers as Cloudflare documents: success, refusal, silence, a failed build, a lost connection.",
+      "seconds": 10.4,
+      "checks": [
+        {
+          "what": "Pages: a normal deploy",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "succeeded, confirmed",
+          "actual": "succeeded, confirmed",
+          "holds": true
+        },
+        {
+          "what": "Worker with a pending migration: pending",
+          "expected": "0002_order_status.sql",
+          "actual": "0002_order_status.sql",
+          "holds": true
+        },
+        {
+          "what": "Its readiness",
+          "expected": "needs_attention",
+          "actual": "needs_attention",
+          "holds": true
+        },
+        {
+          "what": "Migrating without the confirm word",
+          "expected": "invalid_request",
+          "actual": "invalid_request",
+          "holds": true
+        },
+        {
+          "what": "Migrating with it",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Pending afterwards",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Worker: deploy",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "succeeded, confirmed",
+          "actual": "succeeded, confirmed",
+          "holds": true
+        },
+        {
+          "what": "The same call twice with a one-time approval",
+          "expected": "ok policy_denied",
+          "actual": "ok policy_denied",
+          "holds": true
+        },
+        {
+          "what": "New deployments",
+          "expected": "1",
+          "actual": "1",
+          "holds": true
+        },
+        {
+          "what": "Cloudflare refuses the token",
+          "expected": "cloudflare_error",
+          "actual": "cloudflare_error",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry safe",
+          "actual": "failed, retry safe",
+          "holds": true
+        },
+        {
+          "what": "The upload is refused",
+          "expected": "cloudflare_error",
+          "actual": "cloudflare_error",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry check_first",
+          "actual": "failed, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "The connection breaks during the upload",
+          "expected": "cloudflare_error",
+          "actual": "cloudflare_error",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry check_first",
+          "actual": "failed, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "The build fails at Cloudflare",
+          "expected": "cloudflare_error",
+          "actual": "cloudflare_error",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry check_first",
+          "actual": "failed, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "Cloudflare is still building when Vaultly stops asking",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "submitted, pending, retry check_first",
+          "actual": "submitted, pending, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "The status cannot be read after the upload",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "submitted, pending, retry check_first",
+          "actual": "submitted, pending, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "Worker: Cloudflare does not show the result",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "unverified, partial, retry check_first",
+          "actual": "unverified, partial, retry check_first",
+          "holds": true
+        },
+        {
+          "what": "A deploy that is cut off after the upload",
+          "expected": "interrupted",
+          "actual": "interrupted",
+          "holds": true
+        },
+        {
+          "what": "What the log says about it",
+          "expected": "unknown",
+          "actual": "unknown",
+          "holds": true
+        },
+        {
+          "what": "The Wrangler config is gone",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Deployments",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "Pages deploy, without network and build time",
+          "value": 55.754,
+          "unit": "ms"
+        }
+      ],
+      "tables": [],
+      "limits": [
+        "Vaultly asks for the status for one minute; the simulated account skips these waits. It follows Cloudflare's documentation and Wrangler's source. No live account was used."
+      ]
+    },
+    {
+      "id": "B07",
+      "title": "Copies to GitHub Actions and Vercel",
+      "fixture": "One credential, copied by an agent to a stand-in for the `gh` program and to a simulated Vercel, with one rule for each destination.",
+      "seconds": 1.5,
+      "checks": [
+        {
+          "what": "GitHub: the repository",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "GitHub: its production environment",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "GitHub: an environment without a rule",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "GitHub: another repository",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "GitHub: another credential",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Vercel: development and preview",
+          "expected": "ok ok",
+          "actual": "ok ok",
+          "holds": true
+        },
+        {
+          "what": "Vercel: production, without a rule",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "What the receipt claims",
+          "expected": "succeeded, accepted",
+          "actual": "succeeded, accepted",
+          "holds": true
+        },
+        {
+          "what": "State of every copy",
+          "expected": "up_to_date",
+          "actual": "up_to_date",
+          "holds": true
+        },
+        {
+          "what": "After the credential changed",
+          "expected": "out_of_date",
+          "actual": "out_of_date",
+          "holds": true
+        },
+        {
+          "what": "Copied again to one destination",
+          "expected": "ok",
+          "actual": "ok",
+          "holds": true
+        },
+        {
+          "what": "Now",
+          "expected": "out_of_date up_to_date",
+          "actual": "out_of_date up_to_date",
+          "holds": true
+        },
+        {
+          "what": "Vercel answers with an error",
+          "expected": "refused",
+          "actual": "refused",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry safe",
+          "actual": "failed, retry safe",
+          "holds": true
+        },
+        {
+          "what": "Vercel does not answer",
+          "expected": "refused",
+          "actual": "refused",
+          "holds": true
+        },
+        {
+          "what": "Its receipt",
+          "expected": "failed, retry safe",
+          "actual": "failed, retry safe",
+          "holds": true
+        },
+        {
+          "what": "Rules without the grant",
+          "expected": "policy_denied",
+          "actual": "policy_denied",
+          "holds": true
+        },
+        {
+          "what": "Calls to gh after that",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Stored values in logs and other requests",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        }
+      ],
+      "measures": [],
+      "tables": [],
+      "limits": [
+        "GitHub and Vercel never return a stored secret, so a copy can be accepted but not read back.",
+        "`gh` is a stand-in that records names. No live repository or project was used."
+      ]
+    },
+    {
+      "id": "B08",
+      "title": "MCP clients and context size",
+      "fixture": "The configuration `vaultly mcp install` prints for each client starts the server exactly as written. Then the same conversation runs once with every protocol revision.",
+      "seconds": 4.2,
+      "checks": [
+        {
+          "what": "Configuration for claude-code: identity, exit code",
+          "expected": "claude-code, 0",
+          "actual": "claude-code, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for claude: identity, exit code",
+          "expected": "claude, 0",
+          "actual": "claude, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for codex: identity, exit code",
+          "expected": "codex, 0",
+          "actual": "codex, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for cursor: identity, exit code",
+          "expected": "cursor, 0",
+          "actual": "cursor, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for gemini: identity, exit code",
+          "expected": "gemini, 0",
+          "actual": "gemini, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for opencode: identity, exit code",
+          "expected": "opencode, 0",
+          "actual": "opencode, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for vscode: identity, exit code",
+          "expected": "vscode, 0",
+          "actual": "vscode, 0",
+          "holds": true
+        },
+        {
+          "what": "Configuration for zed: identity, exit code",
+          "expected": "zed, 0",
+          "actual": "zed, 0",
+          "holds": true
+        },
+        {
+          "what": "Conversation with revision 2024-11-05",
+          "expected": "2024-11-05, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "actual": "2024-11-05, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "holds": true
+        },
+        {
+          "what": "Conversation with revision 2025-06-18",
+          "expected": "2025-06-18, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "actual": "2025-06-18, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "holds": true
+        },
+        {
+          "what": "Conversation with revision 2025-11-25",
+          "expected": "2025-11-25, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "actual": "2025-11-25, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "holds": true
+        },
+        {
+          "what": "Conversation with revision 2026-07-28",
+          "expected": "2026-07-28, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "actual": "2026-07-28, 43 tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "Calls from \"may I?\" to the receipt of a deploy",
+          "value": 4.0,
+          "unit": ""
+        },
+        {
+          "name": "Their answers together",
+          "value": 7360.0,
+          "unit": "bytes"
+        },
+        {
+          "name": "Tool definitions (`tools/list`)",
+          "value": 33955.0,
+          "unit": "bytes"
+        },
+        {
+          "name": "Of these, names, descriptions and arguments, which a client passes to the model",
+          "value": 17765.0,
+          "unit": "bytes"
+        },
+        {
+          "name": "That is about (4 bytes a token)",
+          "value": 4441.0,
+          "unit": "tokens"
+        },
+        {
+          "name": "Largest single definition: \"approval_request\"",
+          "value": 1658.0,
+          "unit": "bytes"
+        }
+      ],
+      "tables": [],
+      "limits": [
+        "In order: handshake, tools, resources, an allowed read and write, a refused export, a wrong argument, a retired tool, an unknown tool, lock, a call while locked, unlock, exit code. Unlocking fails on purpose: `vault_unlock` reads only the credential store of the operating system, which this store does not use.",
+        "This is a client written for the scenario. Which real clients were connected is recorded separately."
+      ]
+    },
+    {
+      "id": "B09",
+      "title": "Speed, size and concurrent use",
+      "fixture": "Real key derivation (600,000 rounds of PBKDF2) and a release build. One vault with 10 to 50,000 credentials, many vaults, many processes at once, and a server that is killed while it writes.",
+      "seconds": 248.6,
+      "checks": [
+        {
+          "what": "Names listed of 10",
+          "expected": "10",
+          "actual": "10",
+          "holds": true
+        },
+        {
+          "what": "Names listed of 100",
+          "expected": "100",
+          "actual": "100",
+          "holds": true
+        },
+        {
+          "what": "Names listed of 1000",
+          "expected": "1000",
+          "actual": "1000",
+          "holds": true
+        },
+        {
+          "what": "Names listed of 10000",
+          "expected": "10000",
+          "actual": "10000",
+          "holds": true
+        },
+        {
+          "what": "Names listed of 50000",
+          "expected": "50000",
+          "actual": "50000",
+          "holds": true
+        },
+        {
+          "what": "Writes kept of 200 at the same time",
+          "expected": "201",
+          "actual": "201",
+          "holds": true
+        },
+        {
+          "what": "Breaks in the audit chain",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Answers from eight MCP servers on one store",
+          "expected": "40",
+          "actual": "40",
+          "holds": true
+        },
+        {
+          "what": "Acknowledged writes missing after 25 kills",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "Breaks in the audit chain",
+          "expected": "0",
+          "actual": "0",
+          "holds": true
+        },
+        {
+          "what": "The store takes a new write",
+          "expected": "true",
+          "actual": "true",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "Creating 200 vaults",
+          "value": 5656.774,
+          "unit": "ms"
+        },
+        {
+          "name": "Expiry and use of every credential in 200 vaults, median",
+          "value": 56.022,
+          "unit": "ms"
+        },
+        {
+          "name": "Unlocking with the password (key derivation)",
+          "value": 216.818,
+          "unit": "ms"
+        },
+        {
+          "name": "Eight writers on one vault: one write, median",
+          "value": 297.486,
+          "unit": "ms"
+        },
+        {
+          "name": "Eight writers on one vault: one write, 95th percentile",
+          "value": 474.812,
+          "unit": "ms"
+        },
+        {
+          "name": "Eight writers on one vault: one write, 99th percentile",
+          "value": 547.965,
+          "unit": "ms"
+        },
+        {
+          "name": "Those eight servers, from start to the last answer",
+          "value": 3055.606,
+          "unit": "ms"
+        },
+        {
+          "name": "Memory of one server",
+          "value": 11.272,
+          "unit": "MB"
+        },
+        {
+          "name": "Its highest use",
+          "value": 11.272,
+          "unit": "MB"
+        },
+        {
+          "name": "Writes sent before the kills",
+          "value": 60.0,
+          "unit": ""
+        },
+        {
+          "name": "Of these acknowledged",
+          "value": 35.0,
+          "unit": ""
+        }
+      ],
+      "tables": [
+        {
+          "title": "Time of one call in ms (median / 95th / 99th percentile)",
+          "columns": [
+            "Call",
+            "10 credentials",
+            "100 credentials",
+            "1000 credentials",
+            "10000 credentials",
+            "50000 credentials"
+          ],
+          "rows": [
+            [
+              "Engine: list names",
+              "8 / 13 / 16",
+              "9 / 15 / 17",
+              "15 / 22 / 26",
+              "80 / 117 / 123",
+              "330 / 499 / 534"
+            ],
+            [
+              "Engine: replace one",
+              "32 / 49 / 57",
+              "37 / 52 / 58",
+              "53 / 72 / 80",
+              "219 / 276 / 324",
+              "896 / 1201 / 1749"
+            ],
+            [
+              "`vaultly list`, a new process",
+              "270 / 362 / 362",
+              "317 / 447 / 447",
+              "332 / 438 / 438",
+              "1114 / 1266 / 1266",
+              "5255 / 6516 / 6516"
+            ],
+            [
+              "MCP: `vault_keys`",
+              "12 / 19 / 25",
+              "12 / 18 / 29",
+              "28 / 63 / 70",
+              "193 / 530 / 530",
+              "1065 / 2292 / 2292"
+            ],
+            [
+              "MCP: `vault_add`",
+              "42 / 56 / 61",
+              "46 / 67 / 67",
+              "69 / 92 / 93",
+              "295 / 446 / 446",
+              "1444 / 1799 / 1799"
+            ]
+          ]
+        },
+        {
+          "title": "Processor time of one call in ms (does not depend on what else runs)",
+          "columns": [
+            "Call",
+            "10 credentials",
+            "100 credentials",
+            "1000 credentials",
+            "10000 credentials",
+            "50000 credentials"
+          ],
+          "rows": [
+            [
+              "Engine: list names",
+              "0.7",
+              "1.0",
+              "5.4",
+              "54.0",
+              "288.8"
+            ],
+            [
+              "Engine: replace one",
+              "2.8",
+              "4.0",
+              "14.1",
+              "136.2",
+              "668.8"
+            ],
+            [
+              "`vaultly list`, a new process",
+              "104.0",
+              "110.0",
+              "156.0",
+              "704.0",
+              "4176.0"
+            ],
+            [
+              "MCP: `vault_keys`",
+              "0.8",
+              "2.0",
+              "12.0",
+              "139.0",
+              "765.0"
+            ],
+            [
+              "MCP: `vault_add`",
+              "4.4",
+              "5.6",
+              "21.2",
+              "198.0",
+              "1060.0"
+            ]
+          ]
+        },
+        {
+          "title": "Size",
+          "columns": [
+            "",
+            "10 credentials",
+            "100 credentials",
+            "1000 credentials",
+            "10000 credentials",
+            "50000 credentials"
+          ],
+          "rows": [
+            [
+              "Vault file, kB",
+              "3",
+              "30",
+              "296",
+              "2960",
+              "14800"
+            ],
+            [
+              "Memory of the MCP server, MB",
+              "11",
+              "11",
+              "16",
+              "63",
+              "258"
+            ],
+            [
+              "Import, ms",
+              "18",
+              "23",
+              "31",
+              "85",
+              "291"
+            ]
+          ]
+        }
+      ],
+      "limits": [
+        "One machine and one file system (see the first line). A killed process is simulated, a power failure is not."
+      ]
+    },
+    {
+      "id": "B10",
+      "title": "Self-hosted Platform",
+      "fixture": "`apps/platform/scripts/contract-test.mjs` against new, empty instances: health, sign-in, roles, events, pages of results, 20 writes at once, bad input, security headers and a restart. Every field of every answer must be on the list of allowed metadata.",
+      "seconds": 42.4,
+      "checks": [
+        {
+          "what": "The contract for `binary`",
+          "expected": "holds",
+          "actual": "holds",
+          "holds": true
+        },
+        {
+          "what": "The contract for `image`",
+          "expected": "holds",
+          "actual": "holds",
+          "holds": true
+        },
+        {
+          "what": "The contract for `worker`",
+          "expected": "holds",
+          "actual": "holds",
+          "holds": true
+        }
+      ],
+      "measures": [
+        {
+          "name": "binary: checks",
+          "value": 799.0,
+          "unit": ""
+        },
+        {
+          "name": "binary: start until ready",
+          "value": 113.0,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /health`, median",
+          "value": 18.67,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /nope`, median",
+          "value": 10.33,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /v1/admin/events`, median",
+          "value": 5.13,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /v1/admin/record`, median",
+          "value": 6.73,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /v1/me`, median",
+          "value": 5.44,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /v1/status`, median",
+          "value": 5.54,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `GET /v1/vaults`, median",
+          "value": 1.13,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `HEAD /health`, median",
+          "value": 12.61,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `POST /health`, median",
+          "value": 4.69,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `POST /v1/admin/record`, median",
+          "value": 72.74,
+          "unit": "ms"
+        },
+        {
+          "name": "binary: `PUT /v1/admin/vaults`, median",
+          "value": 2.23,
+          "unit": "ms"
+        },
+        {
+          "name": "image: checks",
+          "value": 799.0,
+          "unit": ""
+        },
+        {
+          "name": "image: start until ready",
+          "value": 937.0,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /health`, median",
+          "value": 17.52,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /nope`, median",
+          "value": 1.54,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /v1/admin/events`, median",
+          "value": 1.39,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /v1/admin/record`, median",
+          "value": 5.84,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /v1/me`, median",
+          "value": 1.02,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /v1/status`, median",
+          "value": 1.62,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `GET /v1/vaults`, median",
+          "value": 0.88,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `HEAD /health`, median",
+          "value": 10.54,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `POST /health`, median",
+          "value": 7.74,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `POST /v1/admin/record`, median",
+          "value": 53.22,
+          "unit": "ms"
+        },
+        {
+          "name": "image: `PUT /v1/admin/vaults`, median",
+          "value": 1.24,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: checks",
+          "value": 889.0,
+          "unit": ""
+        },
+        {
+          "name": "worker: start until ready",
+          "value": 4529.0,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /health`, median",
+          "value": 46.71,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /nope`, median",
+          "value": 25.45,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /v1/admin/events`, median",
+          "value": 20.51,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /v1/admin/record`, median",
+          "value": 29.26,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /v1/me`, median",
+          "value": 17.53,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /v1/status`, median",
+          "value": 18.93,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `GET /v1/vaults`, median",
+          "value": 16.22,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `HEAD /health`, median",
+          "value": 26.94,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `POST /health`, median",
+          "value": 31.23,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `POST /v1/admin/record`, median",
+          "value": 355.09,
+          "unit": "ms"
+        },
+        {
+          "name": "worker: `PUT /v1/admin/vaults`, median",
+          "value": 19.39,
+          "unit": "ms"
+        }
+      ],
+      "tables": [],
+      "limits": [
+        "The Worker ran in Wrangler's local mode with a local D1 database, not on Cloudflare."
+      ]
+    }
+  ]
+}

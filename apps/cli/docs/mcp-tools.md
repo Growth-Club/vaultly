@@ -1,255 +1,299 @@
 # Vaultly MCP tools
 
-`vaultly mcp` exposes a deliberately small, agent-safe interface over stdio.
-It supports 38 tools: encrypted personal credentials with history/trash,
-Cloudflare discovery and DNS/Worker inspection, write-only Worker secrets,
-owner-gated GitHub/Vercel secret sync, validated deployment targets, read-only
-target preflight, and approved target maintenance execution. The default
-agent policy allows `list`, `read_keys`, `write`, `delete` and read-only
-`cf_api`. Outbound sync, deployment (`deploy`: adoption, preflight and
-deploy), provider-side Cloudflare changes (`cf_write`), maintenance execution
-(`run`) and encrypted export (`export_encrypted`) are denied by default. The
-owner grants them to `mcp-agent` (the identity of every MCP tool call), e.g.
-`VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example`.
-The owner can instead start a server under its own identity with
-`vaultly mcp --agent <name>` (`vaultly mcp install --agent <name>` writes it
-into the client configuration); its calls then use the `<name>` policy entry,
-`policy_info` reports it, and no tool argument can change it.
-Grants live in the owner's sealed `agent-policy.json`; `VAULTLY_AGENT_POLICY`
-in the server's environment can only narrow them.
+`vaultly mcp` serves 43 tools over stdio. They let an agent use credentials
+through approved operations. No tool returns a stored credential, the master
+password, or any part of either.
 
-No tool returns a raw credential. Agents never receive the master password,
-Cloudflare token, or any other stored secret. A human unlocks Vaultly once via
-OS credential store (macOS Keychain or Linux Secret Service; on Linux after an
-explicit owner opt-in); the MCP process performs the approved operation
-locally. The server's session lasts 120 minutes. While the owner's killswitch
-is set, `vault_unlock` and startup unlock are refused and a running server
-wipes its key; only the owner re-opens the vault (`human approve`, then
-`vaultly unlock`).
+The tables on this page are generated from the server's own registry
+(`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(unreleased)*
+are in the source tree and not in a release yet; the latest release, 1.2.4,
+has the others. `vaultly capabilities` prints the same list for the binary you
+run, and `vaultly capabilities --json` prints it for programs.
 
-The server takes its environment from the owner's MCP client configuration.
-It honours `VAULTLY_TRUSTED_PATH` and the proxy variables (`HTTPS_PROXY`,
-`HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) set there; the agent-mode CLI ignores
-both.
+## How a call is decided
 
-## Credential tools
+Every call runs under one policy identity: `mcp-agent`, or the name in
+`vaultly mcp --agent <name>`. The owner sets that name in the client
+configuration. Nothing a client sends can change it.
 
-| Tool | Purpose |
+1. **Default.** Without an owner policy an agent may `list`, `read_keys`,
+   `write`, `delete` and use the read-only `cf_api`.
+2. **Grants.** `deploy`, `cf_write`, `run`, `export_encrypted`, `github_sync`
+   and `secret_sync` need an owner grant. A grant can cover every vault, one
+   vault or one deployment target, and can end after a set time.
+3. **Approvals.** Without a grant, an agent can ask for one call with
+   `approval_request`. The owner decides with `vaultly approvals`. An approval
+   covers exactly the call it shows. It works once, or for a time the owner
+   chooses (24 hours at most). It stops working when anything that matters
+   about the call changes: the target, its account, project, directory, build
+   command, revision or script.
+4. **Deny rules and blocked agents** win over grants and approvals.
+
+`policy_info` with a `tool` answers for one call: allowed or not, why, and
+what the owner would have to do. Grants live in the owner's sealed
+`agent-policy.json`. `VAULTLY_AGENT_POLICY` in the server's environment can
+only narrow them.
+
+## Tools
+
+<!-- generated: tools -->
+
+### Metadata
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `vault_list` | List the vaults you may see. Names only. | `list` (default) | nothing |
+| `vault_keys` | List credential names and expiry dates in one vault. Never values. | `read_keys` (default) | nothing |
+| `vault_meta` | Show whether a vault exists, its size and its credential names. Never values. | `read_keys` (default) | nothing |
+| `vault_status` | Show lock and session state, the vaults you may see, and how many of their credentials are expired or expire within 14 days. | none | nothing |
+| `vault_audit` | Read recent audit entries for vaults you may see. verify=true only checks the hash chain. For the outcome of one operation use receipt_list. | `list` (default) | nothing |
+| `policy_info` | Show who you are and what you may do in each vault. Pass tool (and vaultName or targetId) to learn whether one call is allowed, why, and what the owner would have to do. | none | nothing |
+| `project_check` *(unreleased)* | Compare this repository's vaultly.json with the vaults: for each environment, which required credentials are missing or expired and which deployment targets it has. Names only. | `list` (default), `read_keys` for the credential names of an environment | nothing |
+| `receipt_list` *(unreleased)* | Show what deploys, scripts, copies, Worker secret changes and exports did: state, what was verified, and whether a retry is safe. Newest first. | `list` (default) | nothing |
+
+### Credential writes
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `vault_add` | Store a credential you already hold. It replaces an existing one of that name (the old version stays in history) and is never returned. If you do not need to know the value, use vault_generate. | `write` (default) | this machine, can remove or replace |
+| `vault_generate` | Generate a random credential and store it. The value is never returned. | `write` (default) | this machine, can remove or replace |
+| `vault_rotate` | Replace one stored credential, or all expired ones (expired=true), with new random values. This changes only Vaultly's copy, so use it for values your own software reads from Vaultly, never for a credential that a provider issued. The old version stays in history. Keeps the credential's lifetime unless you pass an expiry. | `write` (default), `read_keys` for expired=true | this machine, can remove or replace |
+| `vault_import` | Store several credentials from one JSON object of strings. Values are never returned. | `write` (default) | this machine, can remove or replace |
+| `vault_delete` | Move one credential to the trash. vault_trash_restore brings it back. | `delete` (default) | this machine, can remove or replace |
+
+### Recovery
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `vault_history` | List the earlier versions of one credential: dates only, never values. | `read_keys` (default) | nothing |
+| `vault_rollback` | Make an earlier version of a credential the current one again. Changes only Vaultly's copy. | `write` (default) | this machine, can remove or replace |
+| `vault_trash_list` | List deleted credentials that can be restored: names and dates only. | `read_keys` (default) | nothing |
+| `vault_trash_restore` | Bring one deleted credential back from the trash. | `write` (default) | this machine |
+| `vault_export_encrypted` | Write a whole vault to an encrypted file in Vaultly's exports directory. Agents can import it only back into the same vault. | `export_encrypted`; or one approval | this machine |
+| `vault_import_encrypted` | Restore credentials from a file made by vault_export_encrypted, into the vault it came from. Expiry dates are kept. | `write` (default) | this machine, can remove or replace |
+
+### Session, approvals and labels
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `vault_lock` | Lock Vaultly now and wipe the key from memory. | none | this machine |
+| `vault_unlock` | Unlock through the operating system's credential store, if the owner set that up. You never handle the password. Refused while the killswitch is set. | none | this machine |
+| `approval_request` *(unreleased)* | Ask the owner to approve one call you may not make yourself. Pass the tool and the arguments you would use, without any credential value. Nothing runs: the owner decides at their terminal (`vaultly approvals`). Then make the same call; approval_list shows the decision. | `list` (default) | this machine |
+| `approval_list` *(unreleased)* | Show your own approval requests and the owner's decisions. | none | nothing |
+| `approval_cancel` *(unreleased)* | Withdraw one of your open requests, or give up an approval you no longer need. | none | this machine |
+| `cf_account_label` | Read or set a note such as "client A" on a Cloudflare vault. Not secret. | `read_keys` (default), `write` for setting a label | this machine |
+
+### Cloudflare discovery
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `cf_accounts` | List vaults that hold Cloudflare credentials and what you may do with each. health=true also asks Cloudflare whether they work. | `list` (default), `cf_api` for health=true | nothing |
+| `cf_health` | Ask Cloudflare whether one vault's credentials work. | `cf_api` (default) | nothing |
+| `cf_zones` | List the account's domains with their zone ids. | `cf_api` (default) | nothing |
+| `cf_dns_list` | List the DNS records of one zone. | `cf_api` (default) | nothing |
+| `cf_pages_projects` | List Pages projects by name. | `cf_api` (default) | nothing |
+| `cf_workers_list` | List Workers by name. | `cf_api` (default) | nothing |
+| `cf_worker_versions` | List the versions of one Worker: ids, dates and authors. | `cf_api` (default) | nothing |
+| `cf_d1_list` | List D1 databases: names and ids. | `cf_api` (default) | nothing |
+| `cf_r2_list` | List R2 buckets by name. | `cf_api` (default) | nothing |
+| `cf_kv_list` | List Workers KV namespaces: titles and ids. | `cf_api` (default) | nothing |
+
+### Cloudflare changes
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `cf_secrets` | List the secret names of one Worker, or set or delete one. A value you set is never returned, and Cloudflare cannot give the old one back. | `cf_api` (default), `cf_write` for set and delete; or one approval | the provider, can remove or replace |
+
+### Deployment
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `deploy_targets` | List the registered deployment targets and whether you may deploy each one now. | none | nothing |
+| `deploy_target_adopt` | Register the Pages project or Worker of a Wrangler config in this workspace as a deployment target. Account and project come from the vault and the config, never from you. Registration pins package.json, .npmrc and the lockfile. allowCreate=true registers a resource that does not exist yet; its first deploy creates it. | `deploy`, `cf_api` for the live account check | this machine |
+| `deploy_target_preflight` | Check one target without changing anything: whether it is ready, what is missing, which migrations are pending and whether they are safe, and what to do next. | `deploy`, `cf_api` for the live account check | nothing |
+| `deploy_target` | Build and deploy one registered target. You cannot choose its account, project, branch or command. status "submitted" means the provider has not finished: it is not a success yet. The receipt says what was verified. | `deploy`, `cf_api` for the account lookup and upload; or one approval | the provider, can remove or replace |
+
+### Maintenance
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `deploy_target_exec` | Run one approved script from the target's package.json. You choose only the script; scripts that change something also need their confirm word (APPLY for migrate:apply, BACKUP for backup:d1, PURGE for purge:test-accounts, DEPLOY for wrangler:pages-deploy). | `run`, `deploy` for wrangler:pages-deploy, `cf_api` for the migration check of scripts that change something; or one approval | the provider, can remove or replace |
+
+### Outbound sync
+
+| Tool | What it does | Permission | Changes |
+|---|---|---|---|
+| `github_secret_sync` | Copy one credential into a GitHub Actions secret through the owner's gh login. The value goes from the vault to gh and is never returned. | `github_sync`; or one approval | the provider, can remove or replace |
+| `vercel_env_sync` | Copy one credential into a Vercel environment variable, using the VERCEL_TOKEN of the same vault. The value is never returned. | `secret_sync`; or one approval | the provider, can remove or replace |
+
+<!-- end: tools -->
+
+## Results
+
+Every result has text for the model and the same facts as
+`structuredContent`, which matches the tool's `outputSchema`. An unknown
+argument, or one of the wrong type, is refused and never ignored.
+
+Operations with consequences end with a **receipt**: deploys, maintenance
+scripts, outbound copies, Worker secret changes, encrypted exports and vault
+deletions. `receipt_list` shows them later. A receipt has one of these states:
+
+| State | Meaning |
 |---|---|
-| `vault_list` | List vault names |
-| `vault_keys` | List key names and expiry metadata; never values |
-| `vault_meta` | Inspect vault metadata and key names |
-| `vault_status` | Show lock/session status |
-| `vault_add` | Write a credential; write-only confirmation |
-| `vault_delete` | Delete one credential |
-| `vault_generate` | Generate and store a credential without returning it |
-| `vault_rotate` | Rotate one existing credential or all expired ones; never creates a key, keeps each credential's lifetime, and rejects `key` with `expired=true` |
-| `vault_import` | Import a JSON object of credentials; values are never echoed |
-| `vault_export_encrypted` | Export an encrypted portable blob; needs the owner-granted `export_encrypted` op |
-| `vault_import_encrypted` | Import an encrypted portable blob (agents: only into its source vault) |
-| `vault_lock` | Wipe the in-memory encryption key |
-| `vault_unlock` | Unlock through OS credential store (macOS Keychain or Linux Secret Service); refused while the killswitch is set |
-| `vault_audit` | Read the hash-chained audit trail without values |
-| `vault_trash_list` | List soft-deleted credentials (metadata only) |
-| `vault_trash_restore` | Restore one soft-deleted credential |
-| `vault_history` | List versions of one credential |
-| `vault_rollback` | Restore an earlier version of one credential |
+| `succeeded` | It finished, and everything Vaultly can check about it holds |
+| `submitted` | The provider accepted it and was still working when Vaultly stopped waiting. Not a success yet |
+| `unverified` | It ran, but part of the result could not be checked. The receipt names that part |
+| `failed` | It did not complete. The receipt says whether the provider may already have changed something |
+| `denied` | Policy refused it, and nothing ran |
+| `unknown` | The log shows a start and no outcome: the process ended early or is still running |
 
-Encrypted export/import accept a plain file name and confine it to
-`VAULTLY_DIR/exports`; paths, symlinks, and files over 10 MiB are rejected.
+`verification` says what the state rests on: `confirmed` (read back from the
+provider), `accepted` (the provider acknowledged a write it never shows again,
+such as a secret), `partial`, `pending`, `exit_code_only` (a script ended with
+0) or `not_checked`.
 
-All credential names and values are validated before storage; `vault_import`
-accepts string values only (at most 1000 entries, 8 MiB of JSON). Expiry may be
-provided as either `ttlSeconds` (a non-negative whole number) or `expiresAt`
-(RFC 3339, stored in UTC), never both; invalid values are rejected. Without an
-explicit expiry, `vault_rotate` renews the previous lifetime from now.
-`vault_audit` returns the newest matching entries; `vault` must be the exact
-name of a listable vault, `after` must be RFC 3339, and while the session is
-locked entry details are withheld. Plaintext export,
-raw secret reads, and arbitrary credential-injected commands are not part of
-the agent interface. A value supplied in a tool request is visible to the
-caller by definition; use `vault_generate` or `vault_rotate` when the caller
-must not see the generated value.
+## Credentials
 
-## Cloudflare tools
+- Values go in, never out. `vault_generate` and `vault_rotate` create values
+  inside Vaultly, for a caller who must not see them. A value an agent passes
+  to `vault_add` or `cf_secrets` is known to that agent by definition.
+- `vault_rotate` replaces Vaultly's copy. It does not change the credential at
+  the provider that issued it. Vaultly cannot rotate anything upstream.
+- An expiry is `ttlSeconds` (a non-negative whole number) or `expiresAt`
+  (RFC 3339), never both. A rotated credential keeps its lifetime unless the
+  call passes a new one. Expired credentials are refused where Vaultly uses
+  them itself (`credential_expired`).
+- `vault_import` accepts one JSON object of strings: at most 1,000 entries and
+  8 MiB.
+- Encrypted exports and imports take a plain file name in
+  `<store>/exports`. Paths, links and files over 10 MiB are refused, and an
+  agent can import a file only into the vault it came from.
 
-| Tool | Purpose |
-|---|---|
-| `cf_accounts` | List configured Cloudflare credential vaults; optional health check |
-| `cf_account_label` | Read or set non-secret account metadata |
-| `cf_health` | Verify one Cloudflare credential set |
-| `cf_zones` | List zones/domains |
-| `cf_pages_projects` | Discover Pages projects |
-| `cf_workers_list` | Discover Workers |
-| `cf_d1_list` | Discover D1 databases (names and ids) |
-| `cf_r2_list` | Discover R2 buckets (names) |
-| `cf_kv_list` | Discover Workers KV namespaces (titles and ids) |
-| `cf_dns_list` | List DNS records for a zone |
-| `cf_worker_versions` | List Worker versions |
-| `cf_secrets` | List, set, or delete Worker secrets; values are write-only; set/delete need the owner-granted `cf_write` op |
+## Deployment
 
-Cloudflare credentials remain inside Vaultly's authenticated request path. API
-responses are scrubbed before they are returned to the agent.
+`deploy_target_adopt` registers the Pages project or Worker that a Wrangler
+config in the workspace describes. The account comes from the chosen vault,
+the project and provider from the config, and the resource must exist in that
+account. With `allowCreate` it may be missing: the first deploy then creates
+it, together with the D1 databases and R2 buckets the config names. The agent
+never supplies an account, a project, a path outside the workspace or a
+command.
 
-## Resources and protocol
+Adoption pins `package.json`, `.npmrc` and the lockfile. When one of them
+changes, agents cannot run npm with credentials until the owner adopts the
+target again. An agent can adopt again to refresh the config, but that never
+changes the pins.
 
-`resources/list` and `resources/read` expose two metadata-only resources:
-`vaultly://policy` (effective agent grants) and `vaultly://status` (lock and
-killswitch state, vault names, platform, version). An unknown URI is error
-`-32002`. The server speaks MCP `2025-06-18` (and `2024-11-05`), one JSON-RPC
-message per line, at most 16 MiB; batches are rejected with `-32600`, unknown
-tools and non-object arguments are `-32602`, and a present argument of the
-wrong type is a tool error rather than a silent default.
+- **Pages.** The build runs without any credential. Vaultly scans the output
+  (also `.gz` and `.br` files) for stored values, refuses to publish if it
+  finds one, uploads the files itself, and asks Cloudflare for about a minute
+  whether the deployment is live.
+- **Workers.** Vaultly runs the repository's own `npm run deploy` with the
+  target's scoped Cloudflare credentials, then compares the live Worker, its
+  routes and custom domains with the adopted config.
+- **Preflight.** `deploy_target_preflight` changes nothing. `readiness` is
+  `ready`, `needs_attention`, `credential_expired`, `missing_configuration`,
+  `blocked` or `incomplete`. `checks` gives the reason for each part and
+  `nextActions` what to do. It also lists pending D1 migrations with a safety
+  verdict for each file.
+- **Scripts.** `deploy_target_exec` runs one script from the target's own
+  `package.json`: `check:migrations`, `backup:d1`, `backup:verify`,
+  `migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts` or
+  `wrangler:pages-deploy`. Scripts that change something also need their
+  confirm word: `APPLY`, `BACKUP`, `PURGE` or `DEPLOY`. They are refused while
+  a pending migration is destructive without a guard, or when the migration
+  state cannot be read. `D1_BACKUP_*` credentials reach only `backup:d1`,
+  `backup:verify`, `migrate:apply` and `watchdog`.
 
-Every tool and resource response passes a final redaction boundary. It
-replaces exact occurrences (in known encodings) of long, high-entropy stored
-values — current, history and trash — with `[REDACTED]`, never touches the
-JSON-RPC envelope or tool schemas, and leaves text the agent itself sent in
-the same request unchanged, so it cannot be used to test guesses. Short or
-low-entropy values are not matched here. If any vault cannot be read the
-response is withheld (`code: "redaction_unavailable"`), and a password change
-made outside the session locks it.
+A Worker deploy and every maintenance script run repository code that receives
+credentials. Whoever can edit that code can read them. Grant `deploy` and
+`run` only for repositories you review; see the
+[threat model](threat-model.md).
 
-## Approved deployment tools
+The server must start in the root of the target repository, a directory with
+`.git` or `package.json`. `/` and the home directory are refused.
 
-| Tool | Purpose |
-|---|---|
-| `deploy_targets` | List registered target metadata |
-| `deploy_target_adopt` | Discover, verify, and idempotently register a target from a local Wrangler config (`allowCreate` provisions missing resources on first deploy); needs the owner-granted `deploy` op |
-| `deploy_target` | Deploy one target by ID; needs the owner-granted `deploy` op. Pages builds are scanned for stored values (including `.gz`/`.br` assets) and refused with a fixed message; adopted Workers are verified through the API after the deploy script; credential-receiving `npm`/`node` must match the owner's pins (`vaultly target pin`) |
-| `deploy_target_preflight` | Read-only check: worker existence, secret names, per-D1-database applied/pending migrations with safety verdicts; needs the owner-granted `deploy` op |
-| `deploy_target_exec` | Run one approved maintenance script (`check:migrations`, `backup:d1`, `backup:verify`, `migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts`); every script needs the owner-granted `run` op; mutating scripts also need the typed confirm |
-| `github_secret_sync` | Copy one vault credential into a GitHub Actions repo secret; owner-granted `github_sync` required; value never returned |
-| `vercel_env_sync` | Copy one vault credential into a Vercel environment; owner-granted `secret_sync` required |
-|  | Outbound sync additionally honors optional owner allowlists `allowed_sync_keys` and `allowed_sync_destinations` in `agent-policy.json` |
+## Outbound sync
 
-Agents normally call `deploy_target_adopt` with a selected Cloudflare vault and
-the directory's default Wrangler config (`wrangler.jsonc`, `wrangler.json` or
-`wrangler.toml`) inside the current workspace. Adoption pins the digests of
-`package.json`, `.npmrc` and the lockfile; agent deploy/exec refuse to spawn
-credentialed npm when they drift until the owner re-adopts in human mode
-(an agent re-adoption refreshes the config digest but never re-pins).
-`allowCreate` is stored on the target and is required for any D1/R2 creation. The account ID comes only from
-that vault, the project/provider come only from the config, and the live
-Cloudflare account must contain the resource — unless `allowCreate` is passed,
-which registers a provisioning target whose Worker/Pages resource is created
-on first deploy (missing D1/R2 bindings from the config are provisioned first).
-The agent cannot supply an account ID, project name, arbitrary command, or
-outside-workspace path.
+`github_secret_sync` and `vercel_env_sync` copy one credential to one
+destination. Besides the operation, an agent needs a rule for exactly that
+copy: vault, credential, destination, name and environment
+(`vaultly policy grant <agent> --op github_sync --vault … --sync-key … --sync-dest …`),
+or an approval for it. `vercel_env_sync` needs an explicit `target`; there is no
+default, so nothing reaches production by omission. `vaultly sync status` shows
+which copies are older than the credential in the vault.
 
-`vaultly target add` remains a legacy human-only fallback for repositories that
-cannot be discovered from Wrangler configuration.
+## Session
 
-For Pages, Vaultly builds without Cloudflare credentials and performs the
-Cloudflare upload internally. For Workers, Vaultly invokes the fixed target
-deployment path with only the target's approved Cloudflare scope.
+The owner unlocks Vaultly once through the operating system's credential store
+(macOS Keychain, or Linux Secret Service after an explicit opt-in). A server
+session lasts 120 minutes. While the owner's killswitch is set, unlocking is
+refused and running servers wipe their key.
 
-The owner-granted `deploy` operation authorizes this fixed subprocess; it
-does not enable generic `Run`. Agent targets must exactly match registered metadata and reside
-inside the server's current working directory, which must be a repository
-root (it holds `.git` or `package.json`; `/` and the home directory are
-refused). Start the server from the target repository root. Agent Worker targets require dynamic adoption and exactly one
-default Wrangler config. Permissions, target/config identity, account identity
-and unlock state are rechecked after the build. Expired subprocess credentials
-are rejected, and authenticated execution records a `DEPLOY_RUN` audit event.
+The server takes its environment from the MCP client's configuration, which
+belongs to the owner. It honours `VAULTLY_TRUSTED_PATH`, `HTTPS_PROXY`,
+`HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` set there. The agent-mode CLI ignores
+them.
 
-## Target preflight and maintenance execution
+## Protocol
 
-`deploy_target_preflight` answers "is this target safe to deploy?" without
-mutating anything: it reports whether the Worker exists, which secret names
-are set, and — for every D1 database bound in the target's Wrangler config —
-applied vs pending migrations with per-file safety verdicts (destructive
-statements are refused unless guarded by a `_migration_guard_abort`
-trigger, mirroring the repository migration-gate convention).
+One JSON-RPC message per line, at most 16 MiB; batches are refused. Two forms
+of MCP work on the same connection:
 
-`deploy_target_exec` reads `package.json` and runs npm in the registered
-target's `project_dir`. A parent workspace package cannot supply a missing
-target script, and the canonical target must remain inside the MCP workspace.
-It runs one approved maintenance script against the target (`check:migrations`,
-`backup:d1`, `backup:verify`, `migrate:apply`, `watchdog`, `smoke`,
-`purge:test-accounts`). The
-agent supplies only the target ID, the script name, and — for mutating
-scripts — the typed confirmation word (`APPLY`, `BACKUP`, `PURGE`); command bodies
-come from the repo, never from agent input. Execution re-validates the
-target exactly like a deploy, runs with a cleared environment plus a fixed
-credential key set (one Cloudflare auth method plus the account ID, and
-`D1_BACKUP_*` only for `backup:d1`, `backup:verify`, `migrate:apply` and
-`watchdog`), refuses agent runs when the `package.json`, `.npmrc` or lockfile
-pinned at adoption has changed, scrubs output, audits (`EXEC_RUN`/`EXEC`), and — for mutating
-scripts — independently refuses on pending destructive-but-unguarded
-migrations or unverifiable migration state (fail closed, defense in depth
-alongside the repository's own guards).
+- the `initialize` handshake, for revisions `2025-11-25`, `2025-06-18` and
+  `2024-11-05`;
+- the stateless revision `2026-07-28`: each request names its protocol version
+  in `_meta`, and `server/discover` replaces the handshake.
 
-Execution is gated on the `run` operation, which is NOT in the default agent
-op set: agents receive `policy_denied` until a human grants it, e.g.
-`VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op run --vault
-cf-example`, which applies to that vault only. Grant `run` only to agents
-that may perform production database maintenance.
+Resources: `vaultly://policy` is the caller's own permissions, and
+`vaultly://status` the lock state, vault names, platform and version.
 
-These checks do not sandbox a malicious deployment script that receives a
-Cloudflare token. The pins cover `package.json`, `.npmrc` and the lockfile,
-not the files scripts call or `node_modules`, so whoever can edit the
-workspace controls what runs: grant `deploy` and `run` only for reviewed
-repositories (see the threat model).
-See [the implementation plan](validated-deployment-plan.md).
+Retired names (`vault_run`, `cf_deploy`, `cf_pages_deploy`) are not listed.
+Calling one returns an error that names the replacement.
 
-## Policy and lifecycle
+## Redaction
 
-| Tool | Purpose |
-|---|---|
-| `policy_info` | Show effective agent limits and allowed operations, the caller identity and whether the owner's policy file is sealed |
+Every tool and resource answer passes a final check that replaces long,
+high-entropy stored values (current, history and trash, in the usual
+encodings) with `[REDACTED]`. Text the agent sent in the same request is left
+alone, so the check cannot be used to test guesses. If a vault cannot be read,
+the whole answer is withheld (`redaction_unavailable`). Short and low-entropy
+values are not matched here; no tool returns them in the first place.
 
-Unknown and retired tool names return a structured error and do not terminate
-the server. `vault_run`, `cf_deploy`, and `cf_pages_deploy` are intentionally
-not advertised; calls using those compatibility names are rejected.
+## Errors
 
-Add the server to an MCP client:
+A failed tool call has `isError: true` and a stable `code`, which the text
+repeats. A refusal also has `denial`: the operation, the reason and the next
+step.
 
-```json
-{
-  "mcpServers": {
-    "vaultly": {
-      "command": "vaultly",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-## Error codes
-
-A failed tool call returns `isError: true` and a stable `code`:
+<!-- generated: error codes -->
 
 | Code | Meaning |
 |---|---|
-| `policy_denied` | The agent policy does not allow the operation (the message names the grant), the killswitch is set, or a target/workspace check refused the request |
-| `rate_limit` | The per-agent rate limit (default 60 per minute) is exhausted |
-
-Protocol errors (malformed JSON-RPC, unknown methods, tools and resources,
-invalid params, oversized messages) are charged to the same per-agent rate
-limit as tool calls and audited as `MCP_PROTOCOL_ERROR` (one entry per error
-kind per minute, with a count of the suppressed ones). Once the budget is
-spent the server answers with JSON-RPC error `-32000` instead. Error responses
-never echo the agent's input through the redaction boundary, so a correct and
-an incorrect guess of a stored value produce the same response.
+| `policy_denied` | The agent policy does not allow the operation (the message names the grant or the approval to ask for), the killswitch is set, or a target or workspace check refused the request |
+| `rate_limit` | The per-agent limit (60 calls a minute unless the owner changed it) is used up, or too many approval requests are open |
 | `locked`, `session_expired`, `not_initialized`, `already_initialized`, `wrong_password` | Unlock and session state |
-| `stale_key` | The master password changed after this server unlocked; restart it |
-| `vault_not_found`, `vault_empty`, `secret_not_found`, `invalid_vault_name`, `invalid_key_name`, `value_too_large`, `required_field`, `invalid_request` | Invalid or missing input |
+| `stale_key` | The master password changed after this process unlocked; restart it |
+| `vault_not_found`, `vault_empty`, `secret_not_found`, `invalid_vault_name`, `invalid_key_name`, `value_too_large`, `required_field`, `invalid_request` | Invalid or missing input: a wrong argument, a missing confirm word, a build that is missing or too large. Correct it and call again |
+| `credential_expired` | A credential the operation needs is past its expiry date. The owner must store a new one from the provider |
 | `vault_corrupt`, `config_corrupt`, `crypto`, `decrypt`, `key_derivation`, `io`, `json`, `audit` | Storage, crypto or audit failure (audit writes fail closed) |
 | `store_busy`, `backup_conflict`, `recovery_pending`, `invalid_store_dir` | Store lock, restore and directory state |
-| `integrity_violation` | A vault, history or trash file is older than the store's seal records, or a removed file reappeared; the owner must inspect it (`vaultly integrity`). Stop and report it |
+| `integrity_violation` | A vault, history or trash file is older than the store's seal records, or a removed file reappeared. Stop and report it; only the owner can inspect it (`vaultly integrity`) |
 | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `unknown_secret_action` | Cloudflare request or credential problems |
 | `provider_error` | Vercel or another non-Cloudflare provider failed |
-| `command_spawn`, `command_failed` | A deploy or maintenance subprocess could not start or exited non-zero (output is scrubbed) |
-| `preflight_incomplete` | Preflight could not check everything; do not read it as "nothing pending" |
-| `redaction_unavailable` | The response was withheld because a vault could not be read for redaction |
+| `command_spawn`, `command_failed` | A deploy or maintenance program could not start or exited non-zero (its output is scrubbed) |
+| `preflight_incomplete` | Preflight could not check everything. Do not read it as "nothing pending" |
+| `redaction_unavailable` | The response was withheld because a vault could not be read to check it for credentials |
+
+<!-- end: error codes -->
 
 Protocol errors use JSON-RPC codes: `-32700` (parse), `-32600` (invalid
 request or batch), `-32601` (unknown method), `-32602` (unknown tool or bad
-arguments) and `-32002` (unknown resource).
+arguments), `-32002` (unknown resource; `-32602` in revision `2026-07-28`) and
+`-32022` (unsupported protocol version). They count against the same limit as
+tool calls and are audited as `MCP_PROTOCOL_ERROR`. Once the limit is used up,
+the answer is `-32000`.
 
-## Tests
+## Connect a client
 
-The integration suite in `apps/cli/rust/crates/vaultly-mcp/tests/mcp_e2e.rs` verifies
-the tool list, write-only behavior, locking, audit integrity, and unknown-tool
-handling.
+See [client setup](clients.md).

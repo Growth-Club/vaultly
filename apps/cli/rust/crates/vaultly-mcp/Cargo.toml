@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Vaultly MCP server — 38 agent-safe tools, no raw secret exposure"
+description = "Vaultly MCP server: approved operations for AI agents, no raw secret exposure"
+
+[features]
+# Lets tests send provider requests to a fake on this machine
+# (VAULTLY_TEST_PROVIDER). Release builds leave it off.
+test-hooks = []
 
 [dependencies]
 vaultly-core = { path = "../vaultly-core" }

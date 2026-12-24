@@ -1,6 +1,6 @@
 name: Dependency audit
 
-# Gates every change on the advisory databases for all four lockfiles, and
+# Gates every change on the advisory databases for all lockfiles, and
 # re-runs nightly so newly published advisories surface without a code change.
 on:
   push:
@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        directory: [apps/web, apps/platform]
+        directory: [apps/web, apps/platform, packages/db, .github/ci-tools]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:

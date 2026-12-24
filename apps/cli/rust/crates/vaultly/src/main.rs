@@ -56,7 +56,14 @@ use vaultly_core::keychain;
 use vaultly_core::master_password;
 use vaultly_core::{CallerContext, DeploymentProvider, DeploymentTarget, VaultEngine, VaultError};
 
+mod access;
+mod clients;
+mod demo;
+#[cfg(test)]
+mod docs;
+mod projects;
 mod prompt;
+mod reports;
 #[cfg(unix)]
 mod tui;
 
@@ -105,7 +112,22 @@ fn owner_terminal_present() -> bool {
     })
 }
 
+/// Set once an owner answers for this process at the terminal. The process
+/// ends if the answer turns out wrong.
+static OWNER_PRESENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The engine that [`block_in_agent_mode`] unlocked with a typed password,
+/// for the command that follows. It must not ask a second time.
+static OWNER_ENGINE: std::sync::Mutex<Option<VaultEngine>> = std::sync::Mutex::new(None);
+
+fn take_owner_engine() -> Option<VaultEngine> {
+    OWNER_ENGINE.lock().ok()?.take()
+}
+
 fn agent_mode() -> bool {
+    if OWNER_PRESENT.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         if !human_requested() {
@@ -128,46 +150,24 @@ fn non_interactive() -> bool {
     agent_mode() || !owner_terminal_present()
 }
 
-/// Why owner mode was requested but not granted, for the block message.
-fn human_mode_refusal() -> Option<String> {
-    if !human_requested() {
-        return None;
-    }
-    if !owner_terminal_present() {
-        return Some(
-            "VAULTLY_HUMAN_MODE=1 is set, but there is no interactive terminal (stdin, or the controlling terminal with --value-stdin).".into(),
-        );
-    }
-    Some(match approval_state() {
-        ApprovalState::Valid(_) => return None,
-        ApprovalState::Absent => "VAULTLY_HUMAN_MODE=1 is set, but no owner approval exists.".into(),
-        ApprovalState::Expired(at) => {
-            format!("VAULTLY_HUMAN_MODE=1 is set, but the owner approval expired at {at}.")
-        }
-        ApprovalState::OtherStore => {
-            "VAULTLY_HUMAN_MODE=1 is set, but the owner approval was minted for a different vault store.".into()
-        }
-        ApprovalState::Legacy => {
-            "VAULTLY_HUMAN_MODE=1 is set, but the stored owner approval predates expiring approvals.".into()
-        }
-    })
-}
-
 fn block_in_agent_mode(command_name: &str) {
+    if owner_asks() {
+        // The typed master password is the proof `human approve` asks for
+        // too; that command only saves typing it again for a while.
+        let engine = run_as_owner_unlocked(command_name);
+        *OWNER_ENGINE.lock().expect("one thread") = Some(engine);
+        return;
+    }
     if agent_mode() {
-        match human_mode_refusal() {
-            Some(reason) => eprintln!(
-                "{} '{}' is blocked in agent mode.\n  {}\n  The owner first runs, at a terminal (master password typed):\n    VAULTLY_HUMAN_MODE=1 vaultly human approve",
-                "✗".red(),
-                command_name,
-                reason
-            ),
-            None => eprintln!(
-                "{} '{}' is blocked in agent mode.\n  Agents cannot read raw secrets. Use instead:\n    vaultly deploy <target>            (brokered, target-bound deployment)\n    vaultly mcp                        (MCP server for AI agents)\n  An owner at a terminal runs `VAULTLY_HUMAN_MODE=1 vaultly human approve` first.",
-                "✗".red(),
-                command_name
-            ),
-        }
+        let reason = if human_requested() {
+            "VAULTLY_HUMAN_MODE=1 is set, but there is no interactive terminal (stdin, or the controlling terminal with --value-stdin)."
+        } else {
+            "Agents cannot read stored values or administer Vaultly. They use `vaultly mcp`, or `vaultly deploy <target>`."
+        };
+        eprintln!(
+            "{} '{command_name}' is blocked in agent mode.\n  {reason}\n  An owner runs it at a terminal, and types the master password:\n    VAULTLY_HUMAN_MODE=1 vaultly {command_name}",
+            "✗".red()
+        );
         exit(1);
     }
     // Require a live owner confirmation for human-only commands. Only test
@@ -178,6 +178,223 @@ fn block_in_agent_mode(command_name: &str) {
         eprintln!("{} Cancelled.", "✗".red());
         exit(1);
     }
+}
+
+/// Refuse `command` unless an owner asked for it at a terminal.
+fn require_owner_terminal(command: &str) {
+    if !agent_mode() || (human_requested() && owner_terminal_present()) {
+        return;
+    }
+    eprintln!(
+        "{} '{command}' is blocked in agent mode. An owner runs it at a terminal:\n    VAULTLY_HUMAN_MODE=1 vaultly {command}",
+        "✗".red()
+    );
+    exit(1);
+}
+
+/// Start an owner command that can only take access away. The owner confirms
+/// it at the terminal; no password, so that it works in a hurry.
+fn run_as_owner(command: &str) {
+    require_owner_terminal(command);
+    if !test_hooks::non_tty_human_allowed()
+        && !prompt::prompt_confirm(&format!("Confirm owner operation: {command}?"))
+    {
+        eprintln!("{} Cancelled.", "✗".red());
+        exit(1);
+    }
+    OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Unlock for an owner command that changes what agents may do. The master
+/// password, typed now at the terminal, is the proof. `human approve` asks
+/// for the same proof, so it is not needed first.
+fn run_as_owner_unlocked(command: &str) -> VaultEngine {
+    require_owner_terminal(command);
+    // Before the unlock, so that the engine is set up as the owner's. A wrong
+    // password ends the process.
+    OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    require_owner_unlock()
+}
+
+/// Print one JSON document on stdout.
+fn print_json(value: &impl serde::Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("plain data serializes")
+    );
+}
+
+/// Unlock for a report that an owner sees in full and an agent only as far
+/// as it concerns the agent itself.
+fn unlock_for_report(command: &str) -> VaultEngine {
+    if owner_asks() {
+        return run_as_owner_unlocked(command);
+    }
+    hint_agent_view(command);
+    require_unlock()
+}
+
+/// Tell a person at a terminal that they get an agent's view of `command`.
+fn hint_agent_view(command: &str) {
+    if agent_mode() && !human_requested() && owner_terminal_present() && !quiet() {
+        eprintln!(
+            "{}",
+            format!(
+                "This is what the agent identity '{}' sees. As the owner: VAULTLY_HUMAN_MODE=1 vaultly {command}",
+                vaultly_core::policy::CLI_AGENT
+            )
+            .dimmed()
+        );
+    }
+}
+
+/// An owner at the terminal asked for owner mode but has not proven it.
+fn owner_asks() -> bool {
+    agent_mode() && human_requested() && owner_terminal_present()
+}
+
+/// Whose approval requests, receipts, audit entries and permissions to show.
+/// An owner at the terminal sees all of them without a password: they hold
+/// names, never a value, and showing them decides nothing.
+fn reader() -> CallerContext {
+    if owner_asks() {
+        CallerContext::owner().clone()
+    } else {
+        target_context()
+    }
+}
+
+/// Report an error the way the caller reads it, and exit.
+fn fail(error: &VaultError, json: bool) -> ! {
+    if json || agent_mode() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "failed", "error": error.to_string(), "code": error.code(),
+            })
+        );
+    } else {
+        eprintln!("{} {error}", "✗".red());
+    }
+    exit(1);
+}
+
+/// Report a mistake in the command line, and exit.
+fn usage_error(message: &str) -> ! {
+    eprintln!("{} {message}", "✗".red());
+    exit(2);
+}
+
+/// Report a failed deployment or script, with its receipt, and exit.
+fn fail_target(
+    engine: &mut VaultEngine,
+    id: &str,
+    script: Option<&str>,
+    error: &VaultError,
+    json: bool,
+) -> ! {
+    let receipt = engine.take_last_receipt();
+    let denial = engine.take_last_denial();
+    if json || agent_mode() {
+        let mut out = serde_json::json!({
+            "target": id, "status": "failed", "error": error.to_string(), "code": error.code(),
+        });
+        for (field, value) in [
+            ("script", script.map(|s| serde_json::json!(s))),
+            ("denial", denial.map(|d| serde_json::json!(d))),
+            ("receipt", receipt.map(|r| serde_json::json!(r))),
+        ] {
+            if let Some(value) = value {
+                out[field] = value;
+            }
+        }
+        println!("{out}");
+    } else {
+        eprintln!("{} {error}", "✗".red());
+        if let Some(receipt) = receipt {
+            if let Some(advice) = reports::retry_advice(&receipt) {
+                eprintln!("  {advice}");
+            }
+            eprintln!("  Receipt: vaultly receipts show {}", receipt.operation_id);
+        }
+    }
+    exit(1);
+}
+
+/// The MCP tool and arguments that match a command line, for an approval
+/// request. Only commands the agent-mode CLI runs and an owner can approve.
+fn approvable_call(command: &[String]) -> Result<(&'static str, Value), String> {
+    let line = std::iter::once("vaultly".to_string()).chain(command.iter().cloned());
+    let parsed = Cli::try_parse_from(line).map_err(|e| {
+        let text = e.to_string();
+        format!(
+            "'vaultly {}' is not a valid command: {}",
+            command.join(" "),
+            text.lines().next().unwrap_or_default()
+        )
+    })?;
+    Ok(match parsed.command {
+        Some(Command::Deploy { target, .. }) => {
+            ("deploy_target", serde_json::json!({ "targetId": target }))
+        }
+        Some(Command::Exec { target, script, .. }) => (
+            "deploy_target_exec",
+            serde_json::json!({ "targetId": target, "script": script }),
+        ),
+        Some(Command::Cf {
+            sub:
+                CfCommand::SyncGithubSecret {
+                    from_vault,
+                    from_key,
+                    repo,
+                    secret,
+                    env,
+                    ..
+                },
+        }) => (
+            "github_secret_sync",
+            serde_json::json!({
+                "sourceVault": from_vault, "sourceKey": from_key, "repo": repo,
+                "secretName": secret, "environment": env,
+            }),
+        ),
+        Some(Command::Cf {
+            sub:
+                CfCommand::SyncVercelEnv {
+                    from_vault,
+                    from_key,
+                    project,
+                    env,
+                    target,
+                    team,
+                    ..
+                },
+        }) => (
+            "vercel_env_sync",
+            serde_json::json!({
+                "sourceVault": from_vault, "sourceKey": from_key, "project": project,
+                "env": env, "target": vercel_target(target), "teamId": team,
+            }),
+        ),
+        _ => {
+            return Err(
+                "an owner can approve these commands one by one: deploy, exec, cf sync-github-secret, cf sync-vercel-env"
+                    .into(),
+            )
+        }
+    })
+}
+
+/// The Vercel environment to copy to. Older scripts omit it and mean
+/// production, so that still works, but never silently.
+fn vercel_target(target: Option<String>) -> String {
+    target.unwrap_or_else(|| {
+        eprintln!(
+            "{} No --target, so this is for production. Say so with --target production: a later version will require it.",
+            "⚠".yellow()
+        );
+        "production".into()
+    })
 }
 
 /// Set once from the global `--quiet`/`-q` flag before any command runs.
@@ -306,7 +523,8 @@ fn approval_state() -> ApprovalState {
 /// A forged approval (any same-user process can write the credential store)
 /// ends the process.
 fn verify_approval_after_unlock(engine: &mut VaultEngine) {
-    if agent_mode() || test_hooks::non_tty_human_allowed() {
+    let owner_answered = OWNER_PRESENT.load(std::sync::atomic::Ordering::Relaxed);
+    if owner_answered || agent_mode() || test_hooks::non_tty_human_allowed() {
         return;
     }
     let ApprovalState::Valid(approval) = approval_state() else {
@@ -344,6 +562,21 @@ mod test_hooks {
     #[cfg(not(feature = "test-hooks"))]
     pub fn non_tty_human_allowed() -> bool {
         false
+    }
+
+    /// `VAULTLY_TEST_PROVIDER=http://127.0.0.1:<port>` replaces Cloudflare
+    /// and Vercel with a fake, and `VAULTLY_TEST_PROGRAMS=<dir>` replaces
+    /// `npm`, `npx` and `gh`.
+    pub fn use_fake_provider(_engine: &mut vaultly_core::VaultEngine) {
+        #[cfg(feature = "test-hooks")]
+        if let Ok(url) = std::env::var("VAULTLY_TEST_PROVIDER") {
+            _engine
+                .use_fake_provider(
+                    &url,
+                    std::env::var_os("VAULTLY_TEST_PROGRAMS").map(Into::into),
+                )
+                .expect("VAULTLY_TEST_PROVIDER");
+        }
     }
 }
 
@@ -410,6 +643,7 @@ fn engine() -> VaultEngine {
         eprintln!("{} Failed to load VAULTLY_AGENT_POLICY: {}", "✗".red(), e);
         exit(1);
     }
+    test_hooks::use_fake_provider(&mut engine);
     engine
 }
 
@@ -423,9 +657,19 @@ fn warn_owner_policy(engine: &VaultEngine) {
 }
 
 fn require_unlock() -> VaultEngine {
+    if let Some(engine) = take_owner_engine() {
+        return engine;
+    }
+    if owner_asks() {
+        // Without this the owner's own command would run as `cli-agent`.
+        return run_as_owner_unlocked("this command");
+    }
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     let ctx = target_context();
@@ -515,9 +759,15 @@ fn require_owner_unlock() -> VaultEngine {
     if test_hooks::non_tty_human_allowed() {
         return require_unlock();
     }
+    if let Some(engine) = take_owner_engine() {
+        return engine;
+    }
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     let password = match prompt::prompt_tty_password(
@@ -539,6 +789,26 @@ fn require_owner_unlock() -> VaultEngine {
     verify_approval_after_unlock(&mut engine);
     warn_owner_policy(&engine);
     engine
+}
+
+/// Unlock from `VAULTLY_MASTER_PASSWORD` or the OS credential store, for views
+/// that also work while locked. Says whether the engine is unlocked now.
+fn unlock_without_asking(engine: &mut VaultEngine) -> bool {
+    let ctx = target_context();
+    engine.is_unlocked()
+        || master_password::env_password()
+            .is_some_and(|password| engine.unlock_as(&password, &ctx).is_ok())
+        || keychain::get_from_keychain()
+            .map(zeroize_string)
+            .is_some_and(|password| engine.unlock_as(&password, &ctx).is_ok())
+}
+
+/// The master password for a command that needs the password itself. Without
+/// an owner approval on file, only a typed one will do.
+fn owner_password(prompt: &str) -> master_password::Secret {
+    master_password::env_password()
+        .filter(|password| !password.is_empty() && !agent_mode())
+        .unwrap_or_else(|| zeroize_string(prompt::prompt_password(prompt)))
 }
 
 fn zeroize_string(value: String) -> master_password::Secret {
@@ -597,6 +867,29 @@ struct Cli {
     quiet: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum BrokerCommand {
+    /// Serve MCP on a socket. Run it as the user that owns the store
+    Serve {
+        #[arg(long, value_name = "PATH", help = "Where to create the socket")]
+        socket: std::path::PathBuf,
+        #[arg(
+            long = "agent",
+            value_name = "NAME=UID",
+            required = true,
+            value_parser = vaultly_mcp::broker::parse_agent,
+            help = "Policy identity for connections from an OS user (repeatable)"
+        )]
+        agents: Vec<(u32, String)>,
+    },
+    /// Join an agent's MCP client (stdio) to a broker
+    Connect {
+        #[arg(long, value_name = "PATH", help = "The broker's socket")]
+        socket: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -768,6 +1061,11 @@ enum Command {
     /// Back up all vaults as an encrypted bundle (no plaintext)
     Backup {
         file: String,
+        #[arg(
+            long,
+            help = "Check an existing backup instead: open every vault in it with its master password, and change nothing"
+        )]
+        check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -831,11 +1129,61 @@ enum Command {
         #[command(subcommand)]
         sub: PolicyCommand,
     },
+    /// See and decide what agents ask for (agents: `approvals request`)
+    Approvals {
+        #[command(subcommand)]
+        sub: Option<access::ApprovalsCommand>,
+    },
+    /// List agent identities, see what each may do, add or block one
+    Agent {
+        #[command(subcommand)]
+        sub: access::AgentCommand,
+    },
+    /// Show deployments, scripts and copies with their verified outcome
+    Receipts(reports::ReceiptsArgs),
+    /// Show expired and expiring credentials, and what uses each one
+    Health {
+        #[arg(help = "Only this vault")]
+        vault_name: Option<String>,
+        #[arg(long, help = "Include credentials that need no attention")]
+        all: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    /// Experimental: serve agents that run as another OS user than the store's
+    #[cfg(unix)]
+    Broker {
+        #[command(subcommand)]
+        sub: BrokerCommand,
+    },
+    /// Watch agents and an owner work on a made-up project (nothing real is
+    /// touched)
+    Demo {
+        #[arg(long, help = "Wait for Enter before each step")]
+        step: bool,
+    },
+    /// Check a repository's environments and required credentials
+    Project {
+        #[command(subcommand)]
+        sub: projects::ProjectCommand,
+    },
+    /// Follow credentials that were copied to other services
+    Sync {
+        #[command(subcommand)]
+        sub: SyncCommand,
+    },
+    /// List every MCP tool with the permission it needs
+    Capabilities {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+        #[arg(long, conflicts_with = "json", help = "Output as documentation tables")]
+        markdown: bool,
+    },
     /// List expired credentials and those expiring soon
     Expire {
         #[arg(
             long,
-            default_value_t = 7,
+            default_value_t = vaultly_core::engine::health::EXPIRING_SOON_DAYS,
             value_parser = clap::value_parser!(i64).range(0..=36_500),
             help = "Warn within this many days"
         )]
@@ -1096,7 +1444,7 @@ enum CfCommand {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    /// List the bindings and env vars of one Pages project (names/ids only, never secret values)
+    /// List the bindings and variables of one Pages project (names and ids, never a value)
     PagesBindings {
         name: String,
         project: String,
@@ -1145,10 +1493,10 @@ enum CfCommand {
         env: Option<String>,
         #[arg(
             long,
-            default_value = "production",
-            value_parser = ["production", "preview", "development"]
+            value_parser = ["production", "preview", "development"],
+            help = "Vercel environment. Without it: production, with a warning"
         )]
-        target: String,
+        target: Option<String>,
         #[arg(long, help = "Optional Vercel team id")]
         team: Option<String>,
         #[arg(long, help = "Output one JSON object for automation")]
@@ -1258,6 +1606,15 @@ enum KeychainCommand {
 }
 
 #[derive(Subcommand)]
+enum SyncCommand {
+    /// Show which copies are older than the credential in the vault
+    Status {
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum PolicyCommand {
     /// Show the effective agent policy (no secret values)
     List {
@@ -1295,6 +1652,59 @@ enum PolicyCommand {
         sync_env: Option<String>,
         #[arg(long, help = "Sync rule: Vercel team id")]
         sync_team: Option<String>,
+        #[arg(
+            long,
+            help = "Only for this deployment target (repeatable; its vault is implied)"
+        )]
+        target: Vec<String>,
+        #[arg(
+            long = "for",
+            value_name = "DURATION",
+            value_parser = access::parse_minutes,
+            help = "End the grant after this long, e.g. 30m, 8h or 7d"
+        )]
+        minutes: Option<i64>,
+        #[arg(long, help = "Show what would change; write nothing")]
+        dry_run: bool,
+    },
+    /// Forbid one operation, whatever else is granted or approved
+    Deny {
+        #[arg(help = "Agent identity, or '*' for every agent")]
+        agent: String,
+        #[arg(long, help = "Operation name, e.g. deploy")]
+        op: String,
+        #[arg(long, help = "On this vault only (default: every vault)")]
+        vault: Option<String>,
+        #[arg(long, help = "Remove the rule again")]
+        remove: bool,
+    },
+    /// Say whether an operation or MCP tool is allowed, why, and what would
+    /// change that
+    Explain {
+        #[arg(
+            value_name = "OPERATION",
+            help = "Operation (deploy) or MCP tool (deploy_target)"
+        )]
+        subject: String,
+        #[arg(long, help = "Vault it is about")]
+        vault: Option<String>,
+        #[arg(long, help = "Deployment target it is about")]
+        target: Option<String>,
+        #[arg(
+            long,
+            help = "Agent identity (default: mcp-agent; in agent mode: yourself)"
+        )]
+        agent: Option<String>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    /// Check the policy file: does it load, is it sealed, and does it say
+    /// what you think it says
+    Validate {
+        #[arg(help = "Another file to check for errors before you use it")]
+        file: Option<String>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
     },
     /// Revoke one operation from an agent (agent-wide and on every vault)
     Revoke {
@@ -1313,7 +1723,11 @@ enum ScheduleCommand {
     Print {
         #[arg(long, default_value = "systemd", value_parser = ["systemd", "cron"])]
         format: String,
-        #[arg(long, help = "Vault to rotate (repeatable); defaults to every vault")]
+        #[arg(
+            long,
+            required = true,
+            help = "Vault whose expired credentials are replaced with random values (repeatable). For values your own software reads from Vaultly, not for credentials a provider issued"
+        )]
         vault: Vec<String>,
         #[arg(long, default_value = "03:15", help = "Daily run time, HH:MM")]
         at: String,
@@ -1335,10 +1749,13 @@ enum TrashCommand {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
-    /// Restore a trashed secret
+    /// Restore a trashed secret, or a whole deleted vault
     Restore {
         vault_name: String,
-        secret_key: String,
+        #[arg(
+            help = "Credential to bring back. Without it: the vault itself, after `vaultly delete <VAULT>` (owner only)"
+        )]
+        secret_key: Option<String>,
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
@@ -1396,7 +1813,8 @@ enum McpCommand {
         #[arg(
             long,
             default_value = "claude",
-            value_parser = ["claude", "cursor", "vscode"]
+            value_parser = clients::names(),
+            help = "Client to configure (claude is Claude Desktop)"
         )]
         client: String,
         #[arg(long, help = "Write the config file (human-only)")]
@@ -1496,8 +1914,21 @@ fn print_cf_result(result: &vaultly_core::ApiResult, label: &str) {
     }
 }
 
+/// `vaultly … | head` closes the pipe early. The program ends then, but it did
+/// not crash, so it does not print a crash report.
+fn quiet_broken_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let message = panic.payload().downcast_ref::<String>();
+        if !message.is_some_and(|text| text.contains("Broken pipe")) {
+            report(panic);
+        }
+    }));
+}
+
 #[tokio::main]
 async fn main() {
+    quiet_broken_pipe();
     // Before anything else: copy VAULTLY_MASTER_PASSWORD into a wiping buffer,
     // overwrite it in the environment block and unset it (so neither
     // /proc/<pid>/environ nor any child process can read it), and make the
@@ -1532,7 +1963,9 @@ async fn main() {
             let first_run = human_requested()
                 && std::io::stdin().is_terminal()
                 && !VaultEngine::new(None).is_initialized();
-            if !first_run {
+            // An owner may reset a store whose password is forgotten, so no
+            // password here: `cmd_init` asks for the typed store directory.
+            if !first_run && !owner_asks() {
                 block_in_agent_mode("init");
             }
             cmd_init().await
@@ -1738,7 +2171,10 @@ async fn main() {
             verify,
             json,
         ),
-        Some(Command::Backup { file, json }) => {
+        Some(Command::Backup { file, check, json }) => {
+            if check {
+                return cmd_backup_check(&file, json);
+            }
             block_in_agent_mode("backup");
             cmd_backup(&file, json)
         }
@@ -1751,9 +2187,19 @@ async fn main() {
             backup_password_stdin,
             json,
         }) => {
-            block_in_agent_mode("restore");
+            // The restore checks this password before it writes anything: it
+            // is the store's or, on a new machine that has no store yet, the
+            // backup's.
+            require_owner_terminal("restore");
+            let password = owner_password(if engine().is_initialized() {
+                "🔑 Master password: "
+            } else {
+                "🔑 The backup's master password: "
+            });
+            OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
             cmd_restore(
                 &file,
+                &password,
                 RestoreFlags {
                     yes,
                     replace,
@@ -1770,14 +2216,22 @@ async fn main() {
             json,
         }) => {
             if accept {
-                block_in_agent_mode("integrity --accept");
+                if owner_asks() {
+                    // It asks for the password itself, and ends if it is wrong.
+                    OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    block_in_agent_mode("integrity --accept");
+                }
                 cmd_integrity_accept(confirm.as_deref(), json)
             } else {
                 cmd_integrity(json)
             }
         }
         Some(Command::Passwd { new_password_stdin }) => {
-            block_in_agent_mode("passwd");
+            // It asks for the current password itself.
+            if !owner_asks() {
+                block_in_agent_mode("passwd");
+            }
             cmd_passwd(new_password_stdin)
         }
         Some(Command::Policy { sub }) => match sub {
@@ -1791,8 +2245,11 @@ async fn main() {
                 sync_name,
                 sync_env,
                 sync_team,
+                target,
+                minutes,
+                dry_run,
             } => {
-                block_in_agent_mode("policy grant");
+                require_owner_terminal("policy grant");
                 let rule = SyncRuleArgs {
                     key: sync_key,
                     dest: sync_dest,
@@ -1800,17 +2257,57 @@ async fn main() {
                     env: sync_env,
                     team: sync_team,
                 };
-                cmd_policy_grant(&agent, &op, &vault, rule)
+                let limits = GrantLimits {
+                    targets: target,
+                    minutes,
+                };
+                cmd_policy_grant(&agent, &op, vault, rule, limits, dry_run)
             }
             PolicyCommand::Revoke { agent, op } => {
-                block_in_agent_mode("policy revoke");
+                require_owner_terminal("policy revoke");
                 cmd_policy_revoke(&agent, &op)
             }
             PolicyCommand::Seal => {
-                block_in_agent_mode("policy seal");
+                require_owner_terminal("policy seal");
                 cmd_policy_seal()
             }
+            PolicyCommand::Deny {
+                agent,
+                op,
+                vault,
+                remove,
+            } => access::deny(&agent, &op, vault.as_deref(), remove),
+            PolicyCommand::Explain {
+                subject,
+                vault,
+                target,
+                agent,
+                json,
+            } => access::explain(
+                &subject,
+                vault.as_deref(),
+                target.as_deref(),
+                agent.as_deref(),
+                json,
+            ),
+            PolicyCommand::Validate { file, json } => access::validate(file.as_deref(), json),
         },
+        Some(Command::Approvals { sub }) => access::approvals(sub),
+        Some(Command::Agent { sub }) => access::agent(sub),
+        Some(Command::Receipts(args)) => reports::receipts(args),
+        Some(Command::Health {
+            vault_name,
+            all,
+            json,
+        }) => reports::health(vault_name.as_deref(), all, json),
+        #[cfg(unix)]
+        Some(Command::Broker { sub }) => cmd_broker(sub).await,
+        Some(Command::Demo { step }) => demo::demo(step).await,
+        Some(Command::Project { sub }) => projects::project(sub),
+        Some(Command::Sync {
+            sub: SyncCommand::Status { json },
+        }) => reports::sync_status(json),
+        Some(Command::Capabilities { json, markdown }) => reports::capabilities(json, markdown),
         Some(Command::Expire { days, json }) => cmd_expire(days, json),
         Some(Command::Schedule { sub }) => match sub {
             ScheduleCommand::Print {
@@ -1826,7 +2323,13 @@ async fn main() {
                 vault_name,
                 secret_key,
                 json,
-            } => cmd_trash_restore(&vault_name, &secret_key, json),
+            } => match secret_key {
+                Some(key) => cmd_trash_restore(&vault_name, &key, json),
+                None => {
+                    block_in_agent_mode(&format!("trash restore {vault_name}"));
+                    cmd_restore_deleted_vault(&vault_name, json)
+                }
+            },
             TrashCommand::Purge { vault_name, yes } => {
                 // Permanent deletion is human-only, like `delete`.
                 block_in_agent_mode("trash purge");
@@ -1940,7 +2443,7 @@ async fn main() {
                     );
                     exit(2);
                 }
-                cmd_mcp_install(&client, write, path.as_deref(), install_agent.as_deref())
+                clients::install(&client, write, path.as_deref(), install_agent.as_deref())
             }
         },
         Some(Command::Cf { sub }) => match sub {
@@ -2056,7 +2559,7 @@ async fn main() {
                     &from_key,
                     &project,
                     env.as_deref(),
-                    &target,
+                    &vercel_target(target),
                     team.as_deref(),
                     json,
                 )
@@ -2088,28 +2591,32 @@ async fn main() {
         },
         Some(Command::Keychain { sub }) => match sub {
             KeychainCommand::Store => {
-                block_in_agent_mode("keychain store");
+                // It asks for the password itself.
+                if !owner_asks() {
+                    block_in_agent_mode("keychain store");
+                }
                 cmd_keychain_store()
             }
             KeychainCommand::Remove => {
-                block_in_agent_mode("keychain remove");
+                run_as_owner("keychain remove");
                 cmd_keychain_remove()
             }
-            KeychainCommand::Status => {
-                block_in_agent_mode("keychain status");
-                cmd_keychain_status()
-            }
+            KeychainCommand::Status => cmd_keychain_status(),
         },
         Some(Command::Kill) => {
-            block_in_agent_mode("kill");
+            // It only takes access away, so it needs an owner at the terminal
+            // but no earlier approval.
+            require_owner_terminal("kill");
+            OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
             cmd_kill()
         }
         Some(Command::Unlock) => {
-            block_in_agent_mode("unlock");
+            // It asks for the password itself.
+            require_owner_terminal("unlock");
             cmd_unlock()
         }
         Some(Command::Status { json }) => {
-            block_in_agent_mode("status");
+            hint_agent_view("status");
             cmd_status(json)
         }
         Some(Command::Version) => {
@@ -2119,13 +2626,8 @@ async fn main() {
             // Generating a script touches nothing and reads no secret, so it is
             // always allowed. Installing writes outside the vault directory, so
             // it stays human-only like the other host-modifying commands.
-            if install && agent_mode() {
-                eprintln!(
-                    "{} 'completions --install' is blocked in agent mode.\n  It writes to the shell's completion directory. A human can run:\n    VAULTLY_HUMAN_MODE=1 vaultly completions {} --install",
-                    "✗".red(),
-                    shell
-                );
-                exit(1);
+            if install {
+                run_as_owner(&format!("completions {shell} --install"));
             }
             cmd_completions(shell, install);
         }
@@ -2177,12 +2679,8 @@ async fn main() {
         }
         Some(Command::Stats { json }) => cmd_stats(json),
         Some(Command::Doctor { json, fix }) => {
-            if fix && agent_mode() {
-                eprintln!(
-                    "{} 'doctor --fix' is blocked in agent mode (it changes file permissions).",
-                    "✗".red()
-                );
-                exit(1);
+            if fix {
+                run_as_owner("doctor --fix");
             }
             cmd_doctor(json, fix)
         }
@@ -2256,27 +2754,41 @@ fn cmd_completions(shell: clap_complete::Shell, install: bool) {
 
 // ─── init ───────────────────────────────────────────────────
 
+/// What Vaultly writes into the store directory, apart from numbered and
+/// temporary files. A test compares this with the list in `config.md`.
+const STORE_ENTRIES: &[&str] = &[
+    "config.json",
+    "agent-policy.json",
+    "agent-policy.json.mac",
+    "agent-policy.lock",
+    "approvals.json",
+    "approvals.lock",
+    "agent-identities.json",
+    "agent-identities.lock",
+    "audit.log",
+    "audit.anchor",
+    "deployment-targets.json",
+    "keychain-auto-unlock.json",
+    "rate-limit.json",
+    "executable-pins.json",
+    "killswitch",
+    "platform.json",
+    "vaults",
+    "history",
+    "trash",
+    "deleted-vaults",
+    "exports",
+    ".write.lock",
+    ".queue.lock",
+    ".provision.lock",
+    "broker.lock",
+];
+
 /// Whether `name` (an entry directly inside the store directory) is
 /// something Vaultly itself writes. `init`'s reset removes only these.
 fn is_store_owned_entry(name: &str) -> bool {
-    matches!(
-        name,
-        "config.json"
-            | "vaults"
-            | "history"
-            | "trash"
-            | "deleted-vaults"
-            | "audit.log"
-            | "audit.anchor"
-            | "agent-policy.json"
-            | "deployment-targets.json"
-            | "platform.json"
-            | "killswitch"
-            | ".write.lock"
-            | ".provision.lock"
-            | "agent-identities.json"
-            | "agent-identities.lock"
-    ) || is_rotated_audit_log(name)
+    STORE_ENTRIES.contains(&name)
+        || is_rotated_audit_log(name)
         || name.starts_with("audit.log.torn-")
         || name.starts_with(".rekey-backup-")
         || name.starts_with(".restore-backup-")
@@ -2291,12 +2803,10 @@ fn is_rotated_audit_log(name: &str) -> bool {
         .is_some_and(|n| (1..=vaultly_core::vault::AUDIT_GENERATIONS).contains(&n))
 }
 
-/// Remove an initialized store's own files so `init` can start over. Refuses
-/// (exit 1) when the directory holds anything Vaultly did not create, so a
-/// mistaken `VAULTLY_DIR` never wipes unrelated files.
-/// Delete every store-owned entry of `dir` (never `.write.lock`, which the
-/// caller holds). Refuses, deleting nothing, when the directory also holds
-/// files Vaultly did not create. Runs under the exclusive store lock.
+/// Remove a store's own files so `init` can start over, except encrypted
+/// exports, which somebody wanted to keep. Refuses, deleting nothing, when the
+/// directory holds anything Vaultly did not create, so a mistaken
+/// `VAULTLY_DIR` never wipes unrelated files. Runs under the store lock.
 fn reset_store_unlocked(dir: &Path) -> Result<(), String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("Cannot read '{}': {e}", dir.display()))?;
@@ -2304,9 +2814,9 @@ fn reset_store_unlocked(dir: &Path) -> Result<(), String> {
     let mut unknown = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".write.lock" {
-            // Held by this process for the reset; unlinking it would let
-            // another process lock a fresh file concurrently.
+        // This process holds the lock, and others may wait for it: with a new
+        // file in its place, two processes could write at the same time.
+        if matches!(name.as_str(), ".write.lock" | ".queue.lock" | "exports") {
             continue;
         }
         if is_store_owned_entry(&name) {
@@ -2445,10 +2955,7 @@ async fn cmd_init() {
 
     if keychain::is_keychain_available()
         && !master_password::env_password_present()
-        && prompt::prompt_confirm(
-            "Store master password in the OS credential store for auto-unlock?",
-        )
-        && confirm_linux_auto_unlock()
+        && confirm_auto_unlock()
     {
         if keychain::store_in_keychain(&pw1) && record_auto_unlock_opt_in() {
             println!(
@@ -2466,11 +2973,23 @@ async fn cmd_init() {
     }
 
     if !quiet() {
-        println!(
-            "{}",
-            "  Add secrets:  vaultly add cf-personal API_TOKEN   (prompts for the value)".dimmed()
-        );
-        println!("{}", "  List vaults:  vaultly list\n".dimmed());
+        println!("\n{}", "Next".bold());
+        for (command, what) in [
+            (
+                "VAULTLY_HUMAN_MODE=1 vaultly add <VAULT> <KEY>",
+                "store a credential (asks for its value)",
+            ),
+            (
+                "vaultly mcp install --client claude-code",
+                "connect an agent; codex, cursor and others work too",
+            ),
+            (
+                "vaultly demo",
+                "see the whole workflow on a made-up project",
+            ),
+        ] {
+            println!("  {command:<48} {}", what.dimmed());
+        }
     }
 }
 
@@ -2479,7 +2998,10 @@ async fn cmd_init() {
 fn cmd_list(vault_name: &Option<String>, json: bool) {
     let engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     match vault_name {
@@ -2644,8 +3166,7 @@ fn cmd_delete(vault_name: &str, secret_key: Option<&str>) {
 
 /// Delete a whole vault (`delete <vault>`, `cf remove`). Requires the master
 /// password, like any other write, and keeps an encrypted copy of the vault
-/// file under `deleted-vaults/` so a mistaken delete can be undone by
-/// moving it back into `vaults/`.
+/// file under `deleted-vaults/`, which `trash restore <vault>` brings back.
 fn delete_whole_vault(vault_name: &str) {
     let mut engine = require_unlock();
     let source = match engine.store().get_vault_file_path(vault_name) {
@@ -2676,12 +3197,8 @@ fn delete_whole_vault(vault_name: &str) {
             if !quiet() {
                 println!(
                     "  {}",
-                    format!(
-                        "Encrypted recovery copy: {} (move it back to vaults/{}.vault to undo)",
-                        kept.display(),
-                        vault_name
-                    )
-                    .dimmed()
+                    format!("Undo: VAULTLY_HUMAN_MODE=1 vaultly trash restore {vault_name}")
+                        .dimmed()
                 );
             }
         }
@@ -2691,8 +3208,15 @@ fn delete_whole_vault(vault_name: &str) {
             exit(1);
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&kept);
             eprintln!("{} {}", "✗".red(), e);
+            if source.exists() {
+                let _ = std::fs::remove_file(&kept);
+            } else {
+                // The vault is gone although the deletion did not finish.
+                eprintln!(
+                    "  A copy was kept. Bring it back: VAULTLY_HUMAN_MODE=1 vaultly trash restore {vault_name}"
+                );
+            }
             exit(1);
         }
     }
@@ -2731,6 +3255,72 @@ fn keep_deleted_vault_copy(
         return Err(e);
     }
     Ok(dest)
+}
+
+/// The encrypted recovery copies of deleted vaults, newest first: vault name
+/// and file (`<vault>.<UTC time>.vault`).
+fn deleted_vaults(store_dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = std::fs::read_dir(store_dir.join("deleted-vaults"));
+    let mut found: Vec<(String, PathBuf)> = entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (vault, rest) = name.split_once('.')?;
+            rest.ends_with(".vault")
+                .then(|| (vault.to_string(), entry.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    found
+}
+
+/// Bring back a vault that `delete <vault>` removed. The file is decrypted
+/// and sealed again: a file that only reappears in `vaults/` is refused as a
+/// rollback. Earlier versions and the vault's trash are gone.
+fn cmd_restore_deleted_vault(vault_name: &str, json: bool) {
+    let mut engine = require_owner_unlock();
+    let mut restore =
+        || -> Result<(), VaultError> {
+            if engine.store().get_vault_file_path(vault_name)?.exists() {
+                return Err(VaultError::InvalidRequest(format!(
+                    "a vault named '{vault_name}' exists, and restoring would replace it"
+                )));
+            }
+            let copies = deleted_vaults(engine.store().dir());
+            let Some((_, copy)) = copies.into_iter().find(|(name, _)| name == vault_name) else {
+                return Err(VaultError::VaultNotFound(vault_name.to_string()));
+            };
+            let file: Value = serde_json::from_str(&std::fs::read_to_string(&copy)?)?;
+            let vault = serde_json::Map::from_iter([(vault_name.to_string(), file)]);
+            engine.restore_encrypted_vaults(&vault).map_err(|e| {
+                match e {
+            VaultError::BackupConflict(_) => VaultError::InvalidRequest(
+                "the copy was made under an earlier master password, so this store cannot open it"
+                    .into(),
+            ),
+            other => other,
+        }
+            })?;
+            Ok(std::fs::remove_file(&copy)?)
+        };
+    match restore() {
+        Ok(()) if json => print_json(&serde_json::json!({
+            "vault": vault_name, "status": "restored"
+        })),
+        Ok(()) => println!("{} Vault '{vault_name}' is back", "✓".green()),
+        Err(e) if json => {
+            print_json(&serde_json::json!({
+                "vault": vault_name, "status": "failed", "error": e.to_string()
+            }));
+            exit(1);
+        }
+        Err(e) => {
+            eprintln!("{} {e}", "✗".red());
+            exit(1);
+        }
+    }
 }
 
 // ─── import ─────────────────────────────────────────────────
@@ -3208,13 +3798,23 @@ fn cmd_rotate(
     let mut engine = require_unlock();
 
     if expired {
-        let targets = match engine.expired_keys(vault_name, &target_context()) {
+        let (targets, issued) = match engine.expired_by_remedy(vault_name, &target_context()) {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("{} {}", "✗".red(), e);
                 exit(1);
             }
         };
+        for key in &issued {
+            let issuer = vaultly_core::engine::credential_issuer(key).unwrap_or("its provider");
+            eprintln!(
+                "{} {vault_name}/{key} is expired and was left alone: create a new one at {issuer}, then `vaultly add {vault_name} {key}`.",
+                "!".yellow()
+            );
+        }
+        if targets.is_empty() && !issued.is_empty() {
+            exit(1);
+        }
         if targets.is_empty() {
             println!("{} No expired secrets in '{}'.", "✓".green(), vault_name);
             return;
@@ -3228,7 +3828,8 @@ fn cmd_rotate(
             let new_value = vaultly_core::generate::generate_secret(length, symbols);
             match engine.rotate_secret(vault_name, key, &new_value, &expiry, &ctx) {
                 Ok(_) => {
-                    println!("{} {}/{} rotated", "✓".green(), vault_name, key);
+                    println!("{} {}/{} rotated in Vaultly", "✓".green(), vault_name, key);
+                    note_dependents(&mut engine, &ctx, vault_name, key);
                     rotated += 1;
                 }
                 Err(e) => {
@@ -3247,12 +3848,15 @@ fn cmd_rotate(
             rotated,
             vault_name
         );
+        note_local_rotation();
         if failed > 0 {
             eprintln!(
                 "{} {} expired secret(s) could not be rotated.",
                 "✗".red(),
                 failed
             );
+        }
+        if failed > 0 || !issued.is_empty() {
             exit(1);
         }
         return;
@@ -3285,7 +3889,12 @@ fn cmd_rotate(
                 Some(at) => format!(" (expires {at})"),
                 None => String::new(),
             };
-            println!("{} {}/{} rotated{}", "✓".green(), vault_name, key, suffix);
+            println!(
+                "{} {vault_name}/{key} rotated in Vaultly{suffix}",
+                "✓".green()
+            );
+            note_dependents(&mut engine, &ctx, vault_name, key);
+            note_local_rotation();
         }
         Err(e @ (VaultError::SecretNotFound(..) | VaultError::VaultNotFound(_))) => {
             eprintln!(
@@ -3299,6 +3908,27 @@ fn cmd_rotate(
             eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
+    }
+}
+
+/// What still has the old value after `key` changed in the vault.
+fn note_dependents(engine: &mut VaultEngine, ctx: &CallerContext, vault: &str, key: &str) {
+    if quiet() {
+        return;
+    }
+    for dependent in engine.dependents(ctx, vault, key) {
+        println!("  used by {dependent}");
+    }
+}
+
+/// A rotation is not a rotation at the provider; say so every time.
+fn note_local_rotation() {
+    if !quiet() {
+        println!(
+            "{}",
+            "  Only Vaultly's copy changed. If a provider issued this credential, undo it with `vaultly rollback` and create a new one there.\n  `vaultly sync status` lists copies that still have the old value."
+                .dimmed()
+        );
     }
 }
 
@@ -3435,7 +4065,10 @@ fn cmd_cf_add(
 fn cmd_cf_list(json: bool) {
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     let vaults: Vec<String> = match engine.list_vaults(&target_context()) {
@@ -3734,119 +4367,100 @@ fn load_target_or_exit(engine: &VaultEngine, id: &str) -> vaultly_core::Deployme
 async fn cmd_exec_target(id: &str, script: &str, confirm: Option<&str>, json_output: bool) {
     let mut engine = require_unlock();
     let target = load_target_or_exit(&engine, id);
-    let context = target_context();
-    match engine
-        .exec_target_script(&target, script, confirm, &context)
+    let result = match engine
+        .exec_target_script(&target, script, confirm, &target_context())
         .await
     {
-        Ok(result) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::to_string(&result).unwrap_or_else(|_| "{}".into())
-                );
-            } else {
-                println!(
-                    "{} Ran '{}' on '{}'",
-                    "✓".green(),
-                    result.script,
-                    result.target
-                );
-                println!("  Injected keys: {}", result.injected_keys.join(", "));
-            }
-        }
-        Err(e) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::json!({"target": id, "script": script, "status": "failed", "error": e.to_string()})
-                );
-            } else {
-                eprintln!("{} {}", "✗".red(), e);
-            }
-            exit(1);
-        }
+        Ok(result) => result,
+        Err(e) => fail_target(&mut engine, id, Some(script), &e, json_output),
+    };
+    let receipt = engine.take_last_receipt();
+    if json_output || agent_mode() {
+        println!("{}", with_receipt(&result, receipt.as_ref()));
+        return;
+    }
+    println!(
+        "{} Ran '{}' on '{}'",
+        "✓".green(),
+        result.script,
+        result.target
+    );
+    println!("  Injected keys: {}", result.injected_keys.join(", "));
+    println!("  The script reported success. Vaultly did not check what it did.");
+    if let Some(receipt) = receipt {
+        println!("  Receipt: vaultly receipts show {}", receipt.operation_id);
     }
 }
 
 async fn cmd_preflight_target(id: &str, json_output: bool) {
+    use vaultly_core::engine::preflight::Readiness;
     let mut engine = require_unlock();
     let target = load_target_or_exit(&engine, id);
-    let context = target_context();
-    match engine.preflight_target(&target, &context).await {
-        Ok(result) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::to_string(&result).unwrap_or_else(|_| "{}".into())
-                );
-            } else {
-                println!("{} Preflight '{}'", "✓".green(), result.target);
-                println!(
-                    "  Worker '{}' found: {}",
-                    target.project, result.worker_found
-                );
-                println!(
-                    "  Worker secrets: {}",
-                    result.worker_secret_names.join(", ")
-                );
-                for db in &result.databases {
-                    println!(
-                        "  D1 '{}': applied={}, pending={}",
-                        db.database_name,
-                        db.applied,
-                        db.pending.len()
-                    );
-                    for v in &db.verdicts {
-                        println!(
-                            "    [{}] {} — {}",
-                            if v.safe { "ok" } else { "UNSAFE" },
-                            v.file,
-                            v.reason
-                        );
-                    }
-                    if !db.unclassified.is_empty() {
-                        println!("    unclassified: {}", db.unclassified.join(", "));
-                    }
-                    if !db.applied_without_local_file.is_empty() {
-                        println!(
-                            "    applied but missing locally: {}",
-                            db.applied_without_local_file.join(", ")
-                        );
-                    }
-                    if let Some(err) = &db.error {
-                        println!("    error: {}", err);
-                    }
-                }
-                if !result.maintenance_scripts.is_empty() {
-                    println!(
-                        "  Maintenance npm scripts: {}",
-                        result.maintenance_scripts.join(", ")
-                    );
-                }
-                if !result.complete {
-                    eprintln!(
-                        "{} Preflight inconclusive: {}",
-                        "✗".red(),
-                        result.errors.join("; ")
-                    );
-                }
-            }
-            // An inconclusive preflight must never read as "nothing pending".
-            if !result.complete {
-                exit(1);
-            }
+    let result = match engine.preflight_target(&target, &target_context()).await {
+        Ok(result) => result,
+        Err(e) => fail_target(&mut engine, id, None, &e, json_output),
+    };
+    if json_output || agent_mode() {
+        println!("{}", serde_json::json!(result));
+    } else {
+        print_preflight(&result);
+    }
+    // Inconclusive or refused must never read as "go ahead".
+    if !matches!(
+        result.readiness,
+        Readiness::Ready | Readiness::NeedsAttention
+    ) {
+        exit(1);
+    }
+}
+
+fn print_preflight(result: &vaultly_core::engine::preflight::TargetPreflight) {
+    use vaultly_core::engine::preflight::{CheckStatus, Readiness};
+    let headline = format!("{}: {}", result.target, result.readiness.as_str());
+    println!(
+        "{}",
+        match result.readiness {
+            Readiness::Ready => headline.green(),
+            Readiness::NeedsAttention => headline.yellow(),
+            _ => headline.red(),
         }
-        Err(e) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::json!({"target": id, "status": "failed", "error": e.to_string()})
-                );
-            } else {
-                eprintln!("{} {}", "✗".red(), e);
-            }
-            exit(1);
+        .bold()
+    );
+    let destination = [
+        Some(format!(
+            "Cloudflare {:?} '{}'",
+            result.provider, result.project
+        )),
+        result.environment.clone(),
+        result.branch.as_ref().map(|b| format!("branch {b}")),
+        result
+            .revision
+            .as_ref()
+            .map(|r| format!("commit {}", &r[..r.len().min(12)])),
+    ];
+    let destination: Vec<String> = destination.into_iter().flatten().collect();
+    println!("  {}", destination.join(" · ").dimmed());
+    println!();
+    for check in &result.checks {
+        let (mark, name) = match check.status {
+            CheckStatus::Ok => ("✓".green(), check.name.normal()),
+            CheckStatus::Attention => ("!".yellow(), check.name.yellow()),
+            CheckStatus::Blocked => ("✗".red(), check.name.red()),
+            CheckStatus::Unknown => ("?".yellow(), check.name.yellow()),
+        };
+        println!("  {mark} {name:<12} {}", check.detail);
+    }
+    if !quiet() {
+        println!("\n{}", "What a deploy does:".bold());
+        for change in &result.changes {
+            println!("  - {change}");
+        }
+        println!("  - {}", result.verification);
+    }
+    if !result.next_actions.is_empty() {
+        println!("\n{}", "Next:".bold());
+        for action in &result.next_actions {
+            println!("  {action}");
         }
     }
 }
@@ -3983,56 +4597,70 @@ async fn cmd_deploy_target(id: &str, json_output: bool, allow_secret_in_output: 
         }
     }
     let mut engine = require_unlock();
-    let store = engine.store();
-    let targets = match store.load_deployment_targets() {
-        Ok(targets) => targets,
-        Err(e) => {
-            eprintln!("{} {}", "✗".red(), e);
-            exit(1);
-        }
-    };
-    let target = match targets.into_iter().find(|target| target.id == id) {
-        Some(target) => target,
-        None => {
-            eprintln!(
-                "{} Deployment target '{}' not found. Run: vaultly target list",
-                "✗".red(),
-                id
-            );
-            exit(1);
-        }
-    };
-    let context = target_context();
+    let target = load_target_or_exit(&engine, id);
     let options = vaultly_core::DeployOptions {
         allow_secret_in_output,
     };
-    let result = engine.deploy_target_with(&target, options, &context).await;
-    match result {
-        Ok(result) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::to_string(&result).unwrap_or_else(|_| "{}".into())
-                );
-            } else {
-                println!("{} Deployed '{}'", "✓".green(), result.target);
-                if let Some(url) = result.url {
-                    println!("  URL: {}", url);
-                }
-                println!("  Files: {}", result.files);
-            }
+    let result = match engine
+        .deploy_target_with(&target, options, &target_context())
+        .await
+    {
+        Ok(result) => result,
+        Err(e) => fail_target(&mut engine, id, None, &e, json_output),
+    };
+    let receipt = engine.take_last_receipt();
+    let live = result.verification != Some(vaultly_core::receipt::Verification::Pending);
+    if json_output || agent_mode() {
+        println!("{}", with_receipt(&result, receipt.as_ref()));
+    } else {
+        print_deployment(&result, live);
+        if let Some(receipt) = receipt {
+            println!("  Receipt: vaultly receipts show {}", receipt.operation_id);
         }
-        Err(e) => {
-            if json_output || agent_mode() {
-                println!(
-                    "{}",
-                    serde_json::json!({"target": id, "status": "failed", "error": e.to_string()})
-                );
-            } else {
-                eprintln!("{} {}", "✗".red(), e);
-            }
-            exit(1);
-        }
+    }
+    if !live {
+        exit(EXIT_SUBMITTED);
+    }
+}
+
+/// Exit code of a deploy the provider accepted but had not finished when
+/// Vaultly stopped waiting: neither success (0) nor failure (1).
+const EXIT_SUBMITTED: i32 = 3;
+
+fn with_receipt(
+    result: &impl serde::Serialize,
+    receipt: Option<&vaultly_core::receipt::Receipt>,
+) -> Value {
+    let mut out = serde_json::json!(result);
+    if let Some(receipt) = receipt {
+        out["receipt"] = serde_json::json!(receipt);
+    }
+    out
+}
+
+fn print_deployment(result: &vaultly_core::DeploymentResult, live: bool) {
+    let place = result
+        .environment
+        .as_deref()
+        .map(|environment| format!(" to {environment}"))
+        .unwrap_or_default();
+    if live {
+        println!("{} Deployed '{}'{place}", "✓".green(), result.target);
+    } else {
+        println!(
+            "{} Submitted '{}'{place}. Cloudflare is still working on it, so it is not live yet.",
+            "…".yellow(),
+            result.target
+        );
+    }
+    if let Some(url) = &result.url {
+        println!("  URL: {url}");
+    }
+    if result.files > 0 {
+        println!("  Files: {}", result.files);
+    }
+    for check in &result.unverified {
+        println!("  {} Not verified: {check}", "!".yellow());
     }
 }
 
@@ -4171,79 +4799,32 @@ async fn cmd_cf_pages(name: &str, json: bool) {
 /// binding names, kinds and non-secret values. Secret bindings are reported
 /// by name only — their values are never fetched or printed.
 async fn cmd_cf_pages_bindings(name: &str, project: &str, json: bool) {
-    let vault_name = cf_vault(name);
     let mut engine = require_unlock();
-    let account_id = match engine.cf_account_id(&vault_name) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("{} Failed: {}", "✗".red(), e);
-            exit(1);
-        }
-    };
-    let path = format!(
-        "/accounts/{}/pages/projects/{}/bindings",
-        vaultly_core::urlencode(&account_id),
-        vaultly_core::urlencode(project)
-    );
-    match engine
-        .cloudflare_api(&vault_name, "GET", &path, None, &target_context())
+    let bindings = match engine
+        .pages_bindings(&cf_vault(name), project, &target_context())
         .await
     {
-        Ok(res) if (200..300).contains(&res.status) => {
-            let data = res.data.get("result").cloned().unwrap_or_default();
-            if json {
-                println!("{}", serde_json::to_string_pretty(&data).unwrap());
-                return;
-            }
-            if !quiet() {
-                println!("☁️  Pages project '{}' bindings:", project);
-            }
-            for (kind, items) in data.as_object().into_iter().flatten() {
-                let Some(items) = items.as_array() else {
-                    println!("  {}: (non-array)", kind);
-                    continue;
-                };
-                for item in items {
-                    let item = item.as_object().map(|m| m.to_owned()).unwrap_or_default();
-                    let binding = item.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                    let id = item
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    let value = item
-                        .get("value")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    let mut line = format!("  {}: {}={}", kind, binding, id.unwrap_or(""));
-                    if let Some(v) = value {
-                        line.push_str(&format!(" value={v}"));
-                    }
-                    if item.get("is_secret").and_then(|v| v.as_bool()) == Some(true) {
-                        line.push_str(" (secret)");
-                    }
-                    println!("{}", line.green());
-                }
-            }
+        Ok(bindings) => bindings,
+        Err(e) => fail(&e, json),
+    };
+    if json {
+        return print_json(&serde_json::json!({ "project": project, "bindings": bindings }));
+    }
+    if bindings.is_empty() {
+        println!("Pages project '{project}' has no bindings or variables.");
+    }
+    let mut environment = "";
+    for binding in &bindings {
+        if binding.environment != environment {
+            environment = binding.environment;
+            println!("{}", environment.bold());
         }
-        Ok(res) => {
-            eprintln!(
-                "{} Failed: HTTP {} {}",
-                "✗".red(),
-                res.status,
-                res.data
-                    .get("errors")
-                    .and_then(|e| e.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("Cloudflare API error")
-            );
-            exit(1);
-        }
-        Err(e) => {
-            eprintln!("{} Failed: {}", "✗".red(), e);
-            exit(1);
-        }
+        println!(
+            "  {:<24} {:<28} {}",
+            binding.kind,
+            binding.name,
+            binding.resource.as_deref().unwrap_or("-").dimmed()
+        );
     }
 }
 
@@ -4733,20 +5314,14 @@ fn cmd_keychain_store() {
         );
         exit(1);
     }
-    let pw = master_password::env_password()
-        .filter(|password| !password.is_empty())
-        .unwrap_or_else(|| {
-            zeroize_string(prompt::prompt_password(
-                "🔑 Master password to store in the OS credential store: ",
-            ))
-        });
+    let pw = owner_password("🔑 Master password to store in the OS credential store: ");
 
     let mut engine = engine();
     if engine.unlock(&pw).is_err() {
         eprintln!("{} Wrong password.", "✗".red());
         exit(1);
     }
-    if !confirm_linux_auto_unlock() {
+    if keychain::auto_unlock_requires_opt_in() && !confirm_auto_unlock() {
         eprintln!("{} Cancelled; nothing was stored.", "✗".red());
         exit(1);
     }
@@ -4775,17 +5350,17 @@ fn cmd_keychain_store() {
     }
 }
 
-/// Linux only: show the same-user readability warning and require the owner
-/// to confirm before the master password is stored for auto-unlock (2.1).
-/// Always true elsewhere.
-fn confirm_linux_auto_unlock() -> bool {
-    if !keychain::auto_unlock_requires_opt_in() {
-        return true;
+/// Ask whether agents may unlock with a stored copy of the master password.
+/// Where any process of the same user can read that copy (Linux), the owner
+/// sees a warning first: the answer is an explicit opt-in.
+fn confirm_auto_unlock() -> bool {
+    if keychain::auto_unlock_requires_opt_in() {
+        eprintln!("{} {}", "⚠".yellow(), keychain::LINUX_SAME_USER_WARNING);
     }
-    eprintln!("{} {}", "⚠".yellow(), keychain::LINUX_SAME_USER_WARNING);
-    prompt::prompt_confirm(
-        "Store the master password and allow agents and the MCP server to auto-unlock from it?",
-    )
+    prompt::prompt_confirm(&format!(
+        "Store the master password in {}, so that agents can unlock without it?",
+        keychain::backend_name()
+    ))
 }
 
 /// Persist the Linux opt-in after a successful store. Reports failure.
@@ -5071,9 +5646,8 @@ fn cmd_kill() {
     );
     println!(
         "{}",
-        "    VAULTLY_HUMAN_MODE=1 vaultly human approve".yellow()
+        "    VAULTLY_HUMAN_MODE=1 vaultly unlock           (typed master password)".yellow()
     );
-    println!("{}", "    VAULTLY_HUMAN_MODE=1 vaultly unlock".yellow());
     println!(
         "{}",
         "    VAULTLY_HUMAN_MODE=1 vaultly keychain store   (for agent auto-unlock)".yellow()
@@ -5084,7 +5658,10 @@ fn cmd_kill() {
 fn cmd_unlock() {
     let mut engine = VaultEngine::new(None);
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     let password = if test_hooks::non_tty_human_allowed() {
@@ -5167,16 +5744,21 @@ impl<T> VaultScan<T> {
 }
 
 fn cmd_status(json: bool) {
-    let mut engine = require_unlock();
-    let vaults = match engine.list_vaults(&target_context()) {
+    let mut engine = engine();
+    let ctx = reader();
+    let initialized = engine.is_initialized();
+    let killed = engine.store().is_killed();
+    let unlocked = initialized && unlock_without_asking(&mut engine);
+    let vaults = match engine.list_vaults(&ctx) {
         Ok(vaults) => vaults,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
     };
-    let ctx = target_context();
-    let scan = VaultScan::run(&vaults, |v| engine.list_keys_meta(v, &ctx));
+    // Expiry dates are encrypted, so a locked store has none to show.
+    let readable: &[String] = if unlocked { &vaults } else { &[] };
+    let scan = VaultScan::run(readable, |v| engine.list_keys_meta(v, &ctx));
     let expired: usize = scan
         .ok
         .iter()
@@ -5189,7 +5771,9 @@ fn cmd_status(json: bool) {
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "initialized": true,
+                "initialized": initialized,
+                "unlocked": unlocked,
+                "killswitch": killed,
                 "directory": engine.store().dir().display().to_string(),
                 "vaults": vaults,
                 "credentialStore": {
@@ -5199,7 +5783,7 @@ fn cmd_status(json: bool) {
                 },
                 "platform": std::env::consts::OS,
                 "agentMode": agent_mode(),
-                "expiredSecrets": expired,
+                "expiredSecrets": unlocked.then_some(expired),
                 "hiddenVaults": scan.hidden,
                 "errors": scan.errors_json(),
             }))
@@ -5212,7 +5796,14 @@ fn cmd_status(json: bool) {
     }
     println!("{}", "\n🔐 Vaultly Status\n".bold());
     println!("  Version:     {}", env!("CARGO_PKG_VERSION"));
-    println!("  Initialized: {}", "yes".green());
+    println!(
+        "  Initialized: {}",
+        if initialized {
+            "yes".green()
+        } else {
+            "no. Run: VAULTLY_HUMAN_MODE=1 vaultly init".yellow()
+        }
+    );
     println!("  Directory:   {}", engine.store().dir().display());
     println!(
         "  Vaults:      {} ({})",
@@ -5223,6 +5814,16 @@ fn cmd_status(json: bool) {
             vaults.join(", ")
         }
     );
+    let lock = if killed {
+        "killswitch active. Re-open: VAULTLY_HUMAN_MODE=1 vaultly unlock".red()
+    } else if unlocked {
+        "yes, without asking for the password".green()
+    } else {
+        "no. Agents cannot work until you run: VAULTLY_HUMAN_MODE=1 vaultly keychain store".yellow()
+    };
+    if initialized {
+        println!("  Unlocks:     {lock}");
+    }
     let kc = if !kc_available {
         "not available".dimmed().to_string()
     } else if kc_stored {
@@ -5432,7 +6033,7 @@ fn master_password() -> master_password::Secret {
     }
     if non_interactive() {
         eprintln!(
-            "{} Non-interactive encrypted export needs VAULTLY_MASTER_PASSWORD or a configured OS credential store.",
+            "{} This needs the master password: run it at a terminal, set VAULTLY_MASTER_PASSWORD, or configure the OS credential store.",
             "✗".red()
         );
         exit(1);
@@ -6052,6 +6653,15 @@ fn cmd_trash_list(vault: Option<&str>, json: bool) {
         },
     };
     let scan = VaultScan::run(&vaults, |v| engine.list_trash(v, &ctx));
+    // An agent does not learn the names of vaults it cannot see.
+    let mut deleted: Vec<String> = Vec::new();
+    if vault.is_none() && !ctx.is_agent() {
+        for (name, _) in deleted_vaults(engine.store().dir()) {
+            if !deleted.contains(&name) {
+                deleted.push(name);
+            }
+        }
+    }
     let all: Vec<&(String, Vec<vaultly_core::engine::TrashMeta>)> = scan
         .ok
         .iter()
@@ -6073,18 +6683,24 @@ fn cmd_trash_list(vault: Option<&str>, json: bool) {
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "vaults": out,
-                "hiddenVaults": scan.hidden,
-                "errors": scan.errors_json(),
-            }))
-            .unwrap()
-        );
+        let mut body = serde_json::json!({
+            "vaults": out,
+            "hiddenVaults": scan.hidden,
+            "errors": scan.errors_json(),
+        });
+        if !deleted.is_empty() {
+            body["deletedVaults"] = serde_json::json!(deleted);
+        }
+        print_json(&body);
     } else {
         scan.report();
-        if all.is_empty() {
+        if !deleted.is_empty() {
+            println!(
+                "Deleted vaults (vaultly trash restore <VAULT>): {}",
+                deleted.join(", ")
+            );
+        }
+        if all.is_empty() && deleted.is_empty() {
             if scan.errors.is_empty() && !denied_named {
                 println!("{} Trash is empty.", "✓".green());
             }
@@ -6370,7 +6986,10 @@ fn cmd_audit(
     };
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     // Newest first, so `-n N` keeps the N most recent matches; `-n 0` keeps
@@ -6379,7 +6998,7 @@ fn cmd_audit(
     // field, exact match), like the MCP `vault_audit` tool.
     let limit = if lines == 0 { usize::MAX } else { lines };
     let entries: Vec<serde_json::Value> =
-        match engine.audit_lines_for(&target_context(), limit, vault, caller, after, true) {
+        match engine.audit_lines_for(&reader(), limit, vault, caller, after, true) {
             Ok(lines) => lines
                 .iter()
                 .filter_map(|l| serde_json::from_str(l).ok())
@@ -6582,23 +7201,15 @@ fn cmd_backup(file: &str, json: bool) {
     }
 }
 
-/// Flags of `vaultly restore`.
-struct RestoreFlags<'a> {
-    yes: bool,
-    replace: bool,
-    confirm: Option<&'a str>,
-    reencrypt: bool,
-    backup_password_stdin: bool,
-}
+type BackupFile = (
+    Option<vaultly_core::crypto::VaultConfig>,
+    serde_json::Map<String, serde_json::Value>,
+    Option<String>,
+);
 
-fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
-    let RestoreFlags {
-        yes,
-        replace,
-        confirm,
-        mut reencrypt,
-        backup_password_stdin,
-    } = flags;
+/// Read a backup file: its config, its encrypted vaults and when it was made.
+/// Exits when it is damaged. Nothing is decrypted here.
+fn read_backup(file: &str) -> BackupFile {
     let raw = match std::fs::read_to_string(file) {
         Ok(r) => r,
         Err(e) => {
@@ -6644,7 +7255,7 @@ fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
     // Parse config up front: a malformed payload must fail before any write.
     // Older backups have no `config` field and remain restorable into an
     // already-initialized store exactly as before.
-    let restore_cfg = match payload.get("config") {
+    let config = match payload.get("config") {
         Some(v) => match serde_json::from_value::<vaultly_core::crypto::VaultConfig>(v.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -6654,7 +7265,91 @@ fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
         },
         None => None,
     };
+    let created = payload.get("createdAt").and_then(|v| v.as_str());
+    (config, vaults, created.map(str::to_string))
+}
+
+/// Open a backup without restoring it, and say what is in it.
+fn cmd_backup_check(file: &str, json: bool) {
+    // It reads the given file only, and its own password is the proof.
+    require_owner_terminal("backup --check");
+    let (config, vaults, created) = read_backup(file);
+    let Some(config) = config else {
+        eprintln!(
+            "{} This backup has no key settings, so it only restores into the store it came from.",
+            "✗".red()
+        );
+        exit(1);
+    };
+    let password = owner_password("🔑 The backup's master password: ");
+    OWNER_PRESENT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let found = match vaultly_core::vault::VaultStore::check_backup(&config, &vaults, &password) {
+        Ok(found) => found,
+        Err(e) => {
+            let hint = match e {
+                VaultError::WrongPassword => {
+                    " A backup keeps the master password it was made with."
+                }
+                _ => "",
+            };
+            eprintln!("{} {e}{hint}", "✗".red());
+            exit(1);
+        }
+    };
+    let missing: Vec<String> = engine()
+        .restore_preview(Some(&config), &vaults)
+        .map(|preview| preview.replace_removes)
+        .unwrap_or_default();
+    if json {
+        return print_json(&serde_json::json!({
+            "file": file,
+            "createdAt": created,
+            "vaults": found
+                .iter()
+                .map(|(name, keys)| serde_json::json!({ "name": name, "credentials": keys.len() }))
+                .collect::<Vec<_>>(),
+            "notInBackup": missing,
+        }));
+    }
+    let total: usize = found.values().map(Vec::len).sum();
+    println!(
+        "{} The backup is intact and opens with this password: {} vault(s), {total} credential(s){}.",
+        "✓".green(),
+        found.len(),
+        created.map(|at| format!(", made {at}")).unwrap_or_default()
+    );
+    for (name, keys) in &found {
+        println!("  {name:<24} {}", keys.len());
+    }
+    if !missing.is_empty() {
+        println!(
+            "{} In your store, but not in this backup: {}",
+            "!".yellow(),
+            missing.join(", ")
+        );
+    }
+}
+
+/// Flags of `vaultly restore`.
+struct RestoreFlags<'a> {
+    yes: bool,
+    replace: bool,
+    confirm: Option<&'a str>,
+    reencrypt: bool,
+    backup_password_stdin: bool,
+}
+
+fn cmd_restore(file: &str, password: &str, flags: RestoreFlags<'_>, json: bool) {
+    let RestoreFlags {
+        yes,
+        replace,
+        confirm,
+        mut reencrypt,
+        backup_password_stdin,
+    } = flags;
+    let (restore_cfg, vaults, _) = read_backup(file);
     let mut engine = engine();
+    let new_store = !engine.is_initialized();
     let preview = match engine.restore_preview(restore_cfg.as_ref(), &vaults) {
         Ok(preview) => preview,
         Err(e) => {
@@ -6728,7 +7423,6 @@ fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
     // same locked transaction; an existing config is never replaced. A
     // backup under another key is re-encrypted only after both this store's
     // and the backup's master passwords verify.
-    let password = master_password();
     let backup_password = reencrypt.then(|| {
         if backup_password_stdin {
             let mut line = String::new();
@@ -6748,7 +7442,7 @@ fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
         replace,
         backup_password: backup_password.as_ref().map(|p| p.as_str()),
     };
-    match engine.restore_backup(restore_cfg.as_ref(), &vaults, &password, &options) {
+    match engine.restore_backup(restore_cfg.as_ref(), &vaults, password, &options) {
         Ok(outcome) => {
             if json {
                 println!(
@@ -6775,6 +7469,11 @@ fn cmd_restore(file: &str, flags: RestoreFlags<'_>, json: bool) {
                 );
                 if !outcome.removed.is_empty() {
                     println!("  {} {}", "removed:".dimmed(), outcome.removed.join(", "));
+                }
+                if new_store {
+                    println!(
+                        "  This store has the backup's master password. A backup does not hold agent permissions, deployment targets, earlier versions or the audit log:\n    VAULTLY_HUMAN_MODE=1 vaultly keychain store     let agents unlock on this machine\n    VAULTLY_HUMAN_MODE=1 vaultly policy grant ...   allow what they may do\n    VAULTLY_HUMAN_MODE=1 vaultly target adopt ...   register deployment targets"
+                    );
                 }
             }
         }
@@ -6841,7 +7540,10 @@ fn cmd_integrity(json: bool) {
 fn cmd_integrity_accept(confirm: Option<&str>, json: bool) {
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
     let password = if test_hooks::non_tty_human_allowed() {
@@ -6920,12 +7622,13 @@ fn cmd_integrity_accept(confirm: Option<&str>, json: bool) {
 fn cmd_passwd(new_password_stdin: bool) {
     let mut engine = engine();
     if !engine.is_initialized() {
-        eprintln!("{} Vaultly not initialized. Run: vaultly init", "✗".red());
+        eprintln!(
+            "{} Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init",
+            "✗".red()
+        );
         exit(1);
     }
-    let old = master_password::env_password()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| zeroize_string(prompt::prompt_password("Current master password: ")));
+    let old = owner_password("Current master password: ");
     let (new1, new2) = if new_password_stdin {
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
@@ -7030,7 +7733,21 @@ fn cmd_policy_list(json: bool) {
         // Test harness: show the verified state.
         engine = require_unlock();
     }
-    let info = engine.policy_info();
+    let mut info = engine.policy_info();
+    if reader().is_agent() {
+        // An agent learns what applies to itself, not other agents' vaults.
+        info = serde_json::json!([engine.policy_entry(&target_context())]);
+    } else if let (Ok((entries, _)), Some(shown)) =
+        (engine.preview_owner_policy(|_| Ok(())), info.as_array_mut())
+    {
+        // Without an unlock the seal is not verified, so the entries do not
+        // apply yet. The owner still sees them; the last line says so.
+        for entry in entries {
+            if !shown.iter().any(|s| s["name"] == entry.name.as_str()) {
+                shown.push(serde_json::json!(entry));
+            }
+        }
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&info).unwrap());
         return;
@@ -7072,7 +7789,7 @@ fn cmd_policy_list(json: bool) {
         println!("{} {}", "⚠".yellow(), warning);
     }
     println!();
-    if agent_mode() {
+    if reader().is_agent() {
         println!("{}", "Your identity: cli-agent".dimmed());
     }
     let status = match engine.owner_policy_status() {
@@ -7132,7 +7849,20 @@ fn print_effective_policy(engine: &VaultEngine, agent: &str) {
     }
 }
 
-fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs) {
+/// `policy grant` limits below a whole vault.
+struct GrantLimits {
+    targets: Vec<String>,
+    minutes: Option<i64>,
+}
+
+fn cmd_policy_grant(
+    agent: &str,
+    op: &str,
+    mut vaults: Vec<String>,
+    rule: SyncRuleArgs,
+    limits: GrantLimits,
+    dry_run: bool,
+) {
     let Some(operation) = vaultly_core::policy::Operation::parse(op) else {
         eprintln!("{} Unknown operation '{}'.", "✗".red(), op);
         eprintln!(
@@ -7161,7 +7891,9 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
             );
             exit(2);
         }
-        let (Some(key), Some(dest), [vault]) = (rule.key.clone(), rule.dest.clone(), vaults) else {
+        let (Some(key), Some(dest), [vault]) =
+            (rule.key.clone(), rule.dest.clone(), vaults.as_slice())
+        else {
             eprintln!(
                 "{} A sync rule needs --sync-key, --sync-dest and exactly one --vault.",
                 "✗".red()
@@ -7179,24 +7911,42 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
     } else {
         None
     };
-    warn_unknown_identity(agent);
-    let mut engine = require_owner_unlock();
-    let path = policy_path(&engine);
-    let result = engine.update_owner_policy(|agents| {
+    let mut scoped = Vec::new();
+    if !limits.targets.is_empty() || limits.minutes.is_some() {
+        scoped = scoped_grants(operation, &mut vaults, &limits);
+    }
+    let apply = |agents: &mut Map<String, Value>| {
         let lacked_vaults = vaultly_core::policy::entry_lacks_allowed_vaults(agents, agent);
-        let scopes: Vec<Option<&str>> = if vaults.is_empty() {
-            vec![None]
-        } else {
-            vaults.iter().map(|v| Some(v.as_str())).collect()
-        };
-        for scope in &scopes {
-            vaultly_core::policy::grant_operation(agents, agent, operation, *scope)?;
+        for grant in &scoped {
+            vaultly_core::policy::add_scoped_grant(agents, agent, grant.clone())?;
+        }
+        if scoped.is_empty() {
+            let scopes: Vec<Option<&str>> = if vaults.is_empty() {
+                vec![None]
+            } else {
+                vaults.iter().map(|v| Some(v.as_str())).collect()
+            };
+            for scope in &scopes {
+                vaultly_core::policy::grant_operation(agents, agent, operation, *scope)?;
+            }
         }
         if let Some(rule) = sync_rule.clone() {
             vaultly_core::policy::add_sync_rule(agents, agent, rule)?;
         }
+        vaultly_core::policy::prune_expired_grants(
+            agents,
+            chrono::Utc::now(),
+            chrono::Duration::days(30),
+        );
         Ok(lacked_vaults)
-    });
+    };
+    if dry_run {
+        return print_policy_preview(agent, |agents| apply(agents).map(|_| ()));
+    }
+    warn_unknown_identity(agent);
+    let mut engine = run_as_owner_unlocked("policy grant");
+    let path = policy_path(&engine);
+    let result = engine.update_owner_policy(apply);
     let lacked_vaults = match result {
         Ok(lacked) => lacked,
         Err(e) => {
@@ -7215,7 +7965,7 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
     engine.audit(
         "POLICY_GRANT",
         &format!(
-            "agent={} op={} vaults={}{}",
+            "agent={} op={} vaults={}{}{}",
             agent,
             operation.as_str(),
             if vaults.is_empty() {
@@ -7223,6 +7973,7 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
             } else {
                 vaults.join(",")
             },
+            limits.describe(),
             if sync_rule.is_some() {
                 " +sync_rule"
             } else {
@@ -7232,7 +7983,7 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
         &target_context(),
     );
     println!(
-        "{} Granted '{}' to '{}' ({})",
+        "{} Granted '{}' to '{}' ({}{})",
         "✓".green(),
         operation.as_str(),
         agent,
@@ -7240,7 +7991,8 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
             "every vault the agent may access".to_string()
         } else {
             format!("only on: {}", vaults.join(", "))
-        }
+        },
+        limits.describe()
     );
     if matches!(
         operation,
@@ -7259,13 +8011,104 @@ fn cmd_policy_grant(agent: &str, op: &str, vaults: &[String], rule: SyncRuleArgs
     );
 }
 
+impl GrantLimits {
+    fn describe(&self) -> String {
+        let mut out = String::new();
+        if !self.targets.is_empty() {
+            out.push_str(&format!(" targets={}", self.targets.join(",")));
+        }
+        if let Some(minutes) = self.minutes {
+            out.push_str(&format!(" for={minutes}m"));
+        }
+        out
+    }
+}
+
+/// The limited grants `policy grant --target/--for` writes. Fills in the
+/// vaults the targets belong to.
+fn scoped_grants(
+    operation: vaultly_core::Operation,
+    vaults: &mut Vec<String>,
+    limits: &GrantLimits,
+) -> Vec<vaultly_core::policy::ScopedGrant> {
+    let engine = engine();
+    let expires_at = limits.minutes.map(|minutes| {
+        (engine.now() + chrono::Duration::minutes(minutes))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    });
+    let grant = |vault: &str, targets: Vec<String>| vaultly_core::policy::ScopedGrant {
+        operation,
+        vault: vault.to_string(),
+        targets,
+        expires_at: expires_at.clone(),
+    };
+    if limits.targets.is_empty() {
+        if vaults.is_empty() {
+            usage_error("--for needs --vault or --target: say what the grant is for");
+        }
+        return vaults
+            .iter()
+            .map(|vault| grant(vault, Vec::new()))
+            .collect();
+    }
+    if !matches!(
+        operation,
+        vaultly_core::Operation::Deploy | vaultly_core::Operation::Run
+    ) {
+        usage_error("--target applies to deploy and run only");
+    }
+    let mut by_vault: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for id in &limits.targets {
+        let target = load_target_or_exit(&engine, id);
+        if !vaults.is_empty() && !vaults.contains(&target.vault) {
+            usage_error(&format!("target '{id}' uses vault '{}'", target.vault));
+        }
+        by_vault.entry(target.vault).or_default().push(id.clone());
+    }
+    *vaults = by_vault.keys().cloned().collect();
+    by_vault
+        .into_iter()
+        .map(|(vault, targets)| grant(&vault, targets))
+        .collect()
+}
+
+/// Show what an edit would change for `agent`, without writing it.
+fn print_policy_preview(
+    agent: &str,
+    edit: impl FnOnce(&mut Map<String, Value>) -> vaultly_core::error::Result<()>,
+) {
+    let (before, after) = match engine().preview_owner_policy(edit) {
+        Ok(both) => both,
+        Err(e) => fail(&e, false),
+    };
+    let lines = |entries: &[vaultly_core::AgentPolicy]| -> Vec<String> {
+        entries
+            .iter()
+            .find(|entry| entry.name == agent)
+            .map(vaultly_core::AgentPolicy::describe)
+            .unwrap_or_default()
+    };
+    let (before, after) = (lines(&before), lines(&after));
+    println!("Nothing was written. '{agent}' would have:");
+    for line in &after {
+        if before.contains(line) {
+            println!("    {line}");
+        } else {
+            println!("  {} {line}", "+".green());
+        }
+    }
+    for line in before.iter().filter(|line| !after.contains(line)) {
+        println!("  {} {line}", "-".red());
+    }
+}
+
 fn cmd_policy_revoke(agent: &str, op: &str) {
     let Some(operation) = vaultly_core::policy::Operation::parse(op) else {
         eprintln!("{} Unknown operation '{}'.", "✗".red(), op);
         exit(1);
     };
     warn_unknown_identity(agent);
-    let mut engine = require_owner_unlock();
+    let mut engine = run_as_owner_unlocked("policy revoke");
     let path = policy_path(&engine);
     let changed = match engine.update_owner_policy(|agents| {
         vaultly_core::policy::revoke_operation(agents, agent, operation)
@@ -7304,13 +8147,13 @@ fn cmd_policy_revoke(agent: &str, op: &str) {
 /// Seal an existing (hand-edited or pre-1.3) agent-policy.json so its grants
 /// take effect. The content is validated first.
 fn cmd_policy_seal() {
-    let mut engine = require_owner_unlock();
+    let mut engine = run_as_owner_unlocked("policy seal");
     let path = policy_path(&engine);
     if std::fs::symlink_metadata(&path).is_err() {
         eprintln!("{} No policy file at {}", "✗".red(), path.display());
         exit(1);
     }
-    let count = match engine.update_owner_policy(|agents| Ok(agents.len())) {
+    let count = match engine.seal_owner_policy() {
         Ok(n) => n,
         Err(e) => {
             eprintln!("{} {}", "✗".red(), e);
@@ -7462,28 +8305,16 @@ fn cmd_schedule_print(format: &str, vaults: &[String], at: &str, ttl: Option<u64
     } else {
         bin
     };
-    let targets: Vec<String> = if vaults.is_empty() {
-        match engine().list_vaults(&target_context()) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("{} {}", "✗".red(), e);
-                exit(1);
-            }
-        }
-    } else {
-        vaults.to_vec()
-    };
-    if targets.is_empty() {
-        eprintln!("{} No vaults found. Create one or pass --vault.", "✗".red());
-        exit(1);
-    }
+    println!("# Replaces expired credentials with new random values, in Vaultly only.");
+    println!("# Right for values your own software reads from Vaultly. Wrong for a");
+    println!("# credential that a provider issued: the provider never learns the new value.");
     // Rotation keeps each secret's lifetime by default, so the scheduled job
     // keeps working after the first run; --ttl sets a fixed one instead.
     let ttl_arg = ttl.map(|secs| format!(" --ttl {secs}")).unwrap_or_default();
 
     if format == "cron" {
         println!("# Vaultly: rotate expired credentials (installed by the owner)");
-        for vault in &targets {
+        for vault in vaults {
             println!(
                 "{} {} * * * {} rotate {} --expired{} --quiet",
                 minute, hour, bin, vault, ttl_arg
@@ -7492,7 +8323,7 @@ fn cmd_schedule_print(format: &str, vaults: &[String], at: &str, ttl: Option<u64
         println!("# Ensure the cron environment can reach the unlock source");
         println!("# (OS credential store in a desktop session, or VAULTLY_MASTER_PASSWORD).");
     } else {
-        for vault in &targets {
+        for vault in vaults {
             let unit = format!("vaultly-rotate-{vault}");
             println!("# ~/.config/systemd/user/{unit}.service");
             println!("[Unit]");
@@ -7520,134 +8351,46 @@ fn cmd_schedule_print(format: &str, vaults: &[String], at: &str, ttl: Option<u64
     }
 }
 
-// ─── mcp install ───────────────────────────────────────────
-
-/// Arguments of the MCP server entry written into a client config.
-fn mcp_server_args(agent: Option<&str>) -> Vec<String> {
-    let mut args = vec!["mcp".to_string()];
-    if let Some(name) = agent {
-        args.push("--agent".to_string());
-        args.push(name.to_string());
-    }
-    args
-}
-
-fn cmd_mcp_install(client: &str, write: bool, explicit_path: Option<&str>, agent: Option<&str>) {
-    let path = explicit_path.map(|p| p.to_string()).unwrap_or_else(|| {
-        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-        match client {
-            "cursor" => home.join(".cursor/mcp.json").display().to_string(),
-            "vscode" => std::path::PathBuf::from(".vscode/mcp.json")
-                .display()
-                .to_string(),
-            _ => dirs::config_dir()
-                .unwrap_or(home.join(".config"))
-                .join("Claude/claude_desktop_config.json")
-                .display()
-                .to_string(),
-        }
-    });
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "vaultly".to_string());
-    let args = mcp_server_args(agent);
-    let entry = if client == "vscode" {
-        serde_json::json!({ "type": "stdio", "command": exe, "args": args })
-    } else {
-        serde_json::json!({ "command": exe, "args": args })
-    };
-    let root_key = if client == "vscode" {
-        "servers"
-    } else {
-        "mcpServers"
-    };
-
-    // The owner declares the identity: record it so `policy grant`/`policy
-    // list` know entries under that name match a caller.
-    if let (Some(name), false) = (agent, agent_mode()) {
-        let store = vaultly_core::vault::VaultStore::new();
-        if let Err(e) = vaultly_core::policy::record_configured_agent_identity(store.dir(), name) {
-            eprintln!(
-                "{} Could not record agent identity '{}': {}",
-                "⚠".yellow(),
-                name,
-                e
-            );
-        }
-    }
-
-    // Agents may print a static snippet, but must never read, merge, or write
-    // an existing client config: those files often contain other servers'
-    // credentials.
-    if agent_mode() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                root_key: { "vaultly": entry }
-            }))
-            .unwrap()
-        );
-        return;
-    }
-
-    let mut config: serde_json::Value = if std::path::Path::new(&path).exists() {
-        match std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-        {
-            Some(v) => v,
-            None => {
-                eprintln!(
-                    "{} '{}' exists but is not valid JSON; refusing to overwrite it.",
-                    "✗".red(),
-                    path
-                );
+#[cfg(unix)]
+async fn cmd_broker(command: BrokerCommand) -> ! {
+    use vaultly_mcp::broker;
+    let result = match command {
+        BrokerCommand::Connect { socket } => broker::connect(&socket).await,
+        BrokerCommand::Serve { socket, agents } => {
+            let count = agents.len();
+            let agents: std::collections::BTreeMap<u32, String> = agents.into_iter().collect();
+            if agents.len() < count {
+                usage_error("each user can have only one agent name");
+            }
+            let mut engine = vaultly_mcp::server_engine(Some(vaultly_mcp::SESSION_TTL_MINUTES));
+            // Not from the OS credential store: whoever starts a broker has
+            // to know the password.
+            let password = master_password::env_password()
+                .filter(|password| !password.is_empty())
+                .or_else(|| {
+                    prompt::prompt_tty_password("🔑 Master password: ").map(zeroize_string)
+                });
+            let Some(password) = password else {
+                usage_error(
+                    "type the master password at a terminal, or set VAULTLY_MASTER_PASSWORD",
+                )
+            };
+            if let Err(e) = engine.unlock(&password) {
+                eprintln!("{} {e}", "✗".red());
                 exit(1);
             }
+            drop(password);
+            vaultly_mcp::warn_policy(&engine, agents.values().map(String::as_str));
+            broker::serve(engine, socket, agents).await
         }
-    } else {
-        serde_json::json!({})
     };
-    if !config.is_object() {
-        eprintln!("{} '{}' is not a JSON object.", "✗".red(), path);
-        exit(1);
-    }
-    let obj = config.as_object_mut().unwrap();
-    let servers = obj
-        .entry(root_key.to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !servers.is_object() {
-        eprintln!("{} '{}' has a non-object '{}'.", "✗".red(), path, root_key);
-        exit(1);
-    }
-    servers
-        .as_object_mut()
-        .unwrap()
-        .insert("vaultly".to_string(), entry);
-
-    let rendered = serde_json::to_string_pretty(&config).unwrap();
-    if write {
-        if let Err(e) = write_private(&path, &rendered) {
-            eprintln!("{} Could not write '{}': {}", "✗".red(), path, e);
+    match result {
+        // A read of stdin may still be blocked; do not wait for it.
+        Ok(()) => exit(0),
+        Err(e) => {
+            eprintln!("{} {e}", "✗".red());
             exit(1);
         }
-        println!("{} Updated {}", "✓".green(), path);
-        println!(
-            "  {}",
-            "Restart the client. Unlock via `vaultly keychain store` to avoid a password prompt."
-                .dimmed()
-        );
-    } else {
-        // Print only Vaultly's own entry: the rest of the file can hold other
-        // servers' credentials and must not reach the terminal.
-        println!("# Merge into {} (or re-run with --write):\n", path);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                root_key: { "vaultly": config[root_key]["vaultly"].clone() }
-            }))
-            .unwrap()
-        );
     }
 }
 
@@ -7715,7 +8458,7 @@ fn cmd_doctor(json: bool, fix: bool) {
         findings.push(DoctorFinding {
             severity: "error".into(),
             check: "initialized".into(),
-            message: "Vaultly not initialized. Run: vaultly init".into(),
+            message: "Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init".into(),
         });
     }
 
@@ -7815,9 +8558,20 @@ fn cmd_doctor(json: bool, fix: bool) {
         message: pw_source.into(),
     });
 
-    // 7. Permissions (unix): every private store path, not only vault files.
+    // 7. Isolation and permissions (unix): every private store path, not
+    // only vault files.
     #[cfg(unix)]
     {
+        findings.push(DoctorFinding {
+            severity: "info".into(),
+            check: "isolation".into(),
+            message: match vaultly_mcp::broker::running(engine.store().dir()) {
+                Some(agents) => format!(
+                    "separate users (experimental): a broker serves {agents}; other users cannot read this store"
+                ),
+                None => "same user: the policy limits what agents do through Vaultly, but programs that run as you can read every file you can, this store included".into(),
+            },
+        });
         use std::os::unix::fs::PermissionsExt;
         let mut bad: Vec<String> = Vec::new();
         for (path, _) in private_store_paths(&engine) {
@@ -7899,39 +8653,26 @@ fn cmd_doctor(json: bool, fix: bool) {
 /// have: directories 0700, files 0600.
 #[cfg(unix)]
 fn private_store_paths(engine: &VaultEngine) -> Vec<(PathBuf, u32)> {
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let is_file = |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|t| t.is_file());
     let dir = engine.store().dir().clone();
-    let mut targets: Vec<(PathBuf, u32)> = vec![(dir.clone(), 0o700)];
-    for name in [
-        "config.json",
-        "audit.log",
-        "audit.anchor",
-        "agent-policy.json",
-        "deployment-targets.json",
-        "platform.json",
-        "killswitch",
-        ".write.lock",
-        ".provision.lock",
-    ] {
-        targets.push((dir.join(name), 0o600));
-    }
-    for generation in 1..=vaultly_core::vault::AUDIT_GENERATIONS {
-        targets.push((dir.join(format!("audit.log.{generation}")), 0o600));
-    }
-    for sub in ["vaults", "history", "trash", "deleted-vaults"] {
-        let sub_dir = dir.join(sub);
-        if let Ok(entries) = std::fs::read_dir(&sub_dir) {
-            targets.push((sub_dir, 0o700));
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|t| t.is_file()) {
-                    targets.push((entry.path(), 0o600));
-                }
-            }
+    let mut paths = Vec::new();
+    for entry in entries(&dir) {
+        if !is_store_owned_entry(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if is_file(&entry) {
+            paths.push((entry.path(), 0o600));
+        } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            paths.push((entry.path(), 0o700));
+            let files = entries(&entry.path()).filter(is_file);
+            paths.extend(files.map(|file| (file.path(), 0o600)));
         }
     }
-    targets.retain(|(path, _)| {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || m.is_dir())
-    });
-    targets
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        paths.push((dir, 0o700));
+    }
+    paths
 }
 
 /// Tighten the store's private files to 0600 (0700 for directories).
@@ -8015,5 +8756,28 @@ mod tests {
         );
         assert!(platform_clean_token(String::new()).is_err());
         assert!(platform_clean_token("bad\ntoken".into()).is_err());
+    }
+
+    /// The commands in cli-reference.md, "Moving from another tool".
+    #[test]
+    fn env_files_of_other_tools_can_be_imported() {
+        let import = |content: &str| {
+            let mut entries = Map::new();
+            load_import_entries("move.env", content, &mut entries).map(|_| entries)
+        };
+        // Double quotes with escapes, as Doppler writes them.
+        let doppler = import("URL=\"postgres://user:made-up@host/db\"\nQUOTED=\"a \\\"b\\\"\"\n");
+        let doppler = doppler.unwrap();
+        assert_eq!(doppler["URL"], "postgres://user:made-up@host/db");
+        assert_eq!(doppler["QUOTED"], "a \"b\"");
+        // Single quotes, also over several lines, as Infisical writes them.
+        let infisical = import("URL='made-up $HOME'\nCERT='line one\nline two'\n").unwrap();
+        assert_eq!(infisical["URL"], "made-up $HOME");
+        assert_eq!(infisical["CERT"], "line one\nline two");
+        // Infisical does not escape a quote in a value: refused, not cut off.
+        assert!(import("URL='it's made up'\n").is_err());
+        // Bitwarden comments out names that a shell would not accept.
+        let bitwarden = import("URL=\"made-up\"\n# not-posix=\"made-up\"\n").unwrap();
+        assert_eq!(bitwarden.len(), 1);
     }
 }

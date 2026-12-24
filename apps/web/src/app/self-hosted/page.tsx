@@ -8,8 +8,8 @@ export default function SelfHosted() {
   return (
     <Quickstart
       product="Platform"
-      title="Run your team’s control plane."
-      summary="Start the self-hosted service, verify its health, and connect your CLI with a viewer token."
+      title="Host a shared event log for your team."
+      summary="An optional service: it stores event labels, times and vault names, and no credentials. The CLI works without it. Start it, check its health, and connect your CLI with a viewer token."
       prerequisites={<>Fastest path: clone the repository, then run <code>./self-host.sh</code> from <code>apps/platform</code> — it generates tokens, builds and starts the service, and waits for health; the steps below remain the manual reference. For Cloudflare hosting, follow the <Link href="/self-hosted/cloudflare/">Cloudflare deployment guide</Link>. For manual Docker, you’ll need the <a href="https://github.com/Growth-Club/vaultly/tree/main/apps/platform">Platform app in this repository</a>, Docker Compose, and curl. The final step uses the <Link href="/docs/">Vaultly CLI</Link> and an unlocked desktop credential store.</>}
       steps={[
         {

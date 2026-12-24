@@ -123,6 +123,12 @@ jobs:
       - name: Verify local HTTP endpoints
         run: python3 scripts/ci-smoke.py
 
+      - name: Hold the service, the image and the Worker to one contract
+        run: |
+          npm run test:contract -- binary
+          npm run test:contract -- image vaultly-platform:ci
+          npm run test:contract -- worker
+
   validate-nuc:
     name: Rust checks on dedicated NUC runner
     # Skipped for pull_request events, but this `if:` is NOT a security

@@ -7,6 +7,179 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
+Agents can ask for one exact operation, and every operation with consequences
+ends in a receipt. Owner commands no longer need `human approve` first.
+
+### Upgrading from 1.2.4
+
+The store format does not change. Existing policies, targets and scripts keep
+working, with these exceptions:
+
+1. **Exit code 3.** `vaultly deploy` now exits with 3 and `"status":
+   "submitted"` when Cloudflare had not finished after about a minute. 1.2.4
+   reported success as soon as Cloudflare had accepted the upload.
+2. **`vaultly preflight` exits with 1 when a deploy would be refused**, not only
+   when a check could not be made.
+3. **Unknown tool arguments are refused.** An MCP call with a misspelled
+   argument used to run without it.
+4. **`vercel_env_sync` needs `target`.** In the CLI, `--target` still falls back
+   to production, with a warning.
+5. **Preflight, adoption and deploy also need `cf_api`.** It is a default
+   operation; only a policy that removed it is affected.
+6. **`vaultly rotate` refuses the Cloudflare and Vercel credentials** that
+   Vaultly itself uses, and `rotate --expired` leaves them alone and exits
+   with 1. A random value in their place never worked.
+7. **`vaultly schedule print` needs `--vault`.**
+8. **`vaultly expire` looks 14 days ahead** instead of 7, like every other
+   report.
+9. **`mcp install --client vscode`** writes `~/.copilot/mcp-config.json`. VS Code
+   drops `.vscode/mcp.json` in February 2027; `--path .vscode/mcp.json` still
+   writes that format.
+10. **`policy grant`, `revoke`, `deny` and `agent …` refuse a policy file that
+    was edited by hand** and not sealed. They used to seal it as it was. Read
+    it, then run `vaultly policy seal`.
+11. **`vaultly cf dns upsert` refuses to choose** when several records share the
+    name and type and none has the new content.
+12. **Going back to 1.2.4:** it refuses a policy file that uses the new fields
+    (`scoped_grants`, `denied_operations`, `blocked`) and then denies every
+    agent. Remove them first.
+
+### Added
+
+- **Approvals.** An agent without a grant files a request for one exact call
+  (`approval_request`, `vaultly approvals request`). The owner sees what it
+  would do and approves it once, approves it for up to 24 hours, or denies it
+  (`vaultly approvals`, or `a` in the interactive terminal). The approval is
+  sealed and covers only that operation: another target, account, project,
+  branch, revision, script or destination needs a new one.
+- **Receipts.** Deploys, maintenance scripts, outbound copies, Worker secret
+  changes, encrypted exports and vault deletions end with a receipt: what
+  allowed the operation, its state (`succeeded`, `submitted`, `unverified`,
+  `failed`, `denied`, `unknown`), what the provider confirmed, and whether it is
+  safe to repeat. `vaultly receipts`, `receipt_list`.
+- **Permissions for each agent.** `vaultly agent list|inspect|add|block|unblock`,
+  the profiles `read-only`, `developer`, `deployer` and `ci`, grants for one
+  target or a limited time (`policy grant --target --for`), `policy deny`,
+  `--dry-run`, `policy explain` and `policy validate`.
+- **Project manifest.** `vaultly.json` names the vault, credentials and targets
+  of each environment. `vaultly project init|check|diff` and `project_check`
+  report what is missing. It grants nothing and has no default environment.
+- **`vaultly health` and `vaultly sync status`**: what expires within 14 days,
+  what uses it, and which copies are older than the vault.
+- **Preflight answers "can this be deployed now"**: `readiness`, the reason for
+  each check, the next actions, required credentials and Worker secrets, and
+  what a deploy would change.
+- **`vaultly demo`** plays the whole workflow on a made-up project with a
+  simulated provider. It needs no store and leaves nothing behind.
+- **`vaultly capabilities`** lists every agent tool with its permission, effect
+  and errors, also as JSON and Markdown.
+- **Interactive terminal**: approval requests, activity, health and targets next
+  to the vault browser, a filter, and unlocking with the typed password.
+- **Client setup** for Claude Code, Codex, Gemini CLI, OpenCode and Zed, next to
+  Claude Desktop, Cursor and VS Code.
+- **MCP** revisions 2025-11-25 and 2026-07-28 (stateless), structured results
+  that match a declared output schema, and tool annotations.
+- **`vaultly backup --check`** opens a backup without restoring it, and
+  **`vaultly trash restore <VAULT>`** brings back a deleted vault.
+- **`vaultly cf pages-bindings`** lists the bindings and variables of a Pages
+  project by name.
+- **Pages deploys set the project's D1 bindings** from the Wrangler config, right
+  before the deployment and only for the environment it goes to.
+- **The maintenance script `wrangler:pages-deploy`**, for projects that publish
+  with Wrangler. It needs `run` and `deploy` and the confirm word `DEPLOY`, and
+  Vaultly scans the build output first.
+- **Experimental: `vaultly broker`** (Linux) serves agents that run as another
+  OS user, so that they cannot read the store. See the threat model for its
+  limits. `vaultly doctor` says which mode is active.
+
+### Changed
+
+- **Owner commands take the typed master password directly.** `vaultly human
+  approve` is optional and only saves typing it again for a while. This also
+  makes owner commands work on Linux machines without a desktop keyring.
+- `vaultly kill` asks for a `y` instead of an approval, and `vaultly unlock`
+  needs only the typed password.
+- `vaultly status` works while the vault is locked or missing, for owners and
+  agents.
+- `init` asks once about the credential store and names the next steps.
+- `policy_info`, `vaultly://policy` and the agent-mode `policy list` show an
+  agent its own permissions only.
+- `vault_meta` no longer returns the path of the store.
+- Refusals carry the reason, the operation and the next step as data, and error
+  text ends with its code. New code: `credential_expired`.
+- **`invalid_request` instead of `policy_denied`** for everything the caller can
+  correct alone: malformed names and DNS records, a missing confirm word, a build
+  that is missing, empty or too large.
+- `rotate` says that only Vaultly's copy changed, and what still has the old
+  value.
+
+### Fixed
+
+- `vaultly restore` works on a new machine, with the backup's password alone. In
+  1.2.4 it needed an approval that only an existing store could give.
+- Undoing `vaultly delete <VAULT>`: the advice to move the file back made the
+  store refuse to work, because a file that reappears looks like tampering.
+- `cf_pages_projects`, `cf_d1_list`, `cf_r2_list` and `cf_kv_list` answered
+  differently for a vault the agent may not see and one that does not exist.
+- Setting a label with `cf_account_label` needed only `write`. It now needs
+  `read_keys` too, like reading one.
+- The interactive terminal ignored `VAULTLY_MASTER_PASSWORD`.
+- The final check of the output slowed every agent-mode command and the start of
+  the MCP server: by 0.4 seconds of processor time with 1,000 stored credentials
+  and by 8 seconds and 470 MB of memory with 10,000. It now takes 0.02 and 0.5
+  seconds, and 63 MB.
+- While one process wrote in a loop, most calls of the others failed with
+  `store_busy` after three seconds. Processes now line up, and wait for up to
+  ten. An unlock that had to give up also reported a false `INTEGRITY_ALERT`.
+- `vaultly init` could not reset a store that had been in use: it took files
+  such as the rate limit or the policy seal for somebody else's. It keeps
+  encrypted exports. `vaultly doctor` now checks the permissions of every file
+  in the store.
+- `vaultly completions --install` and `vaultly doctor --fix` need only a `y`, and
+  `install.sh` no longer tries to install completions, which could not work.
+- `vaultly … | head` ended with a crash report when `head` had read enough.
+- **Owner commands that agents can use too ran as `cli-agent`** without an earlier
+  `human approve`: `target adopt`, `deploy`, `exec`, `rotate` and others. Adopting
+  a target again, the way to accept changed package files, was refused by the
+  policy. They now ask for the master password and run as the owner.
+- `vaultly audit` and `policy list` show the owner everything, also after `kill`.
+- `vaultly init` can reset a store whose password is forgotten, and `integrity
+  --accept` asks for the password once.
+- **`vaultly delete <VAULT>` could lose the vault and its copy** when the store's
+  seal was damaged or the disk failed in the middle. It now checks the seal
+  first, and keeps the copy whenever the vault is gone.
+- **A credential stored after an interrupted `restore` or `passwd` was lost** at
+  the next unlock, which rolled the store back. Such writes are now refused with
+  `recovery_pending` until the store is unlocked again.
+- `vault_history` and `vault_trash_list` reported a false `integrity_violation`
+  when another process wrote at the same moment.
+- `approvals revoke --all` did not stop an operation that was already running on
+  a one-time approval.
+- The first deploy of a Worker with a new D1 database went live and was then
+  reported as failed.
+- Pages projects with a `functions/` directory were published without their
+  functions. They are now refused, with the script that can publish them, and
+  bindings other than D1 are named as not checked.
+- `vercel_env_sync` reported success when Vercel had refused the variable.
+- `vaultly broker` kept running without a key after its session had ended. It now
+  stops with a message.
+- The Linux release binary printed a `GLIBC_2.39` warning at every start on
+  Ubuntu 22.04, Debian 12 and RHEL 9. It is now built on Debian 12, and packaging
+  refuses a binary that needs more than glibc 2.34.
+
+### Security
+
+- Answers no longer reveal the names of vaults, targets or agents that the
+  caller may not see.
+- A Wrangler config that names another Cloudflare account than the vault is
+  refused. Wrangler would have published to that account.
+- Output of builds and scripts is searched for replaced and deleted values too,
+  and so is a Pages build before it is published. If a vault cannot be read, the
+  command does not start.
+- Changing the owner policy no longer seals edits made outside Vaultly.
+- `_headers`, `_redirects` and `_routes.json` are published exactly as they were
+  searched for stored values.
+
 ## [1.2.4] - 2026-12-09
 
 This is the first release with the patched TLS roots (see Security). Every

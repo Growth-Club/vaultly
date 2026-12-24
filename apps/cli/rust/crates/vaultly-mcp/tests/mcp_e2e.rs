@@ -11,7 +11,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 const PASSWORD: &str = "mcp-test-password";
 const SECRET_VALUE: &str = "sk-e2e-super-secret-token-1234567890";
 const SECRET_KEY: &str = "E2E_SECRET_KEY";
-const EXPECTED_TOOLS: [&str; 38] = [
+const EXPECTED_TOOLS: [&str; 43] = [
+    "approval_cancel",
+    "approval_list",
+    "approval_request",
     "cf_account_label",
     "cf_accounts",
     "cf_d1_list",
@@ -31,6 +34,8 @@ const EXPECTED_TOOLS: [&str; 38] = [
     "deploy_targets",
     "github_secret_sync",
     "policy_info",
+    "project_check",
+    "receipt_list",
     "vault_add",
     "vault_audit",
     "vault_delete",
@@ -1086,11 +1091,12 @@ async fn mcp_protocol_edge_cases_over_stdio() {
         assert_eq!(res["error"]["code"], -32601, "{res}");
         assert!(!res.to_string().contains("steal-everything"), "{res}");
 
-        // Unsupported protocol versions are not echoed back (7.2).
+        // Unsupported protocol versions are not echoed back (7.2): the server
+        // offers its newest one that opens with a handshake.
         let res = mcp
             .call(9, "initialize", json!({ "protocolVersion": "1999-01-01" }))
             .await;
-        assert_eq!(res["result"]["protocolVersion"], "2025-06-18", "{res}");
+        assert_eq!(res["result"]["protocolVersion"], "2025-11-25", "{res}");
     })
     .await
     .expect("protocol edge cases timed out");

@@ -18,6 +18,15 @@ pub enum DeploymentProvider {
     Worker,
 }
 
+impl DeploymentProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeploymentProvider::Pages => "pages",
+            DeploymentProvider::Worker => "worker",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeploymentTarget {
     pub id: String,
@@ -176,6 +185,17 @@ pub struct DeploymentResult {
     /// not publish source maps.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_source_maps: usize,
+    /// What `status` rests on. `success` with `partial` or `not_checked`
+    /// means the deploy ran but `unverified` lists what Vaultly could not
+    /// confirm; `submitted` with `pending` means it is not live yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::receipt::Verification>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    /// Pages: the environment the deployment went to, as Cloudflare reports
+    /// it (`production` or `preview`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -204,6 +224,10 @@ pub struct ApprovedTargetScript {
     /// Expected confirmation word for mutating scripts (intent signal, not
     /// a secret — e.g. `APPLY`). `None` for read-only scripts.
     pub confirm_word: Option<&'static str>,
+    /// The script publishes the build itself. Vaultly then scans the build
+    /// first, as for its own Pages deploy, and an agent needs the `deploy`
+    /// operation as well as `run`.
+    pub publishes: bool,
     /// Whether the script also receives the encrypted-backup keys
     /// (`D1_BACKUP_R2_BUCKET`, `D1_BACKUP_PASSPHRASE`, `D1_BACKUP_OBJECT_KEY`)
     /// when the vault holds them. Every script receives one Cloudflare
@@ -223,6 +247,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "check:migrations",
         mutating: false,
         confirm_word: None,
+        publishes: false,
         backup_keys: false,
         description: "Verify migration safety rules (read-only; receives the scoped Cloudflare credentials)",
     },
@@ -230,6 +255,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "backup:d1",
         mutating: true,
         confirm_word: Some("BACKUP"),
+        publishes: false,
         backup_keys: true,
         description: "Encrypted production D1 backup to R2 (writes backup objects only)",
     },
@@ -237,6 +263,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "backup:verify",
         mutating: false,
         confirm_word: None,
+        publishes: false,
         backup_keys: true,
         description: "Verify a D1 backup (read-only)",
     },
@@ -244,6 +271,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "migrate:apply",
         mutating: true,
         confirm_word: Some("APPLY"),
+        publishes: false,
         backup_keys: true,
         description: "Guarded production migration apply: safety check, backup, apply, verify",
     },
@@ -251,6 +279,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "watchdog",
         mutating: false,
         confirm_word: None,
+        publishes: false,
         backup_keys: true,
         description: "Data-loss watchdog against latest backup (read-only)",
     },
@@ -258,6 +287,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "smoke",
         mutating: false,
         confirm_word: None,
+        publishes: false,
         backup_keys: false,
         description: "Production smoke checks (read-only)",
     },
@@ -265,6 +295,7 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "purge:test-accounts",
         mutating: true,
         confirm_word: Some("PURGE"),
+        publishes: false,
         backup_keys: false,
         description:
             "Delete the repository's synthetic check identities behind their own assertions (Cloudflare credentials only; run backup:d1 first)",
@@ -273,9 +304,10 @@ pub const APPROVED_TARGET_SCRIPTS: &[ApprovedTargetScript] = &[
         name: "wrangler:pages-deploy",
         mutating: true,
         confirm_word: Some("DEPLOY"),
+        publishes: true,
         backup_keys: false,
         description:
-            "Deploy the project's built dist via Wrangler's Pages deployer (diagnostic comparison against Vaultly's upload; Cloudflare credentials only)",
+            "Deploy an already built Pages project with the repository's own Wrangler script instead of Vaultly's upload; Vaultly scans the build first. Agents need `deploy` as well as `run`",
     },
 ];
 
@@ -337,6 +369,66 @@ server or agent-mode CLI) from the root of the repository that owns the deployme
         ));
     }
     Ok(workspace)
+}
+
+/// Commit checked out in the repository that holds `dir`, for receipts and
+/// approvals. Reads Git's own files: running `git` in a repository an agent
+/// can edit would execute what that repository's configuration names.
+///
+/// `None` when there is no repository, no commit yet, or the ref is stored in
+/// a form this does not read (such as reftable). Uncommitted changes are not
+/// reflected, so a commit id describes the checkout, not the exact files.
+pub fn repository_revision(dir: &Path) -> Option<String> {
+    let read = |path: PathBuf| -> Option<String> {
+        // HEAD, refs and `.git` files are one short line; packed-refs can be
+        // long in a large repository but not unbounded.
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    };
+    let commit = |text: &str| -> Option<String> {
+        let id = text.trim();
+        (matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| id.to_ascii_lowercase())
+    };
+
+    let dir = fs::canonicalize(dir).ok()?;
+    let dot_git = dir
+        .ancestors()
+        .take(16)
+        .map(|candidate| candidate.join(".git"))
+        .find(|path| path.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        // Worktrees and submodules: a file that points at the real directory.
+        let text = read(dot_git.clone())?;
+        dot_git
+            .parent()?
+            .join(text.trim().strip_prefix("gitdir:")?.trim())
+    };
+    let head = read(git_dir.join("HEAD"))?;
+    let Some(name) = head.trim().strip_prefix("ref:").map(str::trim) else {
+        return commit(&head);
+    };
+    if !name.starts_with("refs/") || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    // A worktree keeps its branches in the main repository's directory.
+    let common = read(git_dir.join("commondir"))
+        .map(|text| git_dir.join(text.trim()))
+        .unwrap_or_else(|| git_dir.clone());
+    [&git_dir, &common]
+        .iter()
+        .find_map(|root| commit(&read(root.join(name))?))
+        .or_else(|| {
+            read(common.join("packed-refs"))?.lines().find_map(|line| {
+                let (id, reference) = line.split_once(' ')?;
+                (reference.trim() == name).then(|| commit(id))?
+            })
+        })
 }
 
 /// Resolve the maintenance package and npm working directory from the
@@ -422,6 +514,12 @@ pub fn resolved_npm_scripts(project_dir: &Path, script: &str) -> Result<Vec<Stri
     .collect())
 }
 
+/// Whether `project_dir`'s package.json defines `script`.
+pub fn has_npm_script(project_dir: &Path, script: &str) -> Result<bool, String> {
+    let scripts = package_scripts(&project_dir.join("package.json"))?;
+    Ok(scripts.iter().any(|(name, _)| name == script))
+}
+
 /// Per-script allowlist of non-authentication keys. Backup credentials
 /// (bucket, passphrase, optional object pin) are granted only to scripts
 /// declared with `backup_keys` in [`APPROVED_TARGET_SCRIPTS`]. The
@@ -487,33 +585,6 @@ pub struct D1Preflight {
     /// are still reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-}
-
-/// Agent-safe read-only preflight for a deployment target: everything an
-/// agent needs to decide whether a deploy (or migrate) is safe, with no
-/// credential values and no mutations. When `complete` is false at least one
-/// check could not be performed; `errors` says which, and the result must be
-/// treated as inconclusive rather than as "nothing pending".
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct TargetPreflight {
-    pub target: String,
-    pub account_id: String,
-    pub worker_found: bool,
-    pub worker_secret_names: Vec<String>,
-    pub databases: Vec<D1Preflight>,
-    /// npm scripts (with pre/post hooks and short body digests) that each
-    /// approved maintenance script would run.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub maintenance_scripts: Vec<String>,
-    #[serde(default = "default_true")]
-    pub complete: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// Migration files are `<number>_<name>.sql`, ordered by name.
@@ -963,10 +1034,7 @@ impl DiscoveredDeploymentSpec {
         format!(
             "auto-{}-{}-{}",
             account_id,
-            match self.provider {
-                DeploymentProvider::Pages => "pages",
-                DeploymentProvider::Worker => "worker",
-            },
+            self.provider.as_str(),
             sanitize_target_id(&self.project)
         )
     }
@@ -1157,6 +1225,75 @@ fn read_wrangler_config(config_path: &Path) -> Result<Value, String> {
         )
     })?;
     parse_wrangler_config(config_path, &raw)
+}
+
+/// Refuse a config that names another account than the target's. Wrangler
+/// prefers its `account_id` over the account Vaultly passes, so a credential
+/// that reaches both accounts would publish to the wrong one.
+pub fn check_config_account(config_path: &Path, account_id: &str) -> Result<(), String> {
+    let config = read_wrangler_config(config_path)?;
+    match config.get("account_id").and_then(Value::as_str) {
+        Some(named) if !named.is_empty() && !named.eq_ignore_ascii_case(account_id) => Err(format!(
+            "Wrangler config '{}' names Cloudflare account '{named}', but the vault is for '{account_id}'; use the vault of that account, or correct or remove account_id",
+            config_path.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a Pages Worker may need that Vaultly does not set: everything the
+/// config declares, at the top level or for an environment, except D1.
+pub fn unset_pages_settings(config_path: &Path) -> Result<Vec<&'static str>, String> {
+    const KINDS: [&str; 12] = [
+        "ai",
+        "analytics_engine_datasets",
+        "browser",
+        "durable_objects",
+        "hyperdrive",
+        "kv_namespaces",
+        "mtls_certificates",
+        "queues",
+        "r2_buckets",
+        "services",
+        "vars",
+        "vectorize",
+    ];
+    let config = read_wrangler_config(config_path)?;
+    let environments = config.get("env").and_then(Value::as_object);
+    let scopes: Vec<&Value> = std::iter::once(&config)
+        .chain(environments.into_iter().flat_map(|envs| envs.values()))
+        .collect();
+    let declared = |value: &Value| match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        _ => false,
+    };
+    Ok(KINDS
+        .into_iter()
+        .filter(|kind| {
+            scopes
+                .iter()
+                .any(|scope| scope.get(kind).is_some_and(declared))
+        })
+        .collect())
+}
+
+/// Secrets a Worker must have, as its Wrangler config declares them at the
+/// top level (`secrets.required`). Wrangler refuses to deploy without them.
+pub fn required_worker_secrets(config_path: &Path) -> Result<Vec<String>, String> {
+    let config = read_wrangler_config(config_path)?;
+    let Some(required) = config.get("secrets").and_then(|s| s.get("required")) else {
+        return Ok(Vec::new());
+    };
+    required
+        .as_array()
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| "secrets.required in the Wrangler config is not a list of names".into())
 }
 
 fn toml_table_to_json(table: &toml_edit::Table) -> Value {
@@ -1476,6 +1613,55 @@ pub fn wrangler_d1_bindings(config_path: &Path) -> Result<Vec<D1Binding>, String
         }
     }
     Ok(out)
+}
+
+/// The Pages environment a deployment of `branch` goes to, decided as
+/// Wrangler decides it: no branch, or the project's production branch, is
+/// production; every other branch is a preview.
+pub fn pages_environment(branch: Option<&str>, production_branch: Option<&str>) -> &'static str {
+    match branch {
+        Some(branch) if production_branch != Some(branch) => "preview",
+        _ => "production",
+    }
+}
+
+/// Wrangler config keys an environment does not inherit. For Pages, an
+/// `env.production` or `env.preview` section that sets any of them replaces
+/// the top level's values for all of them.
+const NON_INHERITABLE_KEYS: &[&str] = &[
+    "ai",
+    "analytics_engine_datasets",
+    "browser",
+    "d1_databases",
+    "durable_objects",
+    "hyperdrive",
+    "kv_namespaces",
+    "mtls_certificates",
+    "queues",
+    "r2_buckets",
+    "send_email",
+    "services",
+    "vars",
+    "vectorize",
+];
+
+/// The D1 bindings a Pages deployment to `environment` gets from a Wrangler
+/// config.
+pub fn pages_d1_bindings(config_path: &Path, environment: &str) -> Result<Vec<D1Binding>, String> {
+    let overrides = read_wrangler_config(config_path)?
+        .get("env")
+        .and_then(|envs| envs.get(environment))
+        .and_then(Value::as_object)
+        .is_some_and(|section| {
+            section
+                .keys()
+                .any(|key| NON_INHERITABLE_KEYS.contains(&key.as_str()))
+        });
+    let scope = overrides.then_some(environment);
+    Ok(wrangler_d1_bindings(config_path)?
+        .into_iter()
+        .filter(|binding| binding.env.as_deref() == scope)
+        .collect())
 }
 
 /// An R2 bucket binding read from a Wrangler config. Account identity is
@@ -3067,5 +3253,95 @@ IGNORED = "value"
         let repo = tempfile::tempdir().unwrap();
         fs::create_dir(repo.path().join(".git")).unwrap();
         assert!(check_workspace_root(repo.path(), None).is_ok());
+    }
+
+    #[test]
+    fn repository_revision_reads_branches_worktrees_and_packed_refs() {
+        const A: &str = "1111111111111111111111111111111111111111";
+        const B: &str = "2222222222222222222222222222222222222222";
+        let repo = tempfile::tempdir().unwrap();
+        let git = repo.path().join(".git");
+        let app = repo.path().join("apps/site");
+        fs::create_dir_all(&app).unwrap();
+        assert_eq!(repository_revision(&app), None, "no repository");
+
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(repository_revision(&app), None, "no commit yet");
+        fs::write(
+            git.join("packed-refs"),
+            format!("# pack-refs\n{B} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(repository_revision(&app).as_deref(), Some(B));
+        // A loose ref is newer than the packed one.
+        fs::write(git.join("refs/heads/main"), format!("{A}\n")).unwrap();
+        assert_eq!(repository_revision(&app).as_deref(), Some(A));
+
+        // A linked worktree: `.git` is a file, branches live in the main repo.
+        let worktree = tempfile::tempdir().unwrap();
+        let private = git.join("worktrees/wt");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(private.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree.path().join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        )
+        .unwrap();
+        assert_eq!(repository_revision(worktree.path()).as_deref(), Some(A));
+
+        // Detached, malformed and escaping HEADs.
+        fs::write(git.join("HEAD"), format!("{B}\n")).unwrap();
+        assert_eq!(repository_revision(&app).as_deref(), Some(B));
+        for head in [
+            "ref: refs/../../secret",
+            "ref: /etc/hostname",
+            "not a commit",
+            "",
+        ] {
+            fs::write(git.join("HEAD"), head).unwrap();
+            assert_eq!(repository_revision(&app), None, "{head}");
+        }
+    }
+
+    #[test]
+    fn pages_bindings_follow_the_deployment_environment() {
+        assert_eq!(pages_environment(None, Some("main")), "production");
+        assert_eq!(pages_environment(Some("main"), Some("main")), "production");
+        assert_eq!(pages_environment(Some("feature"), Some("main")), "preview");
+        // An unknown production branch never counts as production.
+        assert_eq!(pages_environment(Some("main"), None), "preview");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrangler.toml");
+        let ids = |environment: &str| -> Vec<String> {
+            pages_d1_bindings(&path, environment)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.database_id)
+                .collect()
+        };
+        let top = "[[d1_databases]]\nbinding='DB'\ndatabase_name='app'\ndatabase_id='top'\n";
+        // No override: both environments use the top level.
+        fs::write(&path, top).unwrap();
+        assert_eq!(ids("production"), ["top"]);
+        assert_eq!(ids("preview"), ["top"]);
+        // Preview has its own database; production keeps the top level.
+        let preview = "[[env.preview.d1_databases]]\nbinding='DB'\ndatabase_name='app-preview'\ndatabase_id='pre'\n";
+        fs::write(&path, format!("{top}{preview}")).unwrap();
+        assert_eq!(ids("production"), ["top"]);
+        assert_eq!(ids("preview"), ["pre"]);
+        // Overriding any non-inheritable key drops the top level's bindings:
+        // a preview without its own database must not reach production's.
+        fs::write(&path, format!("{top}[env.preview.vars]\nMODE='preview'\n")).unwrap();
+        assert_eq!(ids("preview"), Vec::<String>::new());
+        // An inheritable key alone does not.
+        fs::write(
+            &path,
+            format!("{top}[env.preview]\ncompatibility_date='2026-01-01'\n"),
+        )
+        .unwrap();
+        assert_eq!(ids("preview"), ["top"]);
     }
 }

@@ -207,6 +207,40 @@ impl Operation {
             _ => return None,
         })
     }
+
+    /// Every operation, in display order.
+    pub const ALL: [Operation; 14] = [
+        Operation::List,
+        Operation::ReadKeys,
+        Operation::ReadValue,
+        Operation::Write,
+        Operation::Delete,
+        Operation::DeleteVault,
+        Operation::CfApi,
+        Operation::CfWrite,
+        Operation::Deploy,
+        Operation::Run,
+        Operation::GithubSync,
+        Operation::SecretSync,
+        Operation::ExportEncrypted,
+        Operation::Admin,
+    ];
+
+    /// Whether the owner can approve this operation case by case. Reading a
+    /// stored value and administration are never available to agents, and no
+    /// agent tool deletes a whole vault, so no approval exists for them. The
+    /// others here are the ones a single approval can describe completely.
+    pub fn is_approvable(&self) -> bool {
+        matches!(
+            self,
+            Operation::Deploy
+                | Operation::Run
+                | Operation::CfWrite
+                | Operation::GithubSync
+                | Operation::SecretSync
+                | Operation::ExportEncrypted
+        )
+    }
 }
 
 const DEFAULT_AGENT_OPS: &[Operation] = &[
@@ -270,8 +304,210 @@ pub struct AgentPolicy {
     /// account of its user. Narrow-only layers can set it too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forbid_global_key: bool,
+    /// Grants narrower than a whole vault: limited to named deployment
+    /// targets, to a time window, or both (written by `vaultly policy grant
+    /// --target/--for`). An expired grant authorizes nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_grants: Vec<ScopedGrant>,
+    /// Operations the owner explicitly denies, keyed by vault name or `*`
+    /// (every vault). A deny rule wins over every grant and approval, and a
+    /// rule in the `*` entry applies to every agent, including agents with
+    /// their own entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub denied_operations: BTreeMap<String, AllowedOperations>,
+    /// The owner paused this agent: every operation is refused, whatever is
+    /// granted or approved. In the `*` entry it pauses every agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     #[serde(default = "default_created_at")]
     pub created_at: String,
+}
+
+/// One grant that covers less than a whole vault: optionally only the named
+/// deployment targets, optionally only until `expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedGrant {
+    pub operation: Operation,
+    pub vault: String,
+    /// Deployment target ids the grant covers. Empty = every target of the
+    /// vault (and operations that name no target).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// RFC 3339 end of validity. Absent = until revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl ScopedGrant {
+    /// Whether the grant is about this operation, vault and target,
+    /// ignoring its expiry. A target-limited grant never covers a request
+    /// that names no target.
+    fn is_about(&self, op: Operation, vault: &str, target: Option<&str>) -> bool {
+        self.operation == op
+            && self.vault == vault
+            && (self.targets.is_empty()
+                || target.is_some_and(|t| self.targets.iter().any(|allowed| allowed == t)))
+    }
+
+    /// Whether the grant is still valid at `now`. An unparseable expiry is
+    /// refused when the file is loaded; it counts as expired here.
+    pub fn is_active(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        match &self.expires_at {
+            None => true,
+            Some(at) => chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > now),
+        }
+    }
+}
+
+/// Why an operation is allowed or denied, as a stable machine-readable label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionBasis {
+    /// The owner (human mode) is not subject to agent policy.
+    Owner,
+    /// Allowed by the built-in default agent policy.
+    BuiltInDefault,
+    /// Allowed by an agent-wide operation in the owner's policy file.
+    AgentGrant,
+    /// Allowed by a grant for this vault only.
+    VaultGrant,
+    /// Allowed by a time- or target-limited grant.
+    ScopedGrant,
+    /// Allowed by an owner approval for this exact operation.
+    Approval,
+    /// No grant covers the operation.
+    NotGranted,
+    /// The operation is granted, but not on this vault.
+    VaultNotAllowed,
+    /// The only matching grant has expired.
+    GrantExpired,
+    /// The only matching grant is limited to other deployment targets.
+    TargetNotCovered,
+    /// The operation is granted, but no sync rule names this exact copy.
+    NoSyncRule,
+    /// An explicit owner deny rule.
+    DenyRule,
+    /// The owner paused the agent.
+    Blocked,
+    /// A role assigned to the vault does not include the operation.
+    Role,
+    /// Narrowed by the VAULTLY_AGENT_POLICY file.
+    EnvironmentRestriction,
+    /// Limited by an unsealed owner policy file.
+    UnsealedPolicy,
+    /// Every agent operation is disabled (invalid policy seal).
+    AgentsDisabled,
+}
+
+impl DecisionBasis {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DecisionBasis::Owner => "owner",
+            DecisionBasis::BuiltInDefault => "built_in_default",
+            DecisionBasis::AgentGrant => "agent_grant",
+            DecisionBasis::VaultGrant => "vault_grant",
+            DecisionBasis::ScopedGrant => "scoped_grant",
+            DecisionBasis::Approval => "approval",
+            DecisionBasis::NotGranted => "not_granted",
+            DecisionBasis::VaultNotAllowed => "vault_not_allowed",
+            DecisionBasis::GrantExpired => "grant_expired",
+            DecisionBasis::TargetNotCovered => "target_not_covered",
+            DecisionBasis::NoSyncRule => "no_sync_rule",
+            DecisionBasis::DenyRule => "deny_rule",
+            DecisionBasis::Blocked => "blocked",
+            DecisionBasis::Role => "role",
+            DecisionBasis::EnvironmentRestriction => "environment_restriction",
+            DecisionBasis::UnsealedPolicy => "unsealed_policy",
+            DecisionBasis::AgentsDisabled => "agents_disabled",
+        }
+    }
+
+    /// Whether the operation is refused only because nothing grants it. An
+    /// owner approval can fill that gap; deny rules, roles, narrowing layers
+    /// and a broken policy seal always win over approvals.
+    fn is_missing_grant(&self) -> bool {
+        matches!(
+            self,
+            DecisionBasis::NotGranted
+                | DecisionBasis::VaultNotAllowed
+                | DecisionBasis::GrantExpired
+                | DecisionBasis::TargetNotCovered
+                | DecisionBasis::NoSyncRule
+        )
+    }
+}
+
+/// The answer to "may this caller do this, and why?" for one operation.
+/// Holds identifiers only, never a credential value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDecision {
+    pub allowed: bool,
+    pub basis: DecisionBasis,
+    /// One sentence for a person or an agent. For a denial this is the text
+    /// of the `policy_denied` error.
+    pub reason: String,
+    /// End of the grant that allows the operation, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Command the owner can run to change a denial.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_command: Option<String>,
+    /// Whether an approval request can authorize this operation once.
+    pub approval_can_help: bool,
+    /// The denial is only about a missing grant (see
+    /// [`DecisionBasis::is_missing_grant`]); every other rule permits it.
+    #[serde(skip)]
+    pub(crate) only_grant_missing: bool,
+}
+
+impl PolicyDecision {
+    fn allow(basis: DecisionBasis, reason: String, expires_at: Option<String>) -> Self {
+        PolicyDecision {
+            allowed: true,
+            basis,
+            reason,
+            expires_at,
+            owner_command: None,
+            approval_can_help: false,
+            only_grant_missing: false,
+        }
+    }
+
+    /// Allowed by an owner approval for this exact operation.
+    pub(crate) fn approved(id: &str, expires_at: &str) -> Self {
+        Self::allow(
+            DecisionBasis::Approval,
+            format!("The owner approved this operation (approval '{id}')."),
+            Some(expires_at.to_string()),
+        )
+    }
+
+    fn deny(
+        basis: DecisionBasis,
+        op: Operation,
+        reason: String,
+        owner_command: Option<String>,
+    ) -> Self {
+        let only_grant_missing = basis.is_missing_grant();
+        PolicyDecision {
+            allowed: false,
+            basis,
+            reason,
+            expires_at: None,
+            owner_command,
+            approval_can_help: only_grant_missing && op.is_approvable(),
+            only_grant_missing,
+        }
+    }
+
+    /// Another rule forbids the operation too, so an approval cannot help.
+    fn beyond_approval(mut self) -> Self {
+        self.approval_can_help = false;
+        self.only_grant_missing = false;
+        self
+    }
 }
 
 impl Default for AgentPolicy {
@@ -288,6 +524,9 @@ impl Default for AgentPolicy {
             allowed_sync_destinations: None,
             sync_rules: Vec::new(),
             forbid_global_key: false,
+            scoped_grants: Vec::new(),
+            denied_operations: BTreeMap::new(),
+            blocked: false,
             created_at: default_created_at(),
         }
     }
@@ -469,22 +708,7 @@ fn default_created_at() -> String {
 /// Every operation, in stable display order. Used when a `*` grant has to be
 /// narrowed into an explicit list (e.g. revoking one operation).
 pub fn all_operations() -> &'static [Operation] {
-    &[
-        Operation::List,
-        Operation::ReadKeys,
-        Operation::ReadValue,
-        Operation::Write,
-        Operation::Delete,
-        Operation::DeleteVault,
-        Operation::Deploy,
-        Operation::Run,
-        Operation::CfApi,
-        Operation::CfWrite,
-        Operation::GithubSync,
-        Operation::SecretSync,
-        Operation::ExportEncrypted,
-        Operation::Admin,
-    ]
+    &Operation::ALL
 }
 
 /// A vault name the store maps to itself: `[A-Za-z0-9_-]+`, not `-`. Any
@@ -533,6 +757,24 @@ fn validate_policy(policy: &AgentPolicy, label: &str) -> Result<()> {
     for rule in &policy.sync_rules {
         if !is_canonical_vault_name(&rule.vault) {
             return bad("sync_rules vault", &rule.vault);
+        }
+    }
+    for grant in &policy.scoped_grants {
+        if !is_canonical_vault_name(&grant.vault) {
+            return bad("scoped_grants vault", &grant.vault);
+        }
+        if let Some(at) = &grant.expires_at {
+            if chrono::DateTime::parse_from_rfc3339(at).is_err() {
+                return Err(VaultError::ConfigCorrupt(format!(
+                    "policy file '{label}': agent '{}' has a scoped grant whose expires_at '{at}' is not an RFC 3339 timestamp",
+                    policy.name
+                )));
+            }
+        }
+    }
+    for vault in policy.denied_operations.keys() {
+        if vault != "*" && !is_canonical_vault_name(vault) {
+            return bad("denied_operations key", vault);
         }
     }
     Ok(())
@@ -859,6 +1101,10 @@ fn agent_entry_mut<'a>(
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
         base.insert("name".into(), serde_json::Value::String(agent.to_string()));
+        // A pause or deny rule of `*` already covers this agent, and ends
+        // when the owner removes it there.
+        base.remove("blocked");
+        base.remove("denied_operations");
         base.insert(
             "created_at".into(),
             serde_json::Value::String(default_created_at()),
@@ -1004,6 +1250,220 @@ pub fn add_sync_rule(
     Ok(())
 }
 
+/// Add a target- or time-limited grant (see [`ScopedGrant`]). A grant for the
+/// same operation, vault and targets replaces the earlier one, so repeating
+/// the command extends or shortens the window instead of piling up entries.
+pub fn add_scoped_grant(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    agent: &str,
+    grant: ScopedGrant,
+) -> Result<()> {
+    if !is_canonical_vault_name(&grant.vault) {
+        return Err(VaultError::InvalidVaultName(grant.vault));
+    }
+    let entry = agent_entry_mut(agents, agent);
+    let grants = entry
+        .entry("scoped_grants")
+        .or_insert_with(|| serde_json::json!([]));
+    let list = grants
+        .as_array_mut()
+        .ok_or_else(|| VaultError::ConfigCorrupt("scoped_grants must be an array".into()))?;
+    list.retain(|existing| {
+        serde_json::from_value::<ScopedGrant>(existing.clone()).map_or(true, |g| {
+            !(g.operation == grant.operation
+                && g.vault == grant.vault
+                && g.targets == grant.targets)
+        })
+    });
+    list.push(serde_json::to_value(&grant)?);
+    Ok(())
+}
+
+/// Drop scoped grants that expired more than `keep` ago. Recently expired
+/// ones stay, so a denial can say when access ended.
+pub fn prune_expired_grants(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    now: chrono::DateTime<chrono::Utc>,
+    keep: chrono::Duration,
+) {
+    for entry in agents.values_mut().filter_map(|e| e.as_object_mut()) {
+        let Some(list) = entry
+            .get_mut("scoped_grants")
+            .and_then(|v| v.as_array_mut())
+        else {
+            continue;
+        };
+        list.retain(|g| {
+            g.get("expires_at")
+                .and_then(|v| v.as_str())
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_none_or(|at| at + keep > now)
+        });
+        if list.is_empty() {
+            entry.remove("scoped_grants");
+        }
+    }
+}
+
+/// Add an explicit deny rule: `op` on `vault`, or on every vault (`None`).
+/// A new entry starts from what the agent can do today, so the edit only
+/// ever removes access. Returns whether the rule is new.
+pub fn deny_operation(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    agent: &str,
+    op: Operation,
+    vault: Option<&str>,
+) -> Result<bool> {
+    if let Some(vault) = vault {
+        if !is_canonical_vault_name(vault) {
+            return Err(VaultError::InvalidVaultName(vault.to_string()));
+        }
+    }
+    let entry = agent_entry_mut(agents, agent);
+    let rules = entry
+        .entry("denied_operations")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| VaultError::ConfigCorrupt("denied_operations must be an object".into()))?;
+    let ops = rules
+        .entry(vault.unwrap_or("*").to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    ops_value_add(ops, op)
+}
+
+/// Pause or resume an agent without touching its grants. Returns whether
+/// anything changed.
+pub fn set_blocked(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    agent: &str,
+    blocked: bool,
+) -> Result<bool> {
+    let is = |agents: &serde_json::Map<String, serde_json::Value>| {
+        agents
+            .get(agent)
+            .and_then(|entry| entry.get("blocked"))
+            .is_some_and(|value| value.as_bool() == Some(true))
+    };
+    if is(agents) == blocked {
+        return Ok(false);
+    }
+    let entry = agent_entry_mut(agents, agent);
+    if blocked {
+        entry.insert("blocked".into(), serde_json::json!(true));
+    } else {
+        entry.remove("blocked");
+    }
+    Ok(true)
+}
+
+/// A starting set of permissions for a new agent identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub operations: &'static [Operation],
+}
+
+/// Ready-made profiles. Outbound copies are in none of them: each copy needs
+/// its own rule.
+pub const PROFILES: &[Profile] = &[
+    Profile {
+        name: "read-only",
+        description: "See names, expiry dates and cloud resources; change nothing",
+        operations: &[Operation::List, Operation::ReadKeys, Operation::CfApi],
+    },
+    Profile {
+        name: "developer",
+        description: "Also store, rotate and delete credentials",
+        operations: DEFAULT_AGENT_OPS,
+    },
+    Profile {
+        name: "deployer",
+        description: "Read-only, plus deploy registered targets",
+        operations: &[
+            Operation::List,
+            Operation::ReadKeys,
+            Operation::CfApi,
+            Operation::Deploy,
+        ],
+    },
+    Profile {
+        name: "ci",
+        description: "Deployer, plus the approved maintenance scripts",
+        operations: &[
+            Operation::List,
+            Operation::ReadKeys,
+            Operation::CfApi,
+            Operation::Deploy,
+            Operation::Run,
+        ],
+    },
+];
+
+pub fn profile(name: &str) -> Option<&'static Profile> {
+    PROFILES.iter().find(|profile| profile.name == name)
+}
+
+/// Create an entry for `agent` with the operations of `profile` on `vaults`
+/// (`None` = every vault). Never merges with an existing entry.
+pub fn add_agent(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    agent: &str,
+    profile: &Profile,
+    vaults: Option<&[String]>,
+) -> Result<()> {
+    if agents.contains_key(agent) {
+        return Err(VaultError::InvalidRequest(format!(
+            "'{agent}' already has permissions; change them with `vaultly policy grant` and `vaultly policy revoke`"
+        )));
+    }
+    if let Some(invalid) = vaults
+        .into_iter()
+        .flatten()
+        .find(|vault| !is_canonical_vault_name(vault))
+    {
+        return Err(VaultError::InvalidVaultName(invalid.clone()));
+    }
+    let entry = agent_entry_mut(agents, agent);
+    // Only what the profile states, nothing copied from `*`.
+    entry.retain(|field, _| field == "name" || field == "created_at");
+    entry.insert(
+        "allowed_vaults".into(),
+        vaults.map_or_else(
+            || serde_json::json!("*"),
+            |vaults| serde_json::json!(vaults),
+        ),
+    );
+    entry.insert(
+        "allowed_operations".into(),
+        serde_json::json!(profile.operations),
+    );
+    Ok(())
+}
+
+/// Remove an explicit deny rule. Returns whether it existed.
+pub fn remove_deny_rule(
+    agents: &mut serde_json::Map<String, serde_json::Value>,
+    agent: &str,
+    op: Operation,
+    vault: Option<&str>,
+) -> Result<bool> {
+    let Some(rules) = agents
+        .get_mut(agent)
+        .and_then(|e| e.get_mut("denied_operations"))
+        .and_then(|v| v.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    let scope = vault.unwrap_or("*");
+    let Some(ops) = rules.get_mut(scope) else {
+        return Ok(false);
+    };
+    let changed = ops_value_remove(ops, op)?;
+    rules.retain(|_, ops| ops.as_array().is_none_or(|a| !a.is_empty()));
+    Ok(changed)
+}
+
 /// Remove one operation from an agent: agent-wide and from every per-vault
 /// grant. The agent's effective operations (its entry, else the `"*"` entry,
 /// else the built-in default) are written out first, so revoking an
@@ -1028,6 +1488,17 @@ pub fn revoke_operation(
             changed |= ops_value_remove(ops, op)?;
         }
         scoped.retain(|_, ops| ops.as_array().is_none_or(|a| !a.is_empty()));
+    }
+    if let Some(grants) = entry
+        .get_mut("scoped_grants")
+        .and_then(|v| v.as_array_mut())
+    {
+        let count = grants.len();
+        grants.retain(|g| g.get("operation").and_then(|v| v.as_str()) != Some(op.as_str()));
+        changed |= grants.len() != count;
+        if grants.is_empty() {
+            entry.remove("scoped_grants");
+        }
     }
     if !changed {
         *agents = before;
@@ -1059,6 +1530,8 @@ pub struct PolicyEngine {
     /// When set, the rate-limit window is persisted here (flock-protected)
     /// so short-lived processes (the agent-mode CLI) share one budget.
     rate_state_dir: Option<PathBuf>,
+    /// Fixed time for tests; `None` uses the system clock.
+    clock: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl PolicyEngine {
@@ -1072,7 +1545,18 @@ impl PolicyEngine {
             agents_denied: None,
             rate_limits: Mutex::new(HashMap::new()),
             rate_state_dir: None,
+            clock: None,
         }
+    }
+
+    /// Evaluate time-limited grants at a fixed time instead of the system
+    /// clock (tests and reproducible benchmarks).
+    pub fn set_clock(&mut self, now: Option<chrono::DateTime<chrono::Utc>>) {
+        self.clock = now;
+    }
+
+    pub(crate) fn now(&self) -> chrono::DateTime<chrono::Utc> {
+        self.clock.unwrap_or_else(chrono::Utc::now)
     }
 
     fn default_entry(name: &str) -> AgentPolicy {
@@ -1199,45 +1683,104 @@ impl PolicyEngine {
     /// agents need a rule matching the full (vault, key, destination, name,
     /// environment, team) tuple, plus any legacy key/destination lists.
     pub fn sync_allowed(&self, ctx: &CallerContext, req: &SyncRequest<'_>) -> Result<()> {
+        match self.sync_denial(ctx, Operation::SecretSync, req) {
+            None => Ok(()),
+            Some(decision) => Err(VaultError::Policy(decision.reason)),
+        }
+    }
+
+    /// Complete the decision for an outbound copy: besides the operation
+    /// itself, an agent needs a sync rule for this exact key and
+    /// destination. A narrowing list or layer that excludes the copy, or
+    /// `forbid_global_key`, puts it beyond an approval.
+    pub fn decide_sync(
+        &self,
+        ctx: &CallerContext,
+        op: Operation,
+        req: &SyncRequest<'_>,
+        operation: PolicyDecision,
+    ) -> PolicyDecision {
+        // An agent the owner keeps off the global API key cannot copy it
+        // into CI either.
+        if req.key == "CLOUDFLARE_API_KEY" && self.forbids_global_key(ctx) {
+            return PolicyDecision::deny(
+                DecisionBasis::DenyRule,
+                op,
+                format!(
+                    "🚫 Permission denied: the owner policy forbids agent '{}' the Cloudflare global API key (forbid_global_key); it cannot be synced out of vault '{}'. Sync a scoped CLOUDFLARE_API_TOKEN instead.",
+                    Self::agent_name(ctx),
+                    req.vault
+                ),
+                None,
+            );
+        }
+        match self.sync_denial(ctx, op, req) {
+            None => operation,
+            Some(denial) if operation.allowed => denial,
+            Some(denial) if !denial.only_grant_missing => operation.beyond_approval(),
+            Some(_) => operation,
+        }
+    }
+
+    fn sync_denial(
+        &self,
+        ctx: &CallerContext,
+        op: Operation,
+        req: &SyncRequest<'_>,
+    ) -> Option<PolicyDecision> {
         if ctx.caller == Caller::Human {
-            return Ok(());
+            return None;
         }
         let name = ctx.agent_name.as_deref().unwrap_or("unknown");
         if let Some(reason) = &self.agents_denied {
-            return Err(VaultError::Policy(reason.clone()));
+            return Some(PolicyDecision::deny(
+                DecisionBasis::AgentsDisabled,
+                op,
+                reason.clone(),
+                None,
+            ));
         }
         let policy = self.base_policy(name);
+        let command = format!(
+            "VAULTLY_HUMAN_MODE=1 vaultly policy grant {name} --op {} --vault {} --sync-key {} --sync-dest {}{}{}",
+            op.as_str(),
+            req.vault,
+            req.key,
+            req.destination,
+            if req.name != req.key { format!(" --sync-name {}", req.name) } else { String::new() },
+            req.environment.map(|e| format!(" --sync-env {e}")).unwrap_or_default(),
+        );
         let denied = || {
-            VaultError::Policy(format!(
-                "🚫 Permission denied: agent '{name}' has no sync rule for vault '{}' key '{}' -> '{}' (name '{}', environment '{}'{}). The owner can add one with: VAULTLY_HUMAN_MODE=1 vaultly policy grant {name} --op <github_sync|secret_sync> --vault {} --sync-key {} --sync-dest {}{}{}",
-                req.vault,
-                req.key,
-                req.destination,
-                req.name,
-                req.environment.unwrap_or("-"),
-                req.team.map(|t| format!(", team '{t}'")).unwrap_or_default(),
-                req.vault,
-                req.key,
-                req.destination,
-                if req.name != req.key { format!(" --sync-name {}", req.name) } else { String::new() },
-                req.environment.map(|e| format!(" --sync-env {e}")).unwrap_or_default(),
-            ))
+            PolicyDecision::deny(
+                DecisionBasis::NoSyncRule,
+                op,
+                format!(
+                    "🚫 Permission denied: agent '{name}' has no sync rule for vault '{}' key '{}' -> '{}' (name '{}', environment '{}'{}). The owner can add one with: {command}",
+                    req.vault,
+                    req.key,
+                    req.destination,
+                    req.name,
+                    req.environment.unwrap_or("-"),
+                    req.team.map(|t| format!(", team '{t}'")).unwrap_or_default(),
+                ),
+                Some(command.clone()),
+            )
         };
-        if !Self::sync_lists_allow(policy, req) || !policy.sync_rules.iter().any(|r| r.matches(req))
-        {
-            return Err(denied());
+        let narrowed = !Self::sync_lists_allow(policy, req)
+            || self.restrictions.iter().any(|(_, layer)| {
+                layer
+                    .get(name)
+                    .or_else(|| layer.get("*"))
+                    .is_some_and(|restriction| {
+                        !Self::sync_lists_allow(restriction, req)
+                            || (!restriction.sync_rules.is_empty()
+                                && !restriction.sync_rules.iter().any(|r| r.matches(req)))
+                    })
+            });
+        if narrowed {
+            return Some(denied().beyond_approval());
         }
-        for (_, layer) in &self.restrictions {
-            if let Some(restriction) = layer.get(name).or_else(|| layer.get("*")) {
-                if !Self::sync_lists_allow(restriction, req)
-                    || (!restriction.sync_rules.is_empty()
-                        && !restriction.sync_rules.iter().any(|r| r.matches(req)))
-                {
-                    return Err(denied());
-                }
-            }
-        }
-        Ok(())
+        (!policy.sync_rules.iter().any(|r| r.matches(req))).then(denied)
     }
 
     /// Legacy narrowing lists (`allowed_sync_keys`, `allowed_sync_destinations`).
@@ -1261,6 +1804,11 @@ impl PolicyEngine {
         let mut out: Vec<AgentPolicy> = self.policies.values().cloned().collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The entry that decides for this caller: its own, else `*`.
+    pub fn entry_for(&self, ctx: &CallerContext) -> &AgentPolicy {
+        self.base_policy(Self::agent_name(ctx))
     }
 
     /// Why agent operations are currently denied wholesale, if they are.
@@ -1289,28 +1837,161 @@ impl PolicyEngine {
     /// Side-effect-free permission check: never consumes rate-limit budget.
     /// Use it to filter lists or report capabilities.
     pub fn authorize(&self, ctx: &CallerContext, op: Operation, vault_name: &str) -> Result<()> {
+        let decision = self.decide(ctx, op, vault_name, None);
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(VaultError::Policy(decision.reason))
+        }
+    }
+
+    /// Evaluate one operation and explain the result. `target` is the
+    /// deployment target the operation is about, when there is one: only
+    /// then can a target-limited grant match. Order: owner, disabled agents,
+    /// deny rules, base grants, roles, then every narrowing layer.
+    pub fn decide(
+        &self,
+        ctx: &CallerContext,
+        op: Operation,
+        vault_name: &str,
+        target: Option<&str>,
+    ) -> PolicyDecision {
         // The owner can do everything (they have the password). Only an
         // explicit owner context gets here: there is no implicit default.
         if ctx.caller == Caller::Human {
-            return Ok(());
+            return PolicyDecision::allow(
+                DecisionBasis::Owner,
+                "The vault owner is not subject to agent policy.".into(),
+                None,
+            );
         }
         if let Some(reason) = &self.agents_denied {
-            return Err(VaultError::Policy(reason.clone()));
+            return PolicyDecision::deny(DecisionBasis::AgentsDisabled, op, reason.clone(), None);
         }
         let agent_name = Self::agent_name(ctx);
-        Self::check_policy(
-            self.base_policy(agent_name),
-            agent_name,
-            op,
-            vault_name,
-            None,
-        )?;
+        let now = self.now();
+        if let Some(denial) = self.deny_rule(agent_name, op, vault_name) {
+            return denial;
+        }
+        let base = self.base_policy(agent_name);
+        let mut decision = Self::check_policy(base, agent_name, op, vault_name, target, now, None);
+        if decision.basis == DecisionBasis::AgentGrant && !self.owner_names.contains(&base.name) {
+            decision.basis = DecisionBasis::BuiltInDefault;
+        }
         for (layer, entries) in &self.restrictions {
             if let Some(restriction) = entries.get(agent_name).or_else(|| entries.get("*")) {
-                Self::check_policy(restriction, agent_name, op, vault_name, Some(layer))?;
+                let narrowed = Self::check_policy(
+                    restriction,
+                    agent_name,
+                    op,
+                    vault_name,
+                    target,
+                    now,
+                    Some(layer),
+                );
+                if !narrowed.allowed {
+                    return if decision.allowed {
+                        narrowed
+                    } else {
+                        decision.beyond_approval()
+                    };
+                }
             }
         }
-        Ok(())
+        if !decision.allowed {
+            return decision;
+        }
+        decision.reason = format!(
+            "Agent '{agent_name}' may perform '{}' on vault '{vault_name}'{} ({}).",
+            op.as_str(),
+            target
+                .map(|t| format!(" for target '{t}'"))
+                .unwrap_or_default(),
+            match decision.basis {
+                DecisionBasis::BuiltInDefault => "built-in default".to_string(),
+                DecisionBasis::VaultGrant => "granted on this vault".to_string(),
+                DecisionBasis::ScopedGrant => match &decision.expires_at {
+                    Some(at) => format!("limited grant, until {at}"),
+                    None => "limited grant".to_string(),
+                },
+                _ => "granted agent-wide".to_string(),
+            }
+        );
+        decision
+    }
+
+    /// An explicit owner deny rule for this agent, the `*` entry, or any
+    /// narrowing layer. Deny rules are checked first and always win.
+    fn deny_rule(&self, agent_name: &str, op: Operation, vault: &str) -> Option<PolicyDecision> {
+        let denies = |policy: &AgentPolicy| {
+            [vault, "*"].iter().any(|scope| {
+                policy
+                    .denied_operations
+                    .get(*scope)
+                    .is_some_and(|ops| ops_allowed(ops, op))
+            })
+        };
+        let owner_entries = || {
+            [agent_name, "*"]
+                .into_iter()
+                .filter_map(|name| self.policies.get(name))
+        };
+        if let Some(policy) = owner_entries().find(|p| p.blocked) {
+            return Some(PolicyDecision::deny(
+                DecisionBasis::Blocked,
+                op,
+                format!(
+                    "🚫 Permission denied: the owner blocked {}. No operation is possible until the owner unblocks it.",
+                    if policy.name == "*" {
+                        "every agent".to_string()
+                    } else {
+                        format!("agent '{agent_name}'")
+                    }
+                ),
+                Some(format!(
+                    "VAULTLY_HUMAN_MODE=1 vaultly agent unblock '{}'",
+                    policy.name
+                )),
+            ));
+        }
+        if let Some(policy) = owner_entries().find(|p| denies(p)) {
+            let scoped = policy
+                .denied_operations
+                .get(vault)
+                .is_some_and(|ops| ops_allowed(ops, op));
+            return Some(PolicyDecision::deny(
+                DecisionBasis::DenyRule,
+                op,
+                format!(
+                    "🚫 Permission denied: an owner deny rule (entry '{}') forbids agent '{agent_name}' to perform '{}' on vault '{vault}'. Grants and approvals do not override it.",
+                    policy.name,
+                    op.as_str(),
+                ),
+                Some(format!(
+                    "VAULTLY_HUMAN_MODE=1 vaultly policy deny '{}' --op {}{} --remove",
+                    policy.name,
+                    op.as_str(),
+                    if scoped { format!(" --vault {vault}") } else { String::new() }
+                )),
+            ));
+        }
+        for (_, entries) in &self.restrictions {
+            let mut layer = [agent_name, "*"]
+                .into_iter()
+                .filter_map(|name| entries.get(name));
+            if layer.any(|policy| policy.blocked || denies(policy)) {
+                return Some(PolicyDecision::deny(
+                    DecisionBasis::DenyRule,
+                    op,
+                    format!(
+                        "🚫 Permission denied: a deny rule in a narrowing policy layer forbids agent '{agent_name}' to perform '{}' on vault '{vault}'.",
+                        op.as_str()
+                    ),
+                    None,
+                ));
+            }
+        }
+        None
     }
 
     /// May this agent list vaults at all? (`list` granted agent-wide or on
@@ -1323,11 +2004,17 @@ impl PolicyEngine {
             return Err(VaultError::Policy(reason.clone()));
         }
         let agent_name = Self::agent_name(ctx);
+        if let Some(denial) = self.deny_rule(agent_name, Operation::List, "*") {
+            return Err(VaultError::Policy(denial.reason));
+        }
         let can_list = |p: &AgentPolicy| {
             ops_allowed(&p.allowed_operations, Operation::List)
                 || p.vault_operations
                     .values()
                     .any(|ops| ops_allowed(ops, Operation::List))
+                || p.scoped_grants
+                    .iter()
+                    .any(|g| g.operation == Operation::List && g.is_active(self.now()))
         };
         let base = self.base_policy(agent_name);
         let mut ok = can_list(base);
@@ -1397,20 +2084,24 @@ impl PolicyEngine {
         self.check_rate_limit(agent_name, max_per_minute)
     }
 
-    /// Operation, vault and per-vault role checks for one policy.
+    /// Operation, vault, scoped-grant and per-vault role checks for one
+    /// policy.
     fn check_policy(
         policy: &AgentPolicy,
         agent_name: &str,
         op: Operation,
         vault_name: &str,
+        target: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
         layer: Option<&Layer>,
-    ) -> Result<()> {
+    ) -> PolicyDecision {
+        let grant_command = format!(
+            "VAULTLY_HUMAN_MODE=1 vaultly policy grant {agent_name} --op {} --vault {vault_name}",
+            op.as_str()
+        );
         let hint = |what: &str| {
             match layer {
-            None => format!(
-                " The owner can grant it with: VAULTLY_HUMAN_MODE=1 vaultly policy grant {agent_name} --op {} --vault {vault_name}",
-                op.as_str()
-            ),
+            None => format!(" The owner can grant it with: {grant_command}"),
             Some(Layer::Env) => format!(
                 " The {what} is narrowed by the VAULTLY_AGENT_POLICY file in this process's environment."
             ),
@@ -1419,79 +2110,181 @@ impl PolicyEngine {
             ),
         }
         };
+        // A denial from a narrowing layer is about that layer: no grant or
+        // approval can lift it.
+        let role_denial = Self::role_denial(policy, agent_name, op, vault_name);
+        let deny = |basis: DecisionBasis, reason: String| match layer {
+            None => {
+                let decision = PolicyDecision::deny(basis, op, reason, Some(grant_command.clone()));
+                match role_denial {
+                    Some(_) => decision.beyond_approval(),
+                    None => decision,
+                }
+            }
+            Some(Layer::Env) => {
+                PolicyDecision::deny(DecisionBasis::EnvironmentRestriction, op, reason, None)
+            }
+            Some(Layer::UnverifiedOwner) => PolicyDecision::deny(
+                DecisionBasis::UnsealedPolicy,
+                op,
+                reason,
+                Some("VAULTLY_HUMAN_MODE=1 vaultly policy seal".into()),
+            ),
+        };
         let global_op = ops_allowed(&policy.allowed_operations, op);
         let vault_listed = match &policy.allowed_vaults {
             AllowedVaults::All => true,
             AllowedVaults::List(vaults) => vaults.iter().any(|v| v == vault_name),
         };
-        let scoped_op = policy
+        let vault_op = policy
             .vault_operations
             .get(vault_name)
             .is_some_and(|ops| ops_allowed(ops, op));
-        if !((global_op && vault_listed) || scoped_op) {
+        let mut allowed = None;
+        if global_op && vault_listed {
+            allowed = Some((DecisionBasis::AgentGrant, None));
+        } else if vault_op {
+            allowed = Some((DecisionBasis::VaultGrant, None));
+        } else {
+            // The longest-lived matching grant decides the reported expiry.
+            let mut best: Option<&ScopedGrant> = None;
+            for grant in policy
+                .scoped_grants
+                .iter()
+                .filter(|g| g.is_about(op, vault_name, target) && g.is_active(now))
+            {
+                best = match best {
+                    Some(current)
+                        if current.expires_at.is_none()
+                            || (grant.expires_at.is_some()
+                                && grant.expires_at <= current.expires_at) =>
+                    {
+                        Some(current)
+                    }
+                    _ => Some(grant),
+                };
+            }
+            if let Some(grant) = best {
+                allowed = Some((DecisionBasis::ScopedGrant, grant.expires_at.clone()));
+            }
+        }
+        let Some((basis, expires_at)) = allowed else {
+            // Say what is wrong with a grant that almost matches before
+            // falling back to the generic text.
+            if let Some(expired) = policy
+                .scoped_grants
+                .iter()
+                .filter(|g| g.is_about(op, vault_name, target) && !g.is_active(now))
+                .filter_map(|g| g.expires_at.as_deref())
+                .max()
+            {
+                return deny(
+                    DecisionBasis::GrantExpired,
+                    format!(
+                        "🚫 Permission denied: the grant that let agent '{agent_name}' perform '{}' on vault '{vault_name}' expired at {expired}.{}",
+                        op.as_str(),
+                        hint("operation")
+                    ),
+                );
+            }
+            let other_targets: Vec<&str> = policy
+                .scoped_grants
+                .iter()
+                .filter(|g| {
+                    g.operation == op
+                        && g.vault == vault_name
+                        && !g.targets.is_empty()
+                        && g.is_active(now)
+                })
+                .flat_map(|g| g.targets.iter().map(String::as_str))
+                .collect();
+            if !other_targets.is_empty() {
+                return deny(
+                    DecisionBasis::TargetNotCovered,
+                    format!(
+                        "🚫 Permission denied: agent '{agent_name}' may perform '{}' on vault '{vault_name}' only for: {}{}.{}",
+                        op.as_str(),
+                        other_targets.join(", "),
+                        target
+                            .map(|t| format!("; '{t}' is not covered"))
+                            .unwrap_or_default(),
+                        hint("operation")
+                    ),
+                );
+            }
             if !global_op {
                 let scoped_note = policy
                     .vault_operations
                     .get(vault_name)
                     .map(|ops| format!(" (plus on '{vault_name}': {})", allowed_ops_str(ops)))
                     .unwrap_or_default();
-                return Err(VaultError::Policy(format!(
-                    "🚫 Permission denied: agent '{}' cannot perform '{}' on vault '{}'. Allowed: {}{}.{}",
-                    agent_name,
-                    op.as_str(),
-                    vault_name,
-                    allowed_ops_str(&policy.allowed_operations),
-                    scoped_note,
-                    hint("operation")
-                )));
+                return deny(
+                    DecisionBasis::NotGranted,
+                    format!(
+                        "🚫 Permission denied: agent '{}' cannot perform '{}' on vault '{}'. Allowed: {}{}.{}",
+                        agent_name,
+                        op.as_str(),
+                        vault_name,
+                        allowed_ops_str(&policy.allowed_operations),
+                        scoped_note,
+                        hint("operation")
+                    ),
+                );
             }
-            let AllowedVaults::List(vaults) = &policy.allowed_vaults else {
-                unreachable!("vault_listed is true for AllowedVaults::All")
+            let vaults = match &policy.allowed_vaults {
+                AllowedVaults::List(vaults) if !vaults.is_empty() => vaults.join(", "),
+                _ => "(none)".to_string(),
             };
-            return Err(VaultError::Policy(format!(
-                "🚫 Permission denied: agent '{}' cannot access vault '{}'. Allowed: {}.{}",
-                agent_name,
-                vault_name,
-                if vaults.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    vaults.join(", ")
-                },
-                hint("vault")
-            )));
-        }
+            return deny(
+                DecisionBasis::VaultNotAllowed,
+                format!(
+                    "🚫 Permission denied: agent '{}' cannot access vault '{}'. Allowed: {}.{}",
+                    agent_name,
+                    vault_name,
+                    vaults,
+                    hint("vault")
+                ),
+            );
+        };
 
-        // Per-vault role scoping: an assigned role further narrows the ops
-        // this agent may perform on this specific vault. Role keys match
-        // case-insensitively, so a case variant of a role-restricted vault
-        // name (one file on case-insensitive filesystems) is narrowed too.
-        let role = policy.vault_roles.get(vault_name).or_else(|| {
+        match role_denial {
+            Some(reason) => PolicyDecision::deny(DecisionBasis::Role, op, reason, None),
+            None => PolicyDecision::allow(basis, String::new(), expires_at),
+        }
+    }
+
+    /// Per-vault role scoping: an assigned role further narrows the ops an
+    /// agent may perform on one vault. Role keys match case-insensitively, so
+    /// a case variant of a role-restricted vault name (one file on
+    /// case-insensitive filesystems) is narrowed too.
+    fn role_denial(
+        policy: &AgentPolicy,
+        agent_name: &str,
+        op: Operation,
+        vault_name: &str,
+    ) -> Option<String> {
+        let role_name = policy.vault_roles.get(vault_name).or_else(|| {
             policy
                 .vault_roles
                 .iter()
                 .find(|(v, _)| v.eq_ignore_ascii_case(vault_name))
                 .map(|(_, r)| r)
-        });
-        if let Some(role_name) = role {
-            let role_ops = policy.roles.get(role_name).ok_or_else(|| {
-                VaultError::Policy(format!(
-                    "🚫 Agent '{}' has role '{}' assigned to vault '{}' but no such role is defined.",
-                    agent_name, role_name, vault_name
-                ))
-            })?;
-            if !ops_allowed(role_ops, op) {
-                return Err(VaultError::Policy(format!(
-                    "🚫 Permission denied: agent '{}' role '{}' cannot perform '{}' on vault '{}'. Allowed: {}",
-                    agent_name,
-                    role_name,
-                    op.as_str(),
-                    vault_name,
-                    allowed_ops_str(role_ops)
-                )));
-            }
-        }
-
-        Ok(())
+        })?;
+        let Some(role_ops) = policy.roles.get(role_name) else {
+            return Some(format!(
+                "🚫 Agent '{agent_name}' has role '{role_name}' assigned to vault '{vault_name}' but no such role is defined."
+            ));
+        };
+        (!ops_allowed(role_ops, op)).then(|| {
+            format!(
+                "🚫 Permission denied: agent '{}' role '{}' cannot perform '{}' on vault '{}'. Allowed: {}",
+                agent_name,
+                role_name,
+                op.as_str(),
+                vault_name,
+                allowed_ops_str(role_ops)
+            )
+        })
     }
 
     fn rate_limit_error(agent_name: &str, count: usize, max_per_minute: u32) -> VaultError {
@@ -1610,13 +2403,41 @@ impl AgentPolicy {
             AllowedVaults::List(v) if v.is_empty() => "no vaults".to_string(),
             AllowedVaults::List(v) => v.join(", "),
         };
-        let mut lines = vec![format!(
+        let mut lines = Vec::new();
+        if self.blocked {
+            lines.push("BLOCKED: every operation is refused".to_string());
+        }
+        lines.push(format!(
             "{vaults}: {}",
             allowed_ops_str(&self.allowed_operations)
-        )];
+        ));
         for (vault, ops) in &self.vault_operations {
             lines.push(format!(
                 "{vault} (this vault only): +{}",
+                allowed_ops_str(ops)
+            ));
+        }
+        for grant in &self.scoped_grants {
+            lines.push(format!(
+                "{} ({}{}): +{}",
+                grant.vault,
+                if grant.targets.is_empty() {
+                    "every target".to_string()
+                } else {
+                    format!("only {}", grant.targets.join(", "))
+                },
+                match &grant.expires_at {
+                    Some(at) if grant.is_active(chrono::Utc::now()) => format!(", until {at}"),
+                    Some(at) => format!(", EXPIRED {at}"),
+                    None => String::new(),
+                },
+                grant.operation.as_str()
+            ));
+        }
+        for (vault, ops) in &self.denied_operations {
+            lines.push(format!(
+                "{}: DENIED {}",
+                if vault == "*" { "every vault" } else { vault },
                 allowed_ops_str(ops)
             ));
         }
@@ -1843,6 +2664,7 @@ mod tests {
                 allowed_sync_destinations: None,
                 forbid_global_key: false,
                 created_at: String::new(),
+                ..Default::default()
             }),
         );
         let a = agent("busy");
@@ -2484,5 +3306,272 @@ mod tests {
         assert_eq!(json["forbid_global_key"], serde_json::json!(true));
         let plain = serde_json::to_value(AgentPolicy::default()).unwrap();
         assert!(plain.get("forbid_global_key").is_none());
+    }
+
+    fn at(ts: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// Engine with one sealed owner policy, evaluated at a fixed time.
+    fn owner_engine(json: serde_json::Value, now: &str) -> PolicyEngine {
+        let mut engine = PolicyEngine::new();
+        engine.set_owner_policies(
+            parse_policy_bytes(json.to_string().as_bytes(), "test").expect("valid policy"),
+        );
+        engine.set_clock(Some(at(now)));
+        engine
+    }
+
+    /// Expected decisions, written down independently of the evaluation code.
+    /// Columns: agent, operation, vault, target, expected basis.
+    #[test]
+    fn expected_decision_table() {
+        let engine = owner_engine(
+            serde_json::json!({
+                "docs-agent": {
+                    "allowed_vaults": ["docs"],
+                    "allowed_operations": ["list", "read_keys"]
+                },
+                "dev-agent": {
+                    "allowed_vaults": ["app-dev"],
+                    "allowed_operations": ["list", "read_keys", "write", "cf_api"]
+                },
+                "deploy-agent": {
+                    "allowed_vaults": ["app-prod"],
+                    "allowed_operations": ["list", "read_keys", "cf_api"],
+                    "scoped_grants": [
+                        {"operation": "deploy", "vault": "app-prod", "targets": ["site-staging"]},
+                        {"operation": "run", "vault": "app-prod", "expires_at": "2026-12-22T12:00:00Z"},
+                        {"operation": "cf_write", "vault": "app-prod", "expires_at": "2026-12-22T09:00:00Z"}
+                    ]
+                },
+                "ci-agent": {
+                    "allowed_vaults": ["app-prod"],
+                    "allowed_operations": ["list", "deploy", "delete"],
+                    "denied_operations": {"app-prod": ["delete"]}
+                },
+                "*": {
+                    "allowed_operations": ["list", "read_keys", "write", "delete", "cf_api"],
+                    "denied_operations": {"payroll": "*", "*": ["export_encrypted"]}
+                }
+            }),
+            "2026-12-22T10:00:00Z",
+        );
+        use DecisionBasis as B;
+        use Operation as O;
+        #[rustfmt::skip]
+        let table: &[(&str, O, &str, Option<&str>, B)] = &[
+            // Read-only documentation agent.
+            ("docs-agent", O::ReadKeys, "docs", None, B::AgentGrant),
+            ("docs-agent", O::Write, "docs", None, B::NotGranted),
+            ("docs-agent", O::ReadKeys, "app-prod", None, B::VaultNotAllowed),
+            ("docs-agent", O::ReadValue, "docs", None, B::NotGranted),
+            // Development agent: its own vault only, no deploy.
+            ("dev-agent", O::Write, "app-dev", None, B::AgentGrant),
+            ("dev-agent", O::Write, "app-prod", None, B::VaultNotAllowed),
+            ("dev-agent", O::Deploy, "app-dev", Some("site-dev"), B::NotGranted),
+            // Deployment agent: one target, a window, and an ended window.
+            ("deploy-agent", O::Deploy, "app-prod", Some("site-staging"), B::ScopedGrant),
+            ("deploy-agent", O::Deploy, "app-prod", Some("site-prod"), B::TargetNotCovered),
+            ("deploy-agent", O::Deploy, "app-prod", None, B::TargetNotCovered),
+            ("deploy-agent", O::Run, "app-prod", Some("site-prod"), B::ScopedGrant),
+            ("deploy-agent", O::CfWrite, "app-prod", None, B::GrantExpired),
+            ("deploy-agent", O::Deploy, "app-dev", Some("site-staging"), B::NotGranted),
+            // CI identity: a deny rule beats the agent-wide grant.
+            ("ci-agent", O::Deploy, "app-prod", Some("site-prod"), B::AgentGrant),
+            ("ci-agent", O::Delete, "app-prod", None, B::DenyRule),
+            // Deny rules in the default entry reach agents with their own entry.
+            ("docs-agent", O::List, "payroll", None, B::DenyRule),
+            ("ci-agent", O::ExportEncrypted, "app-prod", None, B::DenyRule),
+            // An agent without an entry falls back to the default entry.
+            ("someone-else", O::Write, "docs", None, B::AgentGrant),
+            ("someone-else", O::Deploy, "docs", None, B::NotGranted),
+            ("someone-else", O::Write, "payroll", None, B::DenyRule),
+        ];
+        for (name, op, vault, target, expected) in table {
+            let decision = engine.decide(&agent(name), *op, vault, *target);
+            assert_eq!(
+                decision.basis,
+                *expected,
+                "{name} {} {vault} {target:?}: {}",
+                op.as_str(),
+                decision.reason
+            );
+            let should_allow = matches!(
+                expected,
+                B::AgentGrant | B::VaultGrant | B::ScopedGrant | B::BuiltInDefault
+            );
+            assert_eq!(decision.allowed, should_allow);
+            // Only a missing grant for an approvable operation can be filled
+            // by an approval: never a read of a stored value, never a write.
+            assert_eq!(
+                decision.approval_can_help,
+                matches!(
+                    expected,
+                    B::NotGranted | B::VaultNotAllowed | B::GrantExpired | B::TargetNotCovered
+                ) && matches!(op, O::Deploy | O::Run | O::CfWrite | O::ExportEncrypted)
+            );
+            if *expected != B::DenyRule && !should_allow {
+                assert!(decision.owner_command.is_some());
+            }
+        }
+        // The owner is never subject to agent rules, not even deny rules.
+        let owner = engine.decide(CallerContext::owner(), O::ReadValue, "payroll", None);
+        assert_eq!((owner.allowed, owner.basis), (true, B::Owner));
+    }
+
+    #[test]
+    fn time_limited_grant_ends_exactly_at_its_expiry() {
+        let policy = serde_json::json!({
+            "mcp-agent": {
+                "allowed_vaults": ["site"],
+                "allowed_operations": ["list"],
+                "scoped_grants": [
+                    {"operation": "deploy", "vault": "site", "expires_at": "2026-12-22T10:00:00Z"}
+                ]
+            }
+        });
+        let mut engine = owner_engine(policy, "2026-12-22T09:59:59Z");
+        let ctx = agent(MCP_AGENT);
+        let before = engine.decide(&ctx, Operation::Deploy, "site", None);
+        assert!(before.allowed);
+        assert_eq!(before.expires_at.as_deref(), Some("2026-12-22T10:00:00Z"));
+        for (now, allowed) in [
+            ("2026-12-22T10:00:00Z", false),
+            ("2026-12-22T10:00:01Z", false),
+            ("2026-12-22T09:59:59.999Z", true),
+        ] {
+            engine.set_clock(Some(at(now)));
+            assert_eq!(
+                engine.authorize(&ctx, Operation::Deploy, "site").is_ok(),
+                allowed,
+                "{now}"
+            );
+        }
+        engine.set_clock(Some(at("2026-12-23T00:00:00Z")));
+        let denied = engine
+            .authorize(&ctx, Operation::Deploy, "site")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            denied.contains("expired at 2026-12-22T10:00:00Z"),
+            "{denied}"
+        );
+        assert!(denied.contains("policy grant mcp-agent --op deploy --vault site"));
+    }
+
+    #[test]
+    fn scoped_grant_editing_replaces_revokes_and_prunes() {
+        let mut agents = serde_json::Map::new();
+        let grant = |expires: Option<&str>, targets: &[&str]| ScopedGrant {
+            operation: Operation::Deploy,
+            vault: "site".into(),
+            targets: targets.iter().map(|t| t.to_string()).collect(),
+            expires_at: expires.map(str::to_string),
+        };
+        add_scoped_grant(&mut agents, "a", grant(Some("2026-12-22T10:00:00Z"), &[])).unwrap();
+        // Same scope: the window is replaced, not duplicated.
+        add_scoped_grant(&mut agents, "a", grant(Some("2026-12-22T11:00:00Z"), &[])).unwrap();
+        add_scoped_grant(&mut agents, "a", grant(None, &["staging"])).unwrap();
+        let list = agents["a"]["scoped_grants"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["expires_at"], "2026-12-22T11:00:00Z");
+        // The edited document still parses under the strict schema.
+        let raw = policy_object_bytes(&agents).unwrap();
+        assert_eq!(
+            parse_policy_bytes(&raw, "t").unwrap()[0]
+                .scoped_grants
+                .len(),
+            2
+        );
+
+        prune_expired_grants(
+            &mut agents,
+            at("2026-12-22T11:30:00Z"),
+            chrono::Duration::hours(1),
+        );
+        assert_eq!(agents["a"]["scoped_grants"].as_array().unwrap().len(), 2);
+        prune_expired_grants(
+            &mut agents,
+            at("2026-12-22T12:00:01Z"),
+            chrono::Duration::hours(1),
+        );
+        assert_eq!(agents["a"]["scoped_grants"].as_array().unwrap().len(), 1);
+
+        assert!(revoke_operation(&mut agents, "a", Operation::Deploy).unwrap());
+        assert!(agents["a"].get("scoped_grants").is_none());
+        // Aliased vault names and malformed expiries are refused.
+        let mut bad = grant(None, &[]);
+        bad.vault = "cf.prod".into();
+        assert!(add_scoped_grant(&mut agents, "a", bad).is_err());
+        let raw = br#"{"a":{"allowed_vaults":[],"scoped_grants":[{"operation":"deploy","vault":"site","expires_at":"tomorrow"}]}}"#;
+        assert!(parse_policy_bytes(raw, "t")
+            .unwrap_err()
+            .to_string()
+            .contains("RFC 3339"));
+    }
+
+    #[test]
+    fn deny_rules_are_added_and_removed_without_widening() {
+        let mut agents = serde_json::Map::new();
+        assert!(deny_operation(&mut agents, "a", Operation::Write, Some("prod")).unwrap());
+        assert!(!deny_operation(&mut agents, "a", Operation::Write, Some("prod")).unwrap());
+        let raw = policy_object_bytes(&agents).unwrap();
+        let mut engine = PolicyEngine::new();
+        engine.set_owner_policies(parse_policy_bytes(&raw, "t").unwrap());
+        let ctx = agent("a");
+        assert!(engine.authorize(&ctx, Operation::Write, "prod").is_err());
+        assert!(engine.authorize(&ctx, Operation::Write, "dev").is_ok());
+        assert!(engine.authorize(&ctx, Operation::Deploy, "dev").is_err());
+        assert!(!remove_deny_rule(&mut agents, "a", Operation::Write, None).unwrap());
+        assert!(remove_deny_rule(&mut agents, "a", Operation::Write, Some("prod")).unwrap());
+        let raw = policy_object_bytes(&agents).unwrap();
+        engine.set_owner_policies(parse_policy_bytes(&raw, "t").unwrap());
+        assert!(engine.authorize(&ctx, Operation::Write, "prod").is_ok());
+    }
+
+    #[test]
+    fn a_deny_rule_for_every_agent_ends_for_every_agent() {
+        let mut agents = serde_json::Map::new();
+        assert!(deny_operation(&mut agents, "*", Operation::Write, None).unwrap());
+        // The new entry starts from `*`, without a copy of its rule.
+        grant_operation(&mut agents, "a", Operation::Deploy, Some("prod")).unwrap();
+        let mut engine = PolicyEngine::new();
+        let mut may_write = |agents: &serde_json::Map<String, serde_json::Value>| {
+            let raw = policy_object_bytes(agents).unwrap();
+            engine.set_owner_policies(parse_policy_bytes(&raw, "t").unwrap());
+            engine
+                .authorize(&agent("a"), Operation::Write, "prod")
+                .is_ok()
+        };
+        assert!(!may_write(&agents));
+        assert!(remove_deny_rule(&mut agents, "*", Operation::Write, None).unwrap());
+        assert!(may_write(&agents));
+    }
+
+    #[test]
+    fn narrowing_layers_cannot_be_lifted_by_grants_or_approvals() {
+        let (_dir, path) = write_policy_file(
+            r#"{"mcp-agent":{"allowed_vaults":"*","allowed_operations":["list"],
+                "scoped_grants":[{"operation":"cf_write","vault":"site"}]}}"#,
+        );
+        let mut engine = owner_engine(
+            serde_json::json!({"mcp-agent": {
+                "allowed_vaults": "*",
+                "allowed_operations": ["list", "deploy"]
+            }}),
+            "2026-12-22T10:00:00Z",
+        );
+        engine.load_restrictions(&path).unwrap();
+        let ctx = agent(MCP_AGENT);
+        // The layer adds a grant the owner never made: it must not count.
+        let widened = engine.decide(&ctx, Operation::CfWrite, "site", None);
+        assert_eq!(widened.basis, DecisionBasis::NotGranted);
+        // The layer omits `deploy`: denied, and no approval can lift that.
+        let narrowed = engine.decide(&ctx, Operation::Deploy, "site", None);
+        assert_eq!(narrowed.basis, DecisionBasis::EnvironmentRestriction);
+        assert!(!narrowed.approval_can_help && narrowed.owner_command.is_none());
     }
 }

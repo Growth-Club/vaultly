@@ -5,7 +5,7 @@ import { REPO_URL, pageMetadata } from "@/lib/site";
 
 export const metadata = pageMetadata({
   title: "Pricing",
-  description: "Vaultly CLI and Vaultly Platform are free, MIT-licensed and self-hosted. Team features such as shared vaults and SSO are on the roadmap, with no pricing yet.",
+  description: "Vaultly CLI and Vaultly Platform are free, MIT-licensed and run on your own machines. There are no paid tiers.",
   path: "/pricing/",
 });
 
@@ -17,11 +17,11 @@ const tiers = [
   },
   {
     name: "Vaultly Platform", price: "Free", desc: "MIT licensed. Self-host it with Docker Compose or on Cloudflare Workers.",
-    items: ["Service health and version", "Viewer token for status checks", "Admin token for team audit events", "Persistent audit event log"],
+    items: ["Shared event log", "List of vault names (on Cloudflare)", "Viewer and admin tokens", "No endpoint for a credential"],
     cta: { href: "/self-hosted/", label: "Set up Platform" },
   },
   {
-    name: "Roadmap", price: "Not available", desc: "Ideas under consideration. Nothing here ships today and there is no pricing.",
+    name: "Ideas", price: "Not built", desc: "Requests under consideration. None of this exists today, and what ships in Vaultly stays free.",
     items: ["Shared team vaults", "Change approvals", "Longer audit retention", "SSO, SCIM and SAML", "Managed hosting"],
     cta: { href: `${REPO_URL}/issues`, label: "Discuss on GitHub" },
     roadmap: true,
@@ -41,7 +41,7 @@ export default function Pricing() {
                 <p className="price">{t.price}</p>
                 <p>{t.desc}</p>
                 <ul className={t.roadmap ? "plain-list" : "check-list"}>
-                  {t.items.map((i) => <li key={i}>{i}{t.roadmap && <span className="sr-only"> (roadmap)</span>}</li>)}
+                  {t.items.map((i) => <li key={i}>{i}{t.roadmap && <span className="sr-only"> (not built)</span>}</li>)}
                 </ul>
                 {t.cta.href.startsWith("/")
                   ? <Link className="text-link" href={t.cta.href}>{t.cta.label}</Link>

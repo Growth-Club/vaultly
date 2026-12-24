@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{
     create_verifier, decrypt_vault, encrypt_vault, file_version_accepted, generate_salt,
@@ -81,6 +81,11 @@ pub struct VaultStore {
 // process can delete a lock another process still holds. An mtime-based
 // "stale lock" protocol is deliberately not used: killing a live holder and
 // reusing its lock file can never be distinguished from an actually stale one.
+/// The lock itself: held for as long as a process uses the store.
+const STORE_LOCK: &str = ".write.lock";
+/// Held by the process that gets the store next, until it has it.
+const QUEUE_LOCK: &str = ".queue.lock";
+
 thread_local! {
     /// Set while this thread holds the exclusive store lock, so read helpers
     /// called from inside a write transaction do not re-lock themselves.
@@ -238,6 +243,66 @@ pub fn store_dir() -> PathBuf {
 
 fn default_dir() -> PathBuf {
     store_dir()
+}
+
+/// How long to wait for other processes to finish with the store.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn flock(file: &fs::File, mode: libc::c_int) -> std::io::Result<()> {
+    loop {
+        // SAFETY: a plain system call on a descriptor that `file` keeps open.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+/// Lock `file` in `mode`, after lining up in `queue` if there is one.
+fn lock_in_turn(
+    queue: Option<&fs::File>,
+    file: &fs::File,
+    mode: libc::c_int,
+) -> std::io::Result<()> {
+    if let Some(queue) = queue {
+        flock(queue, libc::LOCK_EX | (mode & libc::LOCK_NB))?;
+    }
+    flock(file, mode)?;
+    queue.map_or(Ok(()), |queue| flock(queue, libc::LOCK_UN))
+}
+
+/// Lock `file` in `mode`, waiting while other processes hold it.
+///
+/// A process that writes in a loop leaves the lock free only for microseconds.
+/// Trying again and again misses that, so a thread waits in the kernel. But
+/// the kernel only wakes it, and until it runs, the other process may have
+/// taken the lock again. With the `queue` it cannot: whoever is next holds the
+/// queue until it has the lock, and everybody else lines up behind. If the
+/// lock comes too late, dropping the files gives both back.
+fn wait_for_lock(
+    queue: Option<fs::File>,
+    file: fs::File,
+    mode: libc::c_int,
+) -> std::io::Result<fs::File> {
+    match lock_in_turn(queue.as_ref(), &file, mode | libc::LOCK_NB) {
+        Ok(()) => return Ok(file),
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e),
+        Err(_) => {}
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let locked = lock_in_turn(queue.as_ref(), &file, mode).map(|()| file);
+        let _ = send.send(locked);
+    })?;
+    receive.recv_timeout(LOCK_WAIT).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "another process is using it",
+        ))
+    })
 }
 
 /// Map a lock acquisition failure: a timeout is "store busy", never an
@@ -646,38 +711,22 @@ impl VaultStore {
         &self.dir
     }
 
+    #[cfg(test)]
     fn lock_path(&self) -> PathBuf {
-        self.dir.join(".write.lock")
+        self.dir.join(STORE_LOCK)
     }
 
     /// Acquire the inter-process write lock. The lock file itself is
     /// persistent and is never unlinked — unlinking a lock file is the classic
     /// race where process B deletes the path process A is still guarding. The
     /// kernel owns lock lifetime via the open file description, so a crashed
-    /// holder releases it. We poll `LOCK_EX|LOCK_NB` with the same ~3s budget
-    /// as before rather than blocking forever.
+    /// holder releases it. Waits in turn with the other processes, for up to
+    /// `LOCK_WAIT`.
     fn acquire_lock(&self) -> std::io::Result<WriteLock> {
-        let file = self.open_lock_file()?;
-        let fd = file.as_raw_fd();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(WriteLock { _file: file });
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "timed out acquiring vault write lock",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            return Err(e);
-        }
+        let queue = self.open_lock_file(QUEUE_LOCK)?;
+        let store = self.open_lock_file(STORE_LOCK)?;
+        let file = wait_for_lock(Some(queue), store, libc::LOCK_EX)?;
+        Ok(WriteLock { _file: file })
     }
 
     /// Run a complete read-modify-write transaction while holding the store
@@ -701,16 +750,16 @@ impl VaultStore {
     /// Run `f` under the exclusive store lock, for front-end transactions
     /// over the whole store directory (the `vaultly init` reset). `f` must
     /// re-check any state it decided on before taking the lock, and must not
-    /// remove `.write.lock` itself.
+    /// remove the lock files.
     pub fn with_exclusive_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.with_write_lock(f)
     }
 
-    /// Open (or create) the persistent lock file without following a
+    /// Open (or create) a persistent lock file without following a
     /// symlink, and repair a looser mode on an existing file.
-    fn open_lock_file(&self) -> std::io::Result<fs::File> {
+    fn open_lock_file(&self, name: &str) -> std::io::Result<fs::File> {
         use std::os::unix::fs::PermissionsExt;
-        let path = self.lock_path();
+        let path = self.dir.join(name);
         create_private_dir_all(parent_dir(&path))?;
         let file = fs::OpenOptions::new()
             .read(true)
@@ -725,28 +774,16 @@ impl VaultStore {
     }
 
     /// Acquire a shared lock for read-only vault access. This blocks while a
-    /// rekey or other write transaction is in progress.
-    fn acquire_read_lock(&self) -> std::io::Result<ReadLock> {
-        let file = self.open_lock_file()?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(ReadLock { _file: file });
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "timed out acquiring vault read lock",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            return Err(e);
-        }
+    /// rekey or other write transaction is in progress. A read inside another
+    /// one does not line up: it would wait for a writer that waits for the
+    /// outer read.
+    fn acquire_read_lock(&self, nested: bool) -> std::io::Result<ReadLock> {
+        let queue = match nested {
+            true => None,
+            false => Some(self.open_lock_file(QUEUE_LOCK)?),
+        };
+        let file = wait_for_lock(queue, self.open_lock_file(STORE_LOCK)?, libc::LOCK_SH)?;
+        Ok(ReadLock { _file: file })
     }
 
     fn with_read_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -759,7 +796,7 @@ impl VaultStore {
         });
         let result = {
             let _depth = ReadDepthGuard;
-            let _guard = self.acquire_read_lock().map_err(lock_error)?;
+            let _guard = self.acquire_read_lock(!outermost).map_err(lock_error)?;
             f()
         };
         // Audited after the shared lock is released (the audit append takes
@@ -1613,12 +1650,40 @@ impl VaultStore {
     /// Without this, a write that *creates* a vault has nothing to decrypt
     /// and would silently encrypt it under the stale key. Caller holds the
     /// write lock.
+    ///
+    /// Also refuses while an interrupted restore or rekey waits to be rolled
+    /// back: the next unlock would put its older files over this write.
     fn check_key_unlocked(&self, key: &[u8]) -> Result<()> {
         let config = self.load_config()?;
         if !config.verify_key(key) {
             return Err(VaultError::StaleKey);
         }
+        if self
+            .snapshot_dirs()
+            .iter()
+            .any(|dir| Self::snapshot_will_be_replayed(dir, &config))
+        {
+            return Err(VaultError::RecoveryPending(
+                "an interrupted restore or password change has to be settled first; lock and unlock the store, then try again. Nothing was written".into(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Whether unlocking settles this snapshot from its copies. A restore
+    /// snapshot that recovery leaves in place never overwrites anything.
+    fn snapshot_will_be_replayed(dir: &Path, config: &VaultConfig) -> bool {
+        if Self::read_snapshot_state(dir).as_deref() != Some(STATE_IN_PROGRESS) {
+            return false;
+        }
+        let is_rekey = dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(REKEY_SNAPSHOT_PREFIX));
+        is_rekey
+            || (fs::read_to_string(dir.join("generation"))
+                .is_ok_and(|recorded| recorded.trim() == config_generation(config))
+                && fs::read_to_string(dir.join("manifest.txt"))
+                    .is_ok_and(|raw| RestoreManifest::parse(&raw).is_ok()))
     }
 
     /// Public, lock-taking form of the stale-key check for front ends.
@@ -1761,6 +1826,8 @@ impl VaultStore {
     fn report_integrity(&self, key: &[u8]) -> Result<()> {
         let issues = match self.integrity_issues(key) {
             Ok(issues) => issues,
+            // Nothing was checked, so there is nothing to report.
+            Err(e @ VaultError::StoreBusy(_)) => return Err(e),
             // A seal that does not verify was already audited by the lock
             // wrapper.
             Err(e) => vec![e.to_string()],
@@ -2812,7 +2879,7 @@ impl VaultStore {
                 RotationExpiry::CarryForward => {
                     carried_expiry(&existing, now).map_err(|reason| {
                         VaultError::InvalidRequest(format!(
-                            "{vault_name}/{secret_key}: {reason}; pass an explicit expiry (--ttl/--expires) or --no-expiry"
+                            "{vault_name}/{secret_key}: {reason}; give a new expiry (CLI: --ttl, --expires or --no-expiry; MCP: ttlSeconds or expiresAt)"
                         ))
                     })?
                 }
@@ -2878,13 +2945,17 @@ impl VaultStore {
         key: &[u8],
     ) -> Result<Vec<SecretEntry>> {
         let p = self.history_path(vault_name)?;
-        if !p.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&p)?;
-        let file: crate::crypto::VaultFile = serde_json::from_str(&raw)
-            .map_err(|e| VaultError::ConfigCorrupt(format!("history: {e}")))?;
-        let map = self.open(FileKind::History, vault_name, &file, key)?;
+        // One lock for the file and its seal record: a write in between
+        // would look like tampering.
+        let map = self.with_read_lock(|| {
+            if !p.exists() {
+                return Ok(serde_json::Map::new());
+            }
+            let raw = fs::read_to_string(&p)?;
+            let file: crate::crypto::VaultFile = serde_json::from_str(&raw)
+                .map_err(|e| VaultError::ConfigCorrupt(format!("history: {e}")))?;
+            self.open(FileKind::History, vault_name, &file, key)
+        })?;
         let arr = match map.get(secret_key) {
             Some(serde_json::Value::Array(a)) => a.clone(),
             _ => return Ok(Vec::new()),
@@ -3143,8 +3214,10 @@ impl VaultStore {
             if fs::symlink_metadata(&p).is_err() {
                 return Ok(false);
             }
-            // The seal records the removal, so the key must be current.
+            // The seal records the removal, so the key must be current and
+            // the seal intact, before the first file is removed.
             self.check_key_unlocked(key)?;
+            verified_seal_entries(&self.read_config_raw()?, key)?;
             let purged: Vec<&str> = [(&history, "history"), (&trash, "trash")]
                 .into_iter()
                 .filter(|(path, _)| path.exists())
@@ -3599,6 +3672,55 @@ impl VaultStore {
         Ok(restored)
     }
 
+    /// Decrypt every file of a backup and hold it against the backup's own
+    /// seal, which was taken with the files under one lock: it detects a file
+    /// swapped for an older copy inside the backup.
+    fn open_backup_files(
+        files: &[(String, VaultFile)],
+        config: Option<&VaultConfig>,
+        key: &[u8],
+        store_version: u32,
+        foreign_key: bool,
+    ) -> Result<Vec<RestoredVault>> {
+        Self::check_restore_formats(files, store_version)?;
+        let opened = Self::decrypt_restore_files(files, key, store_version, foreign_key)?;
+        let Some(config) = config else {
+            return Ok(opened);
+        };
+        let sealed = verified_seal_entries(config, key).map_err(|e| {
+            VaultError::BackupConflict(format!("the backup's config was altered ({e})"))
+        })?;
+        if let Some(sealed) = sealed {
+            for (name, file) in files {
+                check_generation(&sealed, FileKind::Vault, name, file).map_err(|e| {
+                    VaultError::BackupConflict(format!("the backup was altered ({e})"))
+                })?;
+            }
+        }
+        Ok(opened)
+    }
+
+    /// Open a backup in memory the way a restore would, with the backup's own
+    /// master password, and list each vault with its credential names. Writes
+    /// nothing and needs no store.
+    pub fn check_backup(
+        config: &VaultConfig,
+        vaults: &serde_json::Map<String, serde_json::Value>,
+        password: &str,
+    ) -> Result<BTreeMap<String, Vec<String>>> {
+        let files = Self::validate_restore_payload(vaults)?;
+        config.check_supported()?;
+        let key = config.derive_key(password)?;
+        if !config.verify_key(&key) {
+            return Err(VaultError::WrongPassword);
+        }
+        let opened = Self::open_backup_files(&files, Some(config), &key, config.version, false)?;
+        Ok(opened
+            .into_iter()
+            .map(|vault| (vault.name, vault.map.keys().cloned().collect()))
+            .collect())
+    }
+
     /// What a restore of this payload would do, without a password and
     /// without writing anything: whether the backup's key matches the live
     /// store (otherwise it needs re-encryption with the backup's password),
@@ -3703,23 +3825,13 @@ impl VaultStore {
                 }
                 (backup.version, key)
             };
-            Self::check_restore_formats(&files, source_version)?;
-            let restored =
-                Self::decrypt_restore_files(&files, &source_key, source_version, !same_generation)?;
-            // The backup's own seal (taken with its blobs under one lock)
-            // detects a blob swapped for an older copy inside the backup.
-            if let Some(backup) = backup_config {
-                let backup_entries = verified_seal_entries(backup, &source_key).map_err(|e| {
-                    VaultError::BackupConflict(format!("the backup's config was altered ({e})"))
-                })?;
-                if let Some(entries) = backup_entries {
-                    for (name, file) in &files {
-                        check_generation(&entries, FileKind::Vault, name, file).map_err(|e| {
-                            VaultError::BackupConflict(format!("the backup was altered ({e})"))
-                        })?;
-                    }
-                }
-            }
+            let restored = Self::open_backup_files(
+                &files,
+                backup_config,
+                &source_key,
+                source_version,
+                !same_generation,
+            )?;
             let removed: Vec<String> = if options.replace && !fresh {
                 let names: BTreeSet<&String> = files.iter().map(|(name, _)| name).collect();
                 self.try_list_vaults()?
@@ -4011,13 +4123,16 @@ impl VaultStore {
         key: &[u8],
     ) -> Result<serde_json::Map<String, serde_json::Value>> {
         let p = self.trash_path(vault_name)?;
-        if !p.exists() {
-            return Ok(serde_json::Map::new());
-        }
-        let raw = fs::read_to_string(&p)?;
-        let file: crate::crypto::VaultFile = serde_json::from_str(&raw)
-            .map_err(|e| VaultError::ConfigCorrupt(format!("trash: {e}")))?;
-        self.open(FileKind::Trash, vault_name, &file, key)
+        // One lock for both reads, as in `get_secret_history`.
+        self.with_read_lock(|| {
+            if !p.exists() {
+                return Ok(serde_json::Map::new());
+            }
+            let raw = fs::read_to_string(&p)?;
+            let file: crate::crypto::VaultFile = serde_json::from_str(&raw)
+                .map_err(|e| VaultError::ConfigCorrupt(format!("trash: {e}")))?;
+            self.open(FileKind::Trash, vault_name, &file, key)
+        })
     }
 
     /// List trashed secrets for a vault (key + deleted_at, no values).
@@ -5246,8 +5361,11 @@ mod tests {
             encrypt_vault(&plaintext, &key, &FileContext::vault("a"), None, 1).unwrap();
         put_vault_file(&store, "a", &replacement);
         put_vault_file(&store, "b", &replacement);
-        // A vault the restore never targeted must survive recovery.
-        store.set_secret("c", "K", "untouched", &key).unwrap();
+        // A vault the restore never targeted must survive recovery. Written
+        // below the check that refuses this, as an older version would.
+        store
+            .with_write_lock(|| store.set_secret_ex_unlocked("c", "K", "untouched", None, &key))
+            .unwrap();
         assert!(backup.exists());
 
         store.unlock(PASSWORD).unwrap();
@@ -5537,14 +5655,78 @@ mod tests {
             unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        assert!(matches!(
-            store.try_list_vaults(),
-            Err(VaultError::StoreBusy(_))
-        ));
-        assert!(store.try_get_encrypted_vaults().is_err());
-        assert!(store.backup_snapshot().is_err());
+        // At the same time, because each of them waits for `LOCK_WAIT`.
+        std::thread::scope(|scope| {
+            let list = scope.spawn(|| store.try_list_vaults().map(|_| ()));
+            let vaults = scope.spawn(|| store.try_get_encrypted_vaults().map(|_| ()));
+            let backup = scope.spawn(|| store.backup_snapshot().map(|_| ()));
+            // Nothing could be checked, which is not a sign of tampering.
+            let integrity = scope.spawn(|| store.report_integrity(&key).map(|_| ()));
+            for call in [list, vaults, backup, integrity] {
+                let result = call.join().unwrap();
+                assert!(
+                    matches!(result, Err(VaultError::StoreBusy(_))),
+                    "{result:?}"
+                );
+            }
+        });
         unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) };
         assert_eq!(store.try_list_vaults().unwrap(), vec!["app"]);
+        let log = fs::read_to_string(dir.join("audit.log")).unwrap();
+        assert!(!log.contains("INTEGRITY_ALERT"), "{log}");
+    }
+
+    #[test]
+    fn the_next_writer_keeps_its_place_and_lets_nested_reads_pass() {
+        let dir = temp_dir();
+        let store = store_with(dir.clone());
+        let key = key_for(&store);
+        store.set_secret("app", "K", "v", &key).unwrap();
+        let queue = store.open_lock_file(QUEUE_LOCK).unwrap();
+        std::thread::scope(|scope| {
+            let writer = store
+                .with_read_lock(|| {
+                    let writer = scope.spawn(|| store.set_secret("app", "K", "new", &key));
+                    // It waits for this read, first in the queue.
+                    while flock(&queue, libc::LOCK_EX | libc::LOCK_NB).is_ok() {
+                        flock(&queue, libc::LOCK_UN).unwrap();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // A read inside this one must not wait for that writer.
+                    let value = store.get_secret("app", "K", &key)?;
+                    assert_eq!(value.as_deref(), Some("v"));
+                    assert!(!writer.is_finished());
+                    Ok(writer)
+                })
+                .unwrap();
+            writer.join().unwrap().unwrap();
+        });
+        // Nobody waits any more, so the queue is free.
+        flock(&queue, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_writes_in_a_loop_does_not_starve_the_others() {
+        let dir = temp_dir();
+        let store = store_with(dir.clone());
+        let key = key_for(&store);
+        store.set_secret("app", "BUSY", "v", &key).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let busy = VaultStore::with_dir(dir.clone());
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    busy.set_secret("app", "BUSY", "v", &key).unwrap();
+                }
+            });
+            let results: Vec<_> = (0..20)
+                .map(|i| store.set_secret("app", "MINE", &i.to_string(), &key))
+                .collect();
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            for result in results {
+                result.unwrap();
+            }
+        });
     }
 
     #[test]
@@ -5811,6 +5993,50 @@ mod tests {
     }
 
     #[test]
+    fn a_live_session_cannot_write_until_an_interrupted_restore_is_settled() {
+        let dir = temp_dir();
+        let store = store_with(dir.clone());
+        let key = key_for(&store);
+        store.set_secret("a", "K", "before", &key).unwrap();
+        let config = store.load_config().unwrap();
+        let manifest = RestoreManifest {
+            targets: vec!["a.vault".into()],
+            ..RestoreManifest::default()
+        };
+        store
+            .snapshot_vault_files(&dir.join(".restore-backup-cut"), manifest, &config, &[])
+            .unwrap();
+        // The next unlock replays the snapshot, so this write would be lost.
+        assert!(matches!(
+            store.set_secret("a", "K", "after", &key),
+            Err(VaultError::RecoveryPending(_))
+        ));
+        store.unlock(PASSWORD).unwrap();
+        store.set_secret("a", "K", "after", &key).unwrap();
+        store.unlock(PASSWORD).unwrap();
+        assert_eq!(
+            store.get_secret("a", "K", &key).unwrap().as_deref(),
+            Some("after")
+        );
+    }
+
+    #[test]
+    fn a_vault_is_not_deleted_when_the_seal_cannot_record_it() {
+        let dir = temp_dir();
+        let store = store_with(dir.clone());
+        let key = key_for(&store);
+        store.set_secret("a", "K", "v", &key).unwrap();
+        let mut config = store.load_config().unwrap();
+        config.vault_set = None;
+        store.save_config(&config).unwrap();
+        assert!(matches!(
+            store.delete_vault("a", &key),
+            Err(VaultError::Tampered(_))
+        ));
+        assert!(store.vault_exists("a").unwrap());
+    }
+
+    #[test]
     fn committed_or_partial_restore_snapshots_never_revert_data() {
         // Crash after commit (snapshot still present, marked committed) and
         // crash before the in_progress marker: recovery only removes them.
@@ -5975,7 +6201,9 @@ mod tests {
         store
             .snapshot_vault_files(&backup, manifest, &config, &[])
             .unwrap();
-        store.set_secret("b", "K", "half-restored", &key).unwrap();
+        store
+            .with_write_lock(|| store.set_secret_ex_unlocked("b", "K", "half-restored", None, &key))
+            .unwrap();
 
         store.rekey(PASSWORD, "new-master-password").unwrap();
         let new_key = store.unlock("new-master-password").unwrap();

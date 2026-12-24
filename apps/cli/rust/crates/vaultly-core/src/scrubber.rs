@@ -10,20 +10,16 @@
 //! Matchers are compiled once per redaction set and cached; any build failure
 //! fails closed (the whole string is redacted).
 
+use crate::pattern_index::{PatternIndex, MIN_LEN};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
-use memchr::memmem;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 pub const REDACTED: &str = "[REDACTED]";
 
-/// Patterns longer than this are searched with `memmem` instead of being
-/// compiled into the Aho-Corasick automaton (a 256 KiB value would otherwise
-/// build millions of automaton states).
-const AC_MAX_PATTERN: usize = 256;
 /// Interior-fragment window length, in characters.
 const WINDOW: usize = 16;
 /// Values with at least this many characters get partial-leak handling
@@ -157,12 +153,15 @@ fn hex_variants(value: &[u8]) -> Vec<String> {
     let lower = hex::encode(value);
     let upper = lower.to_ascii_uppercase();
     let sep = |hex: &str, prefix: &str, sep: &str| -> String {
-        let pairs: Vec<String> = hex
-            .as_bytes()
-            .chunks(2)
-            .map(|p| format!("{prefix}{}", String::from_utf8_lossy(p)))
-            .collect();
-        pairs.join(sep)
+        let mut out = String::with_capacity(hex.len() * 2);
+        for (i, digit) in hex.chars().enumerate() {
+            if i.is_multiple_of(2) {
+                out.push_str(if i > 0 { sep } else { "" });
+                out.push_str(prefix);
+            }
+            out.push(digit);
+        }
+        out
     };
     vec![
         sep(&lower, "\\x", ""),
@@ -174,7 +173,7 @@ fn hex_variants(value: &[u8]) -> Vec<String> {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Kind {
     /// Redact exactly the matched span.
     Literal,
@@ -200,8 +199,10 @@ fn replacement_variants(value: &str) -> Vec<(String, Kind)> {
         }
     };
     push(value.to_string(), Kind::Literal);
-    push(value.nfc().collect(), Kind::Literal);
-    push(value.nfd().collect(), Kind::Literal);
+    if !value.is_ascii() {
+        push(value.nfc().collect(), Kind::Literal);
+        push(value.nfd().collect(), Kind::Literal);
+    }
 
     let uri = encode_uri_component(value);
     push(uri.clone(), Kind::Literal);
@@ -252,38 +253,23 @@ fn redaction_marker(secret_values: &[&str]) -> &'static str {
     "[X]"
 }
 
-/// A set of literal byte patterns: short ones in one Aho-Corasick automaton,
-/// long ones as individual `memmem` finders.
+/// A set of literal byte patterns.
 struct LiteralSet {
-    ac: Option<AhoCorasick>,
-    ac_kinds: Vec<Kind>,
-    long: Vec<(memmem::Finder<'static>, Kind)>,
+    /// Patterns too short for the index.
+    short: Option<AhoCorasick>,
+    short_kinds: Vec<Kind>,
+    long: PatternIndex<Kind>,
 }
 
 impl LiteralSet {
     fn build(patterns: Vec<(Vec<u8>, Kind)>) -> Option<Self> {
-        let mut dedup: HashMap<Vec<u8>, Kind> = HashMap::new();
-        for (p, kind) in patterns {
-            if p.is_empty() {
-                continue;
-            }
-            let entry = dedup.entry(p).or_insert(kind);
-            if kind == Kind::Base64Inner {
-                *entry = kind;
-            }
-        }
-        let mut short = Vec::new();
-        let mut ac_kinds = Vec::new();
-        let mut long = Vec::new();
-        for (p, kind) in dedup {
-            if p.len() <= AC_MAX_PATTERN {
-                short.push(p);
-                ac_kinds.push(kind);
-            } else {
-                long.push((memmem::Finder::new(&p).into_owned(), kind));
-            }
-        }
-        let ac = if short.is_empty() {
+        let (long, mut short): (Vec<_>, Vec<_>) =
+            patterns.into_iter().partition(|(p, _)| p.len() >= MIN_LEN);
+        short.retain(|(p, _)| !p.is_empty());
+        short.sort_unstable();
+        short.dedup();
+        let (short, short_kinds): (Vec<_>, Vec<_>) = short.into_iter().unzip();
+        let short = if short.is_empty() {
             None
         } else {
             // Standard semantics so overlapping search reports every match
@@ -295,117 +281,27 @@ impl LiteralSet {
                     .ok()?,
             )
         };
-        Some(Self { ac, ac_kinds, long })
+        let mut set = Self {
+            short,
+            short_kinds,
+            long: PatternIndex::default(),
+        };
+        set.long.add(long);
+        Some(set)
     }
 
     fn is_empty(&self) -> bool {
-        self.ac.is_none() && self.long.is_empty()
+        self.short.is_none() && self.long.is_empty()
     }
 
-    fn find_all(&self, hay: &[u8], out: &mut Vec<(usize, usize, Kind)>) {
-        if let Some(ac) = &self.ac {
-            for m in ac.find_overlapping_iter(hay) {
-                out.push((m.start(), m.end(), self.ac_kinds[m.pattern().as_usize()]));
-            }
-        }
-        for (finder, kind) in &self.long {
-            let len = finder.needle().len();
-            if len > hay.len() {
-                continue;
-            }
-            // Step by one so self-overlapping occurrences are all covered.
-            let mut pos = 0;
-            while let Some(i) = finder.find(&hay[pos..]) {
-                out.push((pos + i, pos + i + len, *kind));
-                pos += i + 1;
-                if pos + len > hay.len() {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn is_match(&self, hay: &[u8]) -> bool {
-        if let Some(ac) = &self.ac {
-            if ac.is_match(hay) {
-                return true;
-            }
-        }
-        self.long
+    /// Report every occurrence until `found` returns true.
+    fn visit(&self, text: &[u8], mut found: impl FnMut(usize, usize, Kind) -> bool) -> bool {
+        let mut short = self
+            .short
             .iter()
-            .any(|(finder, _)| finder.find(hay).is_some())
-    }
-}
-
-/// Rolling-hash index of every `WINDOW`-character substring of the
-/// partial-leak-eligible values (step 1, so misaligned fragments and the
-/// tail are covered).
-struct WindowIndex {
-    values: Vec<Vec<char>>,
-    index: HashMap<u64, Vec<(u32, u32)>>,
-}
-
-const HASH_BASE: u64 = 0x0000_0100_0000_01b3;
-
-fn window_hash(chars: &[char]) -> u64 {
-    chars.iter().fold(0u64, |h, c| {
-        h.wrapping_mul(HASH_BASE).wrapping_add(*c as u64 + 1)
-    })
-}
-
-impl WindowIndex {
-    fn new() -> Self {
-        Self {
-            values: Vec::new(),
-            index: HashMap::new(),
-        }
-    }
-
-    fn add(&mut self, chars: Vec<char>) {
-        if chars.len() < WINDOW {
-            return;
-        }
-        let vi = self.values.len() as u32;
-        for start in 0..=chars.len() - WINDOW {
-            let h = window_hash(&chars[start..start + WINDOW]);
-            self.index.entry(h).or_default().push((vi, start as u32));
-        }
-        self.values.push(chars);
-    }
-
-    /// Byte spans (in `text`) of every window of a known value.
-    fn find_all(&self, text: &str, out: &mut Vec<(usize, usize)>) {
-        if self.index.is_empty() {
-            return;
-        }
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        if chars.len() < WINDOW {
-            return;
-        }
-        let only: Vec<char> = chars.iter().map(|(_, c)| *c).collect();
-        let pow = (0..WINDOW - 1).fold(1u64, |p, _| p.wrapping_mul(HASH_BASE));
-        let mut h = window_hash(&only[..WINDOW]);
-        let mut i = 0;
-        loop {
-            if let Some(cands) = self.index.get(&h) {
-                let window = &only[i..i + WINDOW];
-                if cands.iter().any(|&(v, p)| {
-                    let p = p as usize;
-                    self.values[v as usize][p..p + WINDOW] == *window
-                }) {
-                    let end_char = chars[i + WINDOW - 1];
-                    out.push((chars[i].0, end_char.0 + end_char.1.len_utf8()));
-                }
-            }
-            if i + WINDOW >= only.len() {
-                break;
-            }
-            h = h
-                .wrapping_sub((only[i] as u64 + 1).wrapping_mul(pow))
-                .wrapping_mul(HASH_BASE)
-                .wrapping_add(only[i + WINDOW] as u64 + 1);
-            i += 1;
-        }
+            .flat_map(|ac| ac.find_overlapping_iter(text));
+        short.any(|m| found(m.start(), m.end(), self.short_kinds[m.pattern().as_usize()]))
+            || self.long.visit(text, found)
     }
 }
 
@@ -477,10 +373,12 @@ impl View {
     }
 }
 
+/// The first and last characters of each value, by number.
+#[derive(Default)]
 struct PrefixSuffix {
-    prefixes: AhoCorasick,
-    suffixes: AhoCorasick,
-    /// prefix pattern id → suffix pattern ids of the values sharing it.
+    prefixes: PatternIndex<usize>,
+    suffixes: PatternIndex<usize>,
+    /// Prefix number → numbers of the suffixes of the values that start so.
     pairs: Vec<Vec<usize>>,
 }
 
@@ -491,8 +389,10 @@ struct Compiled {
     stripped: LiteralSet,
     /// Raw/normalized/form values matched on the percent-decoded view.
     decoded: LiteralSet,
-    windows: WindowIndex,
-    prefix_suffix: Option<PrefixSuffix>,
+    /// Every run of `WINDOW` characters of the values that get partial-leak
+    /// handling, so misaligned fragments and the tail are covered.
+    windows: PatternIndex<()>,
+    prefix_suffix: PrefixSuffix,
 }
 
 /// A compiled redaction set. Build once per set of values and reuse.
@@ -527,9 +427,9 @@ impl Scrubber {
         let mut original = Vec::new();
         let mut stripped = Vec::new();
         let mut decoded = Vec::new();
-        let mut windows = WindowIndex::new();
-        let mut prefixes: Vec<String> = Vec::new();
-        let mut suffixes: Vec<String> = Vec::new();
+        let mut windows = Vec::new();
+        let mut prefixes: HashMap<String, usize> = HashMap::new();
+        let mut suffixes: HashMap<String, usize> = HashMap::new();
         let mut pairs: Vec<Vec<usize>> = Vec::new();
 
         for value in values {
@@ -553,53 +453,38 @@ impl Scrubber {
             if chars.len() >= PARTIAL_MIN_CHARS {
                 let prefix: String = chars[..PREFIX_SUFFIX_CHARS].iter().collect();
                 let suffix: String = chars[chars.len() - PREFIX_SUFFIX_CHARS..].iter().collect();
-                let pi = match prefixes.iter().position(|p| *p == prefix) {
-                    Some(i) => i,
-                    None => {
-                        prefixes.push(prefix);
-                        pairs.push(Vec::new());
-                        prefixes.len() - 1
-                    }
-                };
-                let si = match suffixes.iter().position(|s| *s == suffix) {
-                    Some(i) => i,
-                    None => {
-                        suffixes.push(suffix);
-                        suffixes.len() - 1
-                    }
-                };
-                if !pairs[pi].contains(&si) {
-                    pairs[pi].push(si);
-                }
+                let next = prefixes.len();
+                let prefix = *prefixes.entry(prefix).or_insert(next);
+                let next = suffixes.len();
+                let suffix = *suffixes.entry(suffix).or_insert(next);
+                pairs.resize(prefixes.len(), Vec::new());
+                pairs[prefix].push(suffix);
                 // Interior windows for token-style secrets only (no
                 // whitespace), to avoid false positives on passphrases.
                 if !chars.iter().any(|c| c.is_whitespace()) {
-                    windows.add(chars);
+                    let runs = chars.windows(WINDOW).map(String::from_iter);
+                    windows.extend(runs.map(|run| (run.into_bytes(), ())));
                 }
             }
         }
 
-        let prefix_suffix = if prefixes.is_empty() {
-            None
-        } else {
-            Some(PrefixSuffix {
-                prefixes: AhoCorasickBuilder::new()
-                    .match_kind(MatchKind::Standard)
-                    .build(&prefixes)
-                    .ok()?,
-                suffixes: AhoCorasickBuilder::new()
-                    .match_kind(MatchKind::Standard)
-                    .build(&suffixes)
-                    .ok()?,
-                pairs,
-            })
-        };
+        let mut prefix_suffix = PrefixSuffix::default();
+        let bytes = |(text, number): (String, usize)| (text.into_bytes(), number);
+        prefix_suffix.prefixes.add(prefixes.into_iter().map(bytes));
+        prefix_suffix.suffixes.add(suffixes.into_iter().map(bytes));
+        for mut suffixes in pairs {
+            suffixes.sort_unstable();
+            suffixes.dedup();
+            prefix_suffix.pairs.push(suffixes);
+        }
+        let mut window_index = PatternIndex::default();
+        window_index.add(windows);
 
         Some(Compiled {
             original: LiteralSet::build(original)?,
             stripped: LiteralSet::build(stripped)?,
             decoded: LiteralSet::build(decoded)?,
-            windows,
+            windows: window_index,
             prefix_suffix,
         })
     }
@@ -616,29 +501,28 @@ impl Scrubber {
             Some(Ok(c)) => c,
         };
         let text = output.as_bytes();
-        let mut found: Vec<(usize, usize, Kind)> = Vec::new();
-
-        compiled.original.find_all(text, &mut found);
-
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        compiled.windows.find_all(output, &mut spans);
-
-        if let Some(ps) = &compiled.prefix_suffix {
-            prefix_suffix_spans(output, ps, &mut spans);
-        }
+        let mut add = |start, end, kind| {
+            spans.push(match kind {
+                Kind::Literal => (start, end),
+                Kind::Base64Inner => extend_base64_run(text, start, end),
+            });
+            false
+        };
+        compiled.original.visit(text, &mut add);
+        compiled
+            .windows
+            .visit(text, |start, end, ()| add(start, end, Kind::Literal));
 
         if let Some(view) = View::stripped(output) {
-            let mut view_found = Vec::new();
-            compiled.stripped.find_all(&view.bytes, &mut view_found);
-            for (s, e, kind) in view_found {
-                let (s, e) = view.map_span(s, e);
-                found.push((s, e, kind));
-            }
-            if let Ok(view_text) = std::str::from_utf8(&view.bytes) {
-                let mut window_spans = Vec::new();
-                compiled.windows.find_all(view_text, &mut window_spans);
-                spans.extend(window_spans.into_iter().map(|(s, e)| view.map_span(s, e)));
-            }
+            let mut add = |start, end, kind| {
+                let (start, end) = view.map_span(start, end);
+                add(start, end, kind)
+            };
+            compiled.stripped.visit(&view.bytes, &mut add);
+            compiled
+                .windows
+                .visit(&view.bytes, |start, end, ()| add(start, end, Kind::Literal));
         }
 
         if !compiled.decoded.is_empty() {
@@ -646,22 +530,15 @@ impl Scrubber {
             // One extra pass covers double encoding (`%2541` → `%41` → `A`).
             for _ in 0..2 {
                 let Some(view) = current else { break };
-                let mut view_found = Vec::new();
-                compiled.decoded.find_all(&view.bytes, &mut view_found);
-                for (s, e, _) in view_found {
-                    spans.push(view.map_span(s, e));
-                }
+                compiled.decoded.visit(&view.bytes, |start, end, kind| {
+                    let (start, end) = view.map_span(start, end);
+                    add(start, end, kind)
+                });
                 current = View::percent_decoded(&view.bytes, Some(&view.map));
             }
         }
 
-        for (s, e, kind) in found {
-            if kind == Kind::Base64Inner {
-                spans.push(extend_base64_run(text, s, e));
-            } else {
-                spans.push((s, e));
-            }
-        }
+        prefix_suffix_spans(output, &compiled.prefix_suffix, &mut spans);
         redact_spans(output, spans, self.marker)
     }
 }
@@ -669,25 +546,17 @@ impl Scrubber {
 /// `prefix(?s:.{0,1000}?)suffix` without a regex: for each prefix hit take
 /// the nearest following suffix of a value sharing that prefix.
 fn prefix_suffix_spans(text: &str, ps: &PrefixSuffix, out: &mut Vec<(usize, usize)>) {
-    let mut suffix_hits: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ps.pairs.len().max(1)];
-    let mut any_suffix = false;
-    for m in ps.suffixes.find_overlapping_iter(text) {
-        let id = m.pattern().as_usize();
-        if suffix_hits.len() <= id {
-            suffix_hits.resize(id + 1, Vec::new());
-        }
-        suffix_hits[id].push((m.start(), m.end()));
-        any_suffix = true;
-    }
-    if !any_suffix {
+    // Start and end of each suffix in the text, by suffix number.
+    let mut suffixes: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    ps.suffixes.visit(text.as_bytes(), |start, end, number| {
+        suffixes.entry(number).or_default().push((start, end));
+        false
+    });
+    if suffixes.is_empty() {
         return;
     }
-    for m in ps.prefixes.find_overlapping_iter(text) {
-        let p_end = m.end();
-        for &sid in &ps.pairs[m.pattern().as_usize()] {
-            let Some(hits) = suffix_hits.get(sid) else {
-                continue;
-            };
+    ps.prefixes.visit(text.as_bytes(), |start, p_end, number| {
+        for hits in ps.pairs[number].iter().filter_map(|n| suffixes.get(n)) {
             let idx = hits.partition_point(|&(s, _)| s < p_end);
             if let Some(&(s_start, s_end)) = hits.get(idx) {
                 let gap = s_start - p_end;
@@ -695,11 +564,12 @@ fn prefix_suffix_spans(text: &str, ps: &PrefixSuffix, out: &mut Vec<(usize, usiz
                     || (gap <= PREFIX_SUFFIX_GAP * 4
                         && text[p_end..s_start].chars().count() <= PREFIX_SUFFIX_GAP);
                 if within {
-                    out.push((m.start(), s_end));
+                    out.push((start, s_end));
                 }
             }
         }
-    }
+        false
+    });
 }
 
 fn is_base64_char(b: u8) -> bool {
@@ -877,7 +747,9 @@ impl SecretDetector {
         if self.failed {
             return true;
         }
-        self.set.as_ref().is_some_and(|set| set.is_match(haystack))
+        self.set
+            .as_ref()
+            .is_some_and(|set| set.visit(haystack, |_, _, _| true))
     }
 }
 

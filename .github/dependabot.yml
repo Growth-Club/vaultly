@@ -35,6 +35,19 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
 
+  - package-ecosystem: npm
+    directory: /packages/db
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  # The npm that release builds and CI use for the deployment tests.
+  - package-ecosystem: npm
+    directory: /.github/ci-tools
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
   # Keeps the full-SHA action pins (and their version comments) current.
   - package-ecosystem: github-actions
     directory: /

@@ -2,13 +2,23 @@
 mod input;
 mod palette;
 
-use super::{agent_mode, engine, fetch_platform_status, keychain, target_context};
-use input::{read_key, Key};
+use super::{
+    agent_mode, engine, fetch_platform_status, reader, target_context, unlock_without_asking,
+    zeroize_string,
+};
+use crate::access::request_text;
+use crate::reports::expiry_text;
+use input::{input_ready, read_key, Key};
 use palette::Action;
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthChar;
-use vaultly_core::VaultEngine;
+use vaultly_core::approval::ApprovalStatus;
+use vaultly_core::receipt::ReceiptFilter;
+use vaultly_core::{VaultEngine, VaultError};
+
+/// The text an empty list shows, or why the list could not be read.
+type Loaded = Result<&'static str, VaultError>;
 
 /// Terminal columns one character occupies (control characters count 0).
 fn char_columns(c: char) -> usize {
@@ -102,72 +112,228 @@ fn terminal_size() -> io::Result<(usize, usize)> {
     Ok((width, height))
 }
 
+/// Milliseconds between looks at the window size and the approvals file.
+const TICK: u32 = 500;
+/// Newest operations listed under "Activity".
+const ACTIVITY_ROWS: usize = 200;
+
+#[derive(Clone, PartialEq)]
 enum View {
     Vaults,
     Keys(String),
+    Requests,
+    Activity,
+    Health,
+    Targets,
     Platform,
+}
+
+struct Row {
+    text: String,
+    /// What Enter opens: a vault, request, operation or target.
+    id: String,
+}
+
+/// How the browser ends, or what it hands over to the normal terminal.
+enum Next {
+    Leave,
+    Palette,
+    Run(Vec<String>),
+    Unlock,
 }
 
 struct Browser {
     view: View,
-    rows: Vec<String>,
+    rows: Vec<Row>,
+    /// Index into the rows that match the filter.
     selected: usize,
+    filter: String,
+    typing_filter: bool,
     notice: String,
     confirm_status: bool,
+    /// Requests that wait for the owner. Counted for the owner only.
+    waiting: usize,
+    approvals_changed: Option<std::time::SystemTime>,
 }
 
 impl Browser {
-    fn vaults(&mut self, engine: &mut VaultEngine) {
-        self.view = View::Vaults;
-        self.confirm_status = false;
-        self.load(
-            engine.list_vaults(&target_context()),
-            "No local vaults yet.",
-        );
-    }
-
-    fn keys(&mut self, engine: &mut VaultEngine, name: String) {
-        self.view = View::Keys(name.clone());
-        self.rows.clear();
-        self.selected = 0;
-        if !engine.is_unlocked() {
-            let unlocked = std::env::var("VAULTLY_MASTER_PASSWORD")
-                .ok()
-                .is_some_and(|password| engine.unlock(&password).is_ok())
-                || keychain::get_from_keychain()
-                    .is_some_and(|password| engine.unlock(&password).is_ok());
-            if !unlocked {
-                self.notice =
-                    "Vault locked. Configure automatic unlock with vaultly keychain store.".into();
-                return;
-            }
+    fn new() -> Self {
+        Browser {
+            view: View::Vaults,
+            rows: Vec::new(),
+            selected: 0,
+            filter: String::new(),
+            typing_filter: false,
+            notice: String::new(),
+            confirm_status: false,
+            waiting: 0,
+            approvals_changed: None,
         }
-        self.load(
-            engine.list_keys(&name, &target_context()),
-            "This vault has no keys.",
-        );
     }
 
-    fn load(&mut self, rows: Result<Vec<String>, vaultly_core::VaultError>, empty: &str) {
+    fn open(&mut self, engine: &mut VaultEngine, view: View) {
+        self.filter.clear();
+        self.typing_filter = false;
         self.selected = 0;
+        self.view = view;
+        self.reload(engine);
+    }
+
+    /// Read the current view again. The selection stays where it is.
+    fn reload(&mut self, engine: &mut VaultEngine) {
+        self.rows.clear();
         self.notice.clear();
-        self.rows = match rows {
-            Ok(rows) => rows,
-            Err(error) => {
-                self.notice = error.to_string();
-                Vec::new()
+        self.confirm_status = false;
+        self.count_requests(engine);
+        let loaded = match self.view.clone() {
+            View::Vaults => self.vaults(engine),
+            View::Keys(vault) => self.keys(engine, &vault),
+            View::Requests => self.requests(engine),
+            View::Activity => self.activity(engine),
+            View::Health => self.health(engine),
+            View::Targets => self.targets(engine),
+            View::Platform => {
+                self.platform();
+                Ok("")
             }
         };
-        if self.rows.is_empty() && self.notice.is_empty() {
-            self.notice = empty.into();
+        match loaded {
+            Ok(empty) if self.rows.is_empty() && self.notice.is_empty() => {
+                self.notice = empty.into()
+            }
+            Ok(_) => {}
+            Err(error) => self.notice = error.to_string(),
         }
+        self.selected = self.selected.min(self.matching().count().saturating_sub(1));
+    }
+
+    fn count_requests(&mut self, engine: &mut VaultEngine) {
+        self.approvals_changed = approvals_changed(engine);
+        let reader = reader();
+        self.waiting = if reader.is_agent() {
+            0
+        } else {
+            let now = engine.now();
+            engine.list_approvals(&reader).map_or(0, |all| {
+                all.iter()
+                    .filter(|r| r.status_at(now) == ApprovalStatus::Pending)
+                    .count()
+            })
+        };
+    }
+
+    // Each loader fills the rows and returns the text for an empty list.
+
+    fn vaults(&mut self, engine: &mut VaultEngine) -> Loaded {
+        for name in engine.list_vaults(&target_context())? {
+            self.rows.push(Row {
+                text: name.clone(),
+                id: name,
+            });
+        }
+        Ok("No local vaults yet. Create one: VAULTLY_HUMAN_MODE=1 vaultly add <VAULT> <KEY>")
+    }
+
+    fn keys(&mut self, engine: &mut VaultEngine, vault: &str) -> Loaded {
+        if self.unlocked(engine) {
+            let mut keys = engine.credential_health(&target_context(), Some(vault))?;
+            keys.sort_by(|a, b| a.key.cmp(&b.key));
+            for key in keys {
+                self.rows.push(Row {
+                    text: format!("{:<36} {}", key.key, expiry_text(&key)),
+                    id: key.key,
+                });
+            }
+        }
+        Ok("This vault has no keys.")
+    }
+
+    fn requests(&mut self, engine: &mut VaultEngine) -> Loaded {
+        let now = engine.now();
+        let mut records = engine.list_approvals(&reader())?;
+        // Waiting first, then what is in force, then the history.
+        records.sort_by_key(|r| match r.status_at(now) {
+            ApprovalStatus::Pending => 0,
+            ApprovalStatus::Approved => 1,
+            _ => 2,
+        });
+        for record in records {
+            self.rows.push(Row {
+                text: format!(
+                    "{:<9}  {}",
+                    record.status_at(now).as_str(),
+                    request_text(&record)
+                ),
+                id: record.id,
+            });
+        }
+        Ok("No approval requests. An agent files one when it needs a permission it does not have.")
+    }
+
+    fn activity(&mut self, engine: &mut VaultEngine) -> Loaded {
+        let log = engine.receipts(&reader(), &ReceiptFilter::default(), ACTIVITY_ROWS)?;
+        if !log.chain_intact {
+            self.notice =
+                "The audit log does not verify, so this list may be incomplete or altered. Run: /audit --verify"
+                    .into();
+        }
+        for entry in log.entries {
+            self.rows.push(Row {
+                text: format!(
+                    "{}  {:<11}  {}  by {}",
+                    entry.at[..entry.at.len().min(16)].replace('T', " "),
+                    entry.state.as_str(),
+                    entry.summary,
+                    entry.caller
+                ),
+                id: entry.operation_id.unwrap_or_default(),
+            });
+        }
+        Ok("No operations yet.")
+    }
+
+    fn health(&mut self, engine: &mut VaultEngine) -> Loaded {
+        if self.unlocked(engine) {
+            for key in engine.credential_health(&target_context(), None)? {
+                self.rows.push(Row {
+                    text: format!(
+                        "{:<44} {}",
+                        format!("{}/{}", key.vault, key.key),
+                        expiry_text(&key)
+                    ),
+                    id: String::new(),
+                });
+            }
+        }
+        Ok("No credentials yet.")
+    }
+
+    fn targets(&mut self, engine: &mut VaultEngine) -> Loaded {
+        for target in engine.visible_targets(&reader())? {
+            self.rows.push(Row {
+                text: format!(
+                    "{:<32} {} {}, vault {}",
+                    target.id,
+                    target.provider.as_str(),
+                    target.project,
+                    target.vault
+                ),
+                id: target.id,
+            });
+        }
+        Ok("No deployment targets yet. Register one: /target adopt --vault <VAULT> --config <WRANGLER_CONFIG>")
+    }
+
+    /// Whether credential names can be read now. Never asks for a password.
+    fn unlocked(&mut self, engine: &mut VaultEngine) -> bool {
+        let unlocked = unlock_without_asking(engine);
+        if !unlocked {
+            self.notice = "Vault locked. Press u to type the master password. To unlock automatically, configure vaultly keychain store.".into();
+        }
+        unlocked
     }
 
     fn platform(&mut self) {
-        self.view = View::Platform;
-        self.rows.clear();
-        self.selected = 0;
-        self.confirm_status = false;
         self.notice = if !super::platform_config_path().exists() {
             "Connect with VAULTLY_HUMAN_MODE=1 vaultly platform login --url <HTTPS_URL>.".into()
         } else if agent_mode() {
@@ -192,27 +358,71 @@ impl Browser {
                     &format!("url={url} httpStatus={}", http_status.as_u16()),
                     &target_context(),
                 );
-                self.rows = vec![
+                let events = match status["persistence"].as_bool() {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                let field = |name: &str| status[name].as_str().unwrap_or("unknown").to_string();
+                self.rows = [
                     format!("Service   {url}"),
-                    format!(
-                        "Status    {}",
-                        status["status"].as_str().unwrap_or("unknown")
-                    ),
-                    format!(
-                        "Version   {}",
-                        status["version"].as_str().unwrap_or("unknown")
-                    ),
-                    format!(
-                        "Audit log has events    {}",
-                        status["persistence"]
-                            .as_bool()
-                            .map(|v| if v { "yes" } else { "no" })
-                            .unwrap_or("unknown")
-                    ),
-                ];
+                    format!("Status    {}", field("status")),
+                    format!("Version   {}", field("version")),
+                    format!("Audit log has events    {events}"),
+                ]
+                .into_iter()
+                .map(|text| Row {
+                    text,
+                    id: String::new(),
+                })
+                .collect();
                 self.notice.clear();
             }
             Err(error) => self.notice = error,
+        }
+    }
+
+    /// The rows that contain the filter text.
+    fn matching(&self) -> impl Iterator<Item = &Row> {
+        let wanted = self.filter.to_lowercase();
+        self.rows
+            .iter()
+            .filter(move |row| row.text.to_lowercase().contains(&wanted))
+    }
+
+    fn selected_id(&self) -> Option<String> {
+        self.matching()
+            .nth(self.selected)
+            .map(|row| row.id.clone())
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Command that a key runs for the selected row, in the normal terminal:
+    /// the password prompt and the text to decide on are the CLI's own.
+    fn command(&self, key: &Key) -> Option<Vec<String>> {
+        let owner = !reader().is_agent();
+        let words: &[&str] = match (&self.view, key) {
+            (View::Requests, Key::Enter) => &["approvals", "show"],
+            (View::Requests, Key::Char('y')) if owner => &["approvals", "approve"],
+            (View::Requests, Key::Char('n')) if owner => &["approvals", "deny"],
+            (View::Requests, Key::Char('x')) if owner => &["approvals", "revoke"],
+            (View::Requests, Key::Char('x')) => &["approvals", "cancel"],
+            (View::Activity, Key::Enter) => &["receipts", "show"],
+            (View::Targets, Key::Enter) => &["preflight"],
+            _ => return None,
+        };
+        let id = self.selected_id()?;
+        Some(words.iter().map(|w| w.to_string()).chain([id]).collect())
+    }
+
+    fn row_keys(&self) -> &'static str {
+        match self.view {
+            View::Vaults => "Enter opens a vault",
+            View::Requests if reader().is_agent() => "Enter reads a request   x cancels it",
+            View::Requests => "Enter reads a request   y approve   n deny   x take back",
+            View::Activity => "Enter shows the receipt",
+            View::Targets => "Enter runs the read-only preflight",
+            View::Keys(_) | View::Health | View::Platform => "",
         }
     }
 
@@ -221,35 +431,47 @@ impl Browser {
         let title = match &self.view {
             View::Vaults => "Local vaults".to_owned(),
             View::Keys(name) => format!("Key names / {name}"),
+            View::Requests => "Approval requests".to_owned(),
+            View::Activity => "Activity".to_owned(),
+            View::Health => "Credential health".to_owned(),
+            View::Targets => "Deployment targets".to_owned(),
             View::Platform => "Connected Platform".to_owned(),
         };
-        let mut lines = vec![format!("VAULTLY   /   {title}"), String::new()];
-        let visible = height.saturating_sub(6).max(1);
+        let mut heading = format!("VAULTLY   /   {title}");
+        if self.waiting > 0 && self.view != View::Requests {
+            heading += &format!("   ·   {} waiting for you: press a", self.waiting);
+        }
+        let mut lines = vec![heading];
+        lines.push(if self.typing_filter || !self.filter.is_empty() {
+            let cursor = if self.typing_filter { "▏" } else { "" };
+            format!("filter: {}{cursor}", self.filter)
+        } else {
+            String::new()
+        });
+        let visible = height.saturating_sub(7).max(1);
         let start = self.selected.saturating_sub(visible - 1);
-        for (index, row) in self.rows.iter().enumerate().skip(start).take(visible) {
+        for (index, row) in self.matching().enumerate().skip(start).take(visible) {
             lines.push(format!(
                 "{} {}",
                 if index == self.selected { ">" } else { " " },
-                row
+                row.text
             ));
         }
         if !self.notice.is_empty() {
             lines.extend(wrap_width(&self.notice, width));
+        } else if !self.rows.is_empty() && self.matching().next().is_none() {
+            lines.push("Nothing matches the filter.".into());
         }
         let body_len = lines.len();
-        lines.resize(body_len.max(height.saturating_sub(3)), String::new());
+        lines.resize(body_len.max(height.saturating_sub(4)), String::new());
         lines.push(String::new());
-        lines.push("/ commands   v vaults   p platform   r refresh   Esc back".into());
-        if !self.rows.is_empty() {
-            lines.push(
-                if matches!(self.view, View::Vaults) {
-                    "j/k or arrows to move   Enter opens a vault"
-                } else {
-                    "j/k or arrows to move"
-                }
-                .into(),
-            );
-        }
+        lines.push(if self.rows.is_empty() {
+            String::new()
+        } else {
+            self.row_keys().into()
+        });
+        lines.push("v vaults  a requests  l activity  h health  t targets  p platform".into());
+        lines.push("j/k move   f filter   r refresh   / commands   Esc back".into());
         let mut out = io::stdout().lock();
         // Autowrap off: a row that is still too wide (an ambiguous-width
         // glyph) is clipped instead of wrapping and scrolling the title away.
@@ -270,6 +492,119 @@ impl Browser {
         write!(out, "\x1b[?7h")?;
         out.flush()
     }
+
+    /// Wait for a key. A new size is drawn, and a new request for the owner
+    /// shows up (with the terminal's bell) without a key press.
+    fn wait_for_key(&mut self, engine: &mut VaultEngine) -> io::Result<Key> {
+        self.draw()?;
+        let mut size = terminal_size()?;
+        while !input_ready(TICK)? {
+            let mut changed = false;
+            if approvals_changed(engine) != self.approvals_changed {
+                let before = self.waiting;
+                if self.view == View::Requests {
+                    self.reload(engine);
+                } else {
+                    self.count_requests(engine);
+                }
+                if self.waiting > before {
+                    print!("\x07");
+                }
+                changed = true;
+            }
+            let now = terminal_size()?;
+            if now != size || changed {
+                size = now;
+                self.draw()?;
+            }
+        }
+        read_key()
+    }
+
+    async fn interact(&mut self, engine: &mut VaultEngine) -> io::Result<Next> {
+        loop {
+            let key = self.wait_for_key(engine)?;
+            if self.typing_filter {
+                match key {
+                    Key::Enter | Key::Down | Key::Up => self.typing_filter = false,
+                    Key::Cancel => {
+                        self.typing_filter = false;
+                        self.filter.clear();
+                    }
+                    Key::Backspace => {
+                        self.filter.pop();
+                    }
+                    Key::Char(c) => self.filter.push(c),
+                    Key::Paste(text) => self.filter.push_str(&text),
+                    Key::Interrupt | Key::End => return Ok(Next::Leave),
+                    _ => {}
+                }
+                self.selected = 0;
+                continue;
+            }
+            if self.confirm_status {
+                match key {
+                    Key::Char('y') => {
+                        self.check_platform(engine).await;
+                        continue;
+                    }
+                    Key::Char('n') => {
+                        self.confirm_status = false;
+                        self.notice = "Status check cancelled.".into();
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(args) = self.command(&key) {
+                return Ok(Next::Run(args));
+            }
+            let last = self.matching().count().saturating_sub(1);
+            match key {
+                Key::Interrupt | Key::End | Key::Char('q') => return Ok(Next::Leave),
+                Key::Cancel | Key::Backspace if !self.filter.is_empty() => {
+                    self.filter.clear();
+                    self.selected = 0;
+                }
+                Key::Cancel | Key::Backspace if matches!(self.view, View::Keys(_)) => {
+                    self.open(engine, View::Vaults)
+                }
+                Key::Cancel => return Ok(Next::Leave),
+                Key::Char('/') => return Ok(Next::Palette),
+                Key::Char('v') | Key::Backspace => self.open(engine, View::Vaults),
+                Key::Char('a') => self.open(engine, View::Requests),
+                Key::Char('l') => self.open(engine, View::Activity),
+                Key::Char('h') => self.open(engine, View::Health),
+                Key::Char('t') => self.open(engine, View::Targets),
+                Key::Char('p') => self.open(engine, View::Platform),
+                Key::Char('f') if !self.rows.is_empty() => self.typing_filter = true,
+                Key::Char('r') => self.reload(engine),
+                Key::Char('u') if !engine.is_unlocked() => return Ok(Next::Unlock),
+                Key::Char('j') | Key::Down => self.selected = (self.selected + 1).min(last),
+                Key::Char('k') | Key::Up => self.selected = self.selected.saturating_sub(1),
+                Key::Home | Key::Char('g') => self.selected = 0,
+                Key::Last | Key::Char('G') => self.selected = last,
+                Key::Enter if self.view == View::Vaults => {
+                    if let Some(vault) = self.selected_id() {
+                        self.open(engine, View::Keys(vault));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// When the approvals file last changed.
+fn approvals_changed(engine: &VaultEngine) -> Option<std::time::SystemTime> {
+    std::fs::metadata(
+        engine
+            .store()
+            .dir()
+            .join(vaultly_core::approval::APPROVALS_FILE),
+    )
+    .and_then(|info| info.modified())
+    .ok()
 }
 
 fn command_session(args: &[String], no_color: bool) -> io::Result<()> {
@@ -294,44 +629,34 @@ fn command_session(args: &[String], no_color: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn browse() -> io::Result<bool> {
+/// The full-screen browser. Returns whether to open the command palette.
+async fn browse(no_color: bool) -> io::Result<bool> {
     let mut engine = engine();
-    let mut browser = Browser {
-        view: View::Vaults,
-        rows: Vec::new(),
-        selected: 0,
-        notice: String::new(),
-        confirm_status: false,
-    };
-    browser.vaults(&mut engine);
-    let _terminal = Terminal::enter(true)?;
+    let mut browser = Browser::new();
+    browser.reload(&mut engine);
     loop {
-        browser.draw()?;
-        match read_key()? {
-            Key::Char('q') | Key::Cancel | Key::Interrupt | Key::End => return Ok(false),
-            Key::Char('/') => return Ok(true),
-            Key::Char('v') | Key::Backspace => browser.vaults(&mut engine),
-            Key::Char('p') => browser.platform(),
-            Key::Char('y') if browser.confirm_status => browser.check_platform(&mut engine).await,
-            Key::Char('n') if browser.confirm_status => {
-                browser.confirm_status = false;
-                browser.notice = "Status check cancelled.".into();
+        let next = {
+            let _terminal = Terminal::enter(true)?;
+            browser.interact(&mut engine).await?
+        };
+        match next {
+            Next::Leave => return Ok(false),
+            Next::Palette => return Ok(true),
+            Next::Run(args) => {
+                println!("❯ /{}", args.join(" "));
+                command_session(&args, no_color)?;
+                super::prompt::prompt_line("Press Enter to go back. ");
+                browser.reload(&mut engine);
             }
-            Key::Char('j') | Key::Down => {
-                browser.selected = (browser.selected + 1).min(browser.rows.len().saturating_sub(1))
-            }
-            Key::Char('k') | Key::Up => browser.selected = browser.selected.saturating_sub(1),
-            Key::Enter if matches!(browser.view, View::Vaults) => {
-                if let Some(name) = browser.rows.get(browser.selected).cloned() {
-                    browser.keys(&mut engine, name);
+            Next::Unlock => {
+                let typed =
+                    super::prompt::prompt_tty_password("🔑 Master password: ").map(zeroize_string);
+                let unlocked = typed.map(|password| engine.unlock(&password));
+                browser.reload(&mut engine);
+                if let Some(Err(error)) = unlocked {
+                    browser.notice = error.to_string();
                 }
             }
-            Key::Char('r') => match &browser.view {
-                View::Vaults => browser.vaults(&mut engine),
-                View::Keys(name) => browser.keys(&mut engine, name.clone()),
-                View::Platform => browser.platform(),
-            },
-            _ => {}
         }
     }
 }
@@ -375,7 +700,7 @@ pub async fn run(no_color: bool) -> io::Result<()> {
         open_menu = false;
         match action {
             Action::Quit => break,
-            Action::Browse => open_menu = browse().await?,
+            Action::Browse => open_menu = browse(no_color).await?,
             Action::Clear => {
                 print!("\x1b[2J\x1b[H");
                 banner(plain)?;

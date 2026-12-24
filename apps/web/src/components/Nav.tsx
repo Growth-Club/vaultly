@@ -24,7 +24,7 @@ export default function Nav() {
           <Link href="/self-hosted/">Platform</Link>
           <Link className="wide-link" href="/security/">Security</Link>
           <Link className="wide-link" href="/pricing/">Pricing</Link>
-          <Link className="agents-link" href="/agents/">For agents</Link>
+          <Link className="agents-link" href="/agents/">Agents</Link>
           <a className="nav-github" href="https://github.com/Growth-Club/vaultly" aria-label="Vaultly on GitHub">
             <GitHubMark />
             <span>GitHub</span>

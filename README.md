@@ -1,110 +1,124 @@
 <div align="center">
 
-# 🔐 Vaultly
+# Vaultly
 
-### Agent-first encrypted credential manager
+**Let AI agents use your credentials without handing them over.**
 
-**AI agents can _use_ your secrets. They can never _read_ them.**
+[![CI](https://github.com/Growth-Club/vaultly/actions/workflows/ci.yml/badge.svg)](https://github.com/Growth-Club/vaultly/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Growth-Club/vaultly)](https://github.com/Growth-Club/vaultly/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[![Rust](https://img.shields.io/badge/Rust-1.89-000000?logo=rust&logoColor=white)](https://rust-lang.org)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![MCP](https://img.shields.io/badge/MCP-38_tools-8A2BE2)](apps/cli/docs/mcp-tools.md)
-[![Cloudflare](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com)
-[![Security](https://img.shields.io/badge/encryption-AES--256--GCM-red)](#security)
-[![Website](https://img.shields.io/badge/website-usevaultly.dev-blue?logo=cloudflarepages&logoColor=white)](https://usevaultly.dev)
+[Website](https://usevaultly.dev) · [MCP tools](apps/cli/docs/mcp-tools.md) · [CLI reference](apps/cli/docs/cli-reference.md) · [Threat model](apps/cli/docs/threat-model.md)
 
 </div>
 
----
+Vaultly is an encrypted credential store for your own machine, with an MCP
+server for agents such as Claude Code, Codex and Cursor. An agent asks for an
+operation: deploy this project, copy this secret to GitHub Actions. Vaultly
+checks what you allow, uses the credential itself and returns the result. The
+stored value is never part of the answer.
 
-This is the Vaultly monorepo. It contains the agent-first credential manager,
-its documentation, its website, and the self-hostable team control plane.
-Vaultly is completely free and open source (MIT) — free forever, with no
-paid tiers: anyone can fork it and self-host the CLI and Platform on their
-own machine and infrastructure. No account required, nothing to buy.
+It is free and open source (MIT). There is no account, no paid tier and no
+telemetry. Your vaults are encrypted files on your disk.
 
-## Repository layout
+| An agent can | An agent cannot |
+|---|---|
+| See vault names, credential names and expiry dates | Read a stored value |
+| Store, generate, rotate and delete credentials | Pick a command, URL or account to use a credential with |
+| List your Cloudflare resources | Deploy, change Cloudflare, run a script or copy a credential before you allow it |
+| Deploy a registered project, run an approved script, or copy one credential to GitHub Actions or Vercel, once you allow it | Change its own permissions |
 
-```
-vaultly/
-├── apps/
-│   ├── cli/          # Rust CLI, interactive TUI, and MCP server
-│   ├── web/          # Public website (Next.js, deployed on Cloudflare Pages)
-│   └── platform/     # Team control plane (Docker + Cloudflare Workers)
-├── packages/
-│   └── db/           # Drizzle schema + D1 migrations for Platform metadata
-├── .github/          # CI, release, and deployment workflows
-├── Formula/          # Homebrew formula
-├── research_notes/   # Competitive and product research
-├── AGENTS.md         # Agent contract for this repository
-└── LICENSE           # MIT
-```
+## Install
 
-## Quickstart
-
-Install the released CLI:
+macOS (Intel and Apple silicon), or Linux on x86-64 with glibc 2.34 or newer:
 
 ```bash
 curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4
 export PATH="$HOME/.local/bin:$PATH"
-vaultly
 ```
 
-Then, at your own terminal, set up the owner side in this order:
+The installer checks the archive's SHA-256. With the GitHub CLI logged in, it
+also verifies the signed build provenance, which proves that this repository's
+release workflow built it. It installs into `~/.local/bin`. You can also [build from source](apps/cli/README.md#build-from-source).
+
+## Set up
+
+In your own terminal:
 
 ```bash
-VAULTLY_HUMAN_MODE=1 vaultly init             # create the master password
-VAULTLY_HUMAN_MODE=1 vaultly human approve    # typed password; valid for 15 minutes
-VAULTLY_HUMAN_MODE=1 vaultly keychain store   # let agents unlock (Linux: explicit opt-in)
+VAULTLY_HUMAN_MODE=1 vaultly init                   # choose a master password
+VAULTLY_HUMAN_MODE=1 vaultly human approve          # proves that you are the owner, for 15 minutes
+VAULTLY_HUMAN_MODE=1 vaultly keychain store         # lets agents unlock without the password
+VAULTLY_HUMAN_MODE=1 vaultly add my-app API_TOKEN   # asks for the value
 ```
 
-Agents can list key names and write credentials by default; deploys,
-maintenance scripts, Cloudflare changes and outbound sync each need an owner
-grant (`vaultly policy grant`). Releases v1.2.0 to v1.2.3 trust a distrusted
-TLS root (RUSTSEC-2026-0381). Upgrading from one of them? Read the upgrade
-checklist in [apps/cli/CHANGELOG.md](apps/cli/CHANGELOG.md) first.
+Then connect your agent. For Claude Code:
 
-Read the full CLI guide in [apps/cli/README.md](apps/cli/README.md).
+```bash
+claude mcp add vaultly -- vaultly mcp
+```
 
-### Self-host the Platform (one command)
+[Other clients](apps/cli/docs/clients.md) work the same way: the command is
+`vaultly` and its argument is `mcp`. Try it:
 
-With Docker installed, anyone can run the team control plane on their own
-machine — free forever, no account:
+> Which vaults can you see in Vaultly, and what are you not allowed to do?
+
+By default an agent can look at names, write credentials and read Cloudflare
+resources. Allow more, one vault at a time:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
+```
+
+## What it does not protect against
+
+- **Code that runs as your OS user.** Vaultly controls what goes through
+  Vaultly. An agent that can run any program as you can reach what you can
+  reach, including the stored master password on Linux while your keyring is
+  unlocked. Run an agent you do not trust as another user or in a container.
+- **Your own deploy scripts.** A Worker's `npm run deploy` runs repository code
+  with that target's Cloudflare credentials. Allow deployments only for
+  repositories you review. Pages builds get no credentials.
+- **Values you paste into a chat.** The agent has already read them. Type a
+  credential into `vaultly add`, or let `vault_generate` create it.
+
+The [threat model](apps/cli/docs/threat-model.md) has the details. Report
+vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## In the source tree, not released yet
+
+- `vaultly demo`: the whole workflow on a made-up project, in half a minute.
+- Approvals: an agent asks for one exact operation, and you allow it once or for
+  a few hours.
+- Permissions for each agent: profiles, grants for one deployment target or for
+  a limited time, deny rules, and `policy explain`.
+- Receipts that say what an operation did, what the provider confirmed and
+  whether it is safe to repeat.
+- `vaultly.json`: which credentials each environment needs, and what is missing.
+- `vaultly health`: what expires soon, and which copies are out of date.
+
+The [changelog](apps/cli/CHANGELOG.md) has the full list.
+
+## This repository
+
+| Path | Content |
+|---|---|
+| [`apps/cli`](apps/cli/README.md) | The Rust CLI, interactive terminal and MCP server |
+| [`apps/platform`](apps/platform/README.md) | An optional, self-hosted service for teams: shared activity and vault names, never values. Docker or Cloudflare Workers |
+| [`apps/web`](apps/web/README.md) | The website |
+| [`packages/db`](packages/db/README.md) | The Platform's D1 schema and migrations |
+| [`AGENTS.md`](AGENTS.md) | The rules an agent follows, here and in your projects |
+
+To run the Platform on your own machine:
 
 ```bash
 git clone https://github.com/Growth-Club/vaultly.git
 cd vaultly/apps/platform
-./self-host.sh   # generates tokens, builds, starts on 127.0.0.1:8080, waits for health
+./self-host.sh   # creates tokens, builds, and starts on 127.0.0.1:8080
 ```
 
-See [apps/platform/README.md](apps/platform/README.md) for the manual Docker
-and Cloudflare Workers options.
-
-## The apps
-
-| App | What it is | Docs |
-| --- | --- | --- |
-| **`apps/cli`** | Local encrypted vault, agent policy engine, Cloudflare deployment target, and the MCP server agents talk to. | [README](apps/cli/README.md) · [CLI reference](apps/cli/docs/cli-reference.md) · [MCP tools](apps/cli/docs/mcp-tools.md) |
-| **`apps/web`** | Public website at [usevaultly.dev](https://usevaultly.dev): the product story, the 3D boundary diagram, and agent-native guides. Static Next.js export on Cloudflare Pages. | [README](apps/web/README.md) |
-| **`apps/platform`** | Self-hostable team control plane for shared audit events and authenticated status. Runs on Docker Compose or Cloudflare Workers, with D1 metadata via Drizzle. | [README](apps/platform/README.md) |
-| **`packages/db`** | Drizzle schema and D1 migrations for Platform metadata: teams, accounts, vault names, and an audit-event index. Never vault contents. | [README](packages/db/README.md) |
-
-## Security
-
-Vaultly holds credentials in AES-256-GCM encrypted vaults and gives agents
-approved operations without ever exposing stored values. It is not an
-isolation boundary between programs running as the same OS user; run
-untrusted agents as a separate user or in a sandbox. See the
-[threat model](apps/cli/docs/threat-model.md) and the [agent contract](AGENTS.md).
-Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
-
-## Contributing
-
-See [apps/cli/CONTRIBUTING.md](apps/cli/CONTRIBUTING.md) for the developer
-workflow, and [apps/platform/README.md](apps/platform/README.md) for the
-Platform build and deployment instructions.
+Contributions are welcome: start with [CONTRIBUTING.md](apps/cli/CONTRIBUTING.md).
 
 ## License
 
-MIT — free forever, for every release, with no paid tiers. See
-[LICENSE](LICENSE).
+[MIT](LICENSE), for every release.

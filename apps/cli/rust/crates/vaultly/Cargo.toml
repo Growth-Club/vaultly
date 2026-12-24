@@ -14,16 +14,21 @@ pkg-url = "https://github.com/Growth-Club/vaultly/releases/download/v{ version }
 bin-dir = "vaultly-{ target }-v{ version }/{ bin }{ binary-ext }"
 
 [features]
-# Test-only escape hatch: lets the integration tests drive human-only commands
-# without an approval credential or a terminal (VAULTLY_ALLOW_NON_TTY_HUMAN).
+# Test-only escape hatches: let the integration tests drive human-only commands
+# without an approval credential or a terminal (VAULTLY_ALLOW_NON_TTY_HUMAN),
+# and send provider requests to a fake on this machine (VAULTLY_TEST_PROVIDER).
 # Never enable it for a binary anyone runs; release builds leave it off.
-test-hooks = []
+test-hooks = ["vaultly-mcp/test-hooks"]
 
-# The end-to-end CLI suite needs the hook; `cargo test` skips it without the
-# feature (CI runs it with `--features vaultly/test-hooks`). The agent-gate
-# suite runs in both configurations.
+# The end-to-end CLI suites need the hook; `cargo test` skips them without the
+# feature (CI runs them with `--features vaultly/test-hooks`). The agent-gate
+# and owner-terminal suites run in both configurations.
 [[test]]
 name = "cli"
+required-features = ["test-hooks"]
+
+[[test]]
+name = "access"
 required-features = ["test-hooks"]
 
 [dependencies]

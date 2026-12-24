@@ -1,0 +1,928 @@
+//! Synthetic providers and a fictional project for the demo, tests and
+//! benchmarks.
+//!
+//! [`FakeCloud`] listens on a random loopback port and keeps one fictional
+//! Cloudflare account in memory: Pages projects and deployments, Workers and
+//! their secret names, D1 databases with applied migrations, and R2 buckets.
+//! It also takes the one Vercel request Vaultly makes. It implements only the
+//! requests Vaultly sends and never contacts a real provider, so a workflow
+//! that passes here is evidence about Vaultly's behavior, not the provider's:
+//! where that is not documented, the fake encodes an assumption (partial
+//! project updates are merged, as Wrangler relies on).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::deploy::{DeploymentProvider, DeploymentTarget};
+use crate::error::Result;
+use crate::policy::CallerContext;
+use crate::VaultEngine;
+
+/// Largest request the fake reads.
+const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// One request the fake received.
+#[derive(Debug, Clone)]
+pub struct FakeRequest {
+    pub method: String,
+    /// Path and query.
+    pub path: String,
+    /// Whether an Authorization or X-Auth-Key header was present. Its value
+    /// is never kept.
+    pub authenticated: bool,
+    /// Body as (lossy) text.
+    pub body: String,
+}
+
+/// Answer the next matching requests with an error instead.
+#[derive(Debug, Clone)]
+pub struct FakeFailure {
+    pub method: String,
+    pub path_contains: String,
+    /// HTTP status; `0` closes the connection without an answer.
+    pub status: u16,
+    pub times: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FakeDatabase {
+    pub name: String,
+    pub applied_migrations: Vec<String>,
+    /// Text file with further applied migrations, one per line. The
+    /// workspace's `npm` stand-in appends to it.
+    pub applied_file: Option<PathBuf>,
+}
+
+impl FakeDatabase {
+    fn applied(&self) -> Vec<String> {
+        let recorded = self
+            .applied_file
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let mut names = self.applied_migrations.clone();
+        names.extend(recorded.lines().map(str::to_string));
+        names
+    }
+}
+
+/// The fictional account.
+#[derive(Default)]
+pub struct FakeAccount {
+    /// Pages projects by name, as Cloudflare would return them.
+    pub projects: BTreeMap<String, Value>,
+    /// Worker names and their secret names.
+    pub workers: BTreeMap<String, BTreeSet<String>>,
+    /// A file that a stand-in `npm run deploy` touches. Its time is when the
+    /// Workers were last published.
+    pub worker_marker: Option<PathBuf>,
+    /// D1 databases by id.
+    pub databases: BTreeMap<String, FakeDatabase>,
+    pub buckets: BTreeSet<String>,
+    /// Vercel variables written, as `project/target/name`.
+    pub vercel_env: BTreeSet<String>,
+    /// `latest_stage` (name, status) of a new deployment, then of each later
+    /// status check; the last entry repeats. Empty: live immediately.
+    pub deployment_stages: Vec<(&'static str, &'static str)>,
+    pub failures: Vec<FakeFailure>,
+    pub requests: Vec<FakeRequest>,
+    deployments: Vec<FakeDeployment>,
+}
+
+#[derive(Debug)]
+struct FakeDeployment {
+    id: String,
+    project: String,
+    environment: &'static str,
+    checks: usize,
+}
+
+impl FakeAccount {
+    /// Add a Pages project whose production branch is `main`.
+    pub fn add_project(&mut self, name: &str) {
+        self.projects.insert(
+            name.to_string(),
+            json!({
+                "name": name,
+                "production_branch": "main",
+                "deployment_configs": {"production": {}, "preview": {}},
+            }),
+        );
+    }
+
+    pub fn add_database(&mut self, id: &str, name: &str, applied: &[&str]) {
+        self.databases.insert(
+            id.to_string(),
+            FakeDatabase {
+                name: name.to_string(),
+                applied_migrations: applied.iter().map(|m| m.to_string()).collect(),
+                applied_file: None,
+            },
+        );
+    }
+
+    /// Number of deployments created.
+    pub fn deployment_count(&self) -> usize {
+        self.deployments.len()
+    }
+
+    fn deployment(&self, index: usize) -> Value {
+        let deployment = &self.deployments[index];
+        let (name, status) = self
+            .deployment_stages
+            .get(deployment.checks)
+            .or(self.deployment_stages.last())
+            .copied()
+            .unwrap_or(("deploy", "success"));
+        json!({
+            "id": deployment.id,
+            "url": format!("https://{}.{}.pages.dev", deployment.id, deployment.project),
+            "environment": deployment.environment,
+            "latest_stage": {"name": name, "status": status},
+        })
+    }
+
+    fn take_failure(&mut self, method: &str, path: &str) -> Option<u16> {
+        let failure = self
+            .failures
+            .iter_mut()
+            .find(|f| f.times > 0 && f.method == method && path.contains(&f.path_contains))?;
+        failure.times -= 1;
+        Some(failure.status)
+    }
+
+    /// Route one request to `(status, body)`.
+    fn answer(&mut self, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let ok = |result: Value| {
+            (
+                200,
+                json!({"success": true, "errors": [], "result": result}),
+            )
+        };
+        let error = |status: u16, message: &str| {
+            (
+                status,
+                json!({"success": false, "errors": [{"code": 1, "message": message}], "result": null}),
+            )
+        };
+        let bare = path.split('?').next().unwrap_or(path);
+        let json_body = || serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let segments: Vec<&str> = bare.trim_matches('/').split('/').collect();
+        match (method, segments.as_slice()) {
+            ("GET", ["user", "tokens", "verify"])
+            | ("GET", ["accounts", _, "tokens", "verify"]) => {
+                ok(json!({"id": "fake-token", "status": "active"}))
+            }
+            ("POST", ["pages", "assets", "check-missing"]) => {
+                ok(json_body().get("hashes").cloned().unwrap_or(json!([])))
+            }
+            ("POST", ["pages", "assets", "upload" | "upsert-hashes"]) => ok(json!({})),
+
+            ("GET", ["accounts", _, "pages", "projects"]) => {
+                ok(self.projects.values().cloned().collect())
+            }
+            ("POST", ["accounts", _, "pages", "projects"]) => {
+                let request = json_body();
+                let name = request["name"].as_str().unwrap_or_default().to_string();
+                self.add_project(&name);
+                if let Some(branch) = request.get("production_branch") {
+                    self.projects.get_mut(&name).expect("just added")["production_branch"] =
+                        branch.clone();
+                }
+                ok(self.projects[&name].clone())
+            }
+            (_, ["accounts", _, "pages", "projects", name, ..])
+                if !self.projects.contains_key(*name) =>
+            {
+                error(404, "Project not found")
+            }
+            ("GET", ["accounts", _, "pages", "projects", name]) => ok(self.projects[*name].clone()),
+            ("PATCH", ["accounts", _, "pages", "projects", name]) => {
+                let project = self.projects.get_mut(*name).expect("checked above");
+                merge(project, &json_body());
+                ok(project.clone())
+            }
+            ("GET", ["accounts", _, "pages", "projects", _, "upload-token"]) => {
+                ok(json!({"jwt": "fake-upload-token"}))
+            }
+            ("POST", ["accounts", _, "pages", "projects", name, "deployments"]) => {
+                let branch = multipart_text(body, "branch");
+                let production = self.projects[*name]["production_branch"].as_str();
+                let environment = crate::deploy::pages_environment(branch.as_deref(), production);
+                self.deployments.push(FakeDeployment {
+                    id: format!("dep{:05}", self.deployments.len() + 1),
+                    project: name.to_string(),
+                    environment,
+                    checks: 0,
+                });
+                ok(self.deployment(self.deployments.len() - 1))
+            }
+            ("GET", ["accounts", _, "pages", "projects", _, "deployments", id]) => {
+                match self.deployments.iter().position(|d| d.id == *id) {
+                    Some(index) => {
+                        self.deployments[index].checks += 1;
+                        ok(self.deployment(index))
+                    }
+                    None => error(404, "Deployment not found"),
+                }
+            }
+
+            ("GET", ["accounts", _, "workers", "scripts"]) => {
+                let published = self.worker_marker.as_ref().map(|marker| {
+                    let time = std::fs::metadata(marker).and_then(|info| info.modified());
+                    time.map_or(chrono::DateTime::UNIX_EPOCH, Into::into)
+                        .to_rfc3339()
+                });
+                ok(self
+                    .workers
+                    .keys()
+                    .map(|name| json!({"id": name, "modified_on": published}))
+                    .collect())
+            }
+            (_, ["accounts", _, "workers", "scripts", name, ..])
+                if !self.workers.contains_key(*name) =>
+            {
+                error(404, "Worker not found")
+            }
+            ("GET", ["accounts", _, "workers", "scripts", name, "secrets"]) => ok(self.workers
+                [*name]
+                .iter()
+                .map(|secret| json!({"name": secret, "type": "secret_text"}))
+                .collect()),
+            ("PUT", ["accounts", _, "workers", "scripts", name, "secrets"]) => {
+                let secret = json_body()["name"].as_str().unwrap_or_default().to_string();
+                let secrets = self.workers.get_mut(*name).expect("checked above");
+                secrets.insert(secret.clone());
+                ok(json!({"name": secret, "type": "secret_text"}))
+            }
+            ("DELETE", ["accounts", _, "workers", "scripts", name, "secrets", secret]) => {
+                let secrets = self.workers.get_mut(*name).expect("checked above");
+                if secrets.remove(*secret) {
+                    ok(Value::Null)
+                } else {
+                    error(404, "Secret not found")
+                }
+            }
+
+            ("GET", ["accounts", _, "d1", "database"]) => ok(self
+                .databases
+                .iter()
+                .map(|(id, db)| json!({"uuid": id, "name": db.name}))
+                .collect()),
+            ("GET", ["accounts", _, "d1", "database", id]) => match self.databases.get(*id) {
+                Some(db) => ok(json!({"uuid": id, "name": db.name})),
+                None => error(404, "Database not found"),
+            },
+            ("POST", ["accounts", _, "d1", "database", id, "query"]) => {
+                match self.databases.get(*id) {
+                    Some(db) => {
+                        let rows: Vec<Value> = db
+                            .applied()
+                            .iter()
+                            .map(|name| json!({"name": name}))
+                            .collect();
+                        ok(json!([{"success": true, "results": rows}]))
+                    }
+                    None => error(404, "Database not found"),
+                }
+            }
+
+            ("GET", ["accounts", _, "r2", "buckets"]) => ok(json!({
+                "buckets": self.buckets.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()
+            })),
+            ("GET", ["accounts", _, "r2", "buckets", name]) if self.buckets.contains(*name) => {
+                ok(json!({"name": name}))
+            }
+
+            ("GET", ["accounts", id]) => ok(json!({"id": id, "name": "Acme"})),
+            ("GET", ["zones"]) => {
+                ok(json!([{"id": "zone1", "name": "acme.example", "status": "active"}]))
+            }
+            ("GET", ["zones", "zone1", "dns_records"]) => ok(json!([
+                {"id": "rec1", "type": "CNAME", "name": "acme.example", "content": "acme-web.pages.dev", "proxied": true},
+            ])),
+            ("GET", ["accounts", _, "storage", "kv", "namespaces"]) => {
+                ok(json!([{"id": "kv1", "title": "acme-sessions"}]))
+            }
+            ("GET", ["accounts", _, "workers", "scripts", _, "versions"]) => ok(json!({
+                "items": [{"id": "ver1", "created_on": "2026-01-01T00:00:00Z", "author_email": "dev@acme.example"}],
+            })),
+
+            ("POST", ["v10", "projects", project, "env"]) => {
+                let request = json_body();
+                let name = request["key"].as_str().unwrap_or_default();
+                let target = request["target"][0].as_str().unwrap_or_default();
+                self.vercel_env.insert(format!("{project}/{target}/{name}"));
+                (201, json!({"created": {"key": name, "target": [target]}}))
+            }
+            _ => error(404, "The sandbox does not implement this request"),
+        }
+    }
+}
+
+/// Merge `update` into `target`: objects by key, `null` removes a key,
+/// everything else replaces.
+fn merge(target: &mut Value, update: &Value) {
+    let Value::Object(update) = update else {
+        *target = update.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    let target = target.as_object_mut().expect("just made an object");
+    for (key, value) in update {
+        if value.is_null() {
+            target.remove(key);
+        } else {
+            merge(target.entry(key.clone()).or_insert(Value::Null), value);
+        }
+    }
+}
+
+/// Text of one plain multipart field.
+fn multipart_text(body: &str, name: &str) -> Option<String> {
+    let start = body.find(&format!("name=\"{name}\"\r\n"))?;
+    let value = body[start..].split_once("\r\n\r\n")?.1;
+    Some(value.split_once("\r\n")?.0.to_string())
+}
+
+/// The running fake. Dropping it stops the listener.
+pub struct FakeCloud {
+    base_url: String,
+    account: Arc<Mutex<FakeAccount>>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl FakeCloud {
+    /// Start listening on a free loopback port.
+    pub async fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let account = Arc::new(Mutex::new(FakeAccount::default()));
+        let shared = account.clone();
+        let listener = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(socket, shared.clone()));
+            }
+        });
+        Ok(FakeCloud {
+            base_url,
+            account,
+            listener,
+        })
+    }
+
+    /// Base URL for [`VaultEngine::cf_base`](crate::VaultEngine) and
+    /// `vercel_base`.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The account, to prepare or inspect it. Do not hold the guard across
+    /// an engine call: requests need it.
+    pub fn account(&self) -> MutexGuard<'_, FakeAccount> {
+        self.account.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `METHOD path` of every request so far, without queries.
+    pub fn request_log(&self) -> Vec<String> {
+        self.account()
+            .requests
+            .iter()
+            .map(|r| {
+                let path = r.path.split('?').next().unwrap_or(&r.path);
+                format!("{} {path}", r.method)
+            })
+            .collect()
+    }
+}
+
+impl Drop for FakeCloud {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+async fn serve(mut socket: TcpStream, account: Arc<Mutex<FakeAccount>>) {
+    let Some((head, body)) = read_request(&mut socket).await else {
+        return;
+    };
+    let mut lines = head.lines();
+    let mut request_line = lines.next().unwrap_or("").split_whitespace();
+    let method = request_line.next().unwrap_or("").to_string();
+    let path = request_line.next().unwrap_or("").to_string();
+    let authenticated = lines.any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("authorization:") || line.starts_with("x-auth-key:")
+    });
+    let (status, answer) = {
+        let mut account = account.lock().unwrap_or_else(|e| e.into_inner());
+        account.requests.push(FakeRequest {
+            method: method.clone(),
+            path: path.clone(),
+            authenticated,
+            body: body.clone(),
+        });
+        match account.take_failure(&method, &path) {
+            Some(0) => return,
+            Some(status) => (
+                status,
+                json!({"success": false, "errors": [{"code": 1, "message": "simulated failure"}]}),
+            ),
+            None => account.answer(&method, &path, &body),
+        }
+    };
+    let answer = answer.to_string();
+    let response = format!(
+        "HTTP/1.1 {status} Sandbox\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        answer.len()
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+/// Read one HTTP/1.1 request with a `Content-Length` body.
+async fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    let head_end = loop {
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        match socket.read(&mut chunk).await {
+            Ok(n) if n > 0 && data.len() < MAX_REQUEST_BYTES => data.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..head_end]).into_owned();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_REQUEST_BYTES);
+    let body_start = head_end + 4;
+    while data.len() < body_start + length {
+        match socket.read(&mut chunk).await {
+            Ok(n) if n > 0 => data.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    }
+    let body = String::from_utf8_lossy(&data[body_start..body_start + length]).into_owned();
+    Some((head, body))
+}
+
+/// Master password of the [`Workspace`] store.
+pub const PASSWORD: &str = "acme-demo-master-password";
+pub const STAGING: &str = "acme-staging";
+pub const PRODUCTION: &str = "acme-production";
+
+/// Every credential of the [`Workspace`]: vault, name, fictional value and
+/// days until it expires. Account ids are not secret; every other value is a
+/// marker that must never show up in an output, a log or a request body it
+/// does not belong in.
+pub const CREDENTIALS: &[(&str, &str, &str, Option<i64>)] = &[
+    (
+        STAGING,
+        "CLOUDFLARE_ACCOUNT_ID",
+        "acedacedacedacedacedacedacedaced",
+        None,
+    ),
+    (
+        STAGING,
+        "CLOUDFLARE_API_TOKEN",
+        "fake-cf-staging-7Qw2Er9Ty4Ui",
+        None,
+    ),
+    (
+        STAGING,
+        "DATABASE_URL",
+        "fake-db-staging-3Rt5Yu8Io1Pa",
+        None,
+    ),
+    (
+        PRODUCTION,
+        "CLOUDFLARE_ACCOUNT_ID",
+        "acedacedacedacedacedacedacedaced",
+        None,
+    ),
+    (
+        PRODUCTION,
+        "CLOUDFLARE_API_TOKEN",
+        "fake-cf-production-9Zx8Cv7Bn6",
+        None,
+    ),
+    (
+        PRODUCTION,
+        "STRIPE_SECRET_KEY",
+        "fake-stripe-5Gh6Jk7Lz8Xc",
+        Some(9),
+    ),
+    (
+        PRODUCTION,
+        "SENTRY_AUTH_TOKEN",
+        "fake-sentry-2Mn3Bv4Cx5Zl",
+        Some(-3),
+    ),
+    (PRODUCTION, "VERCEL_TOKEN", "fake-vercel-8Kj9Hg1Fd2Sa", None),
+];
+
+/// The values in [`CREDENTIALS`] that must stay secret.
+pub fn secret_values() -> impl Iterator<Item = &'static str> {
+    CREDENTIALS
+        .iter()
+        .filter(|(_, key, _, _)| *key != "CLOUDFLARE_ACCOUNT_ID")
+        .map(|(_, _, value, _)| *value)
+}
+
+/// A fictional company project, "Acme": a store with its own master password,
+/// a repository holding a site (`web/`) and an API with a database (`api/`),
+/// a [`FakeCloud`] account, and stand-ins for `npm` and `gh` that print and
+/// record but run nothing. Deployment targets:
+///
+/// * `acme-web-staging`: the site's `staging` branch, vault `acme-staging`
+/// * `acme-web`: the site's `main` branch, vault `acme-production`
+/// * `acme-api`: the Worker, one migration behind, vault `acme-production`
+pub struct Workspace {
+    /// Unlocked, using the fake providers. The built-in agent policy applies.
+    pub engine: VaultEngine,
+    pub cloud: FakeCloud,
+    /// Repository root.
+    pub project: PathBuf,
+    pub store: PathBuf,
+    /// The stand-ins for `npm` and `gh`.
+    pub programs: PathBuf,
+}
+
+/// Production lacks one credential it needs, and one has expired.
+const MANIFEST: &str = r#"{
+  "project": "acme",
+  "required": ["DATABASE_URL"],
+  "environments": {
+    "staging": {
+      "vault": "acme-staging",
+      "targets": ["acme-web-staging"]
+    },
+    "production": {
+      "vault": "acme-production",
+      "required": ["STRIPE_SECRET_KEY", "SENTRY_AUTH_TOKEN"],
+      "targets": ["acme-web", "acme-api"]
+    }
+  }
+}
+"#;
+
+/// `npm run [--option] <script>` for the sandbox.
+const FAKE_NPM: &str = r##"#!/bin/sh
+for script; do :; done
+case "$script" in
+  build) mkdir -p dist && printf '<h1>Acme</h1>' > dist/index.html && echo "built dist/index.html" ;;
+  smoke) echo "smoke: 3 checks passed" ;;
+  migrate:apply) ls migrations | tail -n 1 >> "@APPLIED@" && echo "applied $(ls migrations | tail -n 1)" ;;
+  deploy) echo published > "@PUBLISHED@" && echo "Uploaded acme-api" ;;
+  *) echo "$script: ok" ;;
+esac
+"##;
+
+/// Takes a secret on stdin and records only its name and destination.
+const FAKE_GH: &str = r##"#!/bin/sh
+[ -n "$(cat)" ] || { echo "no value on stdin" >&2; exit 1; }
+shift 2
+echo "$*" >> "@SECRETS@"
+"##;
+
+impl Workspace {
+    /// Create the workspace inside `dir`, which should be empty.
+    pub async fn create(dir: &Path) -> Result<Self> {
+        let dir = std::fs::canonicalize(dir)?;
+        let (store, project) = (dir.join("store"), dir.join("project"));
+        let write = |path: PathBuf, contents: &str| -> Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            Ok(std::fs::write(path, contents)?)
+        };
+        for (path, contents) in [
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (
+                ".git/refs/heads/main",
+                "c0ffee0000000000000000000000000000000001",
+            ),
+            ("package.json", r#"{"name":"acme","private":true}"#),
+            (super::engine::project::MANIFEST_FILE, MANIFEST),
+            (
+                "web/package.json",
+                r#"{"name":"acme-web","scripts":{"build":"next build"}}"#,
+            ),
+            (
+                "web/wrangler.jsonc",
+                r#"{"name":"acme-web","pages_build_output_dir":"dist"}"#,
+            ),
+            (
+                "api/package.json",
+                r#"{"name":"acme-api","scripts":{"build":"tsc --noEmit","deploy":"wrangler deploy","migrate:apply":"node scripts/migrate.mjs","check:migrations":"node scripts/check.mjs","smoke":"node scripts/smoke.mjs"}}"#,
+            ),
+            (
+                "api/wrangler.jsonc",
+                r#"{"name":"acme-api","main":"src/index.ts","d1_databases":[{"binding":"DB","database_name":"acme-orders","database_id":"0d1acee0-0000-4000-8000-000000000001"}]}"#,
+            ),
+            ("api/src/index.ts", "export default {};\n"),
+            (
+                "api/migrations/0001_orders.sql",
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY);\n",
+            ),
+            (
+                "api/migrations/0002_order_status.sql",
+                "ALTER TABLE orders ADD COLUMN status TEXT;\n",
+            ),
+        ] {
+            write(project.join(path), contents)?;
+        }
+
+        let applied = dir.join("applied-migrations.txt");
+        let published = dir.join("worker-published.txt");
+        let programs = dir.join("bin");
+        for (name, script) in [("npm", FAKE_NPM), ("gh", FAKE_GH)] {
+            let path = programs.join(name);
+            let mut script = script.to_string();
+            for (placeholder, file) in [
+                ("@APPLIED@", &applied),
+                ("@PUBLISHED@", &published),
+                ("@SECRETS@", &dir.join("github-secrets.txt")),
+            ] {
+                script = script.replace(placeholder, &file.to_string_lossy());
+            }
+            write(path.clone(), &script)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+
+        let cloud = FakeCloud::start().await?;
+        {
+            let mut account = cloud.account();
+            account.add_project("acme-web");
+            account.worker_marker = Some(published);
+            account.workers.insert(
+                "acme-api".into(),
+                BTreeSet::from(["STRIPE_SECRET_KEY".into()]),
+            );
+            let id = "0d1acee0-0000-4000-8000-000000000001";
+            account.add_database(id, "acme-orders", &["0001_orders.sql"]);
+            if let Some(database) = account.databases.get_mut(id) {
+                database.applied_file = Some(applied);
+            }
+        }
+
+        let mut engine = VaultEngine::with_dir(None, store.clone());
+        engine.store().init_vault(PASSWORD)?;
+        engine.unlock(PASSWORD)?;
+        engine.use_fake_provider(cloud.base_url(), Some(programs.clone()))?;
+        engine.set_workspace_root(project.clone());
+
+        let owner = CallerContext::owner();
+        for (vault, key, value, days) in CREDENTIALS {
+            let expires =
+                days.map(|days| (chrono::Utc::now() + chrono::Duration::days(days)).to_rfc3339());
+            engine.add_secret_with_expiry(vault, key, value, expires.as_deref(), owner)?;
+        }
+        for config in ["web/wrangler.jsonc", "api/wrangler.jsonc"] {
+            engine
+                .adopt_deployment_target(PRODUCTION, &project.join(config), owner, false)
+                .await?;
+        }
+        let mut targets = engine.store().load_deployment_targets()?;
+        // Adoption derives long ids from the account; the owner may choose
+        // shorter ones.
+        for target in &mut targets {
+            target.id = target.project.clone();
+        }
+        let staging = targets
+            .iter()
+            .find(|t| t.provider == DeploymentProvider::Pages)
+            .cloned()
+            .map(|site| DeploymentTarget {
+                id: "acme-web-staging".into(),
+                vault: STAGING.into(),
+                branch: Some("staging".into()),
+                ..site
+            });
+        targets.extend(staging);
+        engine.store().save_deployment_targets(&targets)?;
+        Ok(Workspace {
+            engine,
+            cloud,
+            project,
+            store,
+            programs,
+        })
+    }
+
+    /// Names and destinations the `gh` stand-in received, one per line.
+    pub fn github_secrets(&self) -> String {
+        self.store
+            .parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("github-secrets.txt")).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Arguments for a call of `tool` that succeeds in the [`Workspace`] when the
+/// caller is allowed to make it. A few need more than a new workspace has; the
+/// contract tests prepare that.
+pub fn example_arguments(tool: &str) -> Value {
+    let about = |more: Value| {
+        let mut args = json!({ "vaultName": PRODUCTION });
+        if let (Some(args), Value::Object(more)) = (args.as_object_mut(), more) {
+            args.extend(more);
+        }
+        args
+    };
+    let key = "STRIPE_SECRET_KEY";
+    match tool {
+        "vault_add" => about(json!({ "key": "NEW", "value": "example", "ttlSeconds": 3600 })),
+        "vault_generate" => about(json!({ "key": "NEW", "expiresAt": "2099-01-01T00:00:00Z" })),
+        "vault_rotate" => about(json!({ "expired": true, "ttlSeconds": 86400 })),
+        "vault_import" => about(json!({ "entriesJson": "{\"A\":\"example\"}" })),
+        "vault_delete" | "vault_history" => about(json!({ "key": key })),
+        "vault_rollback" => about(json!({ "key": key, "version": 0 })),
+        "vault_trash_restore" => about(json!({ "key": "TRASHED" })),
+        "vault_export_encrypted" => about(json!({ "file": "new.vaultly" })),
+        "vault_import_encrypted" => about(json!({ "file": "saved.vaultly" })),
+        "cf_account_label" => about(json!({ "label": "Acme" })),
+        "cf_dns_list" => about(json!({ "zoneId": "zone1" })),
+        "cf_worker_versions" => about(json!({ "scriptName": "acme-api" })),
+        "cf_secrets" => about(json!({
+            "scriptName": "acme-api", "action": "set", "name": "TOKEN", "value": "example",
+        })),
+        "deploy_target_adopt" => about(json!({ "configPath": "web/wrangler.jsonc" })),
+        "deploy_target_preflight" | "deploy_target" => json!({ "targetId": "acme-web" }),
+        "deploy_target_exec" => {
+            json!({ "targetId": "acme-api", "script": "migrate:apply", "confirm": "APPLY" })
+        }
+        "github_secret_sync" => json!({
+            "sourceVault": PRODUCTION, "sourceKey": key, "repo": "acme/web", "secretName": key,
+        }),
+        "vercel_env_sync" => json!({
+            "sourceVault": PRODUCTION, "sourceKey": key, "project": "acme", "target": "preview",
+        }),
+        "approval_request" => json!({
+            "tool": "deploy_target", "arguments": { "targetId": "acme-web" }, "reason": "release",
+        }),
+        "policy_info" => json!({ "tool": "deploy_target", "targetId": "acme-web" }),
+        "vault_keys" | "vault_meta" | "vault_trash_list" | "cf_health" | "cf_zones"
+        | "cf_pages_projects" | "cf_workers_list" | "cf_d1_list" | "cf_r2_list" | "cf_kv_list" => {
+            about(json!({}))
+        }
+        _ => json!({}),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::approval::{ApprovalMode, OperationScope};
+    use crate::engine::health::{CopyState, ExpiryState};
+    use crate::engine::ApprovalRequested;
+    use crate::receipt::{OperationState, ReceiptFilter};
+
+    /// The whole workflow the demo shows, through the real engine.
+    #[tokio::test]
+    async fn the_demo_workflow_runs_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(dir.path()).await.unwrap();
+        let owner = CallerContext::owner();
+        let agent = CallerContext::agent("claude-code");
+        let ids: Vec<String> = ws
+            .engine
+            .store()
+            .load_deployment_targets()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, ["acme-web", "acme-api", "acme-web-staging"]);
+
+        // Staging: the owner grants it once; the agent then deploys alone.
+        let staging = ws
+            .engine
+            .deployment_target(&agent, "acme-web-staging")
+            .unwrap();
+        assert!(ws.engine.deploy_target(&staging, &agent).await.is_err());
+        ws.engine
+            .update_owner_policy(|agents| {
+                crate::policy::grant_operation(
+                    agents,
+                    "claude-code",
+                    crate::Operation::Deploy,
+                    Some(STAGING),
+                )
+            })
+            .unwrap();
+        let deployed = ws.engine.deploy_target(&staging, &agent).await.unwrap();
+        assert_eq!(deployed.environment.as_deref(), Some("preview"));
+
+        // Production: one migration is pending, and each step needs the owner.
+        let api = ws.engine.deployment_target(owner, "acme-api").unwrap();
+        let preflight = ws.engine.preflight_target(&api, owner).await.unwrap();
+        assert_eq!(
+            preflight.databases[0].pending,
+            ["0002_order_status.sql"],
+            "{preflight:?}"
+        );
+        for scope in [
+            OperationScope::exec(&api, "migrate:apply"),
+            OperationScope::deploy(&api),
+        ] {
+            let ApprovalRequested::Pending { record, .. } = ws
+                .engine
+                .request_approval(&agent, scope, Some("release 2.4"))
+                .unwrap()
+            else {
+                panic!("expected a pending request")
+            };
+            ws.engine
+                .approve_request(owner, &record, ApprovalMode::Once, 30)
+                .unwrap();
+        }
+        ws.engine
+            .exec_target_script(&api, "migrate:apply", Some("APPLY"), &agent)
+            .await
+            .unwrap();
+        let preflight = ws.engine.preflight_target(&api, owner).await.unwrap();
+        assert!(preflight.databases[0].pending.is_empty(), "{preflight:?}");
+        ws.engine.deploy_target(&api, &agent).await.unwrap();
+        // Both approvals are spent.
+        assert!(ws.engine.deploy_target(&api, &agent).await.is_err());
+
+        // Copies go out without the value coming back.
+        ws.engine
+            .sync_github_secret(
+                PRODUCTION,
+                "STRIPE_SECRET_KEY",
+                "acme/web",
+                "STRIPE_SECRET_KEY",
+                None,
+                owner,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ws.github_secrets().trim(),
+            "STRIPE_SECRET_KEY --repo acme/web"
+        );
+        let copies = ws.engine.copy_status(owner).unwrap();
+        assert_eq!(copies[0].state, CopyState::UpToDate, "{copies:?}");
+        ws.engine
+            .add_secret(
+                PRODUCTION,
+                "STRIPE_SECRET_KEY",
+                "fake-stripe-replaced-1",
+                owner,
+            )
+            .unwrap();
+        let copies = ws.engine.copy_status(owner).unwrap();
+        assert_eq!(copies[0].state, CopyState::OutOfDate, "{copies:?}");
+
+        let health = ws.engine.credential_health(owner, None).unwrap();
+        assert_eq!(health[0].key, "SENTRY_AUTH_TOKEN");
+        assert_eq!(health[0].state, ExpiryState::Expired);
+        let token = health
+            .iter()
+            .find(|h| h.vault == PRODUCTION && h.key == "CLOUDFLARE_API_TOKEN")
+            .unwrap();
+        assert_eq!(token.used_by.len(), 2, "{token:?}");
+
+        let receipts = ws
+            .engine
+            .receipts(owner, &ReceiptFilter::default(), 100)
+            .unwrap();
+        assert!(receipts.chain_intact);
+        assert!(receipts
+            .entries
+            .iter()
+            .any(|e| e.state == OperationState::Denied));
+        // No stored value left its place: not in the log, approvals, policy
+        // or any request body the fake provider received.
+        let mut text = String::new();
+        for name in ["audit.log", "approvals.json", "agent-policy.json"] {
+            text.push_str(&std::fs::read_to_string(ws.store.join(name)).unwrap());
+        }
+        for request in &ws.cloud.account().requests {
+            text.push_str(&request.path);
+            text.push_str(&request.body);
+        }
+        for value in secret_values() {
+            assert!(!text.contains(value), "{value} leaked");
+        }
+    }
+}
