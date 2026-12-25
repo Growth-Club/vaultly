@@ -386,6 +386,44 @@ async fn an_agent_can_be_added_inspected_and_blocked() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_owner_accepts_a_migration_whose_file_is_lost() {
+    let acme = Acme::new().await;
+    let migrations = acme.ws.project.join("api/migrations");
+    let lost = "0001_orders.sql";
+    std::fs::remove_file(migrations.join(lost)).unwrap();
+    let apply = ["exec", "acme-api", "migrate:apply", "--confirm", "APPLY"];
+    acme.owner(&apply).exits(1).says("missing locally");
+    acme.owner(&["preflight", "acme-api"])
+        .ok()
+        .says("target accept-migration acme-api");
+
+    let accept = |extra: &[&str]| {
+        let mut args = vec!["target", "accept-migration", "acme-api", lost, "--json"];
+        args.extend(extra);
+        acme.owner(&args)
+    };
+    accept(&[]).exits(2);
+    let done = accept(&["--reason", "Schema compared"]).ok().json();
+    assert_eq!(done["changed"], true, "{done}");
+    assert_eq!(done["accepted"]["reason"], "Schema compared", "{done}");
+
+    // The decision stays in view.
+    let seen = acme.owner(&["preflight", "acme-api", "--json"]).ok().json();
+    let database = &seen["databases"][0];
+    assert_eq!(database["acceptedWithoutLocalFile"][0], lost, "{seen}");
+    assert_eq!(
+        database["appliedWithoutLocalFile"],
+        serde_json::Value::Null,
+        "{seen}"
+    );
+    acme.owner(&apply).ok();
+
+    let undone = accept(&["--revoke"]).ok().json();
+    assert_eq!(undone["changed"], true, "{undone}");
+    acme.owner(&apply).exits(1).says("missing locally");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn reports_name_what_needs_attention() {
     let acme = Acme::new().await;
     acme.owner(&["health"])

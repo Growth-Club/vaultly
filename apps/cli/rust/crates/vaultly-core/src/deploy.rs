@@ -80,7 +80,31 @@ pub struct DeploymentTarget {
     /// the owner opts in (`--publish-source-maps`, human mode only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_source_maps: Option<bool>,
+    /// Applied migrations without a local file that the owner has accepted.
+    /// Adopting the target again keeps them; registering it anew drops them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_migrations: Vec<AcceptedMigration>,
     pub created_at: String,
+}
+
+/// The owner's decision about one entry of one database's migration ledger
+/// whose SQL file is lost.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedMigration {
+    pub database_id: String,
+    pub migrations_table: String,
+    pub migration: String,
+    pub reason: String,
+    pub accepted_at: String,
+}
+
+impl AcceptedMigration {
+    pub fn covers(&self, database_id: &str, migrations_table: &str, migration: &str) -> bool {
+        self.database_id == database_id
+            && self.migrations_table == migrations_table
+            && self.migration == migration
+    }
 }
 
 impl DeploymentTarget {
@@ -581,6 +605,12 @@ pub struct D1Preflight {
     /// refuses while any exist.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_without_local_file: Vec<String>,
+    /// The same, but accepted by the owner. These refuse nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted_without_local_file: Vec<String>,
+    /// The table with the applied migrations.
+    #[serde(skip)]
+    pub migrations_table: String,
     /// Non-empty when this database could not be inspected; other databases
     /// are still reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2318,6 +2348,7 @@ mod tests {
             allow_create: false,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }

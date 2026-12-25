@@ -162,6 +162,21 @@ fn human_only_commands(scratch: &Path) -> Vec<Vec<String>> {
         vec!["delete", VAULT, KEY],
         vec!["target", "pin"],
         vec!["target", "pin", "npm"],
+        vec![
+            "target",
+            "accept-migration",
+            "some-target",
+            "0001_lost.sql",
+            "--reason",
+            "reviewed",
+        ],
+        vec![
+            "target",
+            "accept-migration",
+            "some-target",
+            "0001_lost.sql",
+            "--revoke",
+        ],
         vec!["deploy", "some-target", "--allow-secret-in-output"],
         vec![
             "target",

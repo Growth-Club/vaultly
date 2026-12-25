@@ -103,6 +103,7 @@ impl Site {
             allow_create: false,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         let mut site = Site {

@@ -1599,6 +1599,26 @@ enum TargetCommand {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
+    /// Accept that a D1 database has applied a migration whose SQL file is
+    /// lost. Owner only. Changes nothing in the database; pending migrations
+    /// are checked as before.
+    AcceptMigration {
+        id: String,
+        #[arg(help = "Name in the database's ledger, as `vaultly preflight` shows it")]
+        migration: String,
+        #[arg(
+            long,
+            required_unless_present = "revoke",
+            help = "What you reviewed; kept with the target and in the audit log"
+        )]
+        reason: Option<String>,
+        #[arg(long, help = "Database id, when several lack this file")]
+        database: Option<String>,
+        #[arg(long, conflicts_with = "reason", help = "Take the acceptance back")]
+        revoke: bool,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
     /// List registered deployment targets (never includes secret values)
     List {
         #[arg(long, help = "Output as JSON")]
@@ -2434,6 +2454,24 @@ async fn main() {
                     block_in_agent_mode("target pin");
                 }
                 cmd_target_pin(&commands, show, json)
+            }
+            TargetCommand::AcceptMigration {
+                id,
+                migration,
+                reason,
+                database,
+                revoke: _,
+                json,
+            } => {
+                block_in_agent_mode("target accept-migration");
+                cmd_target_accept_migration(
+                    &id,
+                    &migration,
+                    reason.as_deref(),
+                    database.as_deref(),
+                    json,
+                )
+                .await
             }
             TargetCommand::List { json } => cmd_target_list(json),
             TargetCommand::Remove { id } => {
@@ -4227,6 +4265,7 @@ fn cmd_target_add(
         // only while they stay unchanged. No package.json: nothing to pin.
         pinned_files: vaultly_core::deploy::pin_package_files(&dir).unwrap_or_default(),
         publish_source_maps: Some(publish_source_maps),
+        accepted_migrations: Vec::new(),
         created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
     if let Err(e) = target.validate() {
@@ -4334,6 +4373,60 @@ async fn cmd_target_adopt(
             }
             exit(1);
         }
+    }
+}
+
+/// Accept a migration without its file, or take that back when there is no
+/// `reason`.
+async fn cmd_target_accept_migration(
+    id: &str,
+    migration: &str,
+    reason: Option<&str>,
+    database: Option<&str>,
+    json: bool,
+) {
+    let mut engine = require_owner_unlock();
+    let target = load_target_or_exit(&engine, id);
+    let ctx = target_context();
+    let result = match reason {
+        Some(reason) => engine
+            .accept_missing_migration(&target, database, migration, reason, &ctx)
+            .await
+            .map(|(accepted, changed)| (Some(accepted), changed)),
+        None => engine
+            .revoke_accepted_migration(&target, database, migration, &ctx)
+            .map(|changed| (None, changed)),
+    };
+    let (accepted, changed) = match result {
+        Ok(done) => done,
+        Err(e) => {
+            eprintln!("{} {}", "✗".red(), e);
+            exit(1);
+        }
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "target": id,
+            "migration": migration,
+            "accepted": accepted,
+            "changed": changed,
+        }));
+        return;
+    }
+    match (accepted, changed) {
+        (Some(accepted), true) => println!(
+            "{} Accepted '{migration}' for database {}. Nothing in the database has changed. Next: vaultly preflight {id}",
+            "✓".green(),
+            accepted.database_id
+        ),
+        (Some(accepted), false) => println!(
+            "{} '{migration}' was already accepted on {}: {}",
+            "ℹ".cyan(),
+            accepted.accepted_at,
+            accepted.reason
+        ),
+        (None, true) => println!("{} '{migration}' is no longer accepted", "✓".green()),
+        (None, false) => println!("{} '{migration}' was not accepted", "ℹ".cyan()),
     }
 }
 

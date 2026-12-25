@@ -201,8 +201,9 @@ changes the pins.
   `migrate:apply`, `watchdog`, `smoke`, `purge:test-accounts` or
   `wrangler:pages-deploy`. Scripts that change something also need their
   confirm word: `APPLY`, `BACKUP`, `PURGE` or `DEPLOY`. They are refused while
-  a pending migration is destructive without a guard, or when the migration
-  state cannot be read. `D1_BACKUP_*` credentials reach only `backup:d1`,
+  a pending migration is destructive without a guard, when the migration state
+  cannot be read, or when a database has applied a migration whose file is
+  missing and the owner has not accepted that. `D1_BACKUP_*` credentials reach only `backup:d1`,
   `backup:verify`, `migrate:apply` and `watchdog`.
 
 A Worker deploy and every maintenance script run repository code that receives

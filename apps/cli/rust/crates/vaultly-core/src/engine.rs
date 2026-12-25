@@ -32,6 +32,7 @@ use crate::vault::VaultStore;
 use zeroize::{Zeroize, Zeroizing};
 
 pub mod health;
+mod ledger;
 mod operations;
 pub mod pages;
 pub mod preflight;
@@ -3365,6 +3366,10 @@ deploy script and Wrangler config.",
         config_dir: &Path,
         ctx: &CallerContext,
     ) -> D1Preflight {
+        let table = binding
+            .migrations_table
+            .as_deref()
+            .unwrap_or(DEFAULT_MIGRATIONS_TABLE);
         let blank = |error: String| D1Preflight {
             database_name: binding.database_name.clone(),
             database_id: binding.database_id.clone(),
@@ -3374,6 +3379,8 @@ deploy script and Wrangler config.",
             verdicts: Vec::new(),
             unclassified: Vec::new(),
             applied_without_local_file: Vec::new(),
+            accepted_without_local_file: Vec::new(),
+            migrations_table: table.to_string(),
             error: Some(error),
         };
         if binding.database_id.is_empty() {
@@ -3420,10 +3427,6 @@ deploy script and Wrangler config.",
             Err(e) => return blank(format!("database lookup failed: {e}")),
         }
         // 3. Remote applied migrations (missing table = fresh database).
-        let table = binding
-            .migrations_table
-            .as_deref()
-            .unwrap_or(DEFAULT_MIGRATIONS_TABLE);
         let query_path = format!("/d1/database/{}/query", urlencode(&binding.database_id));
         let applied = match self
             .cloudflare_account_api_as(
@@ -3446,11 +3449,16 @@ deploy script and Wrangler config.",
         // 4. Diff + safety verdicts (pending files only).
         let local_files = listing.files;
         let pending = pending_migrations(&local_files, &applied);
-        let applied_without_local_file: Vec<String> = applied
+        let (accepted_without_local_file, applied_without_local_file) = applied
             .iter()
             .filter(|name| !local_files.contains(name))
             .cloned()
-            .collect();
+            .partition(|name| {
+                target
+                    .accepted_migrations
+                    .iter()
+                    .any(|accepted| accepted.covers(&binding.database_id, table, name))
+            });
         let mut verdicts = Vec::new();
         for file in &pending {
             let sql = match fs::read_to_string(dir.join(file)) {
@@ -3470,6 +3478,8 @@ deploy script and Wrangler config.",
             verdicts,
             unclassified: listing.unclassified,
             applied_without_local_file,
+            accepted_without_local_file,
+            migrations_table: table.to_string(),
             error: None,
         }
     }
@@ -3929,6 +3939,7 @@ deploy script and Wrangler config.",
             pinned_files,
             // New registrations leave source maps out until the owner opts in.
             publish_source_maps: Some(false),
+            accepted_migrations: Vec::new(),
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         };
         target.validate().map_err(VaultError::Policy)?;
@@ -8035,6 +8046,7 @@ mod tests {
             allow_create: false,
             pinned_files: Default::default(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
         };
         let leaks: Vec<(&str, Vec<u8>)> = vec![
             (
@@ -8283,6 +8295,7 @@ mod tests {
             allow_create: false,
             pinned_files: Default::default(),
             publish_source_maps: Some(false),
+            accepted_migrations: Vec::new(),
         };
         // Agent: fixed message, no path.
         let err = engine
@@ -8423,6 +8436,7 @@ mod tests {
             allow_create: false,
             pinned_files: Default::default(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
         };
         assert!(
             target.publishes_source_maps(),
@@ -9196,6 +9210,7 @@ mod tests {
             allow_create: false,
             pinned_files: crate::deploy::pin_package_files(&dir).unwrap(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         engine
@@ -10913,6 +10928,7 @@ mod tests {
             allow_create: false,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }
@@ -11288,6 +11304,7 @@ mod tests {
             allow_create: false,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }
@@ -11990,6 +12007,7 @@ mod tests {
             allow_create,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
         }
     }
@@ -12801,6 +12819,7 @@ mod tests {
             allow_create: false,
             pinned_files: Vec::new(),
             publish_source_maps: None,
+            accepted_migrations: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         };
         // Deploy and exec both pick subprocess credentials here.
