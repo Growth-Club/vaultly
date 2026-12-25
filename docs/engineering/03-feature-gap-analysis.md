@@ -44,6 +44,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | More providers | Doppler and Infisical lead | High | Medium each | P1 | Build five, in the order of [09](09-provider-integrations.md) |
 | Linux ARM64 | gh, uv, age and others | High: cloud machines, Raspberry Pi, ARM laptops | Low | P1 | Built; the first release with it is the real test. It changed the release workflow, so it needs the owner's review |
 | Real rotation at a provider | Infisical (paid), Vault, OpenBao | High | Medium | P1 | Neon first |
+| Stopping an agent that keeps trying | Nobody we found | Medium: a refusal is an answer too ([paper](https://arxiv.org/abs/2604.04035)) | Low | P1 | Built: 20 refusals within 10 minutes pause the agent for 30 minutes. The numbers are a guess and are fixed until people ask |
 | Narrower default permissions for a new store | Varlock and Agent Vault start with nothing allowed | Medium | Low | P1 | Validate: agents may write and trash in every vault today, which is convenient and wider than it has to be |
 | A signed and notarized macOS program | 1Password, gh | Medium: no Gatekeeper warning, and a requirement for Touch ID | Low, costs money | P1 | Owner decides |
 | Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Validate with users: [ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device) |

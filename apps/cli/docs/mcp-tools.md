@@ -28,7 +28,9 @@ configuration. Nothing a client sends can change it.
    chooses (24 hours at most). It stops working when anything that matters
    about the call changes: the target, its account, project, directory, build
    command, revision or script.
-4. **Deny rules and blocked agents** win over grants and approvals.
+4. **Deny rules and blocked agents** win over grants and approvals. So does a
+   pause: an agent that is refused 20 times within 10 minutes can do nothing for
+   30 minutes, unless the owner ends it with `vaultly agent unblock`.
 
 `policy_info` with a `tool` answers for one call: allowed or not, why, and
 what the owner would have to do. Grants live in the owner's sealed

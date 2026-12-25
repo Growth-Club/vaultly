@@ -619,6 +619,56 @@ async fn a_used_trap_warns_the_owner_and_nobody_else() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_is_refused_again_and_again_is_paused() {
+    let acme = Acme::new().await;
+    let probe = [
+        "sync",
+        "copy",
+        "--from-vault",
+        "acme-production",
+        "--from-key",
+        "STRIPE_SECRET_KEY",
+        "--to",
+        "gitlab:acme/web",
+        "--env",
+        "production",
+    ];
+    for _ in 0..vaultly_core::pause::REFUSALS {
+        acme.agent(&probe).exits(1);
+    }
+    acme.agent(&["list"]).exits(1).says("is paused until");
+    let own = acme
+        .agent(&[
+            "policy",
+            "explain",
+            "list",
+            "--vault",
+            "acme-staging",
+            "--json",
+        ])
+        .json();
+    assert_eq!(own["decisions"][0]["basis"], "paused", "{own}");
+    acme.agent(&["agent", "unblock", "cli-agent"]).exits(1);
+    acme.agent(&["list"]).exits(1);
+
+    // The owner is told, keeps working, and can end the pause.
+    acme.owner(&["status"])
+        .ok()
+        .says("'cli-agent' is paused until");
+    acme.owner(&["health"])
+        .ok()
+        .says("'cli-agent' is paused until");
+    acme.owner(&["agent", "list"])
+        .ok()
+        .says("paused after repeated refusals");
+    acme.owner(&["audit"]).ok().says("AGENT_PAUSED");
+    acme.owner(&["agent", "unblock", "cli-agent"]).ok();
+    acme.agent(&["list"]).ok();
+    let status = acme.owner(&["status", "--json"]).ok().json();
+    assert_eq!(status["pausedAgents"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_project_manifest_names_what_each_environment_lacks() {
     let acme = Acme::new().await;
     acme.owner(&["project", "check"])

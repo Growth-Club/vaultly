@@ -2924,6 +2924,7 @@ const STORE_ENTRIES: &[&str] = &[
     "deployment-targets.json",
     "keychain-auto-unlock.json",
     "rate-limit.json",
+    "refusals.json",
     "executable-pins.json",
     "killswitch",
     "platform.json",
@@ -6006,6 +6007,10 @@ fn cmd_status(json: bool) {
     let traps_used = traps::used(&mut engine, &ctx);
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
+    let pauses = engine.pauses(&ctx).unwrap_or_else(|e| {
+        eprintln!("{} The record of refused calls: {e}", "✗".red());
+        Vec::new()
+    });
     if json {
         let mut report = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -6022,6 +6027,7 @@ fn cmd_status(json: bool) {
             "platform": std::env::consts::OS,
             "agentMode": agent_mode(),
             "expiredSecrets": unlocked.then_some(expired),
+            "pausedAgents": pauses,
             "hiddenVaults": scan.hidden,
             "errors": scan.errors_json(),
         });
@@ -6092,6 +6098,7 @@ fn cmd_status(json: bool) {
     }
     scan.report();
     println!();
+    crate::access::warn_paused(&pauses);
     if !scan.errors.is_empty() {
         exit(1);
     }

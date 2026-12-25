@@ -230,13 +230,18 @@ pub fn health(vault: Option<&str>, all: bool, json: bool) {
         Err(e) => fail(&e, json),
     };
     let traps_used = crate::traps::used(&mut engine, &ctx);
+    let pauses = match engine.pauses(&ctx) {
+        Ok(pauses) => pauses,
+        Err(e) => fail(&e, json),
+    };
     if json {
-        let mut report = json!({ "credentials": credentials });
+        let mut report = json!({ "credentials": credentials, "pausedAgents": pauses });
         if !ctx.is_agent() {
             report["trapsUsed"] = json!(traps_used.ok());
         }
         return print_json(&report);
     }
+    crate::access::warn_paused(&pauses);
     let count = |state| credentials.iter().filter(|c| c.state == state).count();
     println!(
         "{} credential(s): {} expired, {} expiring soon, {} without an expiry date",

@@ -96,6 +96,10 @@ throwaway container.
 - `kill` stops every Vaultly process and removes the stored password. It needs
   no password itself, only a terminal, because it takes access away. Only
   `unlock`, with the typed password, ends it.
+- **An agent that is refused 20 times within 10 minutes is paused** for 30
+  minutes, and the owner is told. This slows down an agent that searches for a
+  gap; it does not stop one that asks slowly, or one that can write to the store
+  as your user.
 
 ### Deployments
 

@@ -153,6 +153,8 @@ struct Browser {
     confirm_status: bool,
     /// Requests that wait for the owner. Counted for the owner only.
     waiting: usize,
+    /// Agents that are paused after repeated refusals.
+    paused: usize,
     approvals_changed: Option<std::time::SystemTime>,
     /// The newest use of a trap, for the owner. Read while unlocked.
     alarm: Option<String>,
@@ -171,6 +173,7 @@ impl Browser {
             notice: String::new(),
             confirm_status: false,
             waiting: 0,
+            paused: 0,
             approvals_changed: None,
             alarm: None,
             trap_uses: 0,
@@ -239,6 +242,9 @@ impl Browser {
     fn count_requests(&mut self, engine: &mut VaultEngine) {
         self.approvals_changed = approvals_changed(engine);
         let reader = reader();
+        self.paused = engine
+            .pauses(&reader)
+            .map_or(0, |all| all.iter().filter(|p| p.active).count());
         self.waiting = if reader.is_agent() {
             0
         } else {
@@ -469,6 +475,9 @@ impl Browser {
         let mut heading = format!("VAULTLY   /   {title}");
         if self.waiting > 0 && self.view != View::Requests {
             heading += &format!("   ·   {} waiting for you: press a", self.waiting);
+        }
+        if self.paused > 0 {
+            heading += &format!("   ·   {} agent(s) paused: vaultly agent list", self.paused);
         }
         let mut lines = vec![heading];
         lines.extend(self.alarm.clone());
