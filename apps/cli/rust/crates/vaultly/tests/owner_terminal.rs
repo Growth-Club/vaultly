@@ -127,9 +127,9 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
         });
     }
     let mut child = command.spawn().expect("spawn vaultly");
-    // Only the child keeps the terminal open, so reading ends when it exits.
+    // `slave` stays open here: when the last one closes, macOS may throw away
+    // what was shown and not read yet.
     drop(command);
-    drop(slave);
     let mut shown = String::new();
     let mut answered = 0;
     let mut answers = answers.iter();
@@ -137,24 +137,25 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
+        let ended = child.try_wait().expect("look at vaultly").is_some();
         let mut ready = libc::pollfd {
             fd: master.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
         // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut ready, 1, 1000) } == 0 {
+        if unsafe { libc::poll(&mut ready, 1, 20) } == 0 {
+            // It wrote nothing after it had ended, so this was all.
+            if ended {
+                break;
+            }
             if Instant::now() > deadline {
                 let _ = child.kill();
                 panic!("still waiting for {next:?}\n{shown}");
             }
             continue;
         }
-        // Reading fails once the child has closed the terminal.
-        let n = master.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
+        let n = master.read(&mut chunk).expect("read the terminal");
         shown.push_str(&String::from_utf8_lossy(&chunk[..n]));
         while let Some((prompt, answer)) = next {
             let Some(at) = shown[answered..].find(prompt) else {
@@ -168,6 +169,7 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
             next = answers.next();
         }
     }
+    drop(slave);
     let ok = child.wait().expect("wait for vaultly").success();
     assert!(next.is_none(), "never asked for {next:?}\n{shown}");
     for hidden in [PASSWORD, "terminal-marker"] {
