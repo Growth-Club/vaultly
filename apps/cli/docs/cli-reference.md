@@ -455,7 +455,9 @@ Every script runs repository code with the target's Cloudflare credentials (one
 authentication method and the account ID), so each one needs the `run`
 operation. A script with a confirm word changes something: it is refused while
 a pending migration is destructive without a guard, or when the migration state
-cannot be read. `wrangler:pages-deploy` publishes, so it also needs `deploy`,
+cannot be read, and while a database has applied a migration whose file is
+missing ([what to do](cloudflare.md#a-migration-is-applied-but-its-file-is-lost)).
+`wrangler:pages-deploy` publishes, so it also needs `deploy`,
 and Vaultly scans the build output for stored values first. The owner adds the
 backup credentials once:
 
@@ -549,6 +551,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly target add` | Register or replace a deployment target |
 | `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config. Account and project identity are resolved from the selected Cloudflare vault and live API |
 | `vaultly target pin` | Pin credential-receiving executables (npm, npx, gh and their interpreter, e.g. node) by path and SHA-256. Owner only; agents are refused a credentialed spawn of a program that no longer matches |
+| `vaultly target accept-migration` | Accept that a D1 database has applied a migration whose SQL file is lost. Owner only. Changes nothing in the database; pending migrations are checked as before |
 | `vaultly target list` | List registered deployment targets (never includes secret values) |
 | `vaultly target remove` | Remove a deployment target |
 | `vaultly mcp install` | Print or write the MCP client configuration |

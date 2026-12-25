@@ -140,6 +140,7 @@ VAULTLY_HUMAN_MODE=1 vaultly approvals            # requests waiting for a decis
 VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
 VAULTLY_HUMAN_MODE=1 vaultly target adopt ...     # also accepts changed package files
 VAULTLY_HUMAN_MODE=1 vaultly target pin           # accepts a new npm or gh
+VAULTLY_HUMAN_MODE=1 vaultly target accept-migration ...  # an applied migration whose file is lost
 VAULTLY_HUMAN_MODE=1 vaultly integrity            # inspect, then --accept
 VAULTLY_HUMAN_MODE=1 vaultly kill                 # stop everything; `unlock` re-opens
 ```

@@ -728,9 +728,23 @@ impl VaultEngine {
                     "applied but missing locally: {}",
                     db.applied_without_local_file.join(", ")
                 ));
+                report.next.push(format!(
+                    "Scripts that change something are refused while D1 '{name}' has applied a migration without a local file. Restore the file from version control. If it is lost, the owner can review the schema and accept the entry: `vaultly target accept-migration {} <MIGRATION> --reason <TEXT>`",
+                    target.id
+                ));
             }
             if notes.is_empty() {
-                report.ok("migrations", format!("D1 '{name}' has none pending"));
+                let accepted = match &db.accepted_without_local_file[..] {
+                    [] => String::new(),
+                    names => format!(
+                        "; accepted by the owner without a local file: {}",
+                        names.join(", ")
+                    ),
+                };
+                report.ok(
+                    "migrations",
+                    format!("D1 '{name}' has none pending{accepted}"),
+                );
             } else {
                 report.attention(
                     "migrations",

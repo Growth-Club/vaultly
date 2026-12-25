@@ -91,6 +91,45 @@ judged each pending file:
 vaultly exec <TARGET_ID> migrate:apply --confirm APPLY
 ```
 
+### A migration is applied, but its file is lost
+
+Preflight then says *applied but missing locally*, and every script that changes
+something is refused, `backup:d1` too. Do not write a placeholder file or edit
+the ledger: both hide what happened.
+
+1. **Look for the file first**: all branches and tags
+   (`git log --all --diff-filter=D -- '*.sql'`), other clones, build artifacts
+   and backups. Putting it back is the complete fix.
+2. **Collect the evidence** with your own Wrangler login, and keep it:
+   - the ledger row with its date: `SELECT * FROM d1_migrations`
+   - the live schema: `SELECT type, name, sql FROM sqlite_schema`
+   - the schema you get by applying the files you do have to an empty local
+     database. The difference is what the lost migration did to the schema. It
+     does not show changes to rows.
+   - a way back: a D1 Time Travel bookmark or an export
+3. **Accept that one entry**, when the difference is explained and the code works
+   with the live schema:
+
+   ```bash
+   VAULTLY_HUMAN_MODE=1 vaultly target accept-migration <TARGET_ID> 0002_lost.sql \
+     --reason "Live schema compared on 2026-12-25: adds orders.note only"
+   ```
+
+4. Run `vaultly preflight <TARGET_ID>`, then `backup:d1`, then `migrate:apply`.
+
+Vaultly reads the live ledger before it accepts anything, and writes nothing to
+the database. The acceptance is for one name in the ledger of one database,
+is in the audit log, and stays visible in preflight. Every pending migration is
+judged as before, and the next lost file needs its own decision. `--revoke` takes
+an acceptance back.
+
+A database built from your files alone will still lack what the lost migration
+did. Add a new migration that is safe on both, such as `CREATE TABLE IF NOT
+EXISTS`, if you create such databases.
+
+There is no separate operation for a small data change. Write it as a migration,
+so that it is reviewed, judged and recorded like the others.
+
 ## Worker secrets and DNS
 
 ```bash

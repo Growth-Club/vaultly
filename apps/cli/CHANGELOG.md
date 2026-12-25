@@ -46,6 +46,10 @@ working, with these exceptions:
 
 ### Added
 
+- **`vaultly target accept-migration`.** The owner can accept one migration that a
+  D1 database has applied and whose SQL file is lost. Until now such an entry
+  blocked every later migration for good. See
+  [the procedure](docs/cloudflare.md#a-migration-is-applied-but-its-file-is-lost).
 - **Approvals.** An agent without a grant files a request for one exact call
   (`approval_request`, `vaultly approvals request`). The owner sees what it
   would do and approves it once, approves it for up to 24 hours, or denies it
