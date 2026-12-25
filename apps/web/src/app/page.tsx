@@ -1,7 +1,8 @@
 import Link from "next/link";
 import CommandBlock from "@/components/CommandBlock";
 import Switch, { type SwitchState } from "@/components/Switch";
-import { HeroTiles } from "@/components/Tiles";
+import HeroStage from "@/components/HeroStage";
+import { HeroTiles, Tile } from "@/components/Tiles";
 import { HOME_DESCRIPTION, REPO_URL, pageMetadata } from "@/lib/site";
 
 export const metadata = pageMetadata({ description: HOME_DESCRIPTION, path: "/" });
@@ -40,11 +41,14 @@ const permissions: { state: SwitchState; title: string; items: [label: string, t
   },
 ];
 
-const steps = [
-  { title: "Ask", body: "The agent calls a tool: list key names, store a new key, deploy a registered website. No tool reads a value." },
-  { title: "Check", body: "Vaultly checks your policy. Names and new keys are allowed from the start. A deploy or a change at Cloudflare needs your grant." },
-  { title: "Use", body: "Vaultly unlocks the vault and calls the provider itself. The exception is a script of your own, such as a Worker’s deploy: it runs with that project’s token." },
-  { title: "Record", body: "Names and outcomes go into a tamper-evident log on your computer. Values do not." },
+// Clients and providers from apps/cli/docs/clients.md and the released tools.
+const worksWith = ["Claude Code", "Codex", "Cursor", "Gemini CLI", "VS Code", "OpenCode", "Zed", "Cloudflare", "GitHub Actions", "Vercel"];
+
+const steps: { title: string; body: string; tile: [kind: string, back: number, front: number] }[] = [
+  { title: "Ask", body: "The agent calls a tool: list key names, store a new key, deploy a registered website. No tool reads a value.", tile: ["1", 2, 0] },
+  { title: "Check", body: "Vaultly checks your policy. Names and new keys are allowed from the start. A deploy or a change at Cloudflare needs your grant.", tile: ["h", 3, 0] },
+  { title: "Use", body: "Vaultly unlocks the vault and calls the provider itself. The exception is a script of your own, such as a Worker’s deploy: it runs with that project’s token.", tile: ["k", 0, 1] },
+  { title: "Record", body: "Names and outcomes go into a tamper-evident log on your computer. Values do not.", tile: ["o", 1, 0] },
 ];
 
 const facts = [
@@ -81,7 +85,14 @@ export default function Home() {
             <Link href="/security/#master-password">What that means</Link>
           </p>
         </div>
-        <HeroTiles />
+        <HeroStage><HeroTiles /></HeroStage>
+      </section>
+
+      <section className="works-with frame" aria-labelledby="works-with">
+        <h2 id="works-with">Works with</h2>
+        <ul>
+          {worksWith.map((name) => <li key={name}>{name}</li>)}
+        </ul>
       </section>
 
       <section className="permissions" aria-labelledby="permissions">
@@ -105,9 +116,10 @@ export default function Home() {
 
       <section className="section frame" aria-labelledby="how">
         <h2 id="how">An agent gets a fixed set of operations, not a credential to use as it likes.</h2>
-        <ol className="columns">
-          {steps.map(({ title, body }) => (
+        <ol className="columns flow">
+          {steps.map(({ title, body, tile: [kind, back, front] }) => (
             <li key={title}>
+              <Tile kind={kind} back={back} front={front} />
               <h3>{title}</h3>
               <p>{body}</p>
             </li>

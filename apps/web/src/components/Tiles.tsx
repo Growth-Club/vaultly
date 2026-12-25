@@ -56,7 +56,10 @@ function tiles(rows: string[]) {
         <g key={`${x}-${y}`} transform={`translate(${x * SIZE} ${y * SIZE})`}>
           {/* Half a unit over the edge hides the hairline between tiles. */}
           <rect width={SIZE + 0.5} height={SIZE + 0.5} className={`tile-${back}`} />
-          {shape(kind, `tile-${front}`, `tile-${back}`)}
+          {/* Curves and halves turn now and then in the hero; see launch.css. */}
+          {/[1-4lrb]/.test(kind)
+            ? <g className="turn" style={{ animationDelay: `${-((x * 5 + y * 3) % 16)}s` }}>{shape(kind, `tile-${front}`, `tile-${back}`)}</g>
+            : shape(kind, `tile-${front}`, `tile-${back}`)}
         </g>
       );
     }),
@@ -67,6 +70,16 @@ export function HeroTiles() {
   return (
     <svg className="hero-tiles" viewBox="0 0 600 600" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       {tiles(HERO)}
+    </svg>
+  );
+}
+
+/** A single tile, as a picture next to text. */
+export function Tile({ kind, back, front }: { kind: string; back: number; front: number }) {
+  return (
+    <svg className="tile" viewBox="0 0 100 100" aria-hidden="true">
+      <rect width="100" height="100" className={`tile-${back}`} />
+      {shape(kind, `tile-${front}`, `tile-${back}`)}
     </svg>
   );
 }
