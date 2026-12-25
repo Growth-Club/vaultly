@@ -12,7 +12,7 @@ type Example = {
   result: string;
 };
 
-// Simplified, but only what release 1.2.4 does.
+// Simplified, but only what release 1.3.0 does.
 const EXAMPLES: Example[] = [
   {
     tab: "Check",

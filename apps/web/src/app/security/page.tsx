@@ -13,7 +13,7 @@ const cards = [
   { Icon: Lock, title: "Cryptography", desc: "AES-256-GCM with a 16-byte nonce, PBKDF2-SHA256 at 600k iterations. The derived vault key stays in memory and is never written to disk." },
   { Icon: FolderLock, title: "Storage", desc: "Vault files are 0600, directory 0700. Atomic writes with fsync. Inter-process write lock. Hash-chained audit log." },
   { Icon: Bot, title: "Agent boundary", desc: "Agents cannot call get, env, plaintext export or generic run, and never receive stored values. By default they can list key names, write or delete credentials and read Cloudflare metadata. Deploys (including target adoption and preflight), maintenance scripts, Cloudflare changes, encrypted export and outbound sync each need an owner grant in the sealed agent policy. An agent-supplied policy override can only narrow it. Known secret values are scrubbed from captured subprocess output." },
-  { Icon: ShieldCheck, title: "Owner approval", desc: "Human-only commands need VAULTLY_HUMAN_MODE=1, an interactive terminal and an owner approval. Approvals expire after 15 minutes by default, are refused in agent mode and are confirmed with the master password typed in the terminal. Reading values, changing the policy and re-opening after the killswitch also need the typed password." },
+  { Icon: ShieldCheck, title: "Owner approval", desc: "Owner commands need VAULTLY_HUMAN_MODE=1, an interactive terminal and the typed master password. An agent without a grant can ask for one exact call; you approve it once, or for up to 24 hours. Another target, revision or destination needs a new approval." },
   { Icon: FileText, title: "Audit", desc: "Every operation appended to a hash-chained log. Tampering detected by vaultly audit --verify." },
   { Icon: Package, title: "Supply chain", desc: "Source-built releases with per-artifact SHA-256 checksums, locked dependencies, SHA-pinned GitHub Actions with minimal permissions, and signed build-provenance attestations from v1.2.4." },
 ];
@@ -51,7 +51,7 @@ export default function Security() {
           </p>
           <p>
             Vaultly’s policy limits what an agent can ask Vaultly to do. It does not sandbox code the agent can run as your user, including repository build and deploy scripts.
-            An agent running as your OS user with access to your terminal or desktop session is a trusted operator: the expiring approval and the sealed policy raise the bar, but they do not stop a program that can read the stored master password.
+            An agent running as your OS user with access to your terminal or desktop session is a trusted operator: the typed password and the sealed policy raise the bar, but they do not stop a program that can read the stored master password.
             If an agent can execute code, run it as a separate OS user or in a sandbox that cannot reach your keyring or <code>~/.vaultly</code>, and grant <code>deploy</code> only for repositories whose scripts you have reviewed.
           </p>
         </section>

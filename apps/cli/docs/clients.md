@@ -31,8 +31,7 @@ VAULTLY_HUMAN_MODE=1 vaultly agent add claude-code --profile developer --vault m
 leaves files with comments and Codex's TOML alone and prints the entry
 instead. `--path` names another file.
 
-Release 1.2.4 knows only `claude`, `cursor` and `vscode`. For any other client,
-add a local (stdio) server by hand: command `vaultly`, argument `mcp`.
+For any other client, add a local (stdio) server by hand: command `vaultly`, argument `mcp`.
 
 Claude Code 2.1.356, Codex 0.178.0, OpenCode 2.5.1 and Gemini CLI 0.74.1 were
 started with these entries and connected (23 December 2026). The entries for

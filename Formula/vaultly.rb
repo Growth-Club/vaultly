@@ -1,11 +1,10 @@
 class Vaultly < Formula
   desc "Agent-first encrypted credential manager with Cloudflare integration"
   homepage "https://github.com/Growth-Club/vaultly"
-  # v1.2.4 is the first release with the patched rustls/webpki lockfile
-  # (RUSTSEC-2026-0381/0382). The release workflow prints the url and sha256
-  # for the next tag in its job summary after publishing.
-  url "https://github.com/Growth-Club/vaultly/archive/refs/tags/v1.2.4.tar.gz"
-  sha256 "010e74714056d03ae670729cd53fa6471aad60654af49546b97802be2097f4ac"
+  # The release workflow prints the url and sha256 for the next tag in its job
+  # summary after publishing.
+  url "https://github.com/Growth-Club/vaultly/archive/refs/tags/v1.3.0.tar.gz"
+  sha256 "9f97a9aebb16cd178606063a6b25b97b4caccb33bb0909e607d98aca5a5d7a0d"
   license "MIT"
 
   depends_on "rust" => :build

@@ -6,7 +6,7 @@ password, or any part of either.
 
 The tables on this page are generated from the server's own registry
 (`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
-need that version; the latest release, 1.2.4, has the others.
+need at least that version; the latest release, 1.3.0, has them.
 `vaultly capabilities` prints the same list for the binary you run, and
 `vaultly capabilities --json` prints it for programs.
 
