@@ -159,6 +159,9 @@ fn human_only_commands(scratch: &Path) -> Vec<Vec<String>> {
         vec!["trap", "add", VAULT, "OTHER"],
         vec!["trap", "list"],
         vec!["trap", "remove", VAULT, KEY],
+        vec!["platform", "send"],
+        vec!["platform", "send", "--preview"],
+        vec!["platform", "activity"],
         vec!["target", "pin"],
         vec!["target", "pin", "npm"],
         vec![

@@ -13,7 +13,7 @@
     "deploy": "wrangler deploy",
     "check:worker": "wrangler deploy --dry-run",
     "test:worker": "sh scripts/worker-test/run.sh",
-    "test:contract": "node scripts/contract-test.mjs",
+    "test:contract": "node --experimental-sqlite scripts/contract-test.mjs",
     "db:migrate:local": "wrangler d1 migrations apply vaultly-platform --local",
     "db:migrate:remote": "wrangler d1 migrations apply vaultly-platform --remote"
   },

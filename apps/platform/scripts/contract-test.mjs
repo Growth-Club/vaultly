@@ -9,7 +9,7 @@
 // --json prints a summary with timings instead of text.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,6 +33,7 @@ const { version } = JSON.parse(await import("node:fs/promises").then((fs) => fs.
 const allowedFields = new Set([
   "status", "version", "persistence", "user", "plan", "role", // service and caller
   "id", "ts", "label", // audit events
+  "recorded", "known", // how many sent receipts were new
   "vault", "name", "teamId", "createdAt", "updatedAt", // vault names
 ]);
 const securityHeaders = {
@@ -121,7 +122,14 @@ const implementations = {
     const options = ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()),
       "--persist-to", state, "--var", `PLATFORM_TOKEN:${viewer}`, "--var", `PLATFORM_ADMIN_TOKEN:${admin}`,
       "--show-interactive-dev-session=false"];
-    return { vaults: true, start: async () => ({ base: `http://127.0.0.1:${port}`, ...serve(wrangler, options, env) }) };
+    // What the Worker wrote to D1, read from the file after it has stopped.
+    const mirrored = async () => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const files = readdirSync(state, { recursive: true }).filter((file) => /D1DatabaseObject.[0-9a-f]+\.sqlite$/.test(file));
+      check(files.length === 1, `D1 files: ${files}`);
+      return new DatabaseSync(join(state, files[0])).prepare("SELECT event_id AS id, ts, label FROM audit_events ORDER BY event_id").all();
+    };
+    return { vaults: true, mirrored, start: async () => ({ base: `http://127.0.0.1:${port}`, ...serve(wrangler, options, env) }) };
   },
 };
 
@@ -220,6 +228,32 @@ async function contract(call, vaults) {
     (await call(`/v1/admin/events?${query}`, { token: admin })).is(400, "Invalid pagination");
   }
 
+  // Receipts from a CLI: a fixed set of fields, and each id once.
+  const receipt = (id, more = {}) => ({ id, ts: 1_700_000_000, label: "owner: deploy site in cf-example: succeeded", ...more });
+  const send = (body, token = admin) => call("/v1/admin/receipts", { token, method: "POST", body: typeof body === "string" ? body : JSON.stringify(body) });
+  (await send({ events: [receipt("op_00000001")] }, viewer)).is(403, "Admin access required");
+  (await send({ events: [receipt("op_00000001")] }, "wrong")).is(401, "Unauthorized");
+  (await call("/v1/admin/receipts", { token: admin })).is(405);
+  for (const body of ["", "{not json"]) (await send(body)).is(400, "invalid JSON body");
+  (await send(`"${"a".repeat(65536)}"`)).is(413, "request body too large");
+  for (const event of [
+    {}, null, "op_00000001", receipt("short"), receipt("a".repeat(65)), receipt("op 0000001"), receipt("op_0000001\n"), receipt(12345678),
+    receipt("op_00000001", { ts: -1 }), receipt("op_00000001", { ts: 1.5 }), receipt("op_00000001", { ts: "1" }), receipt("op_00000001", { ts: 2 ** 53 }),
+    receipt("op_00000001", { label: "" }), receipt("op_00000001", { label: "two\nlines" }), receipt("op_00000001", { label: "é".repeat(129) }),
+    receipt("op_00000001", { value: "x" }), { id: "op_00000001", ts: 1 },
+  ]) (await send({ events: [receipt("op_00000009"), event] })).is(400, "invalid events");
+  const many = (count) => ({ events: Array.from({ length: count }, (_, index) => receipt(`op_many_${1000 + index}`)) });
+  for (const body of [{}, [], { events: [] }, { events: {} }, { events: [receipt("op_00000001")], value: "x" }, many(101)]) (await send(body)).is(400, "invalid events");
+  check((await events("limit=1000")).length === 22, "a refused receipt leaves nothing behind");
+  const counts = async (body) => JSON.stringify((await send(body)).is(200).data);
+  check((await counts(many(100))) === '{"recorded":100,"known":0}', "a full request of receipts");
+  check((await counts(many(100))) === '{"recorded":0,"known":100}', "the same receipts again");
+  check((await counts({ events: [receipt("op_many_1099"), receipt("op_00000001"), receipt("op_00000001")] })) === '{"recorded":1,"known":2}', "one new receipt");
+  const race = await Promise.all(Array.from({ length: 5 }, () => send({ events: [receipt("op_00000002")] })));
+  check(race.reduce((sum, answer) => sum + answer.is(200).data.recorded, 0) === 1, "a receipt sent five times at once is recorded once");
+  const received = await events(`after=${all[21].id}&limit=1000`);
+  check(received.length === 102 && received.every((event) => event.ts === 1_700_000_000), `receipts: ${received.length}`);
+
   // Vault names exist only where there is a D1 database.
   const register = (name, token = admin) => call("/v1/admin/vaults", { token, method: "PUT", body: JSON.stringify({ name }) });
   if (!vaults) {
@@ -267,11 +301,18 @@ try {
   await ready(instance);
   const call = client(instance.base);
   const kept = (await call("/v1/admin/events?limit=1000", { token: admin })).is(200).data;
-  check(kept.length === 22, `after a restart: ${kept.length} events`);
+  check(kept.length === 124, `after a restart: ${kept.length} events`);
   (await call("/v1/admin/record", { token: admin, method: "POST", label: "after restart" })).is(201);
-  const last = (await call(`/v1/admin/events?after=${kept[21].id}`, { token: admin })).is(200).data;
+  const repeated = await call("/v1/admin/receipts", { token: admin, method: "POST", body: '{"events":[{"id":"op_00000001","ts":1,"label":"again"}]}' });
+  check(repeated.is(200).data.known === 1, "a receipt from before the restart is known");
+  const last = (await call(`/v1/admin/events?after=${kept[123].id}`, { token: admin })).is(200).data;
   check(last.length === 1 && last[0].label === "after restart", "ids continue after a restart");
   if (implementation.vaults) check((await call("/v1/vaults", { token: viewer })).data.length === 1, "vault names are kept");
+  if (implementation.mirrored) {
+    await instance.stop();
+    const rows = await implementation.mirrored();
+    check(JSON.stringify(rows) === JSON.stringify([...kept, ...last]), `D1 mirrors ${rows.length} of ${kept.length + 1} events`);
+  }
 
   if (json) {
     const median = (values) => values.toSorted((a, b) => a - b)[Math.floor(values.length / 2)];

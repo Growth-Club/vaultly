@@ -7,7 +7,9 @@
 //! does; `owner` uses the test hook in place of a terminal and a typed
 //! password. Both fail the test if any stored value shows up.
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -1049,4 +1051,281 @@ async fn the_page_works_in_a_real_browser() {
     assert_eq!(denied["status"], "denied", "{denied}");
     writeln!(answer).expect("continue");
     assert!(driver.wait().expect("the browser ends").success());
+}
+
+/// A Platform on this machine. It keeps what it receives, and records each
+/// event id once, as the real one does (`apps/platform/scripts/contract-test.mjs`).
+struct Platform {
+    url: String,
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// First line and body of each request.
+    requests: Vec<(String, String)>,
+    events: Vec<Value>,
+    /// The next answers, instead of the usual ones. `0` records the events
+    /// and then ends the connection without an answer.
+    answers: Vec<u16>,
+}
+
+const PLATFORM_TOKEN: &str = "marker-platform-token-0007";
+
+impl Platform {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let shared = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.expect("a connection");
+                shared.lock().expect("lock").answer(stream);
+            }
+        });
+        Platform { url, seen }
+    }
+
+    /// Sign `acme` in. Its isolated store has no OS credential store, so the
+    /// token is in the file, as in older versions.
+    fn sign_in(&self, acme: &Acme) {
+        let config = serde_json::json!({ "url": self.url, "token": PLATFORM_TOKEN });
+        std::fs::write(acme.ws.store.join("platform.json"), config.to_string()).expect("config");
+    }
+
+    fn answer_with(&self, status: u16) {
+        self.seen.lock().expect("lock").answers.push(status);
+    }
+
+    fn requests(&self) -> Vec<(String, String)> {
+        self.seen.lock().expect("lock").requests.clone()
+    }
+}
+
+impl Seen {
+    fn answer(&mut self, mut stream: std::net::TcpStream) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut head).expect("a header") == 0 {
+                return;
+            }
+        }
+        let head = head.to_ascii_lowercase();
+        assert!(
+            head.contains(&format!("authorization: bearer {PLATFORM_TOKEN}")),
+            "{head}"
+        );
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |length| length.parse().expect("a length"));
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).expect("a body");
+        let body = String::from_utf8(body).expect("text");
+        let line = head.lines().next().unwrap_or_default().to_string();
+        self.requests.push((line.clone(), body.clone()));
+
+        let status = if self.answers.is_empty() {
+            200
+        } else {
+            self.answers.remove(0)
+        };
+        let mut answer = String::from("no");
+        if line.starts_with("get /v1/admin/events") && status == 200 {
+            let events: Vec<Value> = self
+                .events
+                .iter()
+                .enumerate()
+                .map(
+                    |(at, e)| serde_json::json!({"id": at + 1, "ts": e["ts"], "label": e["label"]}),
+                )
+                .collect();
+            answer = Value::from(events).to_string();
+        } else if matches!(status, 0 | 200) {
+            assert!(line.starts_with("post /v1/admin/receipts "), "{line}");
+            let sent: Value = serde_json::from_str(&body).expect("JSON");
+            let sent = sent["events"].as_array().expect("events");
+            let before = self.events.len();
+            for event in sent {
+                if self.events.iter().all(|known| known["id"] != event["id"]) {
+                    self.events.push(event.clone());
+                }
+            }
+            let recorded = self.events.len() - before;
+            answer = serde_json::json!({"recorded": recorded, "known": sent.len() - recorded})
+                .to_string();
+        }
+        if status != 0 {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close",
+                answer.len()
+            );
+            write!(stream, "{head}\r\n\r\n{answer}").expect("an answer");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_sends_each_receipt_once_and_sees_it_first() {
+    let acme = Acme::new().await;
+    let platform = Platform::start();
+    let deploy = ["deploy", "acme-web-staging"];
+    acme.agent(&deploy).exits(1);
+    // Before there is a Platform to send to.
+    acme.owner(&["platform", "send", "--preview"])
+        .ok()
+        .says("Nothing new to send");
+    acme.owner(&["platform", "send"])
+        .exits(1)
+        .says("platform config");
+    acme.owner(&deploy).ok();
+    acme.owner(&["platform", "send", "--preview"])
+        .ok()
+        .says("to a Platform");
+    platform.sign_in(&acme);
+
+    let shown = acme.owner(&["platform", "send", "--preview", "-q"]).ok();
+    assert!(platform.requests().is_empty(), "a preview sent something");
+    let preview: Vec<&str> = shown.stdout.lines().collect();
+    let sent = acme
+        .owner(&["platform", "send"])
+        .ok()
+        .says("Sent 1 event(s)");
+    assert!(!sent.stdout.contains("already"), "{}", sent.stdout);
+    // The preview is the request, byte for byte.
+    let requests = platform.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(preview, ["POST /v1/admin/receipts", &requests[0].1]);
+    let body: Value = serde_json::from_str(&requests[0].1).unwrap();
+    let event = body["events"][0].as_object().unwrap();
+    assert_eq!(event.keys().collect::<Vec<_>>(), ["id", "label", "ts"]);
+    let label = "owner: deploy acme-web-staging in acme-staging: succeeded";
+    assert_eq!(event["label"], label);
+    for private in [
+        "pages.dev",
+        "branch",
+        "sha",
+        "1111",
+        PASSWORD,
+        PLATFORM_TOKEN,
+    ] {
+        assert!(!requests[0].1.contains(private), "{}", requests[0].1);
+    }
+
+    acme.owner(&["platform", "send"])
+        .ok()
+        .says("Nothing new to send");
+    acme.owner(&deploy).ok();
+    acme.owner(&["platform", "send"])
+        .ok()
+        .says("Sent 1 event(s)");
+    assert_eq!(platform.requests().len(), 2);
+
+    let listed = acme.owner(&["platform", "activity", "--json"]).ok().json();
+    assert_eq!(listed["events"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["events"][0]["id"], 2, "{listed}");
+    let listed = acme.owner(&["platform", "activity", "-n", "1"]).ok();
+    assert_eq!(listed.stdout.matches("owner: deploy").count(), 1);
+
+    // Each request has a record on this machine. Neither it nor the notes of
+    // the store repeat the token elsewhere.
+    let log = std::fs::read_to_string(acme.ws.store.join("audit.log")).unwrap();
+    assert_eq!(log.matches("PLATFORM_SEND").count(), 2);
+    assert!(!log.contains(PLATFORM_TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_platform_did_not_confirm_is_sent_again() {
+    let acme = Acme::new().await;
+    let platform = Platform::start();
+    platform.sign_in(&acme);
+    acme.owner(&["deploy", "acme-web-staging"]).ok();
+    for (status, help) in [
+        (401, "Sign in again"),
+        (403, "needs the admin token"),
+        (404, "older than this version"),
+        (503, "HTTP 503"),
+        (302, "HTTP 302"),
+        // It arrived, but the answer was lost.
+        (0, "Platform unreachable"),
+    ] {
+        platform.answer_with(status);
+        acme.owner(&["platform", "send"])
+            .exits(1)
+            .says(help)
+            .says("Confirmed: 0 of 1");
+    }
+    acme.owner(&["platform", "send"])
+        .ok()
+        .says("1 of them were there already");
+    assert_eq!(platform.seen.lock().unwrap().events.len(), 1);
+    acme.owner(&["platform", "send"])
+        .ok()
+        .says("Nothing new to send");
+
+    // Offline, and a place without encryption.
+    acme.owner(&["deploy", "acme-web-staging"]).ok();
+    for (url, help) in [
+        ("http://127.0.0.1:1", "Platform unreachable"),
+        ("http://platform.example", "use HTTPS"),
+    ] {
+        let config = serde_json::json!({ "url": url, "token": PLATFORM_TOKEN });
+        std::fs::write(acme.ws.store.join("platform.json"), config.to_string()).unwrap();
+        acme.owner(&["platform", "send"]).exits(1).says(help);
+        acme.owner(&["platform", "activity"]).exits(1).says(help);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_goes_out_in_parts_and_never_with_a_stored_value() {
+    let acme = Acme::new().await;
+    let platform = Platform::start();
+    platform.sign_in(&acme);
+    acme.owner(&["deploy", "acme-web-staging"]).ok();
+    // The same operation 149 times more, each with its own id.
+    let path = acme.ws.store.join("audit.log");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let line = log
+        .lines()
+        .find(|line| line.contains("\"receipt\""))
+        .unwrap();
+    let entry: Value = serde_json::from_str(line).unwrap();
+    let id = entry["op"].as_str().unwrap();
+    let more: String = (1..150)
+        .map(|n| line.replace(id, &format!("op_{n:016x}")) + "\n")
+        .collect();
+    std::fs::write(&path, log + &more).unwrap();
+
+    let preview = acme.owner(&["platform", "send", "--preview"]).ok();
+    let preview = preview
+        .says("would send 150 event(s)")
+        .says("does not verify");
+    assert_eq!(preview.stdout.matches("POST ").count(), 2);
+    platform.answer_with(200);
+    platform.answer_with(503);
+    acme.owner(&["platform", "send"])
+        .exits(1)
+        .says("Confirmed: 100 of 150");
+    acme.owner(&["platform", "send"])
+        .ok()
+        .says("Sent 50 event(s)");
+    assert_eq!(platform.seen.lock().unwrap().events.len(), 150);
+
+    // A name that is also a stored value: nothing goes out, and nothing says
+    // which name it is.
+    acme.owner(&["deploy", "acme-web-staging"]).ok();
+    let requests = platform.requests().len();
+    let add = ["add", "acme-staging", "-k", "ODD", "-v", "acme-web-staging"];
+    acme.owner(&add).ok();
+    for send in [
+        &["platform", "send"][..],
+        &["platform", "send", "--preview"],
+    ] {
+        let refused = acme.owner(send).exits(1).says("contains a stored value");
+        let text = refused.stdout + &refused.stderr;
+        assert!(!text.contains("acme-web-staging"), "{text}");
+    }
+    assert_eq!(platform.requests().len(), requests);
 }

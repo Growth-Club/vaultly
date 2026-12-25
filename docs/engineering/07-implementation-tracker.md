@@ -21,7 +21,7 @@ not meant for daily use. Every provider in these tests is simulated.
 | [T09 MCP and agents](#t09) | P1 | Implemented and tested; four of eight clients connected for real |
 | [T10 CLI and terminal](#t10) | P1 | Implemented and tested on Linux |
 | [T11 Audit and receipts](#t11) | P0 | Implemented and tested |
-| [T12 Platform](#t12) | P1 | Contract tested; metadata sync deliberately not built |
+| [T12 Platform](#t12) | P1 | Contract tested; the CLI sends receipts when asked |
 | [T13 Release and repository](#t13) | P0 | Checked and proposed; the release workflow is unchanged |
 | [T14 Website and documents](#t14) | P1 | Implemented and tested; not deployed |
 
@@ -211,8 +211,8 @@ the others ([10](10-performance-report.md)).
 `the_next_writer_keeps_its_place_and_lets_nested_reads_pass`. The synthetic values are
 searched for in the output of every benchmark scenario.
 
-**Left.** Receipts stay on the machine. Sending them to the Platform is
-[ADR 6](06-proposed-architecture.md), not built.
+**Left.** Receipts stay on the machine unless the owner sends them to a Platform
+([T12](#t12)).
 
 <a id="t12"></a>
 
@@ -220,12 +220,19 @@ searched for in the output of every benchmark scenario.
 
 **Done.** One list of HTTP cases for the Rust service, the container image and the Worker.
 It checks roles, limits, headers, and that no answer holds a field outside an allowed list.
+`vaultly platform send` sends the receipts since the last time, `--preview` shows them
+first, and `vaultly platform activity` reads them back
+([ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind)).
 
-**Tested.** 799 checks on the service and the image, 889 on the Worker with a local
-database (B10). They are now a step of the Platform CI, which has not run with them yet.
+**Tested.** 1154 checks on the service and the image, 1246 on the Worker with a local
+database, as a step of the Platform CI. For the CLI:
+`an_event_holds_the_listed_fields_and_nothing_else`,
+`a_stored_value_in_a_name_stops_everything`, `an_event_does_not_show_that_a_trap_was_used`,
+`the_owner_sends_each_receipt_once_and_sees_it_first`,
+`what_the_platform_did_not_confirm_is_sent_again`.
 
-**Left.** Nothing sends data to the Platform: the CLI signs in and reads the status. That is
-the biggest open product question; ask teams before building it.
+**Left.** Not tried with a team or a deployed Worker. Whether viewers may read the activity,
+and whether an event should name the computer, is for the owner to decide.
 
 <a id="t13"></a>
 

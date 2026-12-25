@@ -70,6 +70,7 @@ use vaultly_core::platform;
 use vaultly_core::{CallerContext, DeploymentProvider, DeploymentTarget, VaultEngine, VaultError};
 
 mod access;
+mod activity;
 mod clients;
 mod demo;
 #[cfg(test)]
@@ -1939,6 +1940,24 @@ enum PlatformCommand {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
+    /// Send the receipts since the last time to the platform. Nothing is sent
+    /// unless you run this
+    Send {
+        #[arg(long, help = "Show exactly what would be sent, and send nothing")]
+        preview: bool,
+    },
+    /// Show the newest events on the platform
+    Activity {
+        #[arg(
+            short = 'n',
+            long,
+            default_value_t = 20,
+            help = "How many, newest first"
+        )]
+        limit: usize,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
     /// Remove stored platform credentials
     Logout,
 }
@@ -2534,6 +2553,8 @@ async fn run() {
                 token_stdin,
             } => cmd_platform_login(&url, token.as_deref(), token_stdin).await,
             PlatformCommand::Status { json } => cmd_platform_status(json).await,
+            PlatformCommand::Send { preview } => activity::send(preview).await,
+            PlatformCommand::Activity { limit, json } => activity::list(limit, json).await,
             PlatformCommand::Logout => cmd_platform_logout(),
         },
         Some(Command::Deploy {
@@ -6654,6 +6675,19 @@ fn cmd_rollback(vault_name: &str, secret_key: &str, version: usize) {
 
 // ─── platform ───────────────────────────────────────────────
 
+/// `platform.json`: which Platform this store is connected to.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformConfig {
+    url: String,
+    /// In files of older versions only. It belongs in the OS credential store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    /// The last operation this Platform was told about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sent: Option<String>,
+}
+
 fn platform_config_path() -> std::path::PathBuf {
     // Same VAULTLY_DIR resolution as the store (an invalid value exits 2).
     vaultly_core::vault::store_dir().join("platform.json")
@@ -6727,7 +6761,7 @@ fn platform_read_token(arg: Option<&str>, from_stdin: bool) -> Result<String, St
     platform_clean_token(token)
 }
 
-fn write_platform_config(url: &str) -> Result<(), String> {
+fn write_platform_config(config: &PlatformConfig) -> Result<(), String> {
     let path = platform_config_path();
     let parent = path
         .parent()
@@ -6741,7 +6775,7 @@ fn write_platform_config(url: &str) -> Result<(), String> {
         .unwrap_or_default()
         .as_nanos();
     let tmp = parent.join(format!(".platform.json.{}.{}", std::process::id(), nanos));
-    let body = serde_json::to_string_pretty(&serde_json::json!({ "url": url }))
+    let body = serde_json::to_string_pretty(config)
         .map_err(|e| format!("failed to serialize platform config: {e}"))?;
     let result = (|| -> Result<(), String> {
         let mut file = platform::open_private(&tmp, platform::Private::New)
@@ -6761,22 +6795,29 @@ fn write_platform_config(url: &str) -> Result<(), String> {
     result
 }
 
-fn read_platform_config() -> Result<(String, Option<String>), String> {
-    let path = platform_config_path();
-    let raw = std::fs::read_to_string(&path)
+fn read_platform_config() -> Result<PlatformConfig, String> {
+    let raw = std::fs::read_to_string(platform_config_path())
         .map_err(|e| format!("failed to read platform config: {e}"))?;
-    let cfg: serde_json::Value =
+    let mut config: PlatformConfig =
         serde_json::from_str(&raw).map_err(|e| format!("invalid platform config: {e}"))?;
-    let url = cfg
-        .get("url")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "platform config is missing its URL".to_string())?;
-    let url = platform_normalize_url(url)?;
-    let legacy_token = cfg
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Ok((url, legacy_token))
+    config.url = platform_normalize_url(&config.url)?;
+    Ok(config)
+}
+
+/// The token for `config`. One found in the file moves to the OS credential
+/// store, or stays where it is when that is unavailable.
+fn platform_token(config: &mut PlatformConfig) -> Result<String, String> {
+    let token = keychain::get_platform_token()
+        .or_else(|| config.token.clone())
+        .ok_or_else(|| {
+            "No platform token found. Run: VAULTLY_HUMAN_MODE=1 vaultly platform login --url ..."
+                .to_string()
+        })?;
+    if config.token.is_some() && keychain::store_platform_token(&token) {
+        config.token = None;
+        write_platform_config(config)?;
+    }
+    Ok(token)
 }
 
 fn platform_audit(action: &str, url: &str, status: reqwest::StatusCode) {
@@ -6843,7 +6884,17 @@ async fn cmd_platform_login(url: &str, token: Option<&str>, token_stdin: bool) {
         );
         exit(1);
     }
-    if let Err(e) = write_platform_config(&url) {
+    // Another token for the same Platform does not start the activity again.
+    let last_sent = read_platform_config()
+        .ok()
+        .filter(|config| config.url == url)
+        .and_then(|config| config.last_sent);
+    let config = PlatformConfig {
+        url: url.clone(),
+        token: None,
+        last_sent,
+    };
+    if let Err(e) = write_platform_config(&config) {
         eprintln!("{} {}", "✗".red(), e);
         exit(1);
     }
@@ -6852,17 +6903,9 @@ async fn cmd_platform_login(url: &str, token: Option<&str>, token_stdin: bool) {
 }
 
 async fn fetch_platform_status() -> Result<(String, Value, reqwest::StatusCode), String> {
-    let (url, legacy_token) = read_platform_config()?;
-    let token = keychain::get_platform_token()
-        .or_else(|| legacy_token.clone())
-        .ok_or_else(|| {
-            "No platform token found. Run: VAULTLY_HUMAN_MODE=1 vaultly platform login --url ..."
-                .to_string()
-        })?;
-    // Preserve the existing login if the OS credential store is unavailable.
-    if legacy_token.is_some() && keychain::store_platform_token(&token) {
-        write_platform_config(&url)?;
-    }
+    let mut config = read_platform_config()?;
+    let token = platform_token(&mut config)?;
+    let url = config.url;
     let response = platform_client()?
         .get(format!("{url}/v1/status"))
         .bearer_auth(&token)
