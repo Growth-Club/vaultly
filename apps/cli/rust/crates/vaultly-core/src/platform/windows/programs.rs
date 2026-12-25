@@ -112,6 +112,12 @@ pub fn shell_tool_dirs() -> Vec<PathBuf> {
     git.into_iter().collect()
 }
 
+/// The shell that npm runs a package's scripts with: the system's `cmd.exe`.
+pub fn script_shell() -> String {
+    let system = system_dir().unwrap_or_else(|| r"C:\Windows\System32".into());
+    system.join("cmd.exe").to_string_lossy().into_owned()
+}
+
 /// The files that a command `name` can mean in `dir`, best first. `npm` and
 /// `npx` are batch files on Windows, so the scripts these start are used.
 pub fn program_candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
@@ -136,9 +142,7 @@ pub fn child_env() -> Vec<(&'static str, OsString)> {
         env.push(("SystemRoot", windows.clone().into()));
         env.push(("windir", windows.into()));
     }
-    if let Some(system) = system_dir() {
-        env.push(("ComSpec", system.join("cmd.exe").into()));
-    }
+    env.push(("ComSpec", script_shell().into()));
     if let Some(home) = dirs::home_dir() {
         env.push(("USERPROFILE", home.into()));
     }

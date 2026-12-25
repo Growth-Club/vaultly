@@ -2524,6 +2524,15 @@ impl VaultEngine {
         Ok(result)
     }
 
+    /// Find `sh` and `true`, which come with Git on Windows and are not in one
+    /// of the fixed directories there.
+    #[cfg(test)]
+    pub(crate) fn trust_shell_tools(&mut self) {
+        if cfg!(windows) {
+            self.trusted_extra_dirs = platform::shell_tool_dirs();
+        }
+    }
+
     /// Resolve programs from `dirs` only, so the sandbox's stand-ins win over
     /// installed tools.
     pub(crate) fn trust_only(&mut self, dirs: Vec<PathBuf>) {
@@ -3970,8 +3979,7 @@ deploy script and Wrangler config.",
             ))
         })?;
         let config_digest = blake3::hash(&config_bytes).to_hex().to_string();
-        let config_path_str = config_path
-            .canonicalize()
+        let config_path_str = platform::canonicalize(config_path)
             .unwrap_or_else(|_| config_path.to_path_buf())
             .to_string_lossy()
             .to_string();
@@ -7625,13 +7633,13 @@ fn cloudflare_response_detail(data: &Value) -> String {
     "Cloudflare returned no error details".into()
 }
 
-/// `npm run` arguments for a repository script. `--script-shell=/bin/sh`
-/// overrides any `.npmrc` `script-shell`, so a workspace file cannot swap
+/// `npm run` arguments for a repository script. `--script-shell` names the
+/// system's own shell and overrides any `.npmrc` `script-shell`, so a workspace file cannot swap
 /// the interpreter that runs the (pinned) script body.
 fn npm_run_args(script: &str) -> Vec<String> {
     vec![
         "run".to_string(),
-        "--script-shell=/bin/sh".to_string(),
+        format!("--script-shell={}", platform::script_shell()),
         script.to_string(),
     ]
 }
@@ -7986,11 +7994,7 @@ mod tests {
         let mut engine = VaultEngine::with_dir(None, dir.clone());
         engine.store.init_vault(PASSWORD).unwrap();
         engine.unlock(PASSWORD).unwrap();
-        if cfg!(windows) {
-            // The tests run `sh`, which comes with Git and is not in one of
-            // the fixed directories there.
-            engine.trusted_extra_dirs = platform::shell_tool_dirs();
-        }
+        engine.trust_shell_tools();
         (engine, dir)
     }
 
@@ -9085,7 +9089,7 @@ mod tests {
     async fn validated_deploy_spawn_handles_signals_and_descendant_pipes() {
         let temp = temp_dir();
         let mut engine = VaultEngine::with_dir(None, temp.clone());
-        engine.trusted_extra_dirs = platform::shell_tool_dirs();
+        engine.trust_shell_tools();
         let signaled = engine
             .spawn(
                 "sh",

@@ -75,6 +75,7 @@ impl Site {
         cloud.account().add_project("site");
         engine.use_fake_provider(cloud.base_url(), None).unwrap();
         engine.set_workspace_root(repo.clone());
+        engine.trust_shell_tools();
         for (name, value) in [
             ("CLOUDFLARE_API_TOKEN", CF_TOKEN),
             ("CLOUDFLARE_ACCOUNT_ID", ACCOUNT),

@@ -170,7 +170,8 @@ impl VaultEngine {
 
 fn below(root: &Path, path: &Path) -> String {
     let path: PathBuf = path.strip_prefix(root).unwrap_or(path).into();
-    path.to_string_lossy().into_owned()
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn search(

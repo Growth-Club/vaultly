@@ -34,8 +34,8 @@ pub use process::{
 };
 pub use programs::{
     child_env, config_dir, gh_config_dir, home_dir, make_executable, owner_home_dir,
-    program_candidates, program_dirs, shell_tool_dirs, trusted_executable, RUNS_SCRIPTS,
-    TRUST_RULE,
+    program_candidates, program_dirs, script_shell, shell_tool_dirs, trusted_executable,
+    RUNS_SCRIPTS, TRUST_RULE,
 };
 
 /// `text` as Windows takes it. Fails on a NUL, which would cut it short.

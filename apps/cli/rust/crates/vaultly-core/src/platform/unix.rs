@@ -241,6 +241,11 @@ pub fn shell_tool_dirs() -> Vec<PathBuf> {
     vec!["/usr/bin".into(), "/bin".into()]
 }
 
+/// The shell that npm runs a package's scripts with.
+pub fn script_shell() -> String {
+    "/bin/sh".into()
+}
+
 /// The files that a command `name` can mean in `dir`, best first.
 pub fn program_candidates(dir: &Path, name: &str) -> Vec<PathBuf> {
     vec![dir.join(name)]

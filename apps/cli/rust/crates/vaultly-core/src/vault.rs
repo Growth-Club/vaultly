@@ -250,9 +250,11 @@ enum LockMode {
 }
 
 /// Lock `file` in `mode`, after lining up in `queue` if there is one. Without
-/// `wait`, a lock that is taken is an error.
+/// `wait`, a lock that is taken is an error. `next` says whether `queue` is
+/// locked already: Windows would wait for ever for a lock of the same handle.
 fn lock_in_turn(
     queue: Option<&fs::File>,
+    next: &mut bool,
     file: &fs::File,
     mode: LockMode,
     wait: bool,
@@ -263,8 +265,9 @@ fn lock_in_turn(
         (LockMode::Shared, true) => platform::lock_shared(file),
         (LockMode::Shared, false) => platform::try_lock_shared(file),
     };
-    if let Some(queue) = queue {
+    if let (Some(queue), false) = (queue, *next) {
         take(queue, LockMode::Exclusive)?;
+        *next = true;
     }
     take(file, mode)?;
     queue.map_or(Ok(()), platform::unlock)
@@ -283,14 +286,15 @@ fn wait_for_lock(
     file: fs::File,
     mode: LockMode,
 ) -> std::io::Result<fs::File> {
-    match lock_in_turn(queue.as_ref(), &file, mode, false) {
+    let mut next = false;
+    match lock_in_turn(queue.as_ref(), &mut next, &file, mode, false) {
         Ok(()) => return Ok(file),
         Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e),
         Err(_) => {}
     }
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::Builder::new().spawn(move || {
-        let locked = lock_in_turn(queue.as_ref(), &file, mode, true).map(|()| file);
+        let locked = lock_in_turn(queue.as_ref(), &mut next, &file, mode, true).map(|()| file);
         let _ = send.send(locked);
     })?;
     receive.recv_timeout(LOCK_WAIT).unwrap_or_else(|_| {
