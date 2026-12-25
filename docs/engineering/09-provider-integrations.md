@@ -13,6 +13,7 @@ documentation. Nothing here was tried against a live account.
 | Cloudflare Workers | Deploy | Environment of the repository's `npm run deploy` | Vaultly compares the live Worker, routes and domains with the config |
 | Cloudflare D1 | Migrations, backups and checks, through named scripts | Environment of the script | Exit code, then the list of pending migrations |
 | GitHub Actions | Copy one credential to a repository or environment secret | Standard input of the pinned `gh`, signed in as the owner | `gh` reports success. GitHub does not show a secret again, so the receipt says `accepted` |
+| GitLab, Render, Supabase | Copy one credential to a CI/CD variable, an environment variable or an Edge Function secret | HTTPS request from Vaultly | The API's answer; the receipt says `accepted` |
 | Vercel | Copy one credential to one environment of a project | HTTPS request from Vaultly | The API's answer; the receipt says `accepted` |
 
 All of it is tested against a server on the loopback interface that answers in the
@@ -37,13 +38,13 @@ the provider. A copy somebody made by hand is unknown to it.
 | Provider | What Vaultly would do | Fit | Decision |
 |---|---|---|---|
 | **Netlify** | Build without credentials, scan, upload, wait for `ready` | Good. The API takes a list of files with digests, asks for the missing ones and reports the state ([docs](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/)). This is how Pages works today | **Next** |
-| **GitLab CI/CD** | Copy to a project variable | Good. One request, with `environment_scope`, `protected` and `masked_and_hidden` ([docs](https://docs.gitlab.com/api/project_level_variables/)) | **Next** |
+| **GitLab CI/CD** (built) | Copy to a project variable | Good. One request, with `environment_scope`, `protected` and `masked_and_hidden` ([docs](https://docs.gitlab.com/api/project_level_variables/)) | **Next** |
 | **Neon** | Reset a role's password, store the new one, update the copies | Good, and the first rotation that is real at the provider: the old password works until the reset is complete ([docs](https://neon.com/docs/reference/api/branches/reset-project-branch-role-password)) | **Next** |
 | **Vercel** deployments | Build without credentials, scan, deploy the finished output, wait for `PROMOTED` | Good. `READY` is not enough: it does not mean that production serves the deployment ([docs](https://vercel.com/docs/rest-api/deployments/create-a-new-deployment)). Uploading a finished build is documented only for their CLI, which would have to be pinned like `gh` | **Next** |
-| **Supabase** | Set Edge Function secrets | Good. A token can be limited to `edge_functions_secrets_write` ([docs](https://supabase.com/docs/reference/api/v1-bulk-create-secrets)) | **Next** |
+| **Supabase** (built) | Set Edge Function secrets | Good. A token can be limited to `edge_functions_secrets_write` ([docs](https://supabase.com/docs/reference/api/v1-bulk-create-secrets)) | **Next** |
 | Cloudflare token roll | Replace a token at Cloudflare and in the vault in one step | Possible: `PUT …/tokens/{id}/value` returns the new value ([docs](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/subresources/value/)). It needs a token that may change tokens, which is worth more than the one it protects | Owner only, after Neon |
 | Railway | Set variables of one environment | Good: a project token belongs to one environment ([docs](https://docs.railway.com/integrations/api)) | After the five |
-| Render | Set a variable, deploy, read the deploy's state | Good, but updating the whole list removes what is left out, so only the single-variable call is safe ([docs](https://api-docs.render.com/reference/update-env-vars-for-service)) | After the five |
+| Render (variables built) | Set a variable, deploy, read the deploy's state | Good, but updating the whole list removes what is left out, so only the single-variable call is safe ([docs](https://api-docs.render.com/reference/update-env-vars-for-service)) | After the five |
 | Fly.io | Set secrets | Possible: `fly secrets import` reads standard input ([docs](https://fly.io/docs/flyctl/secrets-import/)). It restarts the app | After the five |
 | AWS, Google Cloud, Azure | - | Poor. Anything useful is a wide API, and the providers advise against stored keys: AWS recommends Identity Center ([docs](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)), Google recommends federation ([docs](https://docs.cloud.google.com/iam/docs/best-practices-service-accounts)) | No. Say so in the documentation |
 | Terraform, Pulumi | Run `apply` | Poor. It is a program that can do anything. Terraform can keep values out of its state since 1.11 ([docs](https://developer.hashicorp.com/terraform/language/manage-sensitive-data/write-only)), which helps people who use a cloud secret manager | No |
@@ -69,8 +70,10 @@ There is no `Provider` trait, on purpose. What every provider needs is already s
 operation with its id, the approval and its scope, the exact-copy rule, the audit
 entries, the receipt, the output check and the simulated server for tests. What
 differs is a request or a program call of about eighty lines. Two outbound copies do not show
-what a trait should look like; the third (GitLab) will, and that is the moment
-to write it.
+what a trait should look like. The third one showed that a trait is not needed:
+GitLab, Render and Supabase share `engine/copies.rs`, where a service is an entry with its
+token, its form of destination and one request. All of them use one agent tool, so a new
+service costs an agent no further tool description.
 
 Each new integration needs, before it is offered to agents:
 

@@ -539,12 +539,13 @@ impl Default for AgentPolicy {
 pub struct SyncRule {
     pub vault: String,
     pub key: String,
-    /// `owner/repo` for GitHub, project name or id for Vercel.
+    /// `owner/repo` for GitHub, project name or id for Vercel. Every other
+    /// service is named: `gitlab:group/project`.
     pub destination: String,
     /// Destination secret / env var name. Omitted = same as `key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// GitHub environment, or Vercel target (`production`, `preview`,
+    /// GitHub or GitLab environment, or Vercel target (`production`, `preview`,
     /// `development`). Omitted = a GitHub repository-level secret only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<String>,

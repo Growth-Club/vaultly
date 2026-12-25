@@ -31,12 +31,14 @@ use crate::scrubber::{scrub_output, SecretDetector};
 use crate::vault::VaultStore;
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod copies;
 pub mod health;
 mod ledger;
 mod operations;
 pub mod pages;
 pub mod preflight;
 pub mod project;
+pub mod scan;
 
 pub use operations::{
     printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
@@ -61,7 +63,7 @@ pub fn credential_issuer(key: &str) -> Option<&'static str> {
     match key {
         "VERCEL_TOKEN" => Some("Vercel"),
         _ if CF_CREDENTIAL_KEYS.contains(&key) => Some("Cloudflare"),
-        _ => None,
+        _ => copies::Service::of_token(key).map(copies::Service::name),
     }
 }
 
@@ -529,6 +531,8 @@ pub struct VaultEngine {
     pub cf_base: String,
     /// Vercel API base URL. Overridable for tests.
     pub vercel_base: String,
+    /// Replaces the host of every [`copies::Service`]. Only for tests.
+    copy_base: Option<String>,
     /// Owner-configured extra directories searched for credential-receiving
     /// executables after the fixed system directories (`VAULTLY_TRUSTED_PATH`).
     /// Front ends whose environment is agent-controlled (the agent-mode CLI)
@@ -594,6 +598,7 @@ impl VaultEngine {
             expired_scrub_set: None,
             cf_base: "https://api.cloudflare.com/client/v4".to_string(),
             vercel_base: "https://api.vercel.com".to_string(),
+            copy_base: None,
             trusted_extra_dirs: std::env::var_os("VAULTLY_TRUSTED_PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
@@ -654,6 +659,7 @@ impl VaultEngine {
             })?;
         self.cf_base = format!("http://127.0.0.1:{port}");
         self.vercel_base = self.cf_base.clone();
+        self.copy_base = Some(self.cf_base.clone());
         self.pages_status_waits.fill(Duration::ZERO);
         if let Some(programs) = programs {
             self.trust_only(vec![programs, "/usr/bin".into(), "/bin".into()]);

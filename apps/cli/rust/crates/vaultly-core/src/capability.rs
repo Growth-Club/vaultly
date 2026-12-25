@@ -299,7 +299,7 @@ pub const ERROR_CODES: &[(&[&str], &str)] = &[
     ),
     (
         &["provider_error"],
-        "Vercel or another non-Cloudflare provider failed",
+        "Vercel, GitLab, Render, Supabase or another provider failed",
     ),
     (
         &["command_spawn", "command_failed"],
@@ -1399,6 +1399,35 @@ pub static CAPABILITIES: &[Capability] = &[
                 &[
                     ("env", text("Variable name (default: the credential name)")),
                     ("teamId", text("Vercel team id")),
+                ],
+            )
+        },
+        output: || {
+            object(
+                &[("destination", string()), ("name", string())],
+                &[("environment", string()), ("receipt", any_object())],
+            )
+        },
+        ..COPIES_OUT
+    },
+    Capability {
+        tool: "secret_copy",
+        title: "Copy a credential to GitLab, Render or Supabase",
+        description: "Copy one credential into a GitLab CI/CD variable, a Render environment variable or a Supabase Edge Function secret, using that service's token from the same vault (GITLAB_TOKEN, RENDER_API_KEY, SUPABASE_ACCESS_TOKEN). The value is never returned.",
+        operation: Some(Operation::SecretSync),
+        audit: &["SECRET_COPY", "SECRET_COPY_RESULT", "RECEIPT"],
+        errors: &["provider_error", "secret_not_found", "credential_expired"],
+        since: UNRELEASED,
+        input: || {
+            object(
+                &[
+                    ("sourceVault", text("Vault that holds the credential")),
+                    ("sourceKey", text("Credential name")),
+                    ("destination", text("gitlab:<group>/<project>, render:srv-<id> or supabase:<project ref>")),
+                ],
+                &[
+                    ("name", text("Variable name (default: the credential name)")),
+                    ("environment", text("Required for GitLab: environment name, or * for all. Omit for the others")),
                 ],
             )
         },

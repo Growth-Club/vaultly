@@ -365,6 +365,7 @@ async fn run(engine: &mut VaultEngine, ctx: &CallerContext, name: &str, raw: &Va
         }
         "github_secret_sync" => github_secret_sync(engine, args, ctx).await,
         "vercel_env_sync" => vercel_env_sync(engine, args, ctx).await,
+        "secret_copy" => secret_copy(engine, args, ctx).await,
         _ => Err(Failure::invalid("This tool has no handler.")),
     }
 }
@@ -1690,6 +1691,21 @@ async fn github_secret_sync(
         .sync_github_secret(vault, key, repo, name, environment, ctx)
         .await?;
     Ok(copied(status, format!("github:{repo}"), name, environment))
+}
+
+async fn secret_copy(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext) -> ToolResult {
+    let (vault, key) = (args.required("sourceVault")?, args.required("sourceKey")?);
+    let destination = args.required("destination")?;
+    let (name, environment) = (args.text("name")?, args.text("environment")?);
+    let status = engine
+        .copy_secret(vault, key, destination, name, environment, ctx)
+        .await?;
+    Ok(copied(
+        status,
+        destination.to_string(),
+        name.unwrap_or(key),
+        environment,
+    ))
 }
 
 async fn vercel_env_sync(
