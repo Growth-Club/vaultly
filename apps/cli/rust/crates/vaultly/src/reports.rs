@@ -10,11 +10,13 @@ use vaultly_core::capability::{
     Capability, Category, Effect, CAPABILITIES, ERROR_CODES, UNRELEASED,
 };
 use vaultly_core::engine::health::{CopyState, CredentialHealth, ExpiryState};
+use vaultly_core::engine::printable_ident;
+use vaultly_core::fingerprint::{parse_fingerprint, Difference, ToolList};
 use vaultly_core::receipt::{OperationState, Receipt, ReceiptEntry, ReceiptFilter, RetryAdvice};
 
 use crate::{
     agent_mode, engine, exit, fail, hint_agent_view, print_json, quiet, reader, require_unlock,
-    target_context, unlock_for_report,
+    target_context, unlock_for_report, usage_error,
 };
 
 // ─── Receipts ─────────────────────────────────────────────
@@ -421,7 +423,11 @@ pub fn scan(root: std::path::PathBuf, json: bool) {
 
 // ─── The agent contract ───────────────────────────────────
 
-pub fn capabilities(json: bool, markdown: bool) {
+pub fn capabilities(json: bool, markdown: bool, verify: Option<&str>) {
+    let list = ToolList::current();
+    if let Some(saved) = verify {
+        return verify_tools(&list, saved, json);
+    }
     if markdown {
         return print!(
             "{}### Error codes\n\n{}",
@@ -430,13 +436,24 @@ pub fn capabilities(json: bool, markdown: bool) {
         );
     }
     if json {
-        let tools: Vec<_> = CAPABILITIES.iter().map(Capability::summary).collect();
-        return print_json(&json!({ "version": env!("CARGO_PKG_VERSION"), "tools": tools }));
+        let tools: Vec<_> = CAPABILITIES
+            .iter()
+            .map(|tool| {
+                let mut summary = tool.summary();
+                summary["fingerprint"] = json!(list.tool(tool.tool));
+                summary
+            })
+            .collect();
+        return print_json(&json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "fingerprint": list.fingerprint(),
+            "tools": tools,
+        }));
     }
     for category in Category::ALL {
         println!("\n{}", category.title().bold());
         for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
-            let permission = if tool.allowed_by_default() {
+            let permission = if tool.allowed_in_new_store() {
                 "default".green()
             } else {
                 permission(tool).yellow()
@@ -446,10 +463,89 @@ pub fn capabilities(json: bool, markdown: bool) {
     }
     if !quiet() {
         println!(
-            "\n{} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need{}.",
+            "\n{} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need{}. A store without a policy file, as older versions made it, also allows `delete`.",
             CAPABILITIES.len(),
             if agent_mode() { "" } else { " (vaultly policy grant)" }
         );
+    }
+    println!("Fingerprint of this list: {}", list.fingerprint());
+}
+
+/// Largest saved list read; ours is far below 1 MiB.
+const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_tool_list(file: &str) -> Result<ToolList, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    let opened = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    opened
+        .take(MAX_LIST_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_LIST_BYTES {
+        return Err("it is larger than 8 MiB".into());
+    }
+    ToolList::parse(&text)
+}
+
+/// Compare the tools of this program with a saved list or its fingerprint.
+/// Exits with 1 when they differ and with 2 when there is nothing to compare.
+fn verify_tools(here: &ToolList, saved: &str, json: bool) {
+    let (expected, difference) = match parse_fingerprint(saved) {
+        Some(expected) => (expected, None),
+        None => match read_tool_list(saved) {
+            Ok(list) => (list.fingerprint(), Some(here.difference(&list))),
+            Err(e) => usage_error(&format!("cannot compare with '{saved}': {e}")),
+        },
+    };
+    let fingerprint = here.fingerprint();
+    let same = expected == fingerprint;
+    if json {
+        print_json(&json!({
+            "matches": same,
+            "version": env!("CARGO_PKG_VERSION"),
+            "fingerprint": fingerprint,
+            "expected": expected,
+            "difference": difference,
+        }));
+    } else if same {
+        println!(
+            "{} The {} tools of this program are the same as in the saved list.\n  {fingerprint}",
+            "✓".green(),
+            CAPABILITIES.len()
+        );
+    } else {
+        println!(
+            "{} The tools of this program are not the same as in the saved list.\n  here:  {fingerprint}\n  saved: {expected}",
+            "✗".red()
+        );
+        match &difference {
+            None => println!(
+                "  To see what changed, compare with a saved list instead of a fingerprint."
+            ),
+            Some(found) => print_difference(found),
+        }
+    }
+    if !same {
+        exit(1);
+    }
+}
+
+/// Names from a saved list may be anything, so they are not printed raw.
+fn print_difference(found: &Difference) {
+    for tool in &found.changed {
+        let fields: Vec<String> = tool.fields.iter().map(|f| printable_ident(f)).collect();
+        let fields = match fields.as_slice() {
+            [] => String::new(),
+            fields => format!(": {}", fields.join(", ")),
+        };
+        println!("  changed         {}{fields}", printable_ident(&tool.tool));
+    }
+    for tool in &found.added {
+        println!("  only here       {}", printable_ident(tool));
+    }
+    for tool in &found.removed {
+        println!("  only in saved   {}", printable_ident(tool));
     }
 }
 
@@ -467,7 +563,10 @@ pub fn capabilities_markdown() -> String {
         for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
             let mut needs = match tool.operation {
                 None => "none".to_string(),
-                Some(op) if tool.allowed_by_default() => format!("`{}` (default)", op.as_str()),
+                Some(op) if tool.allowed_in_new_store() => format!("`{}` (default)", op.as_str()),
+                Some(op) if tool.allowed_by_default() => {
+                    format!("`{}` (default in older stores)", op.as_str())
+                }
                 Some(op) => format!("`{}`", op.as_str()),
             };
             for (what, op) in tool.also {

@@ -72,9 +72,11 @@ changes what agents may do ask for the typed password even then.
 ## Agents and their permissions
 
 MCP tools run as `mcp-agent`, or as the name in `vaultly mcp --agent <name>`.
-The agent-mode CLI runs as `cli-agent`. By default an agent may list vaults and
-credential names, store, rotate and delete credentials, and read Cloudflare
-resources. It can never read a value.
+The agent-mode CLI runs as `cli-agent`. In a new store an agent may list vaults
+and credential names, store and replace credentials, and read Cloudflare
+resources. Deleting needs a grant (`vaultly policy grant '*' --op delete`). A
+store made by 1.3.0 or older [keeps](config.md#agent-policy-grants) the earlier
+default, which includes it. An agent can never read a value.
 
 ```bash
 export VAULTLY_HUMAN_MODE=1                              # in your own terminal only
@@ -90,7 +92,7 @@ vaultly agent block claude-code                          # stops it at once; `un
 | Profile | Permissions |
 |---|---|
 | `read-only` | See names, expiry dates and cloud resources |
-| `developer` | The same, and store, rotate and delete credentials (the default) |
+| `developer` | The same, and store, replace, rotate and delete credentials |
 | `deployer` | Read-only, plus deploy registered targets |
 | `ci` | Deployer, plus the approved maintenance scripts |
 
@@ -108,6 +110,10 @@ vault, `--target` to one deployment target, and `--for` ends it. Outbound sync
 also needs an exact rule (`--sync-key`, `--sync-dest`, and `--sync-name`,
 `--sync-env` or `--sync-team`). The policy file and its seal are described in
 [config.md](config.md#agent-policy-grants).
+
+`vaultly capabilities` lists the tools agents get and the fingerprint of that
+list. `vaultly capabilities --verify <FILE>` names what differs from a list you
+saved; see [Check the tool list](mcp-tools.md#check-the-tool-list).
 
 ### Approvals
 

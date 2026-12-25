@@ -82,7 +82,9 @@ throwaway container.
 
 ### Permissions
 
-- The default allows names, credential writes and read-only Cloudflare calls.
+- A new store allows names, credential writes and read-only Cloudflare calls. A
+  store without a policy file also allows deletion to the trash. Whoever can
+  remove the policy file as your OS user gets that wider default, not more.
   Everything with consequences needs a grant or an approval.
 - The policy file is sealed with a key derived from the vault key. Without the
   seal it can only narrow the default; with a wrong seal nothing is allowed.

@@ -294,6 +294,47 @@ async fn new_client_with_grants(
     McpClient::start(dir).await
 }
 
+/// In a store made by `vaultly init` an agent can store and replace, and is
+/// told what it lacks when it deletes.
+#[tokio::test]
+async fn a_new_store_refuses_deletion_until_the_owner_grants_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = vaultly_core::vault::VaultStore::with_dir(dir.path().to_path_buf());
+    assert!(store.init_store(PASSWORD).unwrap());
+    let mut mcp = McpClient::start(dir.path()).await;
+    let key = json!({ "vaultName": "e2e", "key": SECRET_KEY });
+    let mut value = key.clone();
+    value["value"] = json!(MARKER_VALUE);
+    for id in [2, 3] {
+        let res = mcp.call_tool(id, "vault_add", value.clone()).await;
+        assert!(res["result"].get("isError").is_none(), "{res}");
+    }
+    let res = mcp.call_tool(4, "vault_delete", key.clone()).await;
+    assert_eq!(res["result"]["isError"], json!(true), "{res}");
+    let denial = &res["result"]["denial"];
+    assert_eq!(denial["operation"], "delete", "{res}");
+    assert_eq!(denial["approvalCanHelp"], false, "{res}");
+    let text = mcp.result_text(&res);
+    assert!(
+        text.contains("An approval cannot allow 'delete'")
+            && text.contains("policy grant mcp-agent --op delete --vault e2e"),
+        "{text}"
+    );
+
+    // The owner's grant reaches the running server.
+    let mut engine = vaultly_core::VaultEngine::with_dir(None, dir.path().to_path_buf());
+    engine.load_default_policy_file().unwrap();
+    engine.unlock(PASSWORD).unwrap();
+    let delete = vaultly_core::Operation::Delete;
+    engine
+        .update_owner_policy(|agents| {
+            vaultly_core::policy::grant_operation(agents, "*", delete, None)
+        })
+        .unwrap();
+    let res = mcp.call_tool(5, "vault_delete", key).await;
+    assert_eq!(res["result"]["structuredContent"]["deleted"], true, "{res}");
+}
+
 /// `vaultly-mcp --agent <name>`: the owner-chosen identity selects that
 /// policy entry, is reported by `policy_info` and attributed in the audit
 /// log; an invalid name refuses to start.

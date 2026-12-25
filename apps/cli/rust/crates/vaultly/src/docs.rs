@@ -158,6 +158,7 @@ fn matrix_markdown() -> String {
             .map(Operation::as_str)
             .collect();
         let default = match tool.allowed_by_default() {
+            true if !tool.allowed_in_new_store() => "in older stores".into(),
             true if granted.is_empty() => "yes".into(),
             true => format!("without {}", list(&granted)),
             false => "no".to_string(),

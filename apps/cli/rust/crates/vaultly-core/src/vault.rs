@@ -1746,7 +1746,25 @@ impl VaultStore {
 
     // ─── Init / Unlock ────────────────────────────────────
 
+    /// Create a store without an owner policy: agents get the built-in
+    /// default. Tests and the demo use it; people use [`Self::init_store`].
     pub fn init_vault(&self, password: &str) -> Result<()> {
+        self.create_store(password, None).map(|_| ())
+    }
+
+    /// `vaultly init`: create a store whose agents start with
+    /// [`new_store_policy`](crate::policy::new_store_policy). Returns false
+    /// when a policy file was already there. That file stays as it is and is
+    /// not sealed: whoever wrote it, the owner has to accept it.
+    pub fn init_store(&self, password: &str) -> Result<bool> {
+        self.create_store(password, Some(crate::policy::new_store_policy()))
+    }
+
+    fn create_store(
+        &self,
+        password: &str,
+        policy: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<bool> {
         if self.is_initialized() {
             return Err(VaultError::AlreadyInitialized(
                 self.config_path().display().to_string(),
@@ -1770,15 +1788,58 @@ impl VaultStore {
             kdf: Some(kdf),
             vault_set: Some(make_seal(&key, BTreeMap::new(), auto_lock_minutes)),
         };
-        // Init is a single transaction: config and its audit line are written
-        // under one lock, so no other process can observe a half-initialized
-        // store. The initialized check is repeated under the lock (the one
-        // above only avoids a needless key derivation), so two concurrent
-        // inits can never both succeed.
+        // Init is a single transaction: policy, config and its audit line are
+        // written under one lock, so no other process can observe a
+        // half-initialized store. The initialized check is repeated under the
+        // lock (the one above only avoids a needless key derivation), so two
+        // concurrent inits can never both succeed.
         self.with_write_lock(|| {
-            self.create_config_unlocked(&config)?;
-            self.audit_unlocked("INIT", "Vault initialized")?;
-            Ok(())
+            if self.is_initialized() {
+                return Err(VaultError::AlreadyInitialized(
+                    self.config_path().display().to_string(),
+                ));
+            }
+            // The policy comes first: a crash in between leaves no store
+            // that is open wider than its owner was told.
+            let sealed = match &policy {
+                Some(policy) => self.create_owner_policy_unlocked(policy, &key)?,
+                None => false,
+            };
+            if let Err(e) = self.create_config_unlocked(&config) {
+                if sealed {
+                    let _ = fs::remove_file(self.owner_policy_path());
+                    let _ = fs::remove_file(self.owner_policy_mac_path());
+                }
+                return Err(e);
+            }
+            self.audit_unlocked(
+                "INIT",
+                if sealed {
+                    "Vault initialized with the agent policy for new stores"
+                } else {
+                    "Vault initialized"
+                },
+            )?;
+            Ok(sealed)
+        })
+    }
+
+    /// Write and seal the first owner policy, unless a file is already there.
+    fn create_owner_policy_unlocked(
+        &self,
+        policy: &serde_json::Map<String, serde_json::Value>,
+        key: &[u8],
+    ) -> Result<bool> {
+        let path = self.owner_policy_path();
+        crate::policy::with_policy_lock(&path, || {
+            if fs::symlink_metadata(&path).is_ok() {
+                return Ok(false);
+            }
+            let bytes = crate::policy::policy_object_bytes(policy)?;
+            let mac = crate::policy::owner_mac(key, crate::policy::POLICY_MAC_PURPOSE, &bytes);
+            crate::policy::write_private_atomic(&path, &bytes)?;
+            crate::policy::write_private_atomic(&self.owner_policy_mac_path(), mac.as_bytes())?;
+            Ok(true)
         })
     }
 
@@ -5812,6 +5873,42 @@ mod tests {
             .iter()
             .filter_map(|r| r.as_ref().err())
             .all(|e| matches!(e, VaultError::AlreadyInitialized(_))));
+    }
+
+    #[test]
+    fn init_store_seals_the_policy_for_new_stores_and_keeps_an_existing_file() {
+        let sealed = |store: &VaultStore| {
+            let bytes = fs::read(store.owner_policy_path()).unwrap();
+            fs::read_to_string(store.owner_policy_mac_path()).is_ok_and(|mac| {
+                let purpose = crate::policy::POLICY_MAC_PURPOSE;
+                crate::policy::verify_owner_mac(&key_for(store), purpose, &bytes, &mac)
+            })
+        };
+        let dir = temp_dir();
+        let store = VaultStore::with_dir(dir.clone());
+        assert!(store.init_store(PASSWORD).unwrap());
+        assert!(sealed(&store));
+        // A second init changes neither the store nor its policy.
+        let before = fs::read(store.owner_policy_path()).unwrap();
+        assert!(store.init_store(PASSWORD).is_err());
+        assert_eq!(fs::read(store.owner_policy_path()).unwrap(), before);
+
+        // A file that was there first never becomes the owner's grant.
+        let dir = temp_dir();
+        let store = VaultStore::with_dir(dir.clone());
+        let planted = r#"{"*": {"allowed_operations": "*"}}"#;
+        crate::policy::write_private_atomic(&store.owner_policy_path(), planted.as_bytes())
+            .unwrap();
+        assert!(!store.init_store(PASSWORD).unwrap());
+        assert_eq!(
+            fs::read_to_string(store.owner_policy_path()).unwrap(),
+            planted
+        );
+        assert!(!sealed(&store));
+
+        // Tests, the demo and `restore` create stores without a policy.
+        let dir = temp_dir();
+        assert!(!store_with(dir.clone()).owner_policy_path().exists());
     }
 
     #[test]

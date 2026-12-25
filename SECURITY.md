@@ -68,3 +68,14 @@ VAULTLY_REQUIRE_ATTESTATION=1 bash install-release.sh vX.Y.Z
 `install-release.sh` verifies the archive's attestation automatically when
 `gh` is available and logged in, and prints a warning when it is not.
 `VAULTLY_REQUIRE_ATTESTATION=1` turns that warning into an error.
+
+Releases after v1.3.0 also have the list of agent tools with their fingerprints,
+attested the same way. With it you can check that your `vaultly` describes its
+tools as the release does
+([what that proves, and what not](apps/cli/docs/mcp-tools.md#check-the-tool-list)):
+
+```bash
+gh attestation verify vaultly-tools-vX.Y.Z.json --repo Growth-Club/vaultly \
+  --signer-workflow Growth-Club/vaultly/.github/workflows/release.yml
+vaultly capabilities --verify vaultly-tools-vX.Y.Z.json
+```

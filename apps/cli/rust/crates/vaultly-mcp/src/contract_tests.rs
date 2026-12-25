@@ -267,7 +267,7 @@ async fn every_tool_keeps_its_contract_with_only_the_declared_permission() {
         let result = bench.call(tool.tool, &args).await;
         assert!(result.get("isError").is_none(), "{}: {result}", tool.tool);
         check(
-            &crate::output_schema(tool),
+            &tool.output_schema(),
             &result["structuredContent"],
             tool.tool,
         );
@@ -496,6 +496,32 @@ async fn an_agent_cannot_learn_about_vaults_outside_its_reach() {
         !text.contains(PRODUCTION) && !text.contains("other"),
         "{text}"
     );
+}
+
+/// Whoever saves the answer to `tools/list` can compare it with the program.
+#[tokio::test]
+async fn the_tool_list_states_its_own_fingerprint() {
+    use vaultly_core::fingerprint::ToolList;
+    let mut bench = Bench::new().await;
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+    let mut whole = crate::Session::new(MCP_AGENT).unwrap();
+    let mut shorter = crate::Session::new(MCP_AGENT)
+        .unwrap()
+        .without(&["vault_import"]);
+    let here = ToolList::current();
+    for (session, missing) in [
+        (&mut whole, Vec::new()),
+        (&mut shorter, vec!["vault_import".to_string()]),
+    ] {
+        let answer = session.answer(&mut bench.ws.engine, list.as_bytes()).await;
+        let answer = answer.unwrap();
+        let saved = ToolList::parse(&answer.to_string()).unwrap();
+        let stated = &answer["result"]["_meta"]["dev.usevaultly/toolsFingerprint"];
+        assert_eq!(stated, &json!(saved.fingerprint()));
+        let found = here.difference(&saved);
+        assert_eq!(found.added, missing);
+        assert!(found.removed.is_empty() && found.changed.is_empty());
+    }
 }
 
 /// What the tool list costs a client's context. Guards against growth.

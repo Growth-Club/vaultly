@@ -91,6 +91,12 @@ It asks for the master password the backup was made with, and checks it before
 it writes anything. That password is now the password of the new store. Then
 store it for your agents (`vaultly keychain store`), grant permissions
 (`vaultly policy grant`) and register your targets (`vaultly target adopt`).
+A store made this way has no policy file, so agents may also delete
+credentials (to the trash). To take that away, as in a store made by `init`:
+
+```bash
+vaultly policy revoke '*' --op delete
+```
 
 In a store you already use, `restore` replaces vaults of the same name and keeps
 the others. `--replace` also removes the vaults that the backup lacks. When the

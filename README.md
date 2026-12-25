@@ -62,8 +62,8 @@ claude mcp add vaultly -- vaultly mcp
 
 > Which vaults can you see in Vaultly, and what are you not allowed to do?
 
-By default an agent can look at names, write credentials and read Cloudflare
-resources. Allow more, one vault at a time:
+In a new store an agent can look at names, store and replace credentials, and
+read Cloudflare resources. Allow more, one vault at a time:
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example

@@ -7,6 +7,32 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
+### Upgrading from 1.3.0
+
+1. **Existing stores keep their permissions.** Only `vaultly init` starts
+   narrower (see below). To make an older store the same:
+   `VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete`.
+2. **`vaultly init` now writes `agent-policy.json`.** If you replace that file
+   with your own afterwards, agents are refused until you run `vaultly policy
+   seal`. Until now such a file could narrow the default without a seal.
+
+### Changed
+
+- **Agents start with less in a new store.** `vaultly init` writes and seals a
+  policy that lets every agent see names, store and replace credentials, and
+  read Cloudflare, but not delete. `init` says so, and `vaultly policy grant '*'
+  --op delete` gives the earlier default back. `restore` into an empty directory
+  makes a store without a policy file, as before, and now says what agents may
+  do in it.
+- A refusal says when no approval can allow the operation.
+- Each call in which an agent names one credential to use or change it leaves a
+  `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call
+  is refused.
+- `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY` and
+  `NETLIFY_AUTH_TOKEN`, where a random value would not work.
+- A deploy whose answer from Netlify was lost ends in the state `unknown`, with
+  the advice to check first. Until now only a process that ended early did.
+
 ### Added
 
 - **Static sites on Netlify.** `vaultly target adopt --config netlify.toml`, or
@@ -45,20 +71,17 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   not notice a value that is used outside Vaultly; see the
   [command reference](docs/cli-reference.md#traps).
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+- **Fingerprints of the agent tools.** `vaultly capabilities` ends with the
+  fingerprint of the tool list, `--json` has one for each tool, and `--verify`
+  compares the program with a saved list or with a server's answer to
+  `tools/list` and names what changed. The server states the fingerprint in the
+  `_meta` of `tools/list`, and releases carry the list as an attested file. It
+  shows changed descriptions to whoever compares; no client does so by itself
+  ([details](docs/mcp-tools.md#check-the-tool-list)).
 - **An agent that is refused 20 times within 10 minutes is paused for 30
   minutes.** `vaultly status`, `health`, `agent list` and the interactive
   terminal tell the owner, who can end the pause with `vaultly agent unblock` or
   stop the agent for good with `vaultly agent block`.
-
-### Changed
-
-- Each call in which an agent names one credential to use or change it leaves a
-  `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call
-  is refused.
-- `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY` and
-  `NETLIFY_AUTH_TOKEN`, where a random value would not work.
-- A deploy whose answer from Netlify was lost ends in the state `unknown`, with
-  the advice to check first. Until now only a process that ended early did.
 
 ## [1.3.0] - 2026-12-25
 

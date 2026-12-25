@@ -50,11 +50,13 @@ server, under the identity `cli-agent`.
 
 ## Permissions
 
-Agents may by default `list`, `read_keys`, `write`, `delete` and use the
-read-only `cf_api`. The owner grants the rest:
+In a new store agents may `list`, `read_keys`, `write` and use the read-only
+`cf_api`. A store made before that default also allows `delete`. `policy_info`
+says what applies to you. The owner grants the rest:
 
 | Operation | Needed for |
 |---|---|
+| `delete` | Moving a credential to the trash. No approval covers it: report it |
 | `deploy` | Adopting a target, preflight and deploy |
 | `cf_write` | Setting or deleting Worker secrets, DNS changes |
 | `run` | Every `deploy_target_exec` script, read-only ones too |

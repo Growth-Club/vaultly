@@ -276,6 +276,34 @@ pub fn default_agent_operations() -> &'static [Operation] {
     DEFAULT_AGENT_OPS
 }
 
+/// What `vaultly init` allows agents in a new store: the built-in default
+/// without `delete`.
+const NEW_STORE_AGENT_OPS: &[Operation] = &[
+    Operation::List,
+    Operation::ReadKeys,
+    Operation::Write,
+    Operation::CfApi,
+];
+
+/// The operations agents may perform in a new store, in display order.
+pub fn new_store_operations() -> &'static [Operation] {
+    NEW_STORE_AGENT_OPS
+}
+
+/// The owner policy that `vaultly init` writes and seals. It is an ordinary
+/// policy file, so that the owner can see, explain and change it. The
+/// built-in default stays as it is, because stores without a policy file
+/// rely on it.
+pub fn new_store_policy() -> serde_json::Map<String, serde_json::Value> {
+    let entry = serde_json::json!({
+        "name": "*",
+        "allowed_vaults": "*",
+        "allowed_operations": NEW_STORE_AGENT_OPS,
+        "created_at": default_created_at(),
+    });
+    serde_json::Map::from_iter([("*".to_string(), entry)])
+}
+
 const DEFAULT_MAX_OPS_PER_MINUTE: u32 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2169,7 +2197,11 @@ impl PolicyEngine {
         let must_name_target = layer.is_none() && op.needs_named_target();
         let hint = |what: &str| {
             match layer {
-            None => format!(" The owner can grant it with: {grant_command}"),
+            None if op.is_approvable() => format!(" The owner can grant it with: {grant_command}"),
+            None => format!(
+                " An approval cannot allow '{}'; the owner can grant it with: {grant_command}",
+                op.as_str()
+            ),
             Some(Layer::Env) => format!(
                 " The {what} is narrowed by the VAULTLY_AGENT_POLICY file in this process's environment."
             ),

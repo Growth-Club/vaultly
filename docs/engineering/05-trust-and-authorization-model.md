@@ -69,6 +69,30 @@ prose:
 A vault, target or agent that the caller may not see is reported exactly like one
 that does not exist.
 
+## What a new store allows
+
+`vaultly init` writes and seals a policy file with one `*` entry: `list`,
+`read_keys`, `write` and `cf_api`. The built-in default, for a store without a
+policy file, still has `delete` as well.
+
+- **Why a file and not a narrower built-in default.** Stores without a policy
+  file would lose a permission with an upgrade, without anything their owner can
+  see. A file is visible, `policy explain` and `policy grant` work on it as on
+  any other, and the seal protects it.
+- **Order.** The policy is written before `config.json`, in one transaction. A
+  crash in between leaves no store, and never a store that allows more than its
+  owner was told. A policy file that was there first is kept and never sealed, so
+  a planted file does not become a grant.
+- **Replacing is not separate from adding.** Both are `write`. Asking for `delete`
+  before a replacement would need no new permission, but it would change what a
+  sealed policy with `write` and without `delete` means today, and it would stop
+  an agent from storing a rotated token. A new operation would be a new concept
+  for something the history already undoes.
+- **What it does not do.** Removing the policy file brings the built-in default
+  back, `delete` included. Who can do that as the owner's OS user can also remove
+  the vault files. `restore` into an empty directory makes a store without a
+  policy file, because a backup holds no permissions; it says so.
+
 ## Approvals
 
 An approval is a sealed record of one operation, not a password prompt with a
@@ -107,11 +131,12 @@ Two decisions behind this:
 |---|---|
 | Complete mediation ([Saltzer and Schroeder, 1975](https://web.mit.edu/saltzer/www/publications/protection/)) | One function in the engine decides, and a contract test calls every tool without permission. It holds only for calls that go through Vaultly |
 | Fail-safe defaults (same) | Unknown agents get the default policy. A damaged policy refuses everything |
-| Least privilege (same) | Grants for one vault, one target, a limited time. **Weak spot:** the default lets an agent write and trash credentials in every vault. Both can be undone, and 1.2.4 has the same default; a new store could start narrower ([03](03-feature-gap-analysis.md)) |
+| Least privilege (same) | Grants for one vault, one target, a limited time. A new store starts [without `delete`](#what-a-new-store-allows). **Weak spot:** agents may still store and replace credentials in every vault. The history undoes a replacement |
 | Separation of privilege (same) | Agent proposes, owner approves; the owner needs the terminal and the password |
 | Structured authorization ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)) | Same idea as `authorization_details`: the approval describes a transaction, not a scope. Not the same format, since there is no authorization server |
 | Approval on another device ([CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0-ID1.html)) | Not built. The short request id would play the part of its `binding_message` |
 | No token passthrough ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)) | The client sends no token. Vaultly uses its own stored credential |
+| Descriptions that change after they were approved ("rug pull": [ETDI](https://arxiv.org/abs/2506.01333), [Securing MCP](https://arxiv.org/abs/2512.06556)) | [Fingerprints](../../apps/cli/docs/mcp-tools.md#check-the-tool-list) of every tool, and an attested list with each release. **Only for whoever compares:** clients do not, and a malicious server can state any fingerprint |
 | Tool misuse, identity and privilege abuse (ASI02 and ASI03 of the [OWASP list for agentic applications](https://genai.owasp.org/2025-12-09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/)) | No tool for a command, URL or body of the agent's choice; no tool that returns a credential |
 | Tool arguments are not recorded by default ([OpenTelemetry](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md)) | The audit log has names and outcomes, never arguments that may hold a value |
 | Key derivation ([OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)) | PBKDF2-SHA256 with 600,000 iterations, the recommended count. OWASP prefers Argon2id for new designs; a change would need a new store format and brings no urgent benefit |

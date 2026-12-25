@@ -10,7 +10,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::deploy::APPROVED_TARGET_SCRIPTS;
-use crate::policy::{default_agent_operations, Operation};
+use crate::policy::{default_agent_operations, new_store_operations, Operation};
 
 /// `since` of a tool that no release contains yet. A release replaces it with
 /// its own version, so that the shipped program does not call it unreleased.
@@ -148,10 +148,17 @@ impl Capability {
         self.operation.into_iter().chain(also).collect()
     }
 
-    /// Allowed by the built-in default policy.
+    /// Allowed by the built-in default policy, which applies to a store
+    /// without a policy file.
     pub fn allowed_by_default(&self) -> bool {
         self.operation
             .is_none_or(|op| default_agent_operations().contains(&op))
+    }
+
+    /// Allowed by the policy that `vaultly init` writes.
+    pub fn allowed_in_new_store(&self) -> bool {
+        self.operation
+            .is_none_or(|op| new_store_operations().contains(&op))
     }
 
     pub fn read_only(&self) -> bool {
@@ -189,6 +196,35 @@ impl Capability {
         )
     }
 
+    /// The tool as `tools/list` describes it.
+    pub fn definition(&self) -> Value {
+        let mut input = (self.input)();
+        // Unknown arguments are refused, so the schema says so.
+        input["additionalProperties"] = json!(false);
+        json!({
+            "name": self.tool,
+            "title": self.title,
+            "description": self.agent_description(),
+            "inputSchema": input,
+            "outputSchema": self.output_schema(),
+            "annotations": {
+                "readOnlyHint": self.read_only(),
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.idempotent,
+                "openWorldHint": self.contacts_provider,
+            },
+        })
+    }
+
+    /// The output schema. Tools that leave a receipt return it too.
+    pub fn output_schema(&self) -> Value {
+        let mut schema = (self.output)();
+        if self.audit.contains(&"RECEIPT") {
+            schema["properties"]["receipt"] = json!({ "type": "object" });
+        }
+        schema
+    }
+
     /// The contract as JSON, without the schemas.
     pub fn summary(&self) -> Value {
         json!({
@@ -203,6 +239,7 @@ impl Capability {
                 .map(|(when, op)| json!({"for": when, "operation": op.as_str()}))
                 .collect::<Vec<_>>(),
             "allowedByDefault": self.allowed_by_default(),
+            "allowedInNewStore": self.allowed_in_new_store(),
             "ownerCanApproveOnce": self.approvable,
             "effect": match self.effect {
                 Effect::None => "none",
@@ -854,7 +891,7 @@ pub static CAPABILITIES: &[Capability] = &[
     Capability {
         tool: "vault_delete",
         title: "Delete a credential",
-        description: "Move one credential to the trash. vault_trash_restore brings it back.",
+        description: "Move one credential to the trash. vault_trash_restore brings it back. May need the owner's delete grant.",
         operation: Some(Operation::Delete),
         destructive: true,
         idempotent: true,

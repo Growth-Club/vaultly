@@ -17,18 +17,21 @@ Every call runs under one policy identity: `mcp-agent`, or the name in
 `vaultly mcp --agent <name>`. The owner sets that name in the client
 configuration. Nothing a client sends can change it.
 
-1. **Default.** Without an owner policy an agent may `list`, `read_keys`,
-   `write`, `delete` and use the read-only `cf_api`.
-2. **Grants.** `deploy`, `cf_write`, `run`, `export_encrypted`, `github_sync`,
-   `secret_sync` and `provider_rotate` need an owner grant. A grant can cover
-   every vault, one vault or one deployment target, and can end after a set
-   time. A grant for `provider_rotate` has to name the role.
+1. **Default.** In a store made by this version, an agent may `list`,
+   `read_keys`, `write` and use the read-only `cf_api`. `vaultly init` writes
+   that into the owner's policy file. A store without a policy file, as 1.3.0
+   and older made it, also allows `delete`. `write` covers replacing a
+   credential; the earlier value stays in the history.
+2. **Grants.** `delete`, `deploy`, `cf_write`, `run`, `export_encrypted`,
+   `github_sync`, `secret_sync` and `provider_rotate` need an owner grant. A
+   grant can cover every vault, one vault or one deployment target, and can end
+   after a set time. A grant for `provider_rotate` has to name the role.
 3. **Approvals.** Without a grant, an agent can ask for one call with
    `approval_request`. The owner decides with `vaultly approvals`. An approval
    covers exactly the call it shows. It works once, or for a time the owner
    chooses (24 hours at most). It stops working when anything that matters
    about the call changes: the target, its account, project, directory, build
-   command, revision or script.
+   command, revision or script. No approval covers `delete`.
 4. **Deny rules and blocked agents** win over grants and approvals. So does a
    pause: an agent that is refused 20 times within 10 minutes can do nothing for
    30 minutes, unless the owner ends it with `vaultly agent unblock`.
@@ -63,7 +66,7 @@ only narrow them.
 | `vault_generate` | Generate a random credential and store it. The value is never returned. | `write` (default) | this machine, can remove or replace |
 | `vault_rotate` | Replace one stored credential, or all expired ones (expired=true), with new random values. This changes only Vaultly's copy, so use it for values your own software reads from Vaultly, never for a credential that a provider issued. The old version stays in history. Keeps the credential's lifetime unless you pass an expiry. | `write` (default), `read_keys` for expired=true | this machine, can remove or replace |
 | `vault_import` | Store several credentials from one JSON object of strings. Values are never returned. | `write` (default) | this machine, can remove or replace |
-| `vault_delete` | Move one credential to the trash. vault_trash_restore brings it back. | `delete` (default) | this machine, can remove or replace |
+| `vault_delete` | Move one credential to the trash. vault_trash_restore brings it back. May need the owner's delete grant. | `delete` (default in older stores) | this machine, can remove or replace |
 
 ### Recovery
 
@@ -280,6 +283,52 @@ Resources: `vaultly://policy` is the caller's own permissions, and
 
 Retired names (`vault_run`, `cf_deploy`, `cf_pages_deploy`) are not listed.
 Calling one returns an error that names the replacement.
+
+## Check the tool list
+
+An agent believes what a server says about its tools. A changed or fake server
+can use that: the same names, with descriptions that tell the agent to do
+something else. To notice it, compare the list with one you trust. Every tool has
+a fingerprint, and so has the whole list:
+
+```bash
+vaultly capabilities                                 # the last line is the list's fingerprint
+vaultly capabilities --json                          # every tool with its own; save this in a file
+vaultly capabilities --verify tools.json             # later: what changed since then?
+vaultly capabilities --verify <FINGERPRINT>          # only whether it changed
+```
+
+`--verify` exits with 0 when the lists are the same, with 1 when they differ and
+names the tools, and with 2 when the file cannot be used. It also takes a file
+with a server's own answer to `tools/list`. It then computes the fingerprints from
+the definitions in that answer and names the fields that differ. This is how to
+check a server that is running. New versions change descriptions, so compare lists
+of the same version.
+
+From the release after 1.3.0 on, each release has the file
+`vaultly-tools-vX.Y.Z.json` with the same signed build provenance as the archives
+([how to verify it](../../../SECURITY.md#verifying-a-release)).
+
+The answer to `tools/list` has the fingerprint of its own list in the result's
+`_meta`, as `dev.usevaultly/toolsFingerprint`. Through the experimental broker the
+list is shorter, so its fingerprint differs.
+
+What this protects against, and what not:
+
+- **It helps** when a server with other tools, descriptions, schemas or
+  annotations takes Vaultly's place, and somebody compares.
+- **No client that we know compares by itself.** Without that comparison nothing
+  is noticed.
+- **A fingerprint proves nothing about who states it.** A malicious program can
+  print any fingerprint, also in `_meta` and in its own `capabilities --verify`.
+  Compute it from the definitions the server sent, with a `vaultly` you trust.
+- **It covers descriptions, not behaviour.** A program with the same list can
+  still do something else; the signed archive is the check for that. The server's
+  general `instructions` text is not part of the list.
+
+A tool's fingerprint is the SHA-256 of its definition in `tools/list` without
+`_meta`, as JSON with sorted keys and no spaces. The list's is the SHA-256 of
+`{"<tool>":"sha256:<digest>",…}`, written the same way.
 
 ## Redaction
 
