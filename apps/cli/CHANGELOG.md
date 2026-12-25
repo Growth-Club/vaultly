@@ -20,7 +20,20 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   for example in an old `.env` or in the address of a Git remote. It names the
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
+- **Trap credentials.** `vaultly trap add <VAULT> <KEY>` stores a made-up
+  credential that nobody has a reason to use. When an agent names it in a call
+  that would use, change or delete it, also a refused one, `vaultly status`,
+  `vaultly health` and the terminal interface show you which agent, which tool
+  and when. Agents see an ordinary credential and get ordinary answers. It does
+  not notice a value that is used outside Vaultly; see the
+  [command reference](docs/cli-reference.md#traps).
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+
+### Changed
+
+- Each call in which an agent names one credential to use or change it leaves a
+  `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call
+  is refused.
 
 ## [1.3.0] - 2026-12-25
 

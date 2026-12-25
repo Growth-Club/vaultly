@@ -229,8 +229,13 @@ pub fn health(vault: Option<&str>, all: bool, json: bool) {
         Ok(credentials) => credentials,
         Err(e) => fail(&e, json),
     };
+    let traps_used = crate::traps::used(&mut engine, &ctx);
     if json {
-        return print_json(&json!({ "credentials": credentials }));
+        let mut report = json!({ "credentials": credentials });
+        if !ctx.is_agent() {
+            report["trapsUsed"] = json!(traps_used.ok());
+        }
+        return print_json(&report);
     }
     let count = |state| credentials.iter().filter(|c| c.state == state).count();
     println!(
@@ -240,6 +245,7 @@ pub fn health(vault: Option<&str>, all: bool, json: bool) {
         count(ExpiryState::ExpiringSoon),
         count(ExpiryState::NoExpiry),
     );
+    crate::traps::warn(&traps_used);
     let urgent =
         |c: &&CredentialHealth| matches!(c.state, ExpiryState::Expired | ExpiryState::ExpiringSoon);
     let shown: Vec<&CredentialHealth> = credentials.iter().filter(|c| all || urgent(c)).collect();
@@ -358,9 +364,11 @@ pub fn scan(root: std::path::PathBuf, json: bool) {
         let shown = |name: &str| name.escape_debug().to_string();
         for found in &report.found {
             let line = found.line.map(|l| format!(":{l}")).unwrap_or_default();
-            let what = match &found.key {
-                Some(key) => format!("{}/{key}", found.vault),
-                None => format!("a replaced or deleted value of {}", found.vault),
+            let what = match (&found.key, found.trap) {
+                (Some(key), true) => format!("the trap {}/{key}", found.vault),
+                (Some(key), false) => format!("{}/{key}", found.vault),
+                (None, true) => format!("an earlier value of a trap in {}", found.vault),
+                (None, false) => format!("a replaced or deleted value of {}", found.vault),
             };
             println!(
                 "{} {}{line}  holds {what}",
@@ -387,6 +395,12 @@ pub fn scan(root: std::path::PathBuf, json: bool) {
             println!(
                 "\nRemove the value from the file. If the file was ever committed or shared, get a new credential from the provider too."
             );
+            if report.found.iter().any(|found| found.trap) {
+                println!(
+                    "{} The value of a trap opens nothing, but no agent gets it from Vaultly. Unless you put it there, something read it in another way. Treat the other credentials of that vault as read too.",
+                    "⚠".red()
+                );
+            }
         }
         if !quiet() {
             println!(
