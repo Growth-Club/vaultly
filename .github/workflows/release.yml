@@ -116,6 +116,8 @@ jobs:
           VAULTLY_RELEASE_DIR="$PWD/dist" VAULTLY_BIN_DIR="$RUNNER_TEMP/vaultly-bin" \
             ../scripts/install-release.sh "$RELEASE_TAG"
           "$RUNNER_TEMP/vaultly-bin/vaultly" tui --help
+          # Which crates are in this program; they differ between platforms.
+          ../scripts/bill-of-materials.py "$TARGET" > "dist/vaultly-$TARGET-$RELEASE_TAG.cdx.json"
           # The tool list is the same on every platform, so one job writes it.
           if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then
             "$RUNNER_TEMP/vaultly-bin/vaultly" capabilities --json > "dist/vaultly-tools-$RELEASE_TAG.json"
@@ -157,6 +159,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/vaultly-tools-*.json
+            dist/*.cdx.json
             dist/install-release.sh
 
   publish:
