@@ -6,10 +6,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::{read_regular_file, scan_published_asset, ScanFinding, VaultEngine};
+use crate::crypto::SecretEntry;
 use crate::error::{Result, VaultError};
 use crate::policy::CallerContext;
 use crate::scrubber::SecretDetector;
@@ -36,6 +36,9 @@ pub struct FoundValue {
     /// None for a replaced or deleted value, which may still work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// The value was made up as a trap (`engine::traps`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub trap: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -52,6 +55,7 @@ pub struct ScanReport {
 struct StoredValue {
     vault: String,
     key: Option<String>,
+    trap: bool,
     value: Zeroizing<String>,
 }
 
@@ -131,28 +135,30 @@ impl VaultEngine {
         let mut stored = Vec::new();
         for vault in self.store.try_list_vaults()? {
             let mut ids: Vec<Zeroizing<String>> = Vec::new();
-            for (name, value) in self.store.get_secrets(&vault, &key)? {
-                let Value::String(value) = value else {
-                    continue;
-                };
-                let value = Zeroizing::new(value);
+            for (name, entry) in self.store.get_secret_entries(&vault, &key)? {
+                let trap = entry.is_trap();
+                let value = Zeroizing::new(entry.value);
                 if NOT_SECRET.contains(&name.as_str()) {
                     ids.push(value);
                 } else {
                     stored.push(StoredValue {
                         vault: vault.clone(),
                         key: Some(name),
+                        trap,
                         value,
                     });
                 }
             }
-            for old in self.store.sidecar_values(&vault, &key)? {
-                let value = Zeroizing::new(old);
+            for (name, old) in self.store.sidecar_items(&vault, &key)? {
+                let old = SecretEntry::from_value(&name, &old)?;
+                let trap = old.is_trap();
+                let value = Zeroizing::new(old.value);
                 let current = stored.iter().any(|s| s.vault == vault && s.value == value);
                 if !current && !ids.contains(&value) {
                     stored.push(StoredValue {
                         vault: vault.clone(),
                         key: None,
+                        trap,
                         value,
                     });
                 }
@@ -203,6 +209,7 @@ fn search(
                     line,
                     vault: value.vault.clone(),
                     key: value.key.clone(),
+                    trap: value.trap,
                 });
             }
         }

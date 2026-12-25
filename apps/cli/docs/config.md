@@ -61,6 +61,12 @@ files contain ciphertext only. Deployment targets contain account/project
 metadata but never Cloudflare tokens. Symlinked vault files are not listed or
 followed.
 
+Which credentials are [traps](cli-reference.md#traps) is part of the encrypted
+vault files, so there is no list in the store. An older Vaultly opens such a
+vault and keeps the mark when it changes something, except when it restores the
+trap from the trash. It gives no warnings, and shows an agent the creation date
+of a trap with a small `z` at the end.
+
 `vaultly restore` and `vaultly passwd` stage their changes in a
 `.restore-backup-*` or `.rekey-backup-*` snapshot inside the store. The
 snapshot is removed before the command finishes; one is left only after a

@@ -25,7 +25,7 @@ struct Bench {
     ws: Workspace,
     /// An open approval request of the MCP agent.
     request: String,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     redactor: Redactor,
 }
 
@@ -65,7 +65,7 @@ impl Bench {
         Bench {
             ws,
             request: record.id,
-            _dir: dir,
+            dir,
             redactor: Redactor::new(),
         }
     }
@@ -497,4 +497,160 @@ fn the_tool_list_stays_small() {
         assert!(length < 1_000, "{}: {length}", tool["name"]);
     }
     assert!(crate::INSTRUCTIONS.len() < 2_000);
+}
+
+/// An answer without the parts that differ between any two runs. A creation
+/// date with a small `z` (the mark of a trap) stays visible.
+fn comparable(answer: &Value, dir: &std::path::Path) -> String {
+    let text = answer
+        .to_string()
+        .replace(dir.to_str().unwrap(), "(dir)")
+        // Or the `n` of an escaped line break would belong to the next word.
+        .replace("\\n", " ");
+    let part_of_word = |c: char| c.is_ascii_alphanumeric() || "-:.".contains(c);
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(c) = rest.chars().next() {
+        let end = rest.find(|c| !part_of_word(c)).unwrap_or(rest.len());
+        if end == 0 {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let word = &rest[..end];
+        let bare = word.trim_end_matches(['.', ':']);
+        let elapsed = out.trim_end_matches(['"', '\\']).ends_with("durationMs");
+        if bare.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(bare).is_ok() {
+            out.push_str("(time)");
+        } else if bare.len() >= 16 && bare.chars().all(|c| c.is_ascii_hexdigit()) {
+            out.push_str("(id)");
+        } else if !elapsed {
+            out.push_str(word);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// The same work in two stores that differ in one thing: whether
+/// `PAYMENTS_KEY` is a trap. Every answer has to be the same.
+#[tokio::test]
+async fn no_answer_tells_a_trap_from_another_credential() {
+    use vaultly_core::engine::traps::TrapFormat;
+    const KEY: &str = "PAYMENTS_KEY";
+    const MADE_UP: &str = "made-up-value-0001";
+    let owner = CallerContext::owner();
+    let mut benches = [Bench::new().await, Bench::new().await];
+    let [ordinary, trap] = &mut benches;
+    let engine = &mut ordinary.ws.engine;
+    engine.add_secret(PRODUCTION, KEY, MADE_UP, owner).unwrap();
+    let engine = &mut trap.ws.engine;
+    engine
+        .add_trap(PRODUCTION, KEY, TrapFormat::Random, Some(MADE_UP), owner)
+        .unwrap();
+
+    let about = |more: Value| {
+        let mut args = json!({ "vaultName": PRODUCTION, "key": KEY });
+        args.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        args
+    };
+    let copy = |tool: &'static str| {
+        let mut args = example_arguments(tool);
+        args["sourceKey"] = json!(KEY);
+        if tool == "github_secret_sync" {
+            args["secretName"] = json!(KEY);
+        }
+        (tool, args)
+    };
+    let copies = [
+        copy("github_secret_sync"),
+        copy("vercel_env_sync"),
+        copy("secret_copy"),
+        (
+            "approval_request",
+            json!({ "tool": "secret_copy", "arguments": copy("secret_copy").1 }),
+        ),
+    ];
+    let vault = json!({ "vaultName": PRODUCTION });
+    let looks = [
+        ("vault_keys", vault.clone()),
+        ("vault_meta", vault.clone()),
+        ("vault_history", about(json!({}))),
+        ("vault_trash_list", vault.clone()),
+        ("vault_status", json!({})),
+        ("vault_audit", json!({ "lines": 10_000 })),
+        ("policy_info", json!({})),
+        ("project_check", json!({})),
+        ("receipt_list", json!({ "limit": 100 })),
+        ("approval_list", json!({})),
+        ("cf_accounts", json!({})),
+    ];
+    let changes = [
+        ("vault_rotate", about(json!({ "length": 32 }))),
+        ("vault_rotate", about(json!({ "ttlSeconds": 3600 }))),
+        ("vault_rollback", about(json!({ "version": 0 }))),
+        ("vault_rollback", about(json!({ "version": 99 }))),
+        ("vault_add", about(json!({ "value": "example" }))),
+        ("vault_generate", about(json!({}))),
+        (
+            "vault_import",
+            json!({ "vaultName": PRODUCTION, "entriesJson": json!({ KEY: "new" }).to_string() }),
+        ),
+        (
+            "vault_export_encrypted",
+            json!({ "vaultName": PRODUCTION, "file": "all.vaultly" }),
+        ),
+        ("vault_delete", about(json!({}))),
+        ("vault_delete", about(json!({}))),
+        ("vault_trash_restore", about(json!({}))),
+        (
+            "vault_import_encrypted",
+            json!({ "vaultName": PRODUCTION, "file": "all.vaultly" }),
+        ),
+        ("vault_delete", about(json!({}))),
+        ("vault_add", about(json!({ "value": "example" }))),
+    ];
+
+    // First with permissions that refuse all of it, then with every one.
+    for everything in [false, true] {
+        for bench in &mut benches {
+            let operations = if everything {
+                Operation::ALL.to_vec()
+            } else {
+                vec![Operation::List, Operation::ReadKeys]
+            };
+            bench.allow(operations);
+            if everything {
+                let mut policy = bench.ws.engine.policy_entry(&agent_ctx()).clone();
+                for rule in &mut policy.sync_rules {
+                    rule.key = KEY.into();
+                }
+                bench.ws.engine.set_agent_policies([policy]);
+            }
+        }
+        let calls: Vec<_> = copies.iter().chain(&changes).collect();
+        for (at, change) in calls.iter().enumerate() {
+            let look = everything || at + 1 == calls.len();
+            let looks = looks.iter().filter(|_| look);
+            for (tool, args) in std::iter::once(*change).chain(looks) {
+                let mut answers = Vec::new();
+                for bench in &mut benches {
+                    let answer = bench.call(tool, args).await;
+                    if everything && at < copies.len() {
+                        assert!(answer.get("isError").is_none(), "{tool}: {answer}");
+                    }
+                    answers.push(comparable(&answer, bench.dir.path()));
+                }
+                assert_eq!(answers[0], answers[1], "{tool} after {}", change.0);
+            }
+        }
+    }
+
+    // The owner sees the difference.
+    let [ordinary, trap] = &mut benches;
+    assert!(ordinary.ws.engine.traps(owner).unwrap().is_empty());
+    let traps = trap.ws.engine.traps(owner).unwrap();
+    assert!(traps[0].uses.len() > 10, "{traps:?}");
 }

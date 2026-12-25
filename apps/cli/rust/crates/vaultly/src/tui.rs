@@ -156,6 +156,10 @@ struct Browser {
     /// Agents that are paused after repeated refusals.
     paused: usize,
     approvals_changed: Option<std::time::SystemTime>,
+    /// The newest use of a trap, for the owner. Read while unlocked.
+    alarm: Option<String>,
+    trap_uses: usize,
+    log_changed: Option<std::time::SystemTime>,
 }
 
 impl Browser {
@@ -171,6 +175,9 @@ impl Browser {
             waiting: 0,
             paused: 0,
             approvals_changed: None,
+            alarm: None,
+            trap_uses: 0,
+            log_changed: None,
         }
     }
 
@@ -208,6 +215,28 @@ impl Browser {
             Err(error) => self.notice = error.to_string(),
         }
         self.selected = self.selected.min(self.matching().count().saturating_sub(1));
+        // Last, because reading a view can unlock the store.
+        self.check_traps(engine);
+    }
+
+    fn check_traps(&mut self, engine: &mut VaultEngine) {
+        self.log_changed = modified(&engine.store().audit_log_path());
+        if !engine.is_unlocked() {
+            // An alarm stays on the screen when the session ends.
+            return;
+        }
+        let used = match crate::traps::used(engine, &reader()) {
+            Ok(used) => used,
+            Err(e) => {
+                self.alarm = Some(format!("The traps could not be checked: {e}"));
+                return;
+            }
+        };
+        self.trap_uses = used.iter().map(|trap| trap.uses.len()).sum();
+        self.alarm = used
+            .iter()
+            .max_by_key(|trap| trap.uses.last().map(|last| last.at.clone()))
+            .map(|trap| format!("{}: /trap list", crate::traps::alarm(trap)));
     }
 
     fn count_requests(&mut self, engine: &mut VaultEngine) {
@@ -451,13 +480,14 @@ impl Browser {
             heading += &format!("   ·   {} agent(s) paused: vaultly agent list", self.paused);
         }
         let mut lines = vec![heading];
+        lines.extend(self.alarm.clone());
         lines.push(if self.typing_filter || !self.filter.is_empty() {
             let cursor = if self.typing_filter { "▏" } else { "" };
             format!("filter: {}{cursor}", self.filter)
         } else {
             String::new()
         });
-        let visible = height.saturating_sub(7).max(1);
+        let visible = height.saturating_sub(6 + lines.len() - 1).max(1);
         let start = self.selected.saturating_sub(visible - 1);
         for (index, row) in self.matching().enumerate().skip(start).take(visible) {
             lines.push(format!(
@@ -490,7 +520,10 @@ impl Browser {
             if i > 0 {
                 write!(out, "\r\n")?;
             }
-            if colored::control::SHOULD_COLORIZE.should_colorize()
+            if colored::control::SHOULD_COLORIZE.should_colorize() && i == 1 && self.alarm.is_some()
+            {
+                write!(out, "\x1b[1;31m{safe}\x1b[0m")?;
+            } else if colored::control::SHOULD_COLORIZE.should_colorize()
                 && (i == 0 || safe.starts_with("> "))
             {
                 write!(out, "\x1b[1;36m{safe}\x1b[0m")?;
@@ -520,6 +553,14 @@ impl Browser {
                     print!("\x07");
                 }
                 changed = true;
+            }
+            if modified(&engine.store().audit_log_path()) != self.log_changed {
+                let before = self.trap_uses;
+                self.check_traps(engine);
+                if self.trap_uses > before {
+                    print!("\x07");
+                    changed = true;
+                }
             }
             let now = terminal_size()?;
             if now != size || changed {
@@ -606,14 +647,18 @@ impl Browser {
 
 /// When the approvals file last changed.
 fn approvals_changed(engine: &VaultEngine) -> Option<std::time::SystemTime> {
-    std::fs::metadata(
-        engine
+    modified(
+        &engine
             .store()
             .dir()
             .join(vaultly_core::approval::APPROVALS_FILE),
     )
-    .and_then(|info| info.modified())
-    .ok()
+}
+
+fn modified(file: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(file)
+        .and_then(|info| info.modified())
+        .ok()
 }
 
 fn command_session(args: &[String], no_color: bool) -> io::Result<()> {
@@ -699,6 +744,12 @@ pub async fn run(no_color: bool) -> io::Result<()> {
     let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let plain = no_color || !colored::control::SHOULD_COLORIZE.should_colorize();
     banner(plain)?;
+    if !reader().is_agent() {
+        let mut engine = engine();
+        if engine.is_initialized() && unlock_without_asking(&mut engine) {
+            crate::traps::warn(&crate::traps::used(&mut engine, &reader()));
+        }
+    }
     let mut composer = palette::Composer::new();
     let mut open_menu = false;
     loop {

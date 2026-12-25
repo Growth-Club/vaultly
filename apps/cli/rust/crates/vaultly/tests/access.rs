@@ -560,6 +560,65 @@ async fn a_scan_names_the_place_of_a_stored_value_for_the_owner_only() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_used_trap_warns_the_owner_and_nobody_else() {
+    const VAULT: &str = "acme-production";
+    const KEY: &str = "PAYMENTS_KEY";
+    let acme = Acme::new().await;
+    let add = ["trap", "add", VAULT, KEY, "--format", "stripe"];
+    acme.owner(&add).ok().says("is a trap now");
+    acme.owner(&["trap", "list"]).ok().says("not used");
+    acme.owner(&["trap", "add", VAULT, "STRIPE_SECRET_KEY"])
+        .exits(1)
+        .says("already exists");
+    for quiet in [["status", "--json"], ["health", "--json"]] {
+        let report = acme.owner(&quiet).ok().json();
+        assert_eq!(report["trapsUsed"], serde_json::json!([]), "{report}");
+    }
+
+    // Refused before the store is unlocked, and still noticed.
+    acme.agent(&["get", VAULT, KEY]).exits(1).says("agent mode");
+    acme.agent(&["rotate", VAULT, KEY]).ok();
+
+    let alarm = "TRAP USED: cli-agent called vault_rotate on acme-production/PAYMENTS_KEY";
+    acme.owner(&["status"]).ok().says(alarm);
+    acme.owner(&["health"])
+        .ok()
+        .says(alarm)
+        .says("2 calls in all");
+    let listed = acme.owner(&["trap", "list", "--json"]).ok().json();
+    let uses = listed["traps"][0]["uses"].as_array().unwrap();
+    let tools: Vec<_> = uses.iter().map(|used| used["tool"].as_str()).collect();
+    assert_eq!(tools, [Some("vaultly get"), Some("vault_rotate")]);
+    let marked = |log: Value| {
+        let entries = log["entries"].as_array().unwrap().clone();
+        entries.iter().filter(|e| e["trap"] == true).count()
+    };
+    let log = ["audit", "-n", "0", "--json"];
+    assert_eq!(marked(acme.owner(&log).ok().json()), 2);
+
+    // An agent gets no hint anywhere.
+    for look in [
+        &["status"][..],
+        &["status", "--json"],
+        &["health", "--all"],
+        &["health", "--json"],
+        &["list", VAULT],
+        &["inspect", VAULT, "--json"],
+        &["history", VAULT, KEY],
+        &["receipts", "--json"],
+        &log,
+    ] {
+        let seen = acme.agent(look).ok();
+        let text = format!("{}{}", seen.stdout, seen.stderr).to_lowercase();
+        assert!(!text.contains("trap"), "{look:?}: {text}");
+    }
+
+    acme.owner(&["trap", "remove", VAULT, KEY]).ok();
+    acme.owner(&["trap", "remove", VAULT, KEY]).exits(1);
+    acme.owner(&["trap", "list"]).ok().says("No traps");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_is_refused_again_and_again_is_paused() {
     let acme = Acme::new().await;
     let probe = [

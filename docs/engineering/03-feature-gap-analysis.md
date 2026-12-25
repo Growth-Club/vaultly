@@ -28,6 +28,7 @@ What Vaultly has, what it lacks compared with the products in
 | Copies | GitHub Actions, Vercel, GitLab, Render, Supabase, status of each copy | Simulated |
 | Projects | Manifest with environments, missing keys, comparison | Run |
 | Audit | Hash chain with a keyed head, receipts, filters | Run |
+| Traps | Made-up credentials that warn the owner when an agent uses, changes or deletes one. Agents cannot tell them apart. Uses of the value outside Vaultly are not noticed | Run |
 | Isolation | Container advice; broker for another OS user | Experimental, Linux |
 | Platform | Users, roles, vault names, events; Docker or Cloudflare | Run locally in three builds; no client sends events yet |
 | Platforms | Linux x86-64, macOS on both processors | Linux run; macOS only in the project's CI |

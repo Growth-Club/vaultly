@@ -39,6 +39,7 @@ pub mod pages;
 pub mod preflight;
 pub mod project;
 pub mod scan;
+pub mod traps;
 
 pub use operations::{
     printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
@@ -560,6 +561,8 @@ pub struct VaultEngine {
     /// of denials suppressed since, so an agent cannot flood the log.
     deny_audit: std::collections::HashMap<String, Instant>,
     deny_suppressed: u64,
+    /// Refused calls recorded as [`traps::CREDENTIAL_CALL`] in the last minute.
+    refused_calls: std::collections::HashMap<String, Instant>,
     /// MCP protocol errors whose audit entry was throttled since the last
     /// `MCP_PROTOCOL_ERROR` entry.
     protocol_suppressed: u64,
@@ -611,6 +614,7 @@ impl VaultEngine {
             pages_status_waits: pages::STATUS_WAITS.to_vec(),
             deny_audit: std::collections::HashMap::new(),
             deny_suppressed: 0,
+            refused_calls: std::collections::HashMap::new(),
             protocol_suppressed: 0,
             session_started_at: None,
             owner_home_override: None,
@@ -1956,8 +1960,9 @@ impl VaultEngine {
         expires_at: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<()> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(ctx, Operation::Write, vault_name, secret_key, "vault_add")?;
         check_agent_key_name(ctx, secret_key)?;
+        self.keep_traps_apart(ctx, vault_name, [secret_key])?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "ADD",
@@ -1985,7 +1990,13 @@ impl VaultEngine {
         expiry: &crate::vault::RotationExpiry,
         ctx: &CallerContext,
     ) -> Result<Option<String>> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rotate",
+        )?;
         if let Some(issuer) = credential_issuer(secret_key) {
             return Err(VaultError::InvalidRequest(format!(
                 "'{secret_key}' comes from {issuer}, where a random value would not work. Create a new one at {issuer} and store it under the same name."
@@ -2089,7 +2100,7 @@ impl VaultEngine {
                 // Reuse SecretMeta shape; key carries version index.
                 SecretMeta {
                     key: format!("v{}", i),
-                    created_at: e.created_at.clone(),
+                    created_at: e.created_at_shown(),
                     updated_at: e.updated_at.clone(),
                     expires_at: e.expires_at.clone(),
                     expired: e.is_expired(&now),
@@ -2109,7 +2120,13 @@ impl VaultEngine {
         version: usize,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rollback",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "ROLLBACK",
@@ -2134,7 +2151,7 @@ impl VaultEngine {
             .map(|t| TrashMeta {
                 key: t.key,
                 deleted_at: t.deleted_at,
-                created_at: t.entry.created_at.clone(),
+                created_at: t.entry.created_at_shown(),
                 expires_at: t.entry.expires_at.clone(),
             })
             .collect();
@@ -2153,7 +2170,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_trash_restore",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "RESTORE_TRASH",
@@ -2203,7 +2226,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Delete, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Delete,
+            vault_name,
+            secret_key,
+            "vault_delete",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "DELETE",
@@ -2260,6 +2289,7 @@ impl VaultEngine {
         for name in entries.keys() {
             check_agent_key_name(ctx, name)?;
         }
+        self.keep_traps_apart(ctx, vault_name, entries.keys().map(String::as_str))?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "IMPORT",

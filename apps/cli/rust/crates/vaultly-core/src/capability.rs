@@ -777,7 +777,7 @@ pub static CAPABILITIES: &[Capability] = &[
         description: "Store a credential you already hold. It replaces an existing one of that name (the old version stays in history) and is never returned. If you do not need to know the value, use vault_generate.",
         destructive: true,
         idempotent: true,
-        audit: &["ADD"],
+        audit: &["CREDENTIAL_CALL", "ADD"],
         errors: &["invalid_key_name", "value_too_large", "required_field"],
         input: || {
             object(
@@ -793,7 +793,7 @@ pub static CAPABILITIES: &[Capability] = &[
         title: "Generate a credential",
         description: "Generate a random credential and store it. The value is never returned.",
         destructive: true,
-        audit: &["ADD"],
+        audit: &["CREDENTIAL_CALL", "ADD"],
         errors: &["invalid_key_name"],
         credentials: CredentialHandling::Generated,
         input: || object(&[vault(), key()], &[length(), symbols(), ttl(), expires()]),
@@ -806,7 +806,7 @@ pub static CAPABILITIES: &[Capability] = &[
         description: "Replace one stored credential, or all expired ones (expired=true), with new random values. This changes only Vaultly's copy, so use it for values your own software reads from Vaultly, never for a credential that a provider issued. The old version stays in history. Keeps the credential's lifetime unless you pass an expiry.",
         also: &[("expired=true", Operation::ReadKeys)],
         destructive: true,
-        audit: &["ROTATE"],
+        audit: &["CREDENTIAL_CALL", "ROTATE"],
         errors: &["secret_not_found", "vault_not_found"],
         credentials: CredentialHandling::Generated,
         input: || {
@@ -856,7 +856,7 @@ pub static CAPABILITIES: &[Capability] = &[
         destructive: true,
         idempotent: true,
         credentials: CredentialHandling::NamesOnly,
-        audit: &["DELETE"],
+        audit: &["CREDENTIAL_CALL", "DELETE"],
         input: credential_only,
         output: || about_key(&[("deleted", flag())], &[]),
         ..WRITES_VAULT
@@ -896,7 +896,7 @@ pub static CAPABILITIES: &[Capability] = &[
         category: Category::Recovery,
         destructive: true,
         credentials: CredentialHandling::NamesOnly,
-        audit: &["ROLLBACK"],
+        audit: &["CREDENTIAL_CALL", "ROLLBACK"],
         since: "1.2.2",
         input: || {
             object(
@@ -946,7 +946,7 @@ pub static CAPABILITIES: &[Capability] = &[
         description: "Bring one deleted credential back from the trash.",
         category: Category::Recovery,
         credentials: CredentialHandling::NamesOnly,
-        audit: &["RESTORE_TRASH"],
+        audit: &["CREDENTIAL_CALL", "RESTORE_TRASH"],
         since: "1.2.2",
         input: credential_only,
         output: || about_key(&[("restored", flag())], &[]),
@@ -1356,7 +1356,7 @@ pub static CAPABILITIES: &[Capability] = &[
         title: "Copy a credential to GitHub Actions",
         description: "Copy one credential into a GitHub Actions secret through the owner's gh login. The value goes from the vault to gh and is never returned.",
         operation: Some(Operation::GithubSync),
-        audit: &["GITHUB_SYNC", "GITHUB_SYNC_RESULT", "RECEIPT"],
+        audit: &["CREDENTIAL_CALL", "GITHUB_SYNC", "GITHUB_SYNC_RESULT", "RECEIPT"],
         errors: &["command_failed", "command_spawn", "secret_not_found", "credential_expired"],
         input: || {
             object(
@@ -1385,7 +1385,7 @@ pub static CAPABILITIES: &[Capability] = &[
         title: "Copy a credential to Vercel",
         description: "Copy one credential into a Vercel environment variable, using the VERCEL_TOKEN of the same vault. The value is never returned.",
         operation: Some(Operation::SecretSync),
-        audit: &["VERCEL_SYNC", "VERCEL_SYNC_RESULT", "RECEIPT"],
+        audit: &["CREDENTIAL_CALL", "VERCEL_SYNC", "VERCEL_SYNC_RESULT", "RECEIPT"],
         errors: &["provider_error", "secret_not_found", "credential_expired"],
         since: "1.2.2",
         input: || {
@@ -1415,7 +1415,7 @@ pub static CAPABILITIES: &[Capability] = &[
         title: "Copy a credential to GitLab, Render or Supabase",
         description: "Copy one credential into a GitLab CI/CD variable, a Render environment variable or a Supabase Edge Function secret, using that service's token from the same vault (GITLAB_TOKEN, RENDER_API_KEY, SUPABASE_ACCESS_TOKEN). The value is never returned.",
         operation: Some(Operation::SecretSync),
-        audit: &["SECRET_COPY", "SECRET_COPY_RESULT", "RECEIPT"],
+        audit: &["CREDENTIAL_CALL", "SECRET_COPY", "SECRET_COPY_RESULT", "RECEIPT"],
         errors: &["provider_error", "secret_not_found", "credential_expired"],
         since: UNRELEASED,
         input: || {
