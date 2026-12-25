@@ -32,7 +32,7 @@ const BLOCK: u64 = 4_096;
 /// An empty file that says that its directory exists.
 const PRESENT: &str = ".vaultly-present";
 
-/// Files of a repository, as paths below [`root`]. `None` is an empty file.
+/// Files of a repository, as paths below `root`. `None` is an empty file.
 pub type Entries = BTreeMap<String, Option<PathBuf>>;
 
 /// What the agent's side of a broker sent along with a call.
