@@ -238,7 +238,7 @@ problem was found, explained and tried out. [13](13-release-readiness.md) has th
 **Tested.** `one_released_version_is_stated_everywhere`,
 `repository_automation_covers_what_exists`.
 
-**Left, for the owner.** A review of the new Linux build in `release.yml`, ARM64 for Linux, a bill of materials, macOS
+**Left, for the owner.** A review of the new Linux build in `release.yml`, ARM64 for Linux, macOS
 signatures, a code of conduct with a contact.
 
 <a id="t14"></a>

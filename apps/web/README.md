@@ -40,7 +40,8 @@ to a `vX.Y.Z` tag at build time, and the build-from-source steps otherwise.
 - `public/_headers`: Cloudflare Pages response headers (CSP, HSTS, frame and
   permissions policy, and `noindex` for the `pages.dev` aliases). The CSP allows
   inline scripts and styles because the static export inlines its hydration
-  data; keep every other source on `'self'`.
+  data, and the script with which Cloudflare Web Analytics counts visits. Keep
+  every other source on `'self'`.
 - `public/og.png`: the 1200×630 social preview image.
 
 ## Deploy

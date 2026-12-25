@@ -34,6 +34,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **A bill of materials with each release.** `vaultly-<target>-vX.Y.Z.cdx.json`
+  lists the crates in the program for that platform with version, licence and
+  checksum, in the CycloneDX format, and has the same signed build provenance as
+  the archives.
 - **Approve on a phone.** `vaultly phone pair` pairs a phone with a one-time link,
   and `vaultly phone serve` serves a page that lists what agents ask for. You
   approve with a fingerprint, a face or the phone's code. The phone signs the

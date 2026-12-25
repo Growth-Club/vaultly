@@ -58,6 +58,9 @@ jobs:
           echo "$tools_dir/bin" >> "$GITHUB_PATH"
       - run: cargo fmt --check
       - run: cargo test --locked --workspace
+      - name: Write the bill of materials that a release publishes
+        if: matrix.os == 'ubuntu-latest'
+        run: ../scripts/bill-of-materials.py x86_64-unknown-linux-gnu | jq -e '.components | length > 100'
       # The end-to-end CLI suite needs the test-only human-mode hook, which
       # release binaries never contain.
       # One system also runs the approval page in a real browser.

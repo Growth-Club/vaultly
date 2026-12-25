@@ -79,3 +79,14 @@ gh attestation verify vaultly-tools-vX.Y.Z.json --repo Growth-Club/vaultly \
   --signer-workflow Growth-Club/vaultly/.github/workflows/release.yml
 vaultly capabilities --verify vaultly-tools-vX.Y.Z.json
 ```
+
+They also have a bill of materials for each platform: the crates in the program
+with version, licence and checksum, in the CycloneDX format that vulnerability
+scanners read. It is made from the lock file, not from the finished program, and
+attested the same way:
+
+```bash
+gh attestation verify vaultly-x86_64-unknown-linux-gnu-vX.Y.Z.cdx.json \
+  --repo Growth-Club/vaultly \
+  --signer-workflow Growth-Club/vaultly/.github/workflows/release.yml
+```
