@@ -35,12 +35,14 @@ export async function upsertVault(db, name) {
     .first();
 }
 
-export async function indexAuditEvent(db, { id, ts, label }) {
+// One statement however many events there are: D1 limits the queries of a request.
+export async function indexAuditEvents(db, events) {
   await db
     .prepare(
-      `INSERT INTO audit_events (event_id, ts, label) VALUES (?, ?, ?)
+      `INSERT INTO audit_events (event_id, ts, label)
+       SELECT value ->> 'id', value ->> 'ts', value ->> 'label' FROM json_each(?) WHERE true
        ON CONFLICT(event_id) DO NOTHING`,
     )
-    .bind(id, ts, label)
+    .bind(JSON.stringify(events))
     .run();
 }

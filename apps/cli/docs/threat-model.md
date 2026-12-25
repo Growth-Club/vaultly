@@ -131,6 +131,19 @@ socket. The broker opens no file of the repository and runs nothing from it.
   gap; it does not stop one that asks slowly, or one that can write to the store
   as your user.
 
+### Team activity
+
+- Vaultly sends nothing to a Platform by itself. `vaultly platform send` is an owner
+  command, and `--preview` shows the exact text. It holds names of agents, vaults
+  and targets, the operation and how it ended. It never holds a credential's name,
+  so a Platform's readers cannot tell which credential is a trap.
+- The names are compared with every stored value first, and one match stops the
+  whole send. The Platform refuses any field besides the id, the time and the line
+  of text. It cannot judge whether that text is honest.
+- The connection needs HTTPS, except to this computer. A program that runs as you
+  can change `platform.json`, and with it the address and the point where sending
+  goes on. The address is shown each time.
+
 ### Deployments
 
 - A target fixes the provider, account, project, directory, build command and

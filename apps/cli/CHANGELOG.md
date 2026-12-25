@@ -45,6 +45,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 - **A short install command:** `curl -fsSL https://usevaultly.dev/install.sh | bash`
   finds the newest release and runs its installer. Downloads that stall are given
   up after 15 seconds and tried again.
+- **Team activity.** `vaultly platform send` sends the receipts since the last time
+  to a self-hosted Platform, and `--preview` shows exactly what would leave the
+  computer: the operation's id, the time, and one line with the agent, operation,
+  target, vault and result. Credential names, destinations and addresses are never
+  sent, and nothing is sent when a name contains a stored value. `vaultly platform
+  activity` lists what everyone sent. Both need the Platform's admin token and a
+  Platform with the new endpoint `POST /v1/admin/receipts`, which records each
+  operation once ([what is sent](docs/cli-reference.md#team-activity)).
 - **A bill of materials with each release.** `vaultly-<target>-vX.Y.Z.cdx.json`
   lists the crates in the program for that platform with version, licence and
   checksum, in the CycloneDX format, and has the same signed build provenance as

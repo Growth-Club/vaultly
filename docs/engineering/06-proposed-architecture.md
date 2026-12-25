@@ -11,7 +11,7 @@ should rely on it yet. State: 25 December 2026.
 | [ADR 3](#adr-3-operations-not-a-proxy) | Named operations, no general request proxy | Built; revisit with user evidence |
 | [ADR 4](#adr-4-one-registry-for-agent-tools) | One registry describes every agent tool | Built |
 | [ADR 5](#adr-5-approving-from-another-device) | A paired phone signs with a passkey, on a page that the owner's computer serves | Built |
-| [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built; its client is proposed |
+| [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built |
 | [ADR 7](#adr-7-no-sdk-for-now) | The CLI's JSON and MCP are the interface for programs | Built |
 
 ## ADR 1: Isolation
@@ -156,10 +156,28 @@ learns when an agent asks.
 **Decision.** Everything works without the Platform. It stores users, roles, vault names
 and event labels, and has no field for a credential value.
 
-**Gap.** The CLI signs in and reads the status, but nothing sends events, so an activity
-view is empty unless somebody calls the API. The missing part is small: an explicit
-command that sends the receipts since the last time, with a preview of what leaves the
-machine. It should be built when a team asks for it, not before.
+**How events get there.** `vaultly platform send` sends the receipts since the last time,
+and `--preview` prints the requests without sending them. It is an owner command; nothing
+runs in the background, and agents have no tool for it. `vaultly platform activity` lists
+the newest events.
+
+- **What is sent** is an id, a time and one line of text. The engine builds the line from a
+  fixed list: caller, operation, target, vault, state, error code
+  (`engine/activity.rs`). A structured event would need new columns and a new version of
+  both servers for each new field.
+- **No credential names.** Marking an operation on a trap would give the trap away, and so
+  would leaving it out. Events that never name a credential do neither.
+- **A stored value in a name stops the whole send.** Skipping that event would hide it.
+- **Once each.** `platform.json` remembers the last confirmed operation, and the servers
+  record an operation id once, so a lost answer does no harm. The place in the log
+  counts, not the time: a long operation that ends late is not missed.
+- **A new endpoint**, `POST /v1/admin/receipts`, because an older Platform would ignore an
+  id sent to `/v1/admin/record` and record events twice. It refuses every field it does
+  not know. The D1 schema is unchanged.
+
+**Open.** Reading needs the admin token, as before. A view for viewers would show them
+vault and target names, and is the owner's decision. Events do not say which person or
+computer sent them. There is no filter for private vaults on the same computer.
 
 ## ADR 7: No SDK for now
 
