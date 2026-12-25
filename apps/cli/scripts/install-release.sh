@@ -46,7 +46,8 @@ verify_provenance() {
     warn "Release provenance not verified: $tag predates signed release attestations (v1.2.4+)."
     return 0
   fi
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+  # An old gh, such as the one in Ubuntu 24.04, has no `attestation` command.
+  if gh attestation --help >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     if ! gh attestation verify "$file" --repo "$repo" --signer-workflow "$signer_workflow" >/dev/null; then
       echo "Vaultly release provenance check failed for $file. Do not install this archive." >&2
       exit 1
@@ -55,14 +56,14 @@ verify_provenance() {
     return 0
   fi
   if [[ -n "${VAULTLY_REQUIRE_ATTESTATION:-}" ]]; then
-    echo 'VAULTLY_REQUIRE_ATTESTATION is set but the GitHub CLI (gh) is missing or not logged in.' >&2
+    echo 'VAULTLY_REQUIRE_ATTESTATION is set but the GitHub CLI (gh) is missing, too old or not logged in.' >&2
     exit 1
   fi
   warn '*****************************************************************'
-  warn 'Release provenance NOT verified: the GitHub CLI (gh) is missing or'
-  warn 'not logged in. The checksum only proves the download is intact, not'
-  warn 'that the release workflow built it. To verify, install gh, run'
-  warn '"gh auth login", and re-run with VAULTLY_REQUIRE_ATTESTATION=1.'
+  warn 'Release provenance NOT verified: the GitHub CLI (gh) is missing, too'
+  warn 'old or not logged in. The checksum only proves the download is intact,'
+  warn 'not that the release workflow built it. To verify, install a current'
+  warn 'gh, run "gh auth login", and re-run with VAULTLY_REQUIRE_ATTESTATION=1.'
   warn '*****************************************************************'
 }
 
@@ -70,6 +71,7 @@ bin_dir=${VAULTLY_BIN_DIR:-"$HOME/.local/bin"}
 mkdir -p "$bin_dir"
 work=$(mktemp -d "$bin_dir/.vaultly-install.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+echo "Downloading Vaultly ${tag#v} for $target ..."
 for file in "$name.tar.gz" "$name.sha256"; do
   if [[ -n "${VAULTLY_RELEASE_DIR:-}" ]]; then
     cp "$VAULTLY_RELEASE_DIR/$file" "$work/$file"

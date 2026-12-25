@@ -25,6 +25,11 @@ main() {
   # shellcheck disable=SC2064 # $work is local, so it is filled in now.
   trap "rm -rf '$work'" EXIT
   fetch "$releases/download/$tag/install-release.sh" -o "$work/install-release.sh"
+  echo "Installing Vaultly ${tag#v}. On a slow connection this takes a few minutes."
+  # The installer of 1.3.0 calls the archive untrusted when gh cannot check it.
+  if [[ "$tag" == v1.3.0 ]] && command -v gh >/dev/null && ! gh attestation --help >/dev/null 2>&1; then
+    echo "Your GitHub CLI (gh) is too old to check signatures. If the check fails, update gh and try again." >&2
+  fi
   bash "$work/install-release.sh" "$tag" </dev/null
 }
 

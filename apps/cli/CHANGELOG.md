@@ -121,6 +121,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Fixed
 
+- The installer no longer calls an archive untrusted when the GitHub CLI is too
+  old to check it, like the one in Ubuntu 24.04. It warns, as it does without
+  one, and `VAULTLY_REQUIRE_ATTESTATION=1` still refuses. It also says that it is
+  downloading.
 - Through the broker, `approval_request` for a deploy or a script made the broker
   read files of the agent's repository as the user that owns the store. It now
   opens none, and refuses requests for tools it does not offer.
