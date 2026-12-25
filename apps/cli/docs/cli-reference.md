@@ -253,7 +253,54 @@ A receipt says what a deploy, script, copy, Worker secret change, encrypted
 export or vault deletion did, what allowed it, what the provider confirmed and
 whether it is safe to run again. Its states are in
 [mcp-tools.md](mcp-tools.md#results). Receipts are part of the audit log on
-this machine and reach as far back as that log.
+this machine and reach as far back as that log. They stay here unless you send
+them to a [Platform](#team-activity).
+
+## Team activity
+
+A team can run its own [Platform](../../platform/README.md) and collect there what
+was done on each computer. Nothing is sent unless you run `send`.
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly platform login --url https://platform.example.com
+VAULTLY_HUMAN_MODE=1 vaultly platform send --preview   # exactly what would be sent
+VAULTLY_HUMAN_MODE=1 vaultly platform send             # the receipts since the last time
+VAULTLY_HUMAN_MODE=1 vaultly platform activity         # the newest events, from everyone
+```
+
+`send` and `activity` need the Platform's admin token. A viewer token is refused,
+and nothing is recorded.
+
+Each operation is sent as three fields:
+
+```json
+{"id":"op_d77eb56180d0bded","ts":1798196648,"label":"cli-agent: deploy site in cf-example: succeeded"}
+```
+
+| Leaves this computer | Stays here |
+|---|---|
+| The operation's id and when it ended | The names of credentials |
+| Who: the agent's name, or `owner` | Destinations, projects, branches, commits and script names |
+| The operation, the target's id and the vault's name | Addresses, the provider's ids and approvals |
+| How it ended, and the error code | Calls refused before they started, operations without a receipt, and the rest of the audit log |
+
+- **Vault and target names are sent for every vault**, also for private ones on
+  the same computer. Look at the preview first.
+- **Stored values.** Names are compared with every stored value, as command output
+  is. When one contains a value, even a short one, nothing is sent, and you get
+  the id of the operation. Sending goes on once the value is no longer stored
+  (its history and the trash count too), or the log no longer holds that
+  operation.
+- **Traps.** Events never name a credential and look the same for a
+  [trap](#traps). Warnings about traps are not sent.
+- **Nothing twice.** `platform.json` holds the last operation the Platform has
+  confirmed, and the Platform records each id once. When the connection breaks,
+  run `send` again. `platform logout` forgets the place; after the next login
+  everything still in the log is sent once more, and what the Platform knows is
+  not repeated.
+- **Who is who.** Every computer's owner is called `owner`. The Platform does not
+  learn which person or computer sent an event.
+- An older Platform refuses `send` with a message. Update it first.
 
 ## Traps
 
@@ -681,6 +728,8 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly trash purge` | Permanently delete all trashed secrets for a vault, including their history versions (they cannot be rolled back afterwards) |
 | `vaultly platform login` | Store platform URL and token (connects this CLI to vaultly-platform) |
 | `vaultly platform status` | Show connection status and platform health |
+| `vaultly platform send` | Send the receipts since the last time to the platform. Nothing is sent unless you run this |
+| `vaultly platform activity` | Show the newest events on the platform |
 | `vaultly platform logout` | Remove stored platform credentials |
 | `vaultly history` | Show version history for a credential (metadata only; no values) |
 | `vaultly rollback` | Restore a previous version of a credential (human-only) |
@@ -716,7 +765,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
 | `vaultly health` | Show expired and expiring credentials, and what uses each one |
 | `vaultly broker serve` | Serve MCP on a socket. Run it as the user that owns the store |
-| `vaultly broker connect` | Join an agent's MCP client (stdio) to a broker |
+| `vaultly broker connect` | Join an agent's MCP client (stdio) to a broker. Builds here what the agent deploys |
 | `vaultly demo` | Watch agents and an owner work on a made-up project (nothing real is touched) |
 | `vaultly project init` | Write a vaultly.json that names each environment's vault |
 | `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |

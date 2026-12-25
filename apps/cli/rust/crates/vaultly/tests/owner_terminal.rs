@@ -100,8 +100,12 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
     // SAFETY: both descriptors were just opened and have no other owner.
     let (mut master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     let stream = || slave.try_clone().expect("duplicate terminal");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultly"));
+    // The shell holds the terminal. When the process that does ends, macOS
+    // closes the terminal at once and drops what was not read yet.
+    let mut command = Command::new("/bin/sh");
     command
+        .args(["-c", r#""$0" "$@"; echo "[ended: $?]"; exec sleep 100"#])
+        .arg(env!("CARGO_BIN_EXE_vaultly"))
         .env_clear()
         .env("VAULTLY_DIR", dir)
         .env("HOME", dir)
@@ -127,7 +131,6 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
         });
     }
     let mut child = command.spawn().expect("spawn vaultly");
-    // Only the child keeps the terminal open, so reading ends when it exits.
     drop(command);
     drop(slave);
     let mut shown = String::new();
@@ -136,7 +139,11 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
     let mut next = answers.next();
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    let ok = loop {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("still waiting for {next:?}\n{shown}");
+        }
         let mut ready = libc::pollfd {
             fd: master.as_raw_fd(),
             events: libc::POLLIN,
@@ -144,17 +151,10 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
         };
         // SAFETY: one valid pollfd.
         if unsafe { libc::poll(&mut ready, 1, 1000) } == 0 {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("still waiting for {next:?}\n{shown}");
-            }
             continue;
         }
-        // Reading fails once the child has closed the terminal.
-        let n = master.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
+        let n = master.read(&mut chunk).expect("read the terminal");
+        assert!(n > 0, "the terminal was closed\n{shown}");
         shown.push_str(&String::from_utf8_lossy(&chunk[..n]));
         while let Some((prompt, answer)) = next {
             let Some(at) = shown[answered..].find(prompt) else {
@@ -167,8 +167,16 @@ fn at_terminal(dir: &Path, args: &[&str], answers: &[(&str, &str)]) -> (bool, St
             write!(master, "{answer}").expect("type answer");
             next = answers.next();
         }
-    }
-    let ok = child.wait().expect("wait for vaultly").success();
+        if let Some((before, code)) = shown.split_once("[ended: ") {
+            if let Some((code, _)) = code.split_once(']') {
+                let ok = code == "0";
+                shown.truncate(before.len());
+                break ok;
+            }
+        }
+    };
+    child.kill().expect("end the shell");
+    child.wait().expect("wait for the shell");
     assert!(next.is_none(), "never asked for {next:?}\n{shown}");
     for hidden in [PASSWORD, "terminal-marker"] {
         assert!(!shown.contains(hidden), "'{hidden}' was shown\n{shown}");

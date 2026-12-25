@@ -51,19 +51,22 @@ impl ProjectManifest {
     /// The manifest that applies to `start`: in that directory, or above it
     /// up to the root of the Git repository.
     pub fn find(start: &Path) -> Result<Option<(PathBuf, Self)>> {
+        match Self::locate(start) {
+            Some(file) => Ok(Some((file.clone(), Self::load(&file)?))),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn locate(start: &Path) -> Option<PathBuf> {
         let root = start
             .ancestors()
             .find(|dir| dir.join(".git").exists())
             .unwrap_or(start);
-        let found = start
+        start
             .ancestors()
             .take_while(|dir| dir.starts_with(root))
             .map(|dir| dir.join(MANIFEST_FILE))
-            .find(|file| std::fs::symlink_metadata(file).is_ok());
-        match found {
-            Some(file) => Ok(Some((file.clone(), Self::load(&file)?))),
-            None => Ok(None),
-        }
+            .find(|file| std::fs::symlink_metadata(file).is_ok())
     }
 
     pub fn load(file: &Path) -> Result<Self> {

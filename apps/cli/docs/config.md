@@ -20,7 +20,7 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── refusals.json               # refused calls of each agent, and pauses
 ├── executable-pins.json        # owner pins of npm/npx/gh/node (path + SHA-256), sealed
 ├── killswitch                  # present while `vaultly kill` is in effect
-├── platform.json               # Platform URL (the token is in the OS credential store)
+├── platform.json               # Platform URL and the last operation sent there (the token is in the OS credential store)
 ├── vaults/                     # encrypted credential files
 ├── history/                    # encrypted previous versions (100 per key, 2,000 per vault)
 ├── trash/                      # encrypted soft-deleted secrets (500 per vault)
@@ -29,7 +29,8 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── .write.lock, .queue.lock    # empty: one process writes, one is next, the rest line up
 ├── .provision.lock             # empty: one process at a time creates cloud resources
 ├── agent-policy.lock, approvals.lock, agent-identities.lock, phones.lock   # empty: one change at a time
-└── broker.lock                 # the running broker, if there is one (experimental)
+├── broker.lock                 # the running broker, if there is one (experimental)
+└── broker-builds/              # builds that agents sent to the broker, deleted after the deploy
 ```
 
 `config.json` holds `version` (store format, currently 4), `salt`,

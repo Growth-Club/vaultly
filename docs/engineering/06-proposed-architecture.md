@@ -2,16 +2,16 @@
 
 Each record says what was decided, what else was considered, and what would change
 the decision. **Built** means it is in this source tree. **Proposed** means nobody
-should rely on it yet. State: 23 December 2026.
+should rely on it yet. State: 25 December 2026.
 
 | Record | Decision | State |
 |---|---|---|
-| [ADR 1](#adr-1-isolation) | Same user stays the default and is named as such; a broker for separate OS users is opt-in | Broker built, experimental |
+| [ADR 1](#adr-1-isolation) | Same user stays the default and is named as such; a broker for separate OS users is opt-in | Broker built, experimental; it deploys Pages and Netlify |
 | [ADR 2](#adr-2-an-approval-covers-an-operation) | An approval covers one described operation | Built |
 | [ADR 3](#adr-3-operations-not-a-proxy) | Named operations, no general request proxy | Built; revisit with user evidence |
 | [ADR 4](#adr-4-one-registry-for-agent-tools) | One registry describes every agent tool | Built |
 | [ADR 5](#adr-5-approving-from-another-device) | A paired phone signs with a passkey, on a page that the owner's computer serves | Built |
-| [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built; its client is proposed |
+| [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built |
 | [ADR 7](#adr-7-no-sdk-for-now) | The CLI's JSON and MCP are the interface for programs | Built |
 
 ## ADR 1: Isolation
@@ -26,8 +26,8 @@ changes that. The operating system has to separate the two.
 | | What it stops | What it costs | Deployments |
 |---|---|---|---|
 | A. Same user (today) | An agent that uses only Vaultly's interfaces | Nothing | Yes |
-| B. The store belongs to another OS user; a broker serves the agent through a socket | Reading the store, the password and Vaultly's memory | One more OS user and a service. Owner commands run as that user | Not yet: repository code must not run as the store's user |
-| C. B, plus a third user that runs repository code | The same, for deployments too | Two more OS users; uploads must not need repository code | Pages: possible, because its build already runs without credentials. Workers: only if Vaultly uploads a finished bundle itself |
+| B. The store belongs to another OS user; a broker serves the agent through a socket | Reading the store, the password and Vaultly's memory | One more OS user and a service. Owner commands run as that user | Pages and Netlify: the agent's user builds and sends the finished files. No Workers: repository code must not run as the store's user |
+| C. B, plus a third user that runs repository code | The same, for deployments too | Two more OS users; uploads must not need repository code | As B, and the build is what the registered command made. Workers: only if Vaultly uploads a finished bundle itself |
 | D. The agent runs in a container or sandbox, the MCP server outside | The same as B, if home directory, keyring, session bus and Docker socket stay outside | The user's own setup | Yes |
 | E. The operating system asks the person (Touch ID, polkit) before a stored key is used | Silent use of the stored password | On macOS a signed binary, so an Apple developer account | Yes |
 
@@ -36,17 +36,32 @@ agents that way. Vaultly must say so: `vaultly doctor` names the active mode, an
 threat model starts with it. B is built for Linux as an experiment (`vaultly broker`).
 D is documented. Nothing creates OS users, installs services or asks for root.
 
+**Deployments in B.** The build of a Pages project or a static Netlify site needs no
+credential, so it can run as the agent's user. No third user is needed for that.
+`vaultly broker connect` builds and sends file contents; the broker keeps a private
+copy, checks and uploads it. No link, open file or path to follow crosses the socket.
+Considered and rejected:
+
+- *The broker reads the output directory.* The agent can put a link there, or change a
+  file between the check and the upload.
+- *The agent passes open files.* It can still write to them after the check, so the
+  broker would copy them anyway.
+
+The price: what the files were built from is the agent's statement. A third user (C)
+would remove that, and is still proposed.
+
 **What the prototype shows.** `apps/cli/scripts/isolation-check.sh` runs it with three
 real users in a container without network: the agent's user can use the tools through
 the broker, cannot read the store, the password or the broker's memory, and cannot
 claim another agent's name, because the kernel reports who is connected. A third user
-is refused.
+is refused. With a simulated provider it also deploys a site: the build runs as the
+agent's user and cannot open the store, and the store's user cannot open the repository.
 
 **Compared with others.** 1Password protects its store with a signed app and a
 biometric prompt (E). KeyValet describes a separate service user with a root daemon on
 macOS and TPM support on Linux (B and E). BlindVault has a local broker. All
 three hand a credential to a request; none has to run a repository's deploy script,
-which is what makes C necessary here.
+which is why Workers would need C here.
 
 **Before B can be called supported.**
 
@@ -57,7 +72,7 @@ which is what makes C necessary here.
    known.
 3. Owner commands that reach the store without `sudo -u`, and a time limit for the
    broker's unlocked session.
-4. C for Pages, so that the mode can deploy at all.
+4. A deployment through the broker to a real account. Only a simulated one was used.
 
 **What would change this.** A supported way to sandbox agents that most clients share
 would make D the better default.
@@ -141,10 +156,28 @@ learns when an agent asks.
 **Decision.** Everything works without the Platform. It stores users, roles, vault names
 and event labels, and has no field for a credential value.
 
-**Gap.** The CLI signs in and reads the status, but nothing sends events, so an activity
-view is empty unless somebody calls the API. The missing part is small: an explicit
-command that sends the receipts since the last time, with a preview of what leaves the
-machine. It should be built when a team asks for it, not before.
+**How events get there.** `vaultly platform send` sends the receipts since the last time,
+and `--preview` prints the requests without sending them. It is an owner command; nothing
+runs in the background, and agents have no tool for it. `vaultly platform activity` lists
+the newest events.
+
+- **What is sent** is an id, a time and one line of text. The engine builds the line from a
+  fixed list: caller, operation, target, vault, state, error code
+  (`engine/activity.rs`). A structured event would need new columns and a new version of
+  both servers for each new field.
+- **No credential names.** Marking an operation on a trap would give the trap away, and so
+  would leaving it out. Events that never name a credential do neither.
+- **A stored value in a name stops the whole send.** Skipping that event would hide it.
+- **Once each.** `platform.json` remembers the last confirmed operation, and the servers
+  record an operation id once, so a lost answer does no harm. The place in the log
+  counts, not the time: a long operation that ends late is not missed.
+- **A new endpoint**, `POST /v1/admin/receipts`, because an older Platform would ignore an
+  id sent to `/v1/admin/record` and record events twice. It refuses every field it does
+  not know. The D1 schema is unchanged.
+
+**Open.** Reading needs the admin token, as before. A view for viewers would show them
+vault and target names, and is the owner's decision. Events do not say which person or
+computer sent them. There is no filter for private vaults on the same computer.
 
 ## ADR 7: No SDK for now
 
@@ -177,7 +210,7 @@ flowchart LR
     device["Paired device (proposed)"]
     cf["Provider"]
 
-    agent -- "operation" --> broker --> engine --> store
+    agent -- "operation, own finished build" --> broker --> engine --> store
     engine -- "source" --> build -- "output, scanned" --> engine
     engine -- "credential, finished build" --> cf
     owner -- "typed password" --> engine

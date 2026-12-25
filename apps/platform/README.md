@@ -5,10 +5,10 @@ audit events and vault names. Free forever (MIT). No account, no paid tiers —
 run it on your own machine.
 
 **You do not need it to use Vaultly.** The CLI and the MCP server work on their
-own. It is early: today the CLI can sign in and show the service's status, and
-nothing is sent to it by itself. Events and vault names are recorded through
-the HTTP API below. It stores labels, times and names. There is no endpoint for
-a credential value.
+own, and send nothing here by themselves. It is early: the CLI can sign in, show
+the service's status, send its receipts when you ask it to, and list the events.
+Vault names are recorded through the HTTP API below. It stores labels, times and
+names. There is no endpoint for a credential value.
 
 This app lives in the Vaultly monorepo under `apps/platform/`. Run the
 commands below from that directory (or prefix npm commands with
@@ -34,9 +34,9 @@ hand? See [Self-hosted](#self-hosted) below.
 
 ## Cloudflare Workers
 
-The Worker implements the same five core HTTP endpoints as the Docker service,
+The Worker implements the same six core HTTP endpoints as the Docker service,
 plus a list of vault names in D1. One SQLite-backed Durable Object per Worker
-environment stores the manual audit log; a new deployment starts with an empty
+environment stores the audit log; a new deployment starts with an empty
 log. CLI vaults stay local.
 
 The D1 database (`vaultly-platform`, binding `DB`) holds team/account metadata,
@@ -158,8 +158,25 @@ The service exposes:
 | `GET /v1/status` | viewer or admin | service status |
 | `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` (stored as JSONL) |
 | `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
+| `POST /v1/admin/receipts` with `{"events":[{"id","ts","label"}]}` | admin only | add finished operations, each id once; answers `{"recorded","known"}` |
 | `GET /v1/vaults` | viewer or admin | list registered vault names (Worker + D1 only) |
 | `PUT /v1/admin/vaults` with `{"name":"..."}` | admin only | register or update vault metadata (Worker + D1 only) |
+
+### Activity from the CLI
+
+`vaultly platform send` posts its receipts to `/v1/admin/receipts`, and `vaultly
+platform activity` reads `/v1/admin/events`. Both need the admin token. The
+[CLI reference](../cli/docs/cli-reference.md#team-activity) lists what is sent and
+what is not.
+
+- One request holds 1 to 100 events. `id` has 8 to 64 letters, digits, `_` or `-`.
+  `ts` is the time in seconds, as the sender states it. `label` is one line of at
+  most 256 bytes, as for `/v1/admin/record`.
+- **Any other field is refused** (`400 invalid events`), not ignored. Then no event
+  of the request is recorded.
+- An `id` that is already in the log counts as `known` and is not recorded again.
+- The service cannot judge what a label says. The CLI checks it for stored values
+  before it sends it.
 
 ### Docker service or Worker
 
@@ -222,6 +239,7 @@ Connect the CLI:
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly platform login --url http://localhost:8080
 VAULTLY_HUMAN_MODE=1 vaultly platform status
+VAULTLY_HUMAN_MODE=1 vaultly platform send --preview   # needs the admin token without --preview
 ```
 
 ## Configuration
@@ -229,7 +247,7 @@ VAULTLY_HUMAN_MODE=1 vaultly platform status
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `PLATFORM_TOKEN` | **yes** | — | Viewer bearer token for `/v1/me` and `/v1/status` |
-| `PLATFORM_ADMIN_TOKEN` | no | — | Admin bearer token for `/v1/admin/*`; endpoints disabled when unset |
+| `PLATFORM_ADMIN_TOKEN` | no | — | Admin bearer token for `/v1/admin/*`, which `vaultly platform send` and `activity` use; endpoints disabled when unset |
 | `PLATFORM_DATA_DIR` | no | `/data` | Directory for the persistent `events.jsonl` audit log |
 | `PLATFORM_BIND` | no | `127.0.0.1` (`0.0.0.0` in the image) | Bind address: an IPv4 or IPv6 literal (`::`, `::1` and `[::1]` all work) |
 | `PLATFORM_PORT` | no | `8080` | Bind port |

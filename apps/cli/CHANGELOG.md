@@ -34,6 +34,22 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Deployments through the experimental broker** (Linux) for Pages projects and
+  static Netlify sites. `vaultly broker connect` builds as the agent's user and
+  sends the finished files. The broker opens nothing in the repository: it checks
+  a private copy and uploads that. Which commit was built is the agent's
+  statement, and the approval and the receipt say so (`builtBy`,
+  `claimedRevision`). Workers and maintenance scripts stay refused
+  ([limits](docs/threat-model.md#a-deployment-through-the-broker)). Tested against
+  a simulated provider only. Both sides need this version.
+- **Team activity.** `vaultly platform send` sends the receipts since the last time
+  to a self-hosted Platform, and `--preview` shows exactly what would leave the
+  computer: the operation's id, the time, and one line with the agent, operation,
+  target, vault and result. Credential names, destinations and addresses are never
+  sent, and nothing is sent when a name contains a stored value. `vaultly platform
+  activity` lists what everyone sent. Both need the Platform's admin token and a
+  Platform with the new endpoint `POST /v1/admin/receipts`, which records each
+  operation once ([what is sent](docs/cli-reference.md#team-activity)).
 - **A short install command:** `curl -fsSL https://usevaultly.dev/install.sh | bash`
   finds the newest release and runs its installer. Downloads that stall are given
   up after 15 seconds and tried again.
@@ -103,6 +119,9 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   old to check it, like the one in Ubuntu 24.04. It warns, as it does without
   one, and `VAULTLY_REQUIRE_ATTESTATION=1` still refuses. It also says that it is
   downloading.
+- Through the broker, `approval_request` for a deploy or a script made the broker
+  read files of the agent's repository as the user that owns the store. It now
+  opens none, and refuses requests for tools it does not offer.
 - `vaultly mcp` listens for a request to stop before it reads the first message.
   Until now one that came right at the start ended the process at once, without
   the orderly shutdown.
