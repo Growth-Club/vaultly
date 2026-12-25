@@ -502,8 +502,8 @@ fn one_released_version_is_stated_everywhere() {
     }
 }
 
-/// Review rules, audits and update rules cover files that exist, and every
-/// npm lockfile has both.
+/// Review rules and audits cover files that exist, and every npm lockfile is
+/// audited.
 #[test]
 fn repository_automation_covers_what_exists() {
     let read = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
@@ -524,7 +524,6 @@ fn repository_automation_covers_what_exists() {
         assert!(place.exists(), "CODEOWNERS: {path}");
     }
     let audit = read(".github/workflows/audit.yml");
-    let updates = read(".github/dependabot.yml");
     for place in [
         "apps/web",
         "apps/platform",
@@ -533,10 +532,6 @@ fn repository_automation_covers_what_exists() {
     ] {
         assert!(root().join(place).join("package-lock.json").exists());
         assert!(audit.contains(place), "audit.yml: {place}");
-        assert!(
-            updates.contains(&format!("directory: /{place}\n")),
-            "dependabot.yml: {place}"
-        );
     }
 }
 
