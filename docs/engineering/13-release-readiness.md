@@ -95,9 +95,9 @@ apps/cli/scripts/build-linux-release.sh x86_64-unknown-linux-gnu /tmp/vaultly
 The workflow itself has not run with this change yet. The compiler version now stands in two
 places, the script and `release.yml`; change them together.
 
-**Still open: Linux ARM64.** An `ubuntu-24.04-arm` entry in the matrix can use the same script
-and image. `install-release.sh` then needs one more line for `Linux/aarch64`, and the
-documentation tests one more target.
+**Linux ARM64** (built after 1.3.0): an `ubuntu-24.04-arm` entry in the matrix uses the same script
+and image, and `install-release.sh` knows `Linux/aarch64`. The CI runs the tests on the same
+kind of machine. The first release with it is also the first run of that build.
 
 ## Supply chain
 

@@ -91,7 +91,11 @@ impl Bench {
         self.ws.engine.set_agent_policies([AgentPolicy {
             name: MCP_AGENT.into(),
             allowed_operations: AllowedOperations::List(operations),
-            sync_rules: vec![rule("acme/web", None), rule("acme", Some("preview"))],
+            sync_rules: vec![
+                rule("acme/web", None),
+                rule("acme", Some("preview")),
+                rule("gitlab:acme/web", Some("production")),
+            ],
             max_ops_per_minute: 100_000,
             ..Default::default()
         }]);

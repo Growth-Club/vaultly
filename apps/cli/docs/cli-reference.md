@@ -182,6 +182,18 @@ vaultly audit --verify
 Vaultly replaces its own copy only: get the new value from the provider, store
 it, sync the copies again and revoke the old value at the provider.
 
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly scan                        # or: scan <DIRECTORY> --json
+```
+
+`scan` finds stored values that lie in plain text in a project, also replaced
+and deleted ones: in an old `.env`, a note, or the address of a Git remote. It
+names the file, the line and the credential, never the value, and exits with 1
+when it finds one. It leaves out `node_modules` and `target`, values shorter
+than 8 characters, and the Git history; for the history, and for credentials
+that Vaultly does not hold, use a scanner such as gitleaks. Only the owner can
+run it, because the answer would tell an agent whether its guess is right.
+
 A receipt says what a deploy, script, copy, Worker secret change, encrypted
 export or vault deletion did, what allowed it, what the provider confirmed and
 whether it is safe to run again. Its states are in
@@ -274,6 +286,26 @@ approval:
 ```bash
 vaultly policy grant cli-agent --op github_sync --vault <VAULT> --sync-key <KEY> --sync-dest <OWNER/NAME>
 ```
+
+Three more services share one command. The destination names the service, and
+its token has to be in the same vault:
+
+| `--to` | Writes | Token | `--env` |
+|---|---|---|---|
+| `gitlab:<group>/<project>` | A CI/CD variable on gitlab.com | `GITLAB_TOKEN` | Required: an environment, or `*` for all |
+| `render:srv-<id>` | An environment variable of a service. Render uses it from the next deploy on | `RENDER_API_KEY` | Not used |
+| `supabase:<project ref>` | An Edge Function secret | `SUPABASE_ACCESS_TOKEN` | Not used |
+
+```bash
+vaultly sync copy --from-vault <VAULT> --from-key <KEY> --to gitlab:<GROUP>/<PROJECT> --env production
+vaultly policy grant cli-agent --op secret_sync --vault <VAULT> --sync-key <KEY> --sync-dest gitlab:<GROUP>/<PROJECT> --sync-env production
+```
+
+Vaultly creates a GitLab variable as protected, masked and hidden, so only jobs
+on protected branches and tags get it. GitLab refuses to mask a value that is
+shorter than 8 characters or has several lines; create such a variable there
+first. An existing variable keeps its settings. These copies were tested against
+a simulated service, not with a real account.
 
 A vault that starts with `cf-` holds Cloudflare credentials. For a deployment
 the account and project come from the registered target, never from an agent's
@@ -541,6 +573,8 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly project init` | Write a vaultly.json that names each environment's vault |
 | `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |
 | `vaultly project diff` | Compare the credential names of two environments |
+| `vaultly scan` | Find stored values that lie in plain text in a project's files |
+| `vaultly sync copy` | Copy one credential to GitLab, Render or Supabase. The value is never shown |
 | `vaultly sync status` | Show which copies are older than the credential in the vault |
 | `vaultly capabilities` | List every MCP tool with the permission it needs |
 | `vaultly expire` | List expired credentials and those expiring soon |

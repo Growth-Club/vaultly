@@ -79,7 +79,7 @@ that it needs fewer calls and no guessing:
 - **Answers are data** with a declared schema, next to a short text for older clients.
 
 The definitions of all tools fill part of every agent's context, whether it uses them or
-not: about 4,400 tokens for 43 tools, against 3,500 for the 38 of 1.2.4. HashiCorp's Vault
+not: about 4,400 tokens for what 1.3.0 has, against 3,500 for the 38 of 1.2.4. HashiCorp's Vault
 server needs as much for 16 ([numbers](08-benchmark-results.md#compared-with-other-tools)).
 Offering only some tools (`--toolsets`) was considered and left out: a client can already
 switch tools off, and an agent that cannot see a tool cannot ask for approval either.

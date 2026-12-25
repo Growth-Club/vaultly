@@ -7,6 +7,21 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
+### Added
+
+- **Copies to GitLab, Render and Supabase.** `vaultly sync copy` and the tool
+  `secret_copy` put one credential into a GitLab CI/CD variable, a Render
+  environment variable or a Supabase Edge Function secret, with that service's
+  token from the same vault. Rules and approvals name the service
+  (`gitlab:acme/web`), so none fits a project of the same name elsewhere. A new
+  GitLab variable is protected, masked and hidden; an existing one keeps its
+  settings. Tested against a simulated service only.
+- **`vaultly scan`** finds stored values that lie in plain text in a project,
+  for example in an old `.env` or in the address of a Git remote. It names the
+  file, the line and the credential, never the value, and exits with 1 when it
+  finds one. For the owner only.
+- **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+
 ## [1.3.0] - 2026-12-25
 
 Agents can ask for one exact operation, and every operation with consequences
