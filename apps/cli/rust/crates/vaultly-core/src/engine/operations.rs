@@ -393,6 +393,23 @@ impl VaultEngine {
         scope: OperationScope,
         purpose: Purpose,
     ) -> Result<OperationGuard> {
+        let vault = scope.vault.clone();
+        let named = traps::named_credentials(&scope);
+        let started = self.start_operation(ctx, scope, purpose);
+        if let Some((tool, keys)) = named {
+            for key in keys {
+                self.note_credential_call(ctx, tool, &vault, &key, started.is_ok())?;
+            }
+        }
+        started
+    }
+
+    fn start_operation(
+        &mut self,
+        ctx: &CallerContext,
+        scope: OperationScope,
+        purpose: Purpose,
+    ) -> Result<OperationGuard> {
         self.active = None;
         self.last_receipt = None;
         self.enter(ctx, &scope.vault)?;
@@ -831,11 +848,17 @@ impl VaultEngine {
         }
         self.enter(ctx, &scope.vault)?;
         // A request must not reveal vaults the agent cannot see.
-        if let Err(e) = self
+        let gate = self
             .policy
             .authorize(ctx, Operation::List, &scope.vault)
-            .and_then(|()| self.policy.charge(ctx))
-        {
+            .and_then(|()| self.policy.charge(ctx));
+        if let Some((_, keys)) = traps::named_credentials(&scope) {
+            let vault = &scope.vault;
+            for key in keys {
+                self.note_credential_call(ctx, "approval_request", vault, &key, gate.is_ok())?;
+            }
+        }
+        if let Err(e) = gate {
             return Err(self.audit_denial(ctx, scope.operation, &scope.vault, e));
         }
         let key = self.require_unlocked_copy()?;

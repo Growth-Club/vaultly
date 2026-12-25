@@ -19,8 +19,8 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 - **Rotation at Neon.** `vaultly rotate <VAULT> <KEY> --at-provider
   neon:<project>/<branch>/<role>` and the tool `secret_rotate_provider` reset
   the password of a Neon role and store the new one, in connection addresses
-  and as a plain password. The result says which copies and which other
-  credentials of the vault still have the old one. An agent needs an approval,
+  and as a plain password. The result says which copies still have the old
+  one and, to the owner, which other credentials of the vault do. An agent needs an approval,
   or the new operation `provider_rotate` granted for exactly this role; `*` and
   a grant for a whole vault do not count. When Neon's answer is lost, Vaultly
   reads the password back, or reports the outcome as `unknown`. Tested against
@@ -29,10 +29,24 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   for example in an old `.env` or in the address of a Git remote. It names the
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
+- **Trap credentials.** `vaultly trap add <VAULT> <KEY>` stores a made-up
+  credential that nobody has a reason to use. When an agent names it in a call
+  that would use, change or delete it, also a refused one, `vaultly status`,
+  `vaultly health` and the terminal interface show you which agent, which tool
+  and when. Agents see an ordinary credential and get ordinary answers. It does
+  not notice a value that is used outside Vaultly; see the
+  [command reference](docs/cli-reference.md#traps).
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+- **An agent that is refused 20 times within 10 minutes is paused for 30
+  minutes.** `vaultly status`, `health`, `agent list` and the interactive
+  terminal tell the owner, who can end the pause with `vaultly agent unblock` or
+  stop the agent for good with `vaultly agent block`.
 
 ### Changed
 
+- Each call in which an agent names one credential to use or change it leaves a
+  `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call
+  is refused.
 - `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY`, which Vaultly now
   uses itself.
 

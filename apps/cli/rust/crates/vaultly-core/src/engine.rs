@@ -40,6 +40,7 @@ pub mod preflight;
 pub mod project;
 pub mod rotation;
 pub mod scan;
+pub mod traps;
 
 pub use operations::{
     printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
@@ -563,6 +564,8 @@ pub struct VaultEngine {
     /// of denials suppressed since, so an agent cannot flood the log.
     deny_audit: std::collections::HashMap<String, Instant>,
     deny_suppressed: u64,
+    /// Refused calls recorded as [`traps::CREDENTIAL_CALL`] in the last minute.
+    refused_calls: std::collections::HashMap<String, Instant>,
     /// MCP protocol errors whose audit entry was throttled since the last
     /// `MCP_PROTOCOL_ERROR` entry.
     protocol_suppressed: u64,
@@ -614,6 +617,7 @@ impl VaultEngine {
             pages_status_waits: pages::STATUS_WAITS.to_vec(),
             deny_audit: std::collections::HashMap::new(),
             deny_suppressed: 0,
+            refused_calls: std::collections::HashMap::new(),
             protocol_suppressed: 0,
             session_started_at: None,
             owner_home_override: None,
@@ -1050,6 +1054,7 @@ impl VaultEngine {
         if !self.owner_policy.enabled {
             return;
         }
+        self.refresh_pauses();
         let path = self.owner_policy_path();
         let current = (
             std::fs::read(&path).ok(),
@@ -1058,6 +1063,48 @@ impl VaultEngine {
         if self.owner_policy.snapshot.as_ref() != Some(&current) {
             self.reload_owner_policy();
         }
+    }
+
+    fn refresh_pauses(&mut self) {
+        let pauses = crate::pause::pauses(self.store.dir(), self.now());
+        self.policy.set_pauses(pauses.map_err(|e| e.to_string()));
+    }
+
+    /// Agents that are paused after repeated refusals, or were in the last
+    /// days. An agent learns about itself only.
+    pub fn pauses(&self, ctx: &CallerContext) -> Result<Vec<crate::pause::Pause>> {
+        let mut pauses = crate::pause::pauses(self.store.dir(), self.now())?;
+        pauses.retain(|p| !ctx.is_agent() || Some(&p.agent) == ctx.agent_name.as_ref());
+        Ok(pauses)
+    }
+
+    /// Owner-only: end the pause of `agent` (`*`: of every agent) and forget
+    /// its refusals. Returns whether there was a pause, also one that is over.
+    pub fn end_pause(&mut self, ctx: &CallerContext, agent: &str) -> Result<bool> {
+        self.owner_only(ctx, "end a pause")?;
+        crate::pause::resume(self.store.dir(), agent, self.now())
+    }
+
+    /// Count a refused call. The one that is too many pauses the agent.
+    fn count_refusal(&mut self, ctx: &CallerContext) -> Result<()> {
+        if !self.owner_policy.enabled || !self.policy.counts_refusals(ctx) {
+            return Ok(());
+        }
+        let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
+        let Some(until) = crate::pause::count_refusal(self.store.dir(), agent, self.now())? else {
+            return Ok(());
+        };
+        self.refresh_pauses();
+        self.op_vault = None;
+        self.audit_required(
+            "AGENT_PAUSED",
+            &format!(
+                "refusals={} until={}",
+                crate::pause::REFUSALS,
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            ctx,
+        )
     }
 
     /// (Re)load the owner policy file and apply it according to its seal.
@@ -1331,6 +1378,13 @@ impl VaultEngine {
             return error;
         }
         self.last_denial = self.describe_denial(ctx, op, vault, &error);
+        if matches!(error, VaultError::Policy(_)) {
+            if let Err(e) = self.count_refusal(ctx) {
+                return VaultError::Audit(format!(
+                    "{error} (and the refusal could not be counted: {e})"
+                ));
+            }
+        }
         let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
         let now = Instant::now();
         let window = Duration::from_secs(60);
@@ -1909,8 +1963,9 @@ impl VaultEngine {
         expires_at: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<()> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(ctx, Operation::Write, vault_name, secret_key, "vault_add")?;
         check_agent_key_name(ctx, secret_key)?;
+        self.keep_traps_apart(ctx, vault_name, [secret_key])?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "ADD",
@@ -1938,7 +1993,13 @@ impl VaultEngine {
         expiry: &crate::vault::RotationExpiry,
         ctx: &CallerContext,
     ) -> Result<Option<String>> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rotate",
+        )?;
         if let Some(issuer) = credential_issuer(secret_key) {
             return Err(VaultError::InvalidRequest(format!(
                 "'{secret_key}' comes from {issuer}, where a random value would not work. Create a new one at {issuer} and store it under the same name."
@@ -2042,7 +2103,7 @@ impl VaultEngine {
                 // Reuse SecretMeta shape; key carries version index.
                 SecretMeta {
                     key: format!("v{}", i),
-                    created_at: e.created_at.clone(),
+                    created_at: e.created_at_shown(),
                     updated_at: e.updated_at.clone(),
                     expires_at: e.expires_at.clone(),
                     expired: e.is_expired(&now),
@@ -2062,7 +2123,13 @@ impl VaultEngine {
         version: usize,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rollback",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "ROLLBACK",
@@ -2087,7 +2154,7 @@ impl VaultEngine {
             .map(|t| TrashMeta {
                 key: t.key,
                 deleted_at: t.deleted_at,
-                created_at: t.entry.created_at.clone(),
+                created_at: t.entry.created_at_shown(),
                 expires_at: t.entry.expires_at.clone(),
             })
             .collect();
@@ -2106,7 +2173,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_trash_restore",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "RESTORE_TRASH",
@@ -2156,7 +2229,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Delete, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Delete,
+            vault_name,
+            secret_key,
+            "vault_delete",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "DELETE",
@@ -2213,6 +2292,7 @@ impl VaultEngine {
         for name in entries.keys() {
             check_agent_key_name(ctx, name)?;
         }
+        self.keep_traps_apart(ctx, vault_name, entries.keys().map(String::as_str))?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "IMPORT",

@@ -6,8 +6,8 @@ password, or any part of either.
 
 The tables on this page are generated from the server's own registry
 (`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
-need that version, and *(unreleased)* ones are in the source tree only;
-the latest release, 1.2.4, has the others.
+need at least that version, and *(unreleased)* ones are in the source tree only;
+the latest release, 1.3.0, has the others.
 `vaultly capabilities` prints the same list for the binary you run, and
 `vaultly capabilities --json` prints it for programs.
 
@@ -29,7 +29,9 @@ configuration. Nothing a client sends can change it.
    chooses (24 hours at most). It stops working when anything that matters
    about the call changes: the target, its account, project, directory, build
    command, revision or script.
-4. **Deny rules and blocked agents** win over grants and approvals.
+4. **Deny rules and blocked agents** win over grants and approvals. So does a
+   pause: an agent that is refused 20 times within 10 minutes can do nothing for
+   30 minutes, unless the owner ends it with `vaultly agent unblock`.
 
 `policy_info` with a `tool` answers for one call: allowed or not, why, and
 what the owner would have to do. Grants live in the owner's sealed

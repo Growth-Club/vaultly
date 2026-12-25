@@ -46,13 +46,13 @@ const worksWith = ["Claude Code", "Codex", "Cursor", "Gemini CLI", "VS Code", "O
 
 const steps: { title: string; body: string; tile: [kind: string, back: number, front: number] }[] = [
   { title: "Ask", body: "The agent calls a tool: list key names, store a new key, deploy a registered website. No tool reads a value.", tile: ["1", 2, 0] },
-  { title: "Check", body: "Vaultly checks your policy. Names and new keys are allowed from the start. A deploy or a change at Cloudflare needs your grant.", tile: ["h", 3, 0] },
+  { title: "Check", body: "Vaultly checks your policy. Names and new keys are allowed from the start. A deploy or a change at Cloudflare needs your grant, or your approval for that one call.", tile: ["h", 3, 0] },
   { title: "Use", body: "Vaultly unlocks the vault and calls the provider itself. The exception is a script of your own, such as a Worker’s deploy: it runs with that project’s token.", tile: ["k", 0, 1] },
-  { title: "Record", body: "Names and outcomes go into a tamper-evident log on your computer. Values do not.", tile: ["o", 1, 0] },
+  { title: "Record", body: "You get a receipt: what happened, and what the provider confirmed. Names and outcomes go into a tamper-evident log on your computer. Values do not.", tile: ["o", 1, 0] },
 ];
 
 const facts = [
-  { value: "38", label: "agent tools over MCP", href: TOOLS_URL },
+  { value: "43", label: "agent tools over MCP", href: TOOLS_URL },
   { value: "0", label: "tools that return a stored value", href: "/security/" },
   { value: "256-bit", label: "AES-GCM encryption, in files on your computer", href: "/security/" },
   { value: "$0", label: "free and open source, no account", href: "/pricing/" },
@@ -138,7 +138,7 @@ export default function Home() {
             <p><Link href="/security/" className="text-link">Read the security model</Link></p>
           </div>
           <figure className="terminal">
-            <figcaption>From a session with 1.2.4, shortened</figcaption>
+            <figcaption>What 1.3.0 answers, shortened</figcaption>
             <pre tabIndex={0}><code>
               <span className="prompt">agent →</span>{' vault_add({ vaultName: "demo", key: "DEPLOY_TOKEN", … })\n'}
               <span className="out">{"✓ Stored 'DEPLOY_TOKEN' in 'demo'. Encrypted. Cannot be read back."}</span>{'\n\n'}
@@ -206,7 +206,7 @@ export default function Home() {
           </div>
           <CommandBlock
             label="Install Vaultly"
-            code={"curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4\nexport PATH=\"$HOME/.local/bin:$PATH\"\nVAULTLY_HUMAN_MODE=1 vaultly init\nclaude mcp add --scope user vaultly -- vaultly mcp"}
+            code={"curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.3.0/install-release.sh -o install-release.sh && bash install-release.sh v1.3.0\nexport PATH=\"$HOME/.local/bin:$PATH\"\nVAULTLY_HUMAN_MODE=1 vaultly init\nclaude mcp add --scope user vaultly -- vaultly mcp"}
           />
         </div>
       </section>

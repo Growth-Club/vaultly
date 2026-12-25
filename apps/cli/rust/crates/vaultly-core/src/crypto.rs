@@ -191,6 +191,32 @@ impl SecretEntry {
         &self.value
     }
 
+    /// Whether the owner made this credential up as a trap (`engine::traps`).
+    ///
+    /// The mark is the letter case of the `Z` that ends the creation date.
+    /// Both spellings are valid RFC 3339, so an older Vaultly reads such an
+    /// entry and keeps the mark when it writes the vault again. An extra field
+    /// would be dropped there, and would make the vault file longer, which an
+    /// agent could notice in the size that `vault_meta` reports.
+    ///
+    /// Show a creation date with [`created_at_shown`](Self::created_at_shown),
+    /// never as it is stored.
+    pub fn is_trap(&self) -> bool {
+        self.created_at.ends_with('z')
+    }
+
+    pub fn set_trap(&mut self, trap: bool) {
+        if self.created_at.ends_with(['z', 'Z']) {
+            self.created_at.pop();
+            self.created_at.push(if trap { 'z' } else { 'Z' });
+        }
+    }
+
+    /// The creation date without the mark of a trap.
+    pub fn created_at_shown(&self) -> String {
+        self.created_at.replace('z', "Z")
+    }
+
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("SecretEntry always serializes to an object")
     }
@@ -277,7 +303,7 @@ impl SecretMeta {
         let unknown_timestamps = e.created_at.is_empty() && e.updated_at.is_empty();
         Self {
             key: key.to_string(),
-            created_at: e.created_at.clone(),
+            created_at: e.created_at_shown(),
             updated_at: e.updated_at.clone(),
             expires_at: e.expires_at.clone(),
             expired: e.is_expired(now),

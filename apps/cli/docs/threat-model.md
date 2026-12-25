@@ -96,6 +96,10 @@ throwaway container.
 - `kill` stops every Vaultly process and removes the stored password. It needs
   no password itself, only a terminal, because it takes access away. Only
   `unlock`, with the typed password, ends it.
+- **An agent that is refused 20 times within 10 minutes is paused** for 30
+  minutes, and the owner is told. This slows down an agent that searches for a
+  gap; it does not stop one that asks slowly, or one that can write to the store
+  as your user.
 
 ### Deployments
 
@@ -116,6 +120,11 @@ throwaway container.
   entries show up in `vaultly audit --verify`. It holds names and outcomes.
 - The intent is written before a change and the outcome after it. When it cannot
   be written, nothing runs.
+- Every call in which an agent names one credential to use or change it is
+  recorded, also a refused one. With a trap (`vaultly trap add`), a made-up
+  credential nobody has a reason to use, such a call becomes a warning for the
+  owner. No answer to an agent, and no plain file of the store, says that a
+  credential is a trap.
 
 ## What remains
 
@@ -145,8 +154,12 @@ throwaway container.
 8. **Providers.** Vaultly cannot tell whether a credential was changed or
    revoked at the provider, or who else has it. Behaviour of Cloudflare, Vercel
    and GitHub is tested against a local simulation, not against live accounts.
-9. **Releases before 1.2.4** trust a withdrawn TLS root
-   (RUSTSEC-2026-0381, RUSTSEC-2026-0382). Upgrade.
+9. **A trap notices calls, not values.** A program that runs as you, reads the
+   made-up value and uses it outside Vaultly raises no alarm, because the value
+   belongs to no service. With the master password it can also find out what is
+   a trap. A name that an agent never tries tells you nothing.
+10. **Releases before 1.2.4** trust a withdrawn TLS root
+    (RUSTSEC-2026-0381, RUSTSEC-2026-0382). Upgrade.
 
 ## What to do
 
@@ -156,6 +169,7 @@ throwaway container.
   a limited time.
 - Use one Cloudflare token for each account, with the fewest permissions that
   work.
+- Set a trap or two in vaults that agents may use.
 - Keep a backup outside this machine, and check it with
   `vaultly backup --check`.
 

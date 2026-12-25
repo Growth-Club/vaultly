@@ -331,6 +331,7 @@ impl VaultEngine {
     ) -> Result<Ended> {
         // A grant names the role, not the credentials to replace.
         self.gate(ctx, Operation::Write, vault)?;
+        self.keep_traps_apart(ctx, vault, keys.iter().map(String::as_str))?;
         // Everything that can be wrong is found before Neon changes anything.
         let secrets = self.read_secrets(vault)?;
         let stored = |key: &str| {

@@ -84,7 +84,7 @@ vaultly policy grant claude-code --op deploy --target acme-web-staging --for 8h
 vaultly policy grant claude-code --op cf_write --vault acme-staging --dry-run
 vaultly policy deny '*' --op delete_vault                # wins over every grant and approval
 vaultly policy revoke claude-code --op deploy
-vaultly agent block claude-code                          # stops it at once; `unblock` undoes it
+vaultly agent block claude-code                          # stops it at once; `unblock` undoes it, and ends a pause
 ```
 
 | Profile | Permissions |
@@ -199,6 +199,51 @@ export or vault deletion did, what allowed it, what the provider confirmed and
 whether it is safe to run again. Its states are in
 [mcp-tools.md](mcp-tools.md#results). Receipts are part of the audit log on
 this machine and reach as far back as that log.
+
+## Traps
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly trap add <VAULT> STRIPE_SECRET_KEY   # a made-up value that fits the name
+VAULTLY_HUMAN_MODE=1 vaultly trap list                            # which agent used one, how and when
+VAULTLY_HUMAN_MODE=1 vaultly trap remove <VAULT> STRIPE_SECRET_KEY
+```
+
+A trap is a made-up credential that nobody has a reason to use. An agent that
+names it in a call that would use, copy, change or delete it follows somebody
+else's instructions, or is looking around. You then see a warning with the
+agent, the tool and the time in `vaultly status` and `vaultly health` (as the
+owner), in the terminal interface, and in `trap list`. `vaultly audit` marks
+the entries with `"trap": true` for you.
+
+- **What counts:** storing, rotating, rolling back, deleting or restoring it,
+  copying it to a service, asking for an approval to copy it, and `vaultly get`.
+  Refused calls count too.
+- **What does not count:** listing names, dates and earlier versions, and
+  everything that works on a whole vault: export, import, deploy, scripts,
+  health. Your own commands never count.
+- **What the agent sees:** an ordinary credential. The call is refused or
+  carried out like any other, because a special refusal would give the trap
+  away. The value is worth nothing, and an earlier one stays in the history.
+- **A good name** is one an agent has no task for, such as the live key of a
+  service you do not use. Tell your team. A name that already exists is
+  refused, and so are the names Vaultly uses itself, such as
+  `CLOUDFLARE_API_TOKEN`.
+- **The value** follows the name. `--format` chooses another look, and
+  `--value-stdin` takes your own, for example a canary token.
+- **Settle a warning** with `trap add` on the same name, which sets a new trap,
+  or with `trap remove`. Deleting the trap does not end the warning, so an
+  agent cannot do it.
+
+**What a trap cannot notice.** Vaultly sees only calls that go through Vaultly.
+A program that runs as your OS user, reads the value in another way and uses it
+elsewhere is not noticed: the made-up value belongs to no service that could
+report it. A canary token from a service that watches it closes a part of that
+gap. When `vaultly scan` finds the value of a trap in a file, it says so.
+
+Warnings come from the audit log and reach as far back as it does. They need
+the master password: while the store is locked, `vaultly status` says that the
+traps were not checked. If a real credential was imported under the name of a
+trap, `trap list` shows that its value was replaced.
 
 ## Killswitch
 
@@ -603,7 +648,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly agent inspect` | Show the effective permissions of one agent, vault by vault |
 | `vaultly agent add` | Give a new agent identity a ready-made set of permissions |
 | `vaultly agent block` | Stop an agent at once: every operation is refused until `unblock` |
-| `vaultly agent unblock` | Give a blocked agent its permissions back |
+| `vaultly agent unblock` | Give a blocked or paused agent its permissions back |
 | `vaultly receipts show` | Show one receipt in full |
 | `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
 | `vaultly health` | Show expired and expiring credentials, and what uses each one |
@@ -614,6 +659,9 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |
 | `vaultly project diff` | Compare the credential names of two environments |
 | `vaultly scan` | Find stored values that lie in plain text in a project's files |
+| `vaultly trap add` | Store a made-up credential that raises an alarm when an agent uses it |
+| `vaultly trap list` | List the traps, and which agent used one, how and when |
+| `vaultly trap remove` | Delete a trap and end its warning |
 | `vaultly sync copy` | Copy one credential to GitLab, Render or Supabase. The value is never shown |
 | `vaultly sync status` | Show which copies are older than the credential in the vault |
 | `vaultly capabilities` | List every MCP tool with the permission it needs |

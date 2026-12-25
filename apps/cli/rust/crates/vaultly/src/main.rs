@@ -76,6 +76,7 @@ mod docs;
 mod projects;
 mod prompt;
 mod reports;
+mod traps;
 #[cfg(unix)]
 mod tui;
 
@@ -189,6 +190,23 @@ fn block_in_agent_mode(command_name: &str) {
     {
         eprintln!("{} Cancelled.", "✗".red());
         exit(1);
+    }
+}
+
+/// Record that an agent named one credential in `command`, which it may not
+/// use. The command is refused before anything is unlocked, whether or not the
+/// credential exists.
+fn note_refused_call(command: &str, vault: &str, key: &str) {
+    if !agent_mode() || owner_asks() {
+        return;
+    }
+    let mut engine = VaultEngine::new(None);
+    if engine.is_initialized() {
+        let command = format!("vaultly {command}");
+        let noted = engine.note_credential_call(&target_context(), &command, vault, key, false);
+        if let Err(e) = noted {
+            eprintln!("⚠ Vaultly: failed to write audit entry: {e}");
+        }
     }
 }
 
@@ -1225,6 +1243,11 @@ enum Command {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
+    /// Set made-up credentials that raise an alarm when an agent uses them
+    Trap {
+        #[command(subcommand)]
+        sub: traps::TrapCommand,
+    },
     /// Copy a credential to another service, and follow the copies
     Sync {
         #[command(subcommand)]
@@ -2106,9 +2129,10 @@ async fn main() {
             ttl,
             expires,
         }) => {
-            block_in_agent_mode("add");
             // clap guarantees exactly one of the positional KEY and -k/--key.
             let key = secret_key.or(key).unwrap_or_default();
+            note_refused_call("add", &vault_name, &key);
+            block_in_agent_mode("add");
             let expiry = match (ttl, expires) {
                 (Some(secs), _) => Some(expiry_from_ttl(secs)),
                 (None, iso) => iso,
@@ -2150,6 +2174,7 @@ async fn main() {
             secret_key,
             export,
         }) => {
+            note_refused_call("get", &vault_name, &secret_key);
             block_in_agent_mode("get");
             let mut engine = require_owner_unlock();
             match engine.get_secret_value(&vault_name, &secret_key, &target_context()) {
@@ -2183,6 +2208,9 @@ async fn main() {
             vault_name,
             secret_key,
         }) => {
+            if let Some(key) = &secret_key {
+                note_refused_call("delete", &vault_name, key);
+            }
             block_in_agent_mode("delete");
             cmd_delete(&vault_name, secret_key.as_deref())
         }
@@ -2266,6 +2294,7 @@ async fn main() {
             secret_key,
             version,
         }) => {
+            note_refused_call("rollback", &vault_name, &secret_key);
             block_in_agent_mode("rollback");
             cmd_rollback(&vault_name, &secret_key, version)
         }
@@ -2435,6 +2464,7 @@ async fn main() {
             block_in_agent_mode("scan");
             reports::scan(path.unwrap_or_else(|| ".".into()), json);
         }
+        Some(Command::Trap { sub }) => traps::trap(sub),
         Some(Command::Sync { sub }) => match sub {
             SyncCommand::Status { json } => reports::sync_status(json),
             SyncCommand::Copy {
@@ -2946,6 +2976,7 @@ const STORE_ENTRIES: &[&str] = &[
     "deployment-targets.json",
     "keychain-auto-unlock.json",
     "rate-limit.json",
+    "refusals.json",
     "executable-pins.json",
     "killswitch",
     "platform.json",
@@ -6064,10 +6095,15 @@ fn cmd_status(json: bool) {
         .iter()
         .map(|(_, meta)| meta.iter().filter(|m| m.expired).count())
         .sum();
+    let traps_used = traps::used(&mut engine, &ctx);
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
+    let pauses = engine.pauses(&ctx).unwrap_or_else(|e| {
+        eprintln!("{} The record of refused calls: {e}", "✗".red());
+        Vec::new()
+    });
     if json {
-        print_json(&serde_json::json!({
+        let mut report = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "initialized": initialized,
             "unlocked": unlocked,
@@ -6082,9 +6118,14 @@ fn cmd_status(json: bool) {
             "platform": std::env::consts::OS,
             "agentMode": agent_mode(),
             "expiredSecrets": unlocked.then_some(expired),
+            "pausedAgents": pauses,
             "hiddenVaults": scan.hidden,
             "errors": scan.errors_json(),
-        }));
+        });
+        if !ctx.is_agent() {
+            report["trapsUsed"] = serde_json::json!(traps_used.ok());
+        }
+        print_json(&report);
         if !scan.errors.is_empty() {
             exit(1);
         }
@@ -6143,8 +6184,12 @@ fn cmd_status(json: bool) {
     if expired > 0 {
         println!("⚠ {} secret(s) expired — consider rotating", expired);
     }
+    if initialized && !killed {
+        traps::warn(&traps_used);
+    }
     scan.report();
     println!();
+    crate::access::warn_paused(&pauses);
     if !scan.errors.is_empty() {
         exit(1);
     }
@@ -7301,17 +7346,19 @@ fn cmd_audit(
             }
         };
 
-    // Human mode (3.12): when the store unlocks without a prompt (OS
-    // credential store or VAULTLY_MASTER_PASSWORD), also apply the final
-    // scrubber to the displayed entries, on top of the write-time scrub of
+    // Owner (3.12): when the store unlocks without a prompt (OS
+    // credential store or VAULTLY_MASTER_PASSWORD), mark the uses of a trap
+    // and apply the final scrubber to the displayed entries, on top of the
+    // write-time scrub of
     // value-capable fields. Agent mode never unlocks here and relies on that
     // write-time scrub (identifiers are written unscrubbed: 7.12).
     let mut entries = entries;
-    if !agent_mode() {
-        let values = quiet_unlock(&mut engine)
-            .then(|| engine.redaction_values().ok())
-            .flatten();
-        if let Some(values) = values {
+    let reader = reader();
+    if !reader.is_agent() && quiet_unlock(&mut engine) {
+        if let Ok(traps) = traps::used(&mut engine, &reader) {
+            traps::mark_entries(&traps, &mut entries);
+        }
+        if let Ok(values) = engine.redaction_values() {
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             for entry in &mut entries {
                 scrub_audit_entry(entry, &refs);
