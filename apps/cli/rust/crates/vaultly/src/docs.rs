@@ -521,8 +521,15 @@ fn one_released_version_is_stated_everywhere() {
     let install = format!(
         "/releases/download/v{released}/install-release.sh -o install-release.sh && bash install-release.sh v{released}"
     );
-    for file in ["README.md", "apps/web/src/app/page.tsx"] {
-        assert!(read(file).contains(&install), "{file}: {install}");
+    assert!(read("README.md").contains(&install), "README.md: {install}");
+    let newest = "curl -fsSL https://usevaultly.dev/install.sh | bash";
+    for file in [
+        "README.md",
+        "apps/web/public/install.sh",
+        "apps/web/src/app/page.tsx",
+        "apps/web/src/app/docs/page.tsx",
+    ] {
+        assert!(read(file).contains(newest), "{file}: {newest}");
     }
     let website = read("apps/web/src/app/changelog/page.tsx");
     assert_eq!(

@@ -573,31 +573,38 @@ async fn shutdown_now(
     exit(0)
 }
 
-/// Resolves on the first SIGINT or SIGTERM. Create it once and keep it
-/// pinned: the listeners are registered on first poll and buffer signals
-/// that arrive while a call is running.
-async fn shutdown_signal_handler() {
+/// Resolves on the first SIGINT or SIGTERM. The listeners are registered by
+/// the call itself, not when the result is first polled, so that a signal
+/// which arrives before or during the first message is not missed. Call it
+/// once and keep the result pinned. On Windows these are Ctrl+C and its like.
+fn shutdown_signal_handler() -> impl std::future::Future<Output = ()> {
     #[cfg(unix)]
     {
-        let mut term =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => {
-                    std::future::pending::<()>().await;
-                    return;
+        use tokio::signal::unix::{signal, SignalKind};
+        let interrupt = signal(SignalKind::interrupt());
+        let terminate = signal(SignalKind::terminate());
+        async move {
+            let first = |listener: std::io::Result<tokio::signal::unix::Signal>| async move {
+                match listener {
+                    Ok(mut listener) => drop(listener.recv().await),
+                    Err(_) => std::future::pending().await,
                 }
             };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
+            tokio::select! {
+                () = first(interrupt) => {}
+                () = first(terminate) => {}
+            }
         }
     }
     #[cfg(not(unix))]
-    match platform::StopSignals::listen() {
-        Ok(mut signals) => {
-            signals.next().await;
+    {
+        let signals = platform::StopSignals::listen();
+        async move {
+            match signals {
+                Ok(mut signals) => drop(signals.next().await),
+                Err(_) => std::future::pending().await,
+            }
         }
-        Err(_) => std::future::pending().await,
     }
 }
 

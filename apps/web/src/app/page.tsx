@@ -206,7 +206,7 @@ export default function Home() {
           </div>
           <CommandBlock
             label="Install Vaultly"
-            code={"curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.3.0/install-release.sh -o install-release.sh && bash install-release.sh v1.3.0\nexport PATH=\"$HOME/.local/bin:$PATH\"\nVAULTLY_HUMAN_MODE=1 vaultly init\nclaude mcp add --scope user vaultly -- vaultly mcp"}
+            code={"curl -fsSL https://usevaultly.dev/install.sh | bash\nexport PATH=\"$HOME/.local/bin:$PATH\"\nVAULTLY_HUMAN_MODE=1 vaultly init\nclaude mcp add --scope user vaultly -- vaultly mcp"}
           />
         </div>
       </section>

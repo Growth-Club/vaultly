@@ -9,6 +9,7 @@ on:
       - "apps/cli/install.sh"
       - "apps/cli/setup.sh"
       - "apps/cli/scripts/**"
+      - "apps/web/public/install.sh"
       - "Formula/**"
       - ".github/workflows/install-ci.yml"
   pull_request:
@@ -16,6 +17,7 @@ on:
       - "apps/cli/install.sh"
       - "apps/cli/setup.sh"
       - "apps/cli/scripts/**"
+      - "apps/web/public/install.sh"
       - "Formula/**"
       - ".github/workflows/install-ci.yml"
 
@@ -56,6 +58,22 @@ jobs:
           test "$("$sandbox/root/bin/vaultly" version)" = "$expected"
           HOME="$sandbox/home" SHELL=/bin/bash bash apps/cli/install.sh | tee "$sandbox/rerun.log"
           grep -q "is already installed" "$sandbox/rerun.log"
+
+  short-install:
+    # Installs the newest published release the way the website says.
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          cat apps/web/public/install.sh | VAULTLY_BIN_DIR="$RUNNER_TEMP/bin" bash
+          "$RUNNER_TEMP/bin/vaultly" version
 
   formula:
     # Builds the formula's pinned tag archive, so it checks the formula file
