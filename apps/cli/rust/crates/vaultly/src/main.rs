@@ -76,6 +76,7 @@ mod docs;
 mod projects;
 mod prompt;
 mod reports;
+mod traps;
 #[cfg(unix)]
 mod tui;
 
@@ -192,6 +193,23 @@ fn block_in_agent_mode(command_name: &str) {
     }
 }
 
+/// Record that an agent named one credential in `command`, which it may not
+/// use. The command is refused before anything is unlocked, whether or not the
+/// credential exists.
+fn note_refused_call(command: &str, vault: &str, key: &str) {
+    if !agent_mode() || owner_asks() {
+        return;
+    }
+    let mut engine = VaultEngine::new(None);
+    if engine.is_initialized() {
+        let command = format!("vaultly {command}");
+        let noted = engine.note_credential_call(&target_context(), &command, vault, key, false);
+        if let Err(e) = noted {
+            eprintln!("⚠ Vaultly: failed to write audit entry: {e}");
+        }
+    }
+}
+
 /// Refuse `command` unless an owner asked for it at a terminal.
 fn require_owner_terminal(command: &str) {
     if !agent_mode() || (human_requested() && owner_terminal_present()) {
@@ -305,14 +323,23 @@ fn fail_target(
     error: &VaultError,
     json: bool,
 ) -> ! {
+    let mut out = serde_json::json!({ "target": id });
+    if let Some(script) = script {
+        out["script"] = script.into();
+    }
+    fail_operation(engine, out, error, json)
+}
+
+/// Report a failed operation, with its receipt, and exit. `out` says what it
+/// was about.
+fn fail_operation(engine: &mut VaultEngine, mut out: Value, error: &VaultError, json: bool) -> ! {
     let receipt = engine.take_last_receipt();
     let denial = engine.take_last_denial();
     if json || agent_mode() {
-        let mut out = serde_json::json!({
-            "target": id, "status": "failed", "error": error.to_string(), "code": error.code(),
-        });
+        out["status"] = "failed".into();
+        out["error"] = error.to_string().into();
+        out["code"] = error.code().into();
         for (field, value) in [
-            ("script", script.map(|s| serde_json::json!(s))),
             ("denial", denial.map(|d| serde_json::json!(d))),
             ("receipt", receipt.map(|r| serde_json::json!(r))),
         ] {
@@ -405,9 +432,21 @@ fn approvable_call(command: &[String]) -> Result<(&'static str, Value), String> 
                 "name": name, "environment": env,
             }),
         ),
+        Some(Command::Rotate {
+            vault_name,
+            secret_key: Some(key),
+            at_provider: Some(role),
+            also,
+            ..
+        }) => (
+            "secret_rotate_provider",
+            serde_json::json!({
+                "vaultName": vault_name, "role": role, "keys": ([vec![key], also].concat()),
+            }),
+        ),
         _ => {
             return Err(
-                "an owner can approve these commands one by one: deploy, exec, sync copy, cf sync-github-secret, cf sync-vercel-env"
+                "an owner can approve these commands one by one: deploy, exec, rotate --at-provider, sync copy, cf sync-github-secret, cf sync-vercel-env"
                     .into(),
             )
         }
@@ -1204,6 +1243,11 @@ enum Command {
         #[arg(long, help = "Output as JSON")]
         json: bool,
     },
+    /// Set made-up credentials that raise an alarm when an agent uses them
+    Trap {
+        #[command(subcommand)]
+        sub: traps::TrapCommand,
+    },
     /// Copy a credential to another service, and follow the copies
     Sync {
         #[command(subcommand)]
@@ -1323,7 +1367,8 @@ enum Command {
     /// Rotate an existing secret in place (overwrite with a new random value),
     /// or rotate every expired secret with --expired. The secret keeps its
     /// lifetime unless --ttl/--expires/--no-expiry says otherwise
-    /// (agent-safe: never prints values).
+    /// (agent-safe: never prints values). With --at-provider, the provider
+    /// resets the password and Vaultly stores the new one.
     Rotate {
         vault_name: String,
         #[arg(
@@ -1362,6 +1407,27 @@ enum Command {
             help = "Create the key if it does not exist yet (rotation never creates keys otherwise)"
         )]
         create: bool,
+        #[arg(
+            long,
+            value_name = "ROLE",
+            requires = "secret_key",
+            conflicts_with_all = ["length", "symbols", "expired", "ttl", "expires", "no_expiry", "create"],
+            help = "Reset the password at Neon, with the vault's NEON_API_KEY: neon:<project id>/<branch id>/<role name>"
+        )]
+        at_provider: Option<String>,
+        #[arg(
+            long,
+            value_name = "KEY",
+            requires = "at_provider",
+            help = "Another credential of the vault that holds the same password (repeatable)"
+        )]
+        also: Vec<String>,
+        #[arg(
+            long,
+            requires = "at_provider",
+            help = "Output one JSON object for automation"
+        )]
+        json: bool,
     },
     /// Show metadata about a vault (never secret values)
     Inspect {
@@ -1738,7 +1804,7 @@ enum PolicyCommand {
         sync_team: Option<String>,
         #[arg(
             long,
-            help = "Only for this deployment target (repeatable; its vault is implied)"
+            help = "Only for this deployment target (repeatable; its vault is implied), or for provider_rotate this role: neon:<project id>/<branch id>/<role name>"
         )]
         target: Vec<String>,
         #[arg(
@@ -2063,9 +2129,10 @@ async fn main() {
             ttl,
             expires,
         }) => {
-            block_in_agent_mode("add");
             // clap guarantees exactly one of the positional KEY and -k/--key.
             let key = secret_key.or(key).unwrap_or_default();
+            note_refused_call("add", &vault_name, &key);
+            block_in_agent_mode("add");
             let expiry = match (ttl, expires) {
                 (Some(secs), _) => Some(expiry_from_ttl(secs)),
                 (None, iso) => iso,
@@ -2107,6 +2174,7 @@ async fn main() {
             secret_key,
             export,
         }) => {
+            note_refused_call("get", &vault_name, &secret_key);
             block_in_agent_mode("get");
             let mut engine = require_owner_unlock();
             match engine.get_secret_value(&vault_name, &secret_key, &target_context()) {
@@ -2140,6 +2208,9 @@ async fn main() {
             vault_name,
             secret_key,
         }) => {
+            if let Some(key) = &secret_key {
+                note_refused_call("delete", &vault_name, key);
+            }
             block_in_agent_mode("delete");
             cmd_delete(&vault_name, secret_key.as_deref())
         }
@@ -2223,6 +2294,7 @@ async fn main() {
             secret_key,
             version,
         }) => {
+            note_refused_call("rollback", &vault_name, &secret_key);
             block_in_agent_mode("rollback");
             cmd_rollback(&vault_name, &secret_key, version)
         }
@@ -2392,6 +2464,7 @@ async fn main() {
             block_in_agent_mode("scan");
             reports::scan(path.unwrap_or_else(|| ".".into()), json);
         }
+        Some(Command::Trap { sub }) => traps::trap(sub),
         Some(Command::Sync { sub }) => match sub {
             SyncCommand::Status { json } => reports::sync_status(json),
             SyncCommand::Copy {
@@ -2766,6 +2839,14 @@ async fn main() {
         }
         Some(Command::Rotate {
             vault_name,
+            secret_key: Some(key),
+            at_provider: Some(role),
+            also,
+            json,
+            ..
+        }) => cmd_rotate_at_provider(&vault_name, &role, &[vec![key], also].concat(), json).await,
+        Some(Command::Rotate {
+            vault_name,
             secret_key,
             length,
             symbols,
@@ -2774,6 +2855,7 @@ async fn main() {
             expires,
             no_expiry,
             create,
+            ..
         }) => cmd_rotate(
             &vault_name,
             secret_key.as_deref(),
@@ -2894,6 +2976,7 @@ const STORE_ENTRIES: &[&str] = &[
     "deployment-targets.json",
     "keychain-auto-unlock.json",
     "rate-limit.json",
+    "refusals.json",
     "executable-pins.json",
     "killswitch",
     "platform.json",
@@ -4028,6 +4111,45 @@ fn cmd_rotate(
             eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
+    }
+}
+
+/// Reset a password at its provider and store the new one. Exits like
+/// `deploy`: 0 when the provider confirmed it, 3 when it is not finished.
+async fn cmd_rotate_at_provider(vault: &str, role: &str, keys: &[String], json: bool) {
+    use vaultly_core::receipt::OperationState;
+    let mut engine = require_unlock();
+    let done = match engine
+        .rotate_at_provider(vault, role, keys, &target_context())
+        .await
+    {
+        Ok(done) => done,
+        Err(e) => fail_operation(&mut engine, serde_json::json!({ "role": role }), &e, json),
+    };
+    let receipt = engine.take_last_receipt();
+    if json || agent_mode() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": done.state.as_str(), "vault": done.vault, "role": done.role,
+                "replaced": done.replaced, "stillOld": done.still_old,
+                "outdatedCopies": done.outdated_copies, "receipt": receipt,
+            })
+        );
+    } else {
+        let sign = match done.state {
+            OperationState::Succeeded => "✓".green(),
+            _ => "!".yellow(),
+        };
+        println!("{sign} {done}");
+        if let Some(receipt) = receipt {
+            println!("  Receipt: vaultly receipts show {}", receipt.operation_id);
+        }
+    }
+    match done.state {
+        OperationState::Succeeded => {}
+        OperationState::Submitted => exit(3),
+        _ => exit(1),
     }
 }
 
@@ -5983,10 +6105,15 @@ fn cmd_status(json: bool) {
         .iter()
         .map(|(_, meta)| meta.iter().filter(|m| m.expired).count())
         .sum();
+    let traps_used = traps::used(&mut engine, &ctx);
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
+    let pauses = engine.pauses(&ctx).unwrap_or_else(|e| {
+        eprintln!("{} The record of refused calls: {e}", "✗".red());
+        Vec::new()
+    });
     if json {
-        print_json(&serde_json::json!({
+        let mut report = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "initialized": initialized,
             "unlocked": unlocked,
@@ -6001,9 +6128,14 @@ fn cmd_status(json: bool) {
             "platform": std::env::consts::OS,
             "agentMode": agent_mode(),
             "expiredSecrets": unlocked.then_some(expired),
+            "pausedAgents": pauses,
             "hiddenVaults": scan.hidden,
             "errors": scan.errors_json(),
-        }));
+        });
+        if !ctx.is_agent() {
+            report["trapsUsed"] = serde_json::json!(traps_used.ok());
+        }
+        print_json(&report);
         if !scan.errors.is_empty() {
             exit(1);
         }
@@ -6062,8 +6194,12 @@ fn cmd_status(json: bool) {
     if expired > 0 {
         println!("⚠ {} secret(s) expired — consider rotating", expired);
     }
+    if initialized && !killed {
+        traps::warn(&traps_used);
+    }
     scan.report();
     println!();
+    crate::access::warn_paused(&pauses);
     if !scan.errors.is_empty() {
         exit(1);
     }
@@ -7220,17 +7356,19 @@ fn cmd_audit(
             }
         };
 
-    // Human mode (3.12): when the store unlocks without a prompt (OS
-    // credential store or VAULTLY_MASTER_PASSWORD), also apply the final
-    // scrubber to the displayed entries, on top of the write-time scrub of
+    // Owner (3.12): when the store unlocks without a prompt (OS
+    // credential store or VAULTLY_MASTER_PASSWORD), mark the uses of a trap
+    // and apply the final scrubber to the displayed entries, on top of the
+    // write-time scrub of
     // value-capable fields. Agent mode never unlocks here and relies on that
     // write-time scrub (identifiers are written unscrubbed: 7.12).
     let mut entries = entries;
-    if !agent_mode() {
-        let values = quiet_unlock(&mut engine)
-            .then(|| engine.redaction_values().ok())
-            .flatten();
-        if let Some(values) = values {
+    let reader = reader();
+    if !reader.is_agent() && quiet_unlock(&mut engine) {
+        if let Ok(traps) = traps::used(&mut engine, &reader) {
+            traps::mark_entries(&traps, &mut entries);
+        }
+        if let Ok(values) = engine.redaction_values() {
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             for entry in &mut entries {
                 scrub_audit_entry(entry, &refs);
@@ -8103,6 +8241,12 @@ fn cmd_policy_grant(
         None
     };
     let mut scoped = Vec::new();
+    if operation.needs_named_target() && limits.targets.is_empty() {
+        usage_error(&format!(
+            "{} needs --target neon:<project id>/<branch id>/<role name>: a grant for a whole vault does not count",
+            operation.as_str()
+        ));
+    }
     if !limits.targets.is_empty() || limits.minutes.is_some() {
         scoped = scoped_grants(operation, &mut vaults, &limits);
     }
@@ -8242,11 +8386,22 @@ fn scoped_grants(
             .map(|vault| grant(vault, Vec::new()))
             .collect();
     }
+    if operation.needs_named_target() {
+        let [vault] = vaults.as_slice() else {
+            usage_error("a role needs exactly one --vault: the one with its credentials");
+        };
+        for role in &limits.targets {
+            if let Err(e) = VaultEngine::check_provider_role(role) {
+                usage_error(&e.to_string());
+            }
+        }
+        return vec![grant(vault, limits.targets.clone())];
+    }
     if !matches!(
         operation,
         vaultly_core::Operation::Deploy | vaultly_core::Operation::Run
     ) {
-        usage_error("--target applies to deploy and run only");
+        usage_error("--target applies to deploy, run and provider_rotate only");
     }
     let mut by_vault: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for id in &limits.targets {

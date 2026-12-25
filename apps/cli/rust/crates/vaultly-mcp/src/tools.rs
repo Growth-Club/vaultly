@@ -112,6 +112,18 @@ impl<'a> Args<'a> {
         }
     }
 
+    /// A list of strings.
+    fn texts(&self, name: &str) -> Result<Vec<String>, Failure> {
+        let invalid = || Failure::invalid(format!("Argument '{name}' must be a list of strings."));
+        self.0
+            .get(name)
+            .and_then(Value::as_array)
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(invalid))
+            .collect()
+    }
+
     /// A whole number; integral floats such as `3600.0` are accepted.
     fn number(&self, name: &str) -> Result<Option<u64>, Failure> {
         let Some(value) = self.0.get(name).filter(|v| !v.is_null()) else {
@@ -366,6 +378,7 @@ async fn run(engine: &mut VaultEngine, ctx: &CallerContext, name: &str, raw: &Va
         "github_secret_sync" => github_secret_sync(engine, args, ctx).await,
         "vercel_env_sync" => vercel_env_sync(engine, args, ctx).await,
         "secret_copy" => secret_copy(engine, args, ctx).await,
+        "secret_rotate_provider" => secret_rotate_provider(engine, args, ctx).await,
         _ => Err(Failure::invalid("This tool has no handler.")),
     }
 }
@@ -1705,6 +1718,27 @@ async fn secret_copy(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerCont
         destination.to_string(),
         name.unwrap_or(key),
         environment,
+    ))
+}
+
+async fn secret_rotate_provider(
+    engine: &mut VaultEngine,
+    args: &Args<'_>,
+    ctx: &CallerContext,
+) -> ToolResult {
+    let (vault, role) = (args.required("vaultName")?, args.required("role")?);
+    let done = engine
+        .rotate_at_provider(vault, role, &args.texts("keys")?, ctx)
+        .await?;
+    Ok(Reply::new(
+        done.to_string(),
+        json!({
+            "vault": done.vault,
+            "role": done.role,
+            "replaced": done.replaced,
+            "changedAtProvider": true,
+            "outdatedCopies": done.outdated_copies,
+        }),
     ))
 }
 

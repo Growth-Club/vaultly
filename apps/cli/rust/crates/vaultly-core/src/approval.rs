@@ -186,6 +186,15 @@ impl OperationScope {
             .with_opt("environment", environment)
     }
 
+    /// Resetting a password at its provider and storing the new one in the
+    /// credentials `keys` of the vault. `role` names the provider, such as
+    /// `neon:<project>/<branch>/<role>`.
+    pub fn provider_rotation(vault: &str, role: &str, keys: &[&str]) -> Self {
+        Self::new(Operation::ProviderRotate, vault)
+            .with("destination", role)
+            .with("key", keys.join(", "))
+    }
+
     /// Setting or deleting one Worker secret.
     pub fn worker_secret(vault: &str, action: &str, worker: &str, name: &str) -> Self {
         Self::new(Operation::CfWrite, vault)
@@ -207,6 +216,15 @@ impl OperationScope {
     /// The approved maintenance script, for `run` scopes.
     pub fn script(&self) -> Option<&str> {
         self.params.get("script").map(String::as_str)
+    }
+
+    /// What a grant that is limited to named targets has to name: the
+    /// deployment target, or the role whose password is rotated.
+    pub fn grant_target(&self) -> Option<&str> {
+        match self.operation {
+            Operation::ProviderRotate => self.params.get("destination").map(String::as_str),
+            _ => self.target.as_deref(),
+        }
     }
 
     /// The outbound copy this scope describes, for the sync-rule check.
@@ -317,6 +335,17 @@ impl OperationScope {
                 param("destination"),
                 param("name")
             )],
+            Operation::ProviderRotate => vec![
+                format!(
+                    "Resets the password of {} at the provider: the old one stops working and open connections are dropped",
+                    param("destination")
+                ),
+                format!(
+                    "Stores the new password in {}, without showing it; the previous version stays in the history",
+                    param("key")
+                ),
+                "Everything else that uses the old password needs the new one".into(),
+            ],
             Operation::CfWrite => {
                 let mut effects = vec![format!(
                     "Will {} secret '{}' of {}; Cloudflare cannot give the previous value back",

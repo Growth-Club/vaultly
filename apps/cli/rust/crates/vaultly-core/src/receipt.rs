@@ -30,9 +30,9 @@ pub enum OperationState {
     /// start leaves no receipt; it is read from the log's denial entries.
     Denied,
     /// The log shows it started but holds no outcome: the process ended
-    /// early, it is still running, or the outcome could not be written. In a
-    /// receipt: the provider's answer was lost, so the change may have
-    /// happened.
+    /// early, it is still running, or the outcome could not be written. Or
+    /// the provider's answer was lost, and it did not say afterwards what it
+    /// had done.
     Unknown,
 }
 

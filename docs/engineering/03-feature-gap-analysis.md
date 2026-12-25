@@ -20,14 +20,15 @@ What Vaultly has, what it lacks compared with the products in
 | Area | Features | Evidence |
 |---|---|---|
 | Store | Encrypted vaults, history, rollback, trash, undo of a deleted vault, encrypted backup and check, restore on a new machine, password change, detection of older or returned files | Run. A store made by the real 1.2.4 opens unchanged |
-| Lifetime | Expiry dates, 14-day outlook, what uses a credential, which copies are older, random replacement | Run. Replacement is local; no provider is told |
+| Lifetime | Expiry dates, 14-day outlook, what uses a credential, which copies are older, random replacement, rotation of a password at Neon | Run. Random replacement is local; no provider is told. Neon: Simulated |
 | Agent permissions | Named agents, four profiles, grants for a vault, a target or a time, deny rules, blocking, an explanation for every refusal | Run |
 | Approvals | One exact operation, once or for up to 24 hours, preview, revocation, history, inbox in the CLI and the terminal interface | Run |
-| Agent interface | 44 tools with contracts, two generations of MCP, structured results, resources, setup for eight clients | Run with four real clients, documentation only for the others ([08](08-benchmark-results.md)) |
+| Agent interface | 45 tools with contracts, two generations of MCP, structured results, resources, setup for eight clients | Run with four real clients, documentation only for the others ([08](08-benchmark-results.md)) |
 | Deployments | Pages, Workers, static sites on Netlify, D1 migrations, preflight with next steps, output scan, verification, receipts | Simulated |
 | Copies | GitHub Actions, Vercel, GitLab, Render, Supabase, status of each copy | Simulated |
 | Projects | Manifest with environments, missing keys, comparison | Run |
 | Audit | Hash chain with a keyed head, receipts, filters | Run |
+| Traps | Made-up credentials that warn the owner when an agent uses, changes or deletes one. Agents cannot tell them apart. Uses of the value outside Vaultly are not noticed | Run |
 | Isolation | Container advice; broker for another OS user | Experimental, Linux |
 | Platform | Users, roles, vault names, events; Docker or Cloudflare | Run locally in three builds; no client sends events yet |
 | Platforms | Linux x86-64, macOS on both processors | Linux run; macOS only in the project's CI |
@@ -42,7 +43,8 @@ Ordered by what it would bring to somebody who uses agents today.
 | A provider tried with a real account | Everybody else | High: trust | Low, needs the owner | P0 | Before the next release: one Pages and one Worker deployment |
 | More providers | Doppler and Infisical lead | High | Medium each | P1 | Build five, in the order of [09](09-provider-integrations.md). Netlify, GitLab and Supabase are built, not tried with a real account |
 | Linux ARM64 | gh, uv, age and others | High: cloud machines, Raspberry Pi, ARM laptops | Low | P1 | Built; the first release with it is the real test. It changed the release workflow, so it needs the owner's review |
-| Real rotation at a provider | Infisical (paid), Vault, OpenBao | High | Medium | P1 | Neon first |
+| Real rotation at a provider | Infisical (paid), Vault, OpenBao | High | Medium | P1 | Neon built, simulated only. Next: one rotation with a real account, then the Cloudflare token roll of [09](09-provider-integrations.md) |
+| Stopping an agent that keeps trying | Nobody we found | Medium: a refusal is an answer too ([paper](https://arxiv.org/abs/2604.04035)) | Low | P1 | Built: 20 refusals within 10 minutes pause the agent for 30 minutes. The numbers are a guess and are fixed until people ask |
 | Narrower default permissions for a new store | Varlock and Agent Vault start with nothing allowed | Medium | Low | P1 | Validate: agents may write and trash in every vault today, which is convenient and wider than it has to be |
 | A signed and notarized macOS program | 1Password, gh | Medium: no Gatekeeper warning, and a requirement for Touch ID | Low, costs money | P1 | Owner decides |
 | Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Validate with users: [ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device) |

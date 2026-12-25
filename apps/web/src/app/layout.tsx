@@ -35,7 +35,7 @@ const softwareSchema = {
   sameAs: [REPO_URL],
   offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
   featureList: [
-    "MCP server with 38 agent tools",
+    "MCP server with 43 agent tools",
     "AES-256-GCM local vaults",
     "Policy-scoped operations",
     "Cloudflare Pages and Workers deployment",

@@ -5,8 +5,8 @@
 //! Cloudflare account in memory: Pages projects and deployments, Workers and
 //! their secret names, D1 databases with applied migrations, and R2 buckets.
 //! It also takes the requests that copy a credential to another service, and
-//! holds fictional Netlify sites. It implements only the
-//! requests Vaultly sends and never contacts a real provider, so a workflow
+//! those that reset the password of a Neon role, and holds fictional Netlify
+//! sites. It implements only the requests Vaultly sends and never contacts a real provider, so a workflow
 //! that passes here is evidence about Vaultly's behavior, not the provider's:
 //! where that is not documented, the fake encodes an assumption (partial
 //! project updates are merged, as Wrangler relies on).
@@ -45,7 +45,8 @@ pub struct FakeRequest {
 pub struct FakeFailure {
     pub method: String,
     pub path_contains: String,
-    /// HTTP status; `0` closes the connection without an answer.
+    /// HTTP status; `0` closes the connection without an answer, `1` does
+    /// what was asked and then closes it.
     pub status: u16,
     pub times: usize,
 }
@@ -72,6 +73,40 @@ impl FakeDatabase {
     }
 }
 
+/// The Neon side: one role of one branch.
+pub struct FakeNeon {
+    pub endpoint: String,
+    /// The password that works now. Each reset makes another one.
+    pub password: String,
+    pub resets: usize,
+    /// Status of the operation a reset starts, then of each later check; the
+    /// last entry repeats.
+    pub statuses: Vec<&'static str>,
+    checks: usize,
+    /// Called when a reset has changed the password, before the answer.
+    pub on_reset: Option<Box<dyn Fn() + Send>>,
+}
+
+impl Default for FakeNeon {
+    fn default() -> Self {
+        FakeNeon {
+            endpoint: NEON_ENDPOINT.into(),
+            password: NEON_PASSWORD.into(),
+            resets: 0,
+            statuses: vec!["running", "finished"],
+            checks: 0,
+            on_reset: None,
+        }
+    }
+}
+
+impl FakeNeon {
+    fn operation(&self) -> Value {
+        let status = self.statuses.get(self.checks).or(self.statuses.last());
+        json!({"id": "a07f8772-1877-4da9-a939-3a3ae62d1d8d", "action": "apply_config", "status": status})
+    }
+}
+
 /// The fictional account.
 #[derive(Default)]
 pub struct FakeAccount {
@@ -90,6 +125,7 @@ pub struct FakeAccount {
     /// Variables at the other services, as `gitlab/acme%2Fweb/production/NAME`
     /// or `render/srv-1/NAME`.
     pub copies: BTreeSet<String>,
+    pub neon: FakeNeon,
     /// `latest_stage` (name, status) of a new deployment, then of each later
     /// status check; the last entry repeats. Empty: live immediately.
     pub deployment_stages: Vec<(&'static str, &'static str)>,
@@ -477,6 +513,43 @@ impl FakeAccount {
                 self.vercel_env.insert(format!("{project}/{target}/{name}"));
                 (201, json!({"created": {"key": name, "target": [target]}}))
             }
+            (_, ["api", "v2", "projects", project, ..]) if *project != NEON_PROJECT => {
+                (404, json!({"code": "", "message": "project not found"}))
+            }
+            ("GET", ["api", "v2", "projects", _, "branches", NEON_BRANCH, "endpoints"]) => {
+                let id = &self.neon.endpoint;
+                let host = format!("{id}.eu-central-1.aws.neon.tech");
+                (200, json!({"endpoints": [{"id": id, "host": host}]}))
+            }
+            (
+                "POST",
+                ["api", "v2", "projects", _, "branches", NEON_BRANCH, "roles", NEON_ROLE, "reset_password"],
+            ) => {
+                self.neon.resets += 1;
+                self.neon.checks = 0;
+                self.neon.password = format!("{NEON_NEW_PASSWORD}{}", self.neon.resets);
+                if let Some(then) = &self.neon.on_reset {
+                    then();
+                }
+                (
+                    200,
+                    json!({
+                        "role": {"name": NEON_ROLE, "password": self.neon.password, "protected": false},
+                        "operations": [self.neon.operation()],
+                    }),
+                )
+            }
+            (
+                "GET",
+                ["api", "v2", "projects", _, "branches", NEON_BRANCH, "roles", NEON_ROLE, "reveal_password"],
+            ) => (200, json!({"password": self.neon.password})),
+            ("GET", ["api", "v2", "projects", _, "operations", _]) => {
+                self.neon.checks += 1;
+                (200, json!({"operation": self.neon.operation()}))
+            }
+            (_, ["api", "v2", "projects", ..]) => {
+                (404, json!({"code": "", "message": "role not found"}))
+            }
             ("PUT", ["api", "v4", "projects", project, "variables", name]) => {
                 let request = json_body();
                 let scope = request["filter"]["environment_scope"].as_str();
@@ -620,6 +693,10 @@ async fn serve(mut socket: TcpStream, account: Arc<Mutex<FakeAccount>>) {
         });
         match account.take_failure(&method, &path) {
             Some(0) => return,
+            Some(1) => {
+                account.answer(&method, &path, &body);
+                return;
+            }
             Some(status) => (
                 status,
                 json!({"success": false, "errors": [{"code": 1, "message": "simulated failure"}]}),
@@ -672,6 +749,15 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, String)> {
 pub const PASSWORD: &str = "acme-demo-master-password";
 pub const STAGING: &str = "acme-staging";
 pub const PRODUCTION: &str = "acme-production";
+
+/// The role in [`FakeNeon`].
+pub const NEON_PROJECT: &str = "acme-orders-12345678";
+pub const NEON_BRANCH: &str = "br-acme-main-87654321";
+pub const NEON_ROLE: &str = "orders_owner";
+pub const NEON_ENDPOINT: &str = "ep-acme-orders-24681357";
+const NEON_PASSWORD: &str = "fake-npg-old-6Yt4Re2Wq9";
+/// Start of every password that a reset makes.
+pub const NEON_NEW_PASSWORD: &str = "fake-npg/new@7Uj5Hg3Fd1-";
 
 /// Every credential of the [`Workspace`]: vault, name, fictional value and
 /// days until it expires. Account ids are not secret; every other value is a
@@ -726,6 +812,13 @@ pub const CREDENTIALS: &[(&str, &str, &str, Option<i64>)] = &[
         PRODUCTION,
         "NETLIFY_AUTH_TOKEN",
         "fake-netlify-6Hn4Jb2Vd9Qs",
+        None,
+    ),
+    (PRODUCTION, "NEON_API_KEY", "fake-neon-5Tg7Yh9Uj2Ik", None),
+    (
+        PRODUCTION,
+        "ORDERS_DATABASE_URL",
+        "postgresql://orders_owner:fake-npg-old-6Yt4Re2Wq9@ep-acme-orders-24681357-pooler.eu-central-1.aws.neon.tech/orders?sslmode=require",
         None,
     ),
 ];
@@ -975,6 +1068,10 @@ pub fn example_arguments(tool: &str) -> Value {
             "sourceVault": PRODUCTION, "sourceKey": key,
             "destination": "gitlab:acme/web", "environment": "production",
         }),
+        "secret_rotate_provider" => about(json!({
+            "role": format!("neon:{NEON_PROJECT}/{NEON_BRANCH}/{NEON_ROLE}"),
+            "keys": ["ORDERS_DATABASE_URL"],
+        })),
         "approval_request" => json!({
             "tool": "deploy_target", "arguments": { "targetId": "acme-web" }, "reason": "release",
         }),

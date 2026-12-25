@@ -280,6 +280,21 @@ impl VaultEngine {
         Self::uses(&targets, &copies, vault, key)
     }
 
+    /// Copies of `keys` that Vaultly made and that are therefore older than
+    /// the vault, now that these credentials have just changed.
+    pub(super) fn outdated_copies(
+        &mut self,
+        ctx: &CallerContext,
+        vault: &str,
+        keys: &[String],
+    ) -> Vec<Dependent> {
+        self.known_copies(ctx, &[vault.to_string()])
+            .into_iter()
+            .filter(|copy| copy.last_copied_at.is_some() && keys.contains(&copy.key))
+            .map(|copy| copy.destination)
+            .collect()
+    }
+
     /// Expiry, age and dependents of every credential the caller may see,
     /// the most urgent first. `vault` limits it to one vault.
     pub fn credential_health(
