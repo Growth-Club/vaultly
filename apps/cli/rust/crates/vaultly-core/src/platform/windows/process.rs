@@ -152,13 +152,34 @@ pub fn without_terminal(command: &mut std::process::Command) {
     command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
 }
 
-/// Whether this program can open the program `id` to read its memory.
+/// Whether an ordinary program of this user can open the program `id` to read
+/// its memory. An administrator's right to debug every program does not count,
+/// so this program gives its privileges up first.
 #[cfg(any(test, feature = "insecure-test-kdf"))]
 pub fn can_read_memory(id: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_READ};
-    // SAFETY: a handle that is returned is closed and not used otherwise.
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{AdjustTokenPrivileges, TOKEN_ADJUST_PRIVILEGES};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_VM_READ};
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process handle needs no closing. `token` and the handle of
+    // the other process are closed once and not used after that.
     unsafe {
+        super::check(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES,
+            &mut token,
+        ))
+        .expect("open the token");
+        let given_up = super::check(AdjustTokenPrivileges(
+            token,
+            1,
+            null(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ));
+        CloseHandle(token);
+        given_up.expect("give the privileges up");
         let process = OpenProcess(PROCESS_VM_READ, 0, id);
         !process.is_null() && CloseHandle(process) != 0
     }

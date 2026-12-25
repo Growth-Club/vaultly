@@ -134,6 +134,9 @@ pub fn child_env() -> Vec<(&'static str, OsString)> {
     let mut env: Vec<(&str, OsString)> = vec![
         ("OS", "Windows_NT".into()),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".into()),
+        // Otherwise `cmd.exe` runs a `node.exe` of the project before the
+        // trusted one.
+        ("NoDefaultCurrentDirectoryInExePath", "1".into()),
     ];
     if let Some(windows) = windows_dir() {
         if let Some(std::path::Component::Prefix(drive)) = windows.components().next() {

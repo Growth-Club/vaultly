@@ -69,7 +69,7 @@ fn the_memory_of_a_running_server_is_closed() {
         .env("VAULTLY_MASTER_PASSWORD", "made-up-password")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
     // Its first answer comes after it closed itself.
