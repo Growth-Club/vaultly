@@ -21,9 +21,9 @@ export default function Docs() {
         },
         {
           id: "initialize", title: "Initialize your vault",
-          body: "Create a master password, then approve owner operations by typing it again, then store it in your OS credential store so the agent can unlock the vault. Run the three commands in this order; if you accepted the credential-store question during init, the last command simply stores it again. If you already have a vault, skip init and keep your existing store.",
-          code: "VAULTLY_HUMAN_MODE=1 vaultly init\nVAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly keychain store",
-          result: <>The approval lasts 15 minutes; run <code>human approve</code> again when a later owner command asks for it. On Linux, <code>keychain store</code> asks you to opt in after a warning: other programs running as your OS user can read a stored master password. See the <Link href="/security/#master-password">security model</Link>.</>,
+          body: "Create a master password, then store it in your OS credential store so that the agent can unlock the vault. If you accepted the credential-store question during init, the second command stores it again. If you already have a vault, skip init and keep your existing store.",
+          code: "VAULTLY_HUMAN_MODE=1 vaultly init\nVAULTLY_HUMAN_MODE=1 vaultly keychain store",
+          result: <>Owner commands ask for the master password. On Linux, <code>keychain store</code> asks you to opt in after a warning: other programs running as your OS user can read a stored master password. See the <Link href="/security/#master-password">security model</Link>.</>,
         },
         {
           id: "sample-key", title: "List a sample key",
