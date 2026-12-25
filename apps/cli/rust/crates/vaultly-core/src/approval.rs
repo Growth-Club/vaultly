@@ -58,6 +58,11 @@ const MAX_SCOPE_FIELD_BYTES: usize = 512;
 /// bound to it; approvals for a time window are not, because the owner chose
 /// to let the agent iterate on the same target.
 const REVISION: &str = "revision";
+/// Marks a deployment through a broker: the agent's own OS user made the
+/// build, and Vaultly only received the files.
+const BUILT_BY: &str = "builtBy";
+/// In place of [`REVISION`] there: the commit is what the agent says it is.
+const CLAIMED_REVISION: &str = "claimedRevision";
 
 /// Everything that makes one operation different from another. Two requests
 /// are the same operation only when every field is equal.
@@ -97,12 +102,43 @@ impl OperationScope {
 
     /// Deploying a registered target.
     pub fn deploy(target: &DeploymentTarget) -> Self {
-        Self::for_target(Operation::Deploy, target).with("command", &target.build_command)
+        Self::for_target(Operation::Deploy, target)
+            .with("command", &target.build_command)
+            .at_revision(target)
+    }
+
+    /// Deploying a build that the agent's own OS user made and handed over.
+    /// Nothing in the repository is read: `revision` is the agent's claim.
+    pub fn handed_over(target: &DeploymentTarget, revision: Option<&str>) -> Self {
+        Self::for_target(Operation::Deploy, target)
+            .with("command", &target.build_command)
+            .with(BUILT_BY, "agent")
+            .with_opt(CLAIMED_REVISION, revision)
+    }
+
+    /// The same operation on `target` as it is registered and checked out now.
+    pub(crate) fn again(&self, target: &DeploymentTarget) -> Self {
+        match self.script() {
+            Some(script) => Self::exec(target, script),
+            None if self.params.contains_key(BUILT_BY) => {
+                let claimed = self.params.get(CLAIMED_REVISION);
+                Self::handed_over(target, claimed.map(String::as_str))
+            }
+            None => Self::deploy(target),
+        }
     }
 
     /// Running one approved maintenance script against a target.
     pub fn exec(target: &DeploymentTarget, script: &str) -> Self {
-        Self::for_target(Operation::Run, target).with("script", script)
+        Self::for_target(Operation::Run, target)
+            .with("script", script)
+            .at_revision(target)
+    }
+
+    /// Add the commit that is checked out. Reads the repository.
+    fn at_revision(self, target: &DeploymentTarget) -> Self {
+        let revision = repository_revision(Path::new(&target.project_dir));
+        self.with_opt(REVISION, revision.as_deref())
     }
 
     fn for_target(operation: Operation, target: &DeploymentTarget) -> Self {
@@ -128,11 +164,7 @@ impl OperationScope {
             .with_opt("site", target.site_id.as_deref())
             .with("directory", &target.project_dir)
             .with_opt("branch", target.branch.as_deref())
-            .with("targetMetadata", digest)
-            .with_opt(
-                REVISION,
-                repository_revision(Path::new(&target.project_dir)).as_deref(),
-            );
+            .with("targetMetadata", digest);
         if target.allow_create {
             scope = scope.with("mayCreateResources", "true");
         }
@@ -276,6 +308,11 @@ impl OperationScope {
         self.params.get(REVISION).map(String::as_str)
     }
 
+    /// The commit an agent says it built, for a build that it hands over.
+    pub(crate) fn claimed_revision(&self) -> Option<&str> {
+        self.params.get(CLAIMED_REVISION).map(String::as_str)
+    }
+
     /// What would happen at the provider or outside this machine, in plain
     /// words for the owner's review.
     pub fn side_effects(&self) -> Vec<String> {
@@ -284,11 +321,20 @@ impl OperationScope {
         let files = "Uses the files as they are at that moment, uncommitted changes included";
         match self.operation {
             Operation::Deploy => {
-                let mut effects = vec![format!(
-                    "Runs `{}` in {}, without credentials",
-                    param("command"),
-                    param("directory"),
-                )];
+                let handed_over = self.params.contains_key(BUILT_BY);
+                let mut effects = vec![if handed_over {
+                    format!(
+                        "Takes finished files from the agent, which is to build them with `{}` in {}",
+                        param("command"),
+                        param("directory"),
+                    )
+                } else {
+                    format!(
+                        "Runs `{}` in {}, without credentials",
+                        param("command"),
+                        param("directory"),
+                    )
+                }];
                 effects.push(if param("provider") == "cloudflare-worker" {
                     format!(
                         "Runs the repository's deploy step for Cloudflare Worker '{}', with the scoped Cloudflare credentials",
@@ -310,7 +356,15 @@ impl OperationScope {
                         param("project")
                     )
                 });
-                effects.push(files.into());
+                effects.push(if handed_over {
+                    let commit = match self.params.get(CLAIMED_REVISION) {
+                        Some(commit) => format!("commit {commit}"),
+                        None => "a commit it did not name".into(),
+                    };
+                    format!("Vaultly cannot check what the files were built from. That it is {commit} is the agent's statement")
+                } else {
+                    files.into()
+                });
                 if self.params.contains_key("mayCreateResources") {
                     effects.push(
                         "May create the project and the D1/R2 storage its Wrangler config declares"
@@ -391,7 +445,7 @@ impl OperationScope {
         let names: std::collections::BTreeSet<&String> =
             self.params.keys().chain(other.params.keys()).collect();
         for name in names {
-            if ignore_revision && name == REVISION {
+            if ignore_revision && [REVISION, CLAIMED_REVISION].contains(&name.as_str()) {
                 continue;
             }
             diff(

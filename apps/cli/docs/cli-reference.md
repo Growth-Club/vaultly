@@ -716,7 +716,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
 | `vaultly health` | Show expired and expiring credentials, and what uses each one |
 | `vaultly broker serve` | Serve MCP on a socket. Run it as the user that owns the store |
-| `vaultly broker connect` | Join an agent's MCP client (stdio) to a broker |
+| `vaultly broker connect` | Join an agent's MCP client (stdio) to a broker. Builds here what the agent deploys |
 | `vaultly demo` | Watch agents and an owner work on a made-up project (nothing real is touched) |
 | `vaultly project init` | Write a vaultly.json that names each environment's vault |
 | `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |

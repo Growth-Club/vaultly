@@ -112,6 +112,10 @@ description next to it.
   unless the owner says otherwise, 24 at most. Revoking it stops a running operation at its
   next step. Uses and revocations are in the audit log, so an older copy of the
   approvals file does not bring an approval back.
+- **What is only claimed**: through the broker, the agent builds. The approval then
+  describes finished files from the agent, the config digest is checked, and the commit
+  appears as `claimedRevision`, the agent's statement. Such an approval does not cover an
+  ordinary deploy, nor the other way round.
 - **What it can cover**: `deploy`, `run`, `cf_write` for Worker secrets,
   `github_sync`, `secret_sync`, `provider_rotate` and `export_encrypted`. Never reading a value, deleting a
   vault or administration.
@@ -155,6 +159,9 @@ Two decisions behind this:
   the working tree, because running `git` in a repository that an agent can edit runs
   what its configuration names.
 - **The MCP identity is selected, not proven**, except behind the broker.
+- **What a build was made from**, when it comes through the broker. The agent can send
+  any files. `deploy` then means that it may publish what it likes on that one site,
+  except stored values that the search finds.
 - **The preflight and the deploy are two moments.** What the provider changes in
   between is caught only as far as the deploy checks it again.
 - **The provider decides in the end.** A token that can do more than the target needs

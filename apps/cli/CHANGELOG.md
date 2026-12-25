@@ -34,6 +34,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Deployments through the experimental broker** (Linux) for Pages projects and
+  static Netlify sites. `vaultly broker connect` builds as the agent's user and
+  sends the finished files. The broker opens nothing in the repository: it checks
+  a private copy and uploads that. Which commit was built is the agent's
+  statement, and the approval and the receipt say so (`builtBy`,
+  `claimedRevision`). Workers and maintenance scripts stay refused
+  ([limits](docs/threat-model.md#a-deployment-through-the-broker)). Tested against
+  a simulated provider only. Both sides need this version.
 - **Approve on a phone.** `vaultly phone pair` pairs a phone with a one-time link,
   and `vaultly phone serve` serves a page that lists what agents ask for. You
   approve with a fingerprint, a face or the phone's code. The phone signs the
@@ -89,6 +97,12 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   minutes.** `vaultly status`, `health`, `agent list` and the interactive
   terminal tell the owner, who can end the pause with `vaultly agent unblock` or
   stop the agent for good with `vaultly agent block`.
+
+### Fixed
+
+- Through the broker, `approval_request` for a deploy or a script made the broker
+  read files of the agent's repository as the user that owns the store. It now
+  opens none, and refuses requests for tools it does not offer.
 
 ## [1.3.0] - 2026-12-25
 

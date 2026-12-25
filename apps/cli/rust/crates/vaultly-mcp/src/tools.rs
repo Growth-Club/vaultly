@@ -7,6 +7,7 @@
 
 use serde_json::{json, Map, Value};
 use vaultly_core::capability::{self, Capability, Category};
+use vaultly_core::engine::handover::Handover;
 use vaultly_core::engine::{
     printable_ident, Access, ApprovalRequested, OwnerPolicyStatus, StorageResource,
 };
@@ -18,7 +19,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     master_password_on_demand, read_export_file, safe_export_path_in, write_export_file,
-    SERVER_VERSION, SESSION_TTL_MINUTES,
+    NOT_OFFERED_BY_BROKER, SERVER_VERSION, SESSION_TTL_MINUTES,
 };
 
 /// Largest `entriesJson` accepted by `vault_import`, and its entry cap.
@@ -189,16 +190,33 @@ impl<'a> Args<'a> {
     }
 }
 
+/// Where the files are that a call is about.
+pub(crate) enum Repository {
+    /// Within reach of this process, which runs as the caller's user.
+    Here,
+    /// With the agent, behind a broker. Nothing is read from there; this is
+    /// what the agent's side sent along.
+    Elsewhere(Handover),
+}
+
+/// A failed call without anything but its message and code.
+#[cfg(unix)]
+pub(crate) fn failure(error: &VaultError) -> Value {
+    let (code, text) = (error.code(), format!("✗ {error} (code: {})", error.code()));
+    json!({ "content": [text_item(&text)], "isError": true, "code": code })
+}
+
 /// Run one tool and build its MCP result (before the redaction boundary).
 pub(crate) async fn call_tool(
     engine: &mut VaultEngine,
     ctx: &CallerContext,
     name: &str,
     args: &Value,
+    repository: &Repository,
 ) -> Value {
     // Leftovers of an earlier call must not explain this one.
     let _ = (engine.take_last_denial(), engine.take_last_receipt());
-    let result = run(engine, ctx, name, args).await;
+    let result = run(engine, ctx, name, args, repository).await;
     let receipt = engine.take_last_receipt();
     match result {
         Ok(mut reply) => {
@@ -264,7 +282,13 @@ fn receipt_line(receipt: &Receipt) -> String {
     line
 }
 
-async fn run(engine: &mut VaultEngine, ctx: &CallerContext, name: &str, raw: &Value) -> ToolResult {
+async fn run(
+    engine: &mut VaultEngine,
+    ctx: &CallerContext,
+    name: &str,
+    raw: &Value,
+    repository: &Repository,
+) -> ToolResult {
     let Some(tool) = capability::find(name) else {
         return Err(
             match capability::RETIRED_TOOLS.iter().find(|(n, _)| *n == name) {
@@ -306,7 +330,7 @@ async fn run(engine: &mut VaultEngine, ctx: &CallerContext, name: &str, raw: &Va
             ))
         }
         "vault_unlock" => vault_unlock(engine, ctx),
-        "approval_request" => approval_request(engine, args, ctx),
+        "approval_request" => approval_request(engine, args, ctx, repository),
         "approval_list" => approval_list(engine, ctx),
         "approval_cancel" => {
             let record = engine.cancel_approval(ctx, args.required("id")?)?;
@@ -352,10 +376,14 @@ async fn run(engine: &mut VaultEngine, ctx: &CallerContext, name: &str, raw: &Va
         "cf_secrets" => cf_secrets(engine, args, ctx).await,
         "deploy_targets" => deploy_targets(engine, ctx),
         "deploy_target_adopt" => deploy_target_adopt(engine, args, ctx).await,
-        "deploy_target_preflight" => deploy_target_preflight(engine, args, ctx).await,
+        "deploy_target_preflight" => deploy_target_preflight(engine, args, ctx, repository).await,
         "deploy_target" => {
             let target = target(engine, args, ctx)?;
-            let result = json!(engine.deploy_target(&target, ctx).await?);
+            let result = json!(match repository {
+                Repository::Here => engine.deploy_target(&target, ctx).await?,
+                Repository::Elsewhere(handover) =>
+                    engine.deploy_handed_over(&target, handover, ctx).await?,
+            });
             Ok(
                 Reply::new(result.to_string(), json!({ "deployment": result }))
                     .legacy("deployment", result),
@@ -1190,7 +1218,12 @@ fn vault_unlock(engine: &mut VaultEngine, ctx: &CallerContext) -> ToolResult {
     }
 }
 
-fn approval_request(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext) -> ToolResult {
+fn approval_request(
+    engine: &mut VaultEngine,
+    args: &Args<'_>,
+    ctx: &CallerContext,
+    repository: &Repository,
+) -> ToolResult {
     let tool = args.required("tool")?;
     let call = match args.0.get("arguments") {
         Some(call @ Value::Object(_)) => call,
@@ -1203,7 +1236,18 @@ fn approval_request(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerConte
     if let Some(tool) = capability::find(tool) {
         refuse_unknown_arguments(tool, call)?;
     }
-    let scope = engine.call_scope(ctx, tool, call)?;
+    let scope = match repository {
+        Repository::Elsewhere(_) if NOT_OFFERED_BY_BROKER.contains(&tool) => {
+            return Err(Failure::invalid(format!(
+                "A broker does not offer {tool}, so an approval would not help. Ask the owner to do it."
+            )))
+        }
+        Repository::Elsewhere(handover) if tool == "deploy_target" => {
+            let target = target(engine, &Args(call), ctx)?;
+            engine.handed_over_scope(&target, handover.revision.as_deref(), ctx)?
+        }
+        _ => engine.call_scope(ctx, tool, call)?,
+    };
     match engine.request_approval(ctx, scope, args.text("reason")?)? {
         ApprovalRequested::NotNeeded(decision) => Ok(Reply::new(
             format!("No approval needed: {} Call {tool} now.", decision.reason),
@@ -1662,9 +1706,15 @@ async fn deploy_target_preflight(
     engine: &mut VaultEngine,
     args: &Args<'_>,
     ctx: &CallerContext,
+    repository: &Repository,
 ) -> ToolResult {
     let target = target(engine, args, ctx)?;
-    let result = engine.preflight_target(&target, ctx).await?;
+    let result = match repository {
+        Repository::Here => engine.preflight_target(&target, ctx).await?,
+        Repository::Elsewhere(handover) => {
+            engine.preflight_handed_over(&target, handover, ctx).await?
+        }
+    };
     let data = json!(result);
     // An inconclusive preflight is an error, never "nothing pending".
     if !result.complete {
