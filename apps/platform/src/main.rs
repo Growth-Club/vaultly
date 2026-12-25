@@ -15,8 +15,9 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::GracefulShutdown,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fmt::Display,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -50,6 +51,9 @@ struct Me {
 struct Event {
     ts: u64,
     label: String,
+    /// The id a CLI gave the event it sent. Absent for `/v1/admin/record`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_id: Option<String>,
 }
 
 /// An event as returned by `/v1/admin/events`: `id` is its 1-based position in
@@ -66,6 +70,33 @@ struct RecordRequest {
     label: Option<String>,
 }
 
+/// The body of `/v1/admin/receipts`: what a CLI says about finished
+/// operations. A field that is not listed here is refused, not ignored, so
+/// that nothing else can be sent by mistake.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentEvents {
+    events: Vec<SentEvent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentEvent {
+    /// Chosen by the CLI. An id that is already in the log is not added again.
+    id: String,
+    /// When the operation ended, in seconds.
+    ts: u64,
+    label: String,
+}
+
+/// How many of the sent events are new, and how many were here already.
+#[derive(Serialize)]
+struct Receipts {
+    recorded: usize,
+    known: usize,
+}
+
+const MAX_SENT_EVENTS: usize = 100;
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_PAGE: u64 = 100;
@@ -210,6 +241,24 @@ fn label_is_valid(label: &str) -> bool {
     !label.is_empty() && label.len() <= MAX_LABEL_BYTES && !label.chars().any(|c| c.is_control())
 }
 
+fn sent_id_is_valid(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn parse_sent_events(body: serde_json::Value) -> Option<Vec<SentEvent>> {
+    let SentEvents { events } = serde_json::from_value(body).ok()?;
+    let valid = (1..=MAX_SENT_EVENTS).contains(&events.len())
+        && events.iter().all(|event| {
+            sent_id_is_valid(&event.id)
+                && event.ts <= MAX_SAFE_INTEGER
+                && label_is_valid(&event.label)
+        });
+    valid.then_some(events)
+}
+
 fn authenticate(tokens: &Tokens, header: Option<&str>) -> Option<Role> {
     let provided = bearer_token(header)?;
     if tokens.admin.as_deref().is_some_and(|expected| {
@@ -246,20 +295,52 @@ impl EventStore {
 
     fn append(&self, label: &str) -> Result<(), std::io::Error> {
         let _guard = self.guard();
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let event = Event {
+        self.write(&[Event {
             ts,
             label: label.to_string(),
-        };
-        let mut line = serde_json::to_string(&event)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        line.push('\n');
+            sent_id: None,
+        }])
+    }
+
+    /// Adds the events whose id is not in the log yet, and returns how many
+    /// those were.
+    fn append_sent(&self, sent: Vec<SentEvent>) -> Result<usize, std::io::Error> {
+        let _guard = self.guard();
+        let mut known = HashSet::new();
+        self.read(|_, event| {
+            known.extend(event.sent_id);
+            true
+        })?;
+        let new: Vec<Event> = sent
+            .into_iter()
+            .filter(|event| known.insert(event.id.clone()))
+            .map(|event| Event {
+                ts: event.ts,
+                label: event.label,
+                sent_id: Some(event.id),
+            })
+            .collect();
+        if !new.is_empty() {
+            self.write(&new)?;
+        }
+        Ok(new.len())
+    }
+
+    /// Appends to the log. The caller holds the lock.
+    fn write(&self, events: &[Event]) -> Result<(), std::io::Error> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lines = String::new();
+        for event in events {
+            lines += &serde_json::to_string(event)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            lines.push('\n');
+        }
         let mut options = OpenOptions::new();
         options.read(true).create(true).append(true);
         #[cfg(unix)]
@@ -269,32 +350,46 @@ impl EventStore {
         }
         let mut file = options.open(&self.path)?;
         repair_tail(&mut file)?;
-        // One write per event: a crash can no longer separate an event from
-        // its newline.
-        file.write_all(line.as_bytes())?;
+        // One write: a crash can no longer separate an event from its newline.
+        file.write_all(lines.as_bytes())?;
         file.sync_data()
     }
 
-    /// Bounded, streaming read: skips `skip` events and returns at most
-    /// `limit`, stopping once the page is full. Every line up to the end of the
-    /// page must parse (tamper evidence); only an unterminated final line, the
-    /// trace of an interrupted append, is ignored.
+    /// Skips `skip` events and returns at most `limit`, stopping once the page
+    /// is full.
     fn list_page(&self, skip: u64, limit: usize) -> Result<Vec<ListedEvent>, std::io::Error> {
         let _guard = self.guard();
+        let mut events = Vec::new();
+        self.read(|id, event| {
+            if id > skip {
+                events.push(ListedEvent {
+                    id,
+                    ts: event.ts,
+                    label: event.label,
+                });
+            }
+            events.len() < limit
+        })?;
+        Ok(events)
+    }
+
+    /// Streaming read, until `visit` returns false. Every line up to there must
+    /// parse (tamper evidence); only an unterminated final line, the trace of
+    /// an interrupted append, is ignored. The caller holds the lock.
+    fn read(&self, mut visit: impl FnMut(u64, Event) -> bool) -> Result<(), std::io::Error> {
         let file = match File::open(&self.path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
         let mut reader = BufReader::new(file);
-        let mut events = Vec::new();
         let mut line = Vec::new();
         let mut line_number = 0u64;
         let mut id = 0u64;
-        while events.len() < limit {
+        loop {
             line.clear();
             if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
-                break;
+                return Ok(());
             }
             line_number += 1;
             if line.trim_ascii().is_empty() {
@@ -307,15 +402,10 @@ impl EventStore {
                 )
             })?;
             id += 1;
-            if id > skip {
-                events.push(ListedEvent {
-                    id,
-                    ts: event.ts,
-                    label: event.label,
-                });
+            if !visit(id, event) {
+                return Ok(());
             }
         }
-        Ok(events)
     }
 }
 
@@ -512,17 +602,20 @@ async fn admin_events(
     }
 }
 
+async fn read_json<T: DeserializeOwned>(body: Body) -> Result<T, (StatusCode, &'static str)> {
+    let bytes = to_bytes(body, MAX_BODY_BYTES)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "request body too large"))?;
+    serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "invalid JSON body"))
+}
+
 async fn admin_record(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     if let Some(response) = require_admin(authenticate(&state.tokens, auth_header(&headers))) {
         return response;
     }
-    let bytes = match to_bytes(body, MAX_BODY_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
-    };
-    let payload: RecordRequest = match serde_json::from_slice(&bytes) {
+    let payload: RecordRequest = match read_json(body).await {
         Ok(payload) => payload,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON body").into_response(),
+        Err(refusal) => return refusal.into_response(),
     };
     let label = payload.label.unwrap_or_default();
     if !label_is_valid(&label) {
@@ -532,6 +625,31 @@ async fn admin_record(State(state): State<AppState>, headers: HeaderMap, body: B
     let store = state.store.clone();
     match tokio::task::spawn_blocking(move || store.append(&label)).await {
         Ok(Ok(())) => (StatusCode::CREATED, "recorded").into_response(),
+        Ok(Err(e)) => internal_error("event store append failed", &e),
+        Err(e) => internal_error("event store append task failed", &e),
+    }
+}
+
+/// Finished operations, as `vaultly platform send` reports them.
+async fn admin_receipts(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    if let Some(response) = require_admin(authenticate(&state.tokens, auth_header(&headers))) {
+        return response;
+    }
+    let body = match read_json(body).await {
+        Ok(body) => body,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Some(events) = parse_sent_events(body) else {
+        return (StatusCode::BAD_REQUEST, "invalid events").into_response();
+    };
+    let sent = events.len();
+    let store = state.store.clone();
+    match tokio::task::spawn_blocking(move || store.append_sent(events)).await {
+        Ok(Ok(recorded)) => Json(Receipts {
+            recorded,
+            known: sent - recorded,
+        })
+        .into_response(),
         Ok(Err(e)) => internal_error("event store append failed", &e),
         Err(e) => internal_error("event store append task failed", &e),
     }
@@ -556,6 +674,7 @@ fn app(state: AppState) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/admin/events", get(admin_events))
         .route("/v1/admin/record", post(admin_record))
+        .route("/v1/admin/receipts", post(admin_receipts))
         .with_state(state)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -802,17 +921,15 @@ mod tests {
         send(app, Method::GET, uri, authorization.as_deref(), None).await
     }
 
-    async fn record(app: &Router, token: &str, body: &[u8]) -> StatusCode {
+    async fn post_to(app: &Router, uri: &str, token: &str, body: &[u8]) -> (StatusCode, String) {
         let authorization = format!("Bearer {token}");
-        send(
-            app,
-            Method::POST,
-            "/v1/admin/record",
-            Some(&authorization),
-            Some(body.to_vec()),
-        )
-        .await
-        .0
+        let body = Some(body.to_vec());
+        let (status, _, answer) = send(app, Method::POST, uri, Some(&authorization), body).await;
+        (status, answer)
+    }
+
+    async fn record(app: &Router, token: &str, body: &[u8]) -> StatusCode {
+        post_to(app, "/v1/admin/record", token, body).await.0
     }
 
     #[test]
@@ -1196,6 +1313,75 @@ mod tests {
         );
         let (_, _, body) = get(&app, "/v1/status", Some("test-viewer")).await;
         assert!(body.contains(r#""persistence":true"#), "{body}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn router_takes_a_receipt_once_and_no_other_field() {
+        let dir = test_dir("receipts");
+        let app = test_app(&dir);
+        let sent = |token: &'static str, body: String| {
+            let app = app.clone();
+            async move { post_to(&app, "/v1/admin/receipts", token, body.as_bytes()).await }
+        };
+        let event =
+            |id: &str| format!(r#"{{"id":"{id}","ts":1700000000,"label":"owner: deploy"}}"#);
+        let body = |events: &[String]| format!(r#"{{"events":[{}]}}"#, events.join(","));
+
+        for (token, status) in [
+            ("wrong", StatusCode::UNAUTHORIZED),
+            ("test-viewer", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(sent(token, body(&[event("op_00000001")])).await.0, status);
+        }
+        for bad in [
+            body(&[]),
+            body(&vec![event("op_00000001"); MAX_SENT_EVENTS + 1]),
+            body(&[event("short")]),
+            body(&[event("op_0000/0001")]),
+            event("op_00000001"),
+            r#"{"events":[{"id":"op_00000001","ts":-1,"label":"x"}]}"#.into(),
+            r#"{"events":[{"id":"op_00000001","ts":1,"label":"two\nlines"}]}"#.into(),
+            r#"{"events":[{"id":"op_00000001","ts":1,"label":"x","value":"y"}]}"#.into(),
+            r#"{"events":[{"id":"op_00000001","ts":1,"label":"x"}],"value":"y"}"#.into(),
+        ] {
+            let (status, answer) = sent("test-admin", bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(answer, "invalid events", "{bad}");
+        }
+        assert!(!dir.exists(), "a refused request wrote something");
+
+        assert_eq!(
+            record(&app, "test-admin", br#"{"label":"manual"}"#).await,
+            201
+        );
+        let both = body(&[event("op_00000001"), event("op_00000002")]);
+        let (status, answer) = sent("test-admin", both.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer, r#"{"recorded":2,"known":0}"#);
+        // Again, also twice in one request, and after a restart.
+        let app = test_app(&dir);
+        let again = body(&[
+            event("op_00000002"),
+            event("op_00000003"),
+            event("op_00000003"),
+        ]);
+        for (request, expected) in [
+            (both, r#"{"recorded":0,"known":2}"#),
+            (again, r#"{"recorded":1,"known":2}"#),
+        ] {
+            let sent = post_to(&app, "/v1/admin/receipts", "test-admin", request.as_bytes()).await;
+            assert_eq!(sent.1, expected);
+        }
+        let events = EventStore::new(&dir).list_page(0, 10).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            (events[1].ts, &*events[1].label),
+            (1_700_000_000, "owner: deploy")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -38,8 +38,9 @@ function fakeD1() {
             return { success: true, meta: { changes: 1 } };
           }
           if (sql.startsWith("INSERT INTO audit_events")) {
-            const [eventId, ts, label] = args;
-            if (!audit.some((event) => event.eventId === eventId)) audit.push({ eventId, ts, label });
+            for (const { id: eventId, ts, label } of JSON.parse(args[0])) {
+              if (!audit.some((event) => event.eventId === eventId)) audit.push({ eventId, ts, label });
+            }
             return { success: true, meta: { changes: 1 } };
           }
           throw new Error("unexpected D1 run: " + sql);
@@ -215,5 +216,17 @@ export default {
         Number.isInteger(db._audit[0].ts),
       "audit event mirrored to D1",
     );
+
+    // Receipts that a CLI sends: each id counts once, and D1 gets the new ones.
+    const receipt = (id) => ({ id, ts: 1_700_000_000, label: "owner: deploy" });
+    const send = async (...ids) => {
+      const body = JSON.stringify({ events: ids.map(receipt) });
+      const response = await call("/v1/admin/receipts", admin, { method: "POST", body }, withDb);
+      check(response.status === 200, "receipts");
+      return JSON.stringify(await response.json());
+    };
+    check((await send("op_00000001", "op_00000002")) === '{"recorded":2,"known":0}', "new receipts");
+    check((await send("op_00000002", "op_00000003", "op_00000003")) === '{"recorded":1,"known":2}', "repeated receipts");
+    check(db._audit.length === 4 && db._audit[3].ts === 1_700_000_000, "only new receipts mirrored to D1");
   },
 };
