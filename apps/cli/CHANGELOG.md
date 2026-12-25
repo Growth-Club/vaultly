@@ -34,6 +34,9 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **A short install command:** `curl -fsSL https://usevaultly.dev/install.sh | bash`
+  finds the newest release and runs its installer. Downloads that stall are given
+  up after 15 seconds and tried again.
 - **A bill of materials with each release.** `vaultly-<target>-vX.Y.Z.cdx.json`
   lists the crates in the program for that platform with version, licence and
   checksum, in the CycloneDX format, and has the same signed build provenance as
@@ -93,6 +96,12 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   minutes.** `vaultly status`, `health`, `agent list` and the interactive
   terminal tell the owner, who can end the pause with `vaultly agent unblock` or
   stop the agent for good with `vaultly agent block`.
+
+### Fixed
+
+- `vaultly mcp` listens for a request to stop before it reads the first message.
+  Until now one that came right at the start ended the process at once, without
+  the orderly shutdown.
 
 ## [1.3.0] - 2026-12-25
 
