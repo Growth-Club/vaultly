@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 # Actions are pinned to full commit SHAs (tag in the trailing comment);
-# Dependabot (.github/dependabot.yml) keeps the pins current.
+# update a pin and its comment together, by hand.
 jobs:
   source:
     runs-on: ubuntu-latest

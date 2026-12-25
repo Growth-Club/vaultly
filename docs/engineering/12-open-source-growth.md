@@ -72,7 +72,7 @@ not a feature.
 | Item | State |
 |---|---|
 | Licence, security policy, contributing guide, architecture | There; tests check the last three |
-| Code owners, dependency updates | There, extended in this tree |
+| Code owners, dependency audits | There, extended in this tree. Dependency updates are made by hand |
 | Issue forms, pull request template | Added in this tree |
 | Changelog with upgrade notes | There |
 | Code of conduct | Missing. It needs a person who receives reports, so the owner has to name one |

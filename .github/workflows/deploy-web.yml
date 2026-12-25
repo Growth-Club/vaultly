@@ -18,7 +18,7 @@ concurrency:
 # binary never share a runner with the Cloudflare token: `build` holds no
 # secrets, and `deploy` only downloads the built site and runs a pinned
 # wrangler. Actions are pinned to full commit SHAs (tag in the trailing
-# comment); Dependabot keeps the pins current.
+# comment); update a pin and its comment together, by hand.
 jobs:
   build:
     if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name != 'workflow_run' && github.ref == 'refs/heads/main')
