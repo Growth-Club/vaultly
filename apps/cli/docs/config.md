@@ -124,8 +124,31 @@ authenticate them. It also refuses that agent's GitHub or Vercel sync of
 `CLOUDFLARE_API_KEY`. The global key reaches every account of its user. The
 refusal is audited as a `DENY` entry; the owner is never affected.
 
-The built-in default (`*`) allows `list`, `read_keys`, `write`, `delete`
-and `cf_api` (read-only Cloudflare API calls). These need an explicit grant:
+**What agents may do before you change anything.** `vaultly init` writes a sealed
+policy file with one `*` entry: `list`, `read_keys`, `write` and `cf_api`
+(read-only Cloudflare API calls) in every vault, and not `delete`. To allow that
+too, or to take it away in an older store:
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly policy grant '*' --op delete
+VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete
+```
+
+An agent with an entry of its own follows that entry, so name that agent instead
+of `*`.
+
+A store **without** a policy file has the built-in default, which also allows
+`delete`. These are stores made by 1.3.0 or older whose owner never changed a
+permission, and stores that `vaultly restore` made in an empty directory: a
+backup holds no permissions. Removing the policy file brings the built-in
+default back.
+
+`write` covers a new credential and a new value for an existing one. Vaultly has
+no separate permission for the two: a replaced value stays in the history, and
+`vaultly rollback` brings it back. If `init` finds an `agent-policy.json` in the
+directory, it keeps the file, does not seal it, and says so.
+
+These always need an explicit grant:
 `deploy` (target adoption, preflight and deploy), `cf_write` (Worker secret set/delete, DNS upsert/delete),
 `run` (maintenance `exec`), `export_encrypted` and
 `github_sync`/`secret_sync`. (`delete_vault` is a valid name too, for deny

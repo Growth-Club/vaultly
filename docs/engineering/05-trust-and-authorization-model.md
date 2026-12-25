@@ -62,6 +62,30 @@ prose:
 A vault, target or agent that the caller may not see is reported exactly like one
 that does not exist.
 
+## What a new store allows
+
+`vaultly init` writes and seals a policy file with one `*` entry: `list`,
+`read_keys`, `write` and `cf_api`. The built-in default, for a store without a
+policy file, still has `delete` as well.
+
+- **Why a file and not a narrower built-in default.** Stores without a policy
+  file would lose a permission with an upgrade, without anything their owner can
+  see. A file is visible, `policy explain` and `policy grant` work on it as on
+  any other, and the seal protects it.
+- **Order.** The policy is written before `config.json`, in one transaction. A
+  crash in between leaves no store, and never a store that allows more than its
+  owner was told. A policy file that was there first is kept and never sealed, so
+  a planted file does not become a grant.
+- **Replacing is not separate from adding.** Both are `write`. Asking for `delete`
+  before a replacement would need no new permission, but it would change what a
+  sealed policy with `write` and without `delete` means today, and it would stop
+  an agent from storing a rotated token. A new operation would be a new concept
+  for something the history already undoes.
+- **What it does not do.** Removing the policy file brings the built-in default
+  back, `delete` included. Who can do that as the owner's OS user can also remove
+  the vault files. `restore` into an empty directory makes a store without a
+  policy file, because a backup holds no permissions; it says so.
+
 ## Approvals
 
 An approval is a sealed record of one operation, not a password prompt with a
@@ -100,7 +124,7 @@ Two decisions behind this:
 |---|---|
 | Complete mediation ([Saltzer and Schroeder, 1975](https://web.mit.edu/saltzer/www/publications/protection/)) | One function in the engine decides, and a contract test calls every tool without permission. It holds only for calls that go through Vaultly |
 | Fail-safe defaults (same) | Unknown agents get the default policy. A damaged policy refuses everything |
-| Least privilege (same) | Grants for one vault, one target, a limited time. **Weak spot:** the default lets an agent write and trash credentials in every vault. Both can be undone, and 1.2.4 has the same default; a new store could start narrower ([03](03-feature-gap-analysis.md)) |
+| Least privilege (same) | Grants for one vault, one target, a limited time. A new store starts [without `delete`](#what-a-new-store-allows). **Weak spot:** agents may still store and replace credentials in every vault. The history undoes a replacement |
 | Separation of privilege (same) | Agent proposes, owner approves; the owner needs the terminal and the password |
 | Structured authorization ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)) | Same idea as `authorization_details`: the approval describes a transaction, not a scope. Not the same format, since there is no authorization server |
 | Approval on another device ([CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0-ID1.html)) | Not built. The short request id would play the part of its `binding_message` |

@@ -17,17 +17,20 @@ Every call runs under one policy identity: `mcp-agent`, or the name in
 `vaultly mcp --agent <name>`. The owner sets that name in the client
 configuration. Nothing a client sends can change it.
 
-1. **Default.** Without an owner policy an agent may `list`, `read_keys`,
-   `write`, `delete` and use the read-only `cf_api`.
-2. **Grants.** `deploy`, `cf_write`, `run`, `export_encrypted`, `github_sync`
-   and `secret_sync` need an owner grant. A grant can cover every vault, one
-   vault or one deployment target, and can end after a set time.
+1. **Default.** In a store made by this version, an agent may `list`,
+   `read_keys`, `write` and use the read-only `cf_api`. `vaultly init` writes
+   that into the owner's policy file. A store without a policy file, as 1.3.0
+   and older made it, also allows `delete`. `write` covers replacing a
+   credential; the earlier value stays in the history.
+2. **Grants.** `delete`, `deploy`, `cf_write`, `run`, `export_encrypted`,
+   `github_sync` and `secret_sync` need an owner grant. A grant can cover every
+   vault, one vault or one deployment target, and can end after a set time.
 3. **Approvals.** Without a grant, an agent can ask for one call with
    `approval_request`. The owner decides with `vaultly approvals`. An approval
    covers exactly the call it shows. It works once, or for a time the owner
    chooses (24 hours at most). It stops working when anything that matters
    about the call changes: the target, its account, project, directory, build
-   command, revision or script.
+   command, revision or script. No approval covers `delete`.
 4. **Deny rules and blocked agents** win over grants and approvals.
 
 `policy_info` with a `tool` answers for one call: allowed or not, why, and
@@ -60,7 +63,7 @@ only narrow them.
 | `vault_generate` | Generate a random credential and store it. The value is never returned. | `write` (default) | this machine, can remove or replace |
 | `vault_rotate` | Replace one stored credential, or all expired ones (expired=true), with new random values. This changes only Vaultly's copy, so use it for values your own software reads from Vaultly, never for a credential that a provider issued. The old version stays in history. Keeps the credential's lifetime unless you pass an expiry. | `write` (default), `read_keys` for expired=true | this machine, can remove or replace |
 | `vault_import` | Store several credentials from one JSON object of strings. Values are never returned. | `write` (default) | this machine, can remove or replace |
-| `vault_delete` | Move one credential to the trash. vault_trash_restore brings it back. | `delete` (default) | this machine, can remove or replace |
+| `vault_delete` | Move one credential to the trash. vault_trash_restore brings it back. May need the owner's delete grant. | `delete` (default in older stores) | this machine, can remove or replace |
 
 ### Recovery
 

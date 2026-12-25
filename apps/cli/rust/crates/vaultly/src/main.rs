@@ -3067,15 +3067,29 @@ async fn cmd_init() {
         }
     }
 
-    if let Err(e) = engine.store().init_vault(&pw1) {
-        eprintln!("{} {}", "✗".red(), e);
-        exit(1);
-    }
+    let policy_written = match engine.store().init_store(&pw1) {
+        Ok(written) => written,
+        Err(e) => {
+            eprintln!("{} {}", "✗".red(), e);
+            exit(1);
+        }
+    };
     println!(
         "{} Vaultly initialized at {}",
         "✓".green(),
         engine.store().dir().display()
     );
+    if !policy_written {
+        eprintln!(
+            "{} '{}' was already there and was kept, but it is not sealed for this store. Read it, then accept it with: VAULTLY_HUMAN_MODE=1 vaultly policy seal",
+            "⚠".yellow(),
+            policy_path(&engine).display()
+        );
+    } else if !quiet() {
+        println!(
+            "  Agents may see names, store and replace credentials, and read Cloudflare. They may not delete.\n  To allow that too: VAULTLY_HUMAN_MODE=1 vaultly policy grant '*' --op delete"
+        );
+    }
 
     if keychain::is_keychain_available()
         && !master_password::env_password_present()
@@ -7663,6 +7677,11 @@ fn cmd_restore(file: &str, password: &str, flags: RestoreFlags<'_>, json: bool) 
                     println!(
                         "  This store has the backup's master password. A backup does not hold agent permissions, deployment targets, earlier versions or the audit log:\n    VAULTLY_HUMAN_MODE=1 vaultly keychain store     let agents unlock on this machine\n    VAULTLY_HUMAN_MODE=1 vaultly policy grant ...   allow what they may do\n    VAULTLY_HUMAN_MODE=1 vaultly target adopt ...   register deployment targets"
                     );
+                    if !policy_path(&engine).exists() {
+                        println!(
+                            "  Until you change it, agents may see names, store, replace and delete credentials, and read Cloudflare. To take delete away, as in a store made by `vaultly init`:\n    VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete"
+                        );
+                    }
                 }
             }
         }

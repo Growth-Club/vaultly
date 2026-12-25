@@ -1012,11 +1012,172 @@ fn policy_grant_and_revoke_update_the_owner_file() {
         .any(|v| v == "deploy"));
 }
 
+/// Whether `mcp-agent` may perform `operation` on vault `app` of the store
+/// in `dir`, and why.
+fn agent_may(dir: &Path, operation: &str) -> (bool, String) {
+    let mut command = bin();
+    command.env("VAULTLY_DIR", dir);
+    let args = ["policy", "explain", operation, "--vault", "app", "--json"];
+    let out = command.args(args).output().expect("spawn vaultly binary");
+    assert_ok(&out);
+    let decision = &json_of(&out)["decisions"][0];
+    (
+        decision["allowed"].as_bool().unwrap(),
+        decision["basis"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn a_new_store_starts_with_a_narrower_policy_that_the_owner_can_widen() {
+    let env = VaultlyEnv::new();
+    let out = run(&["init"]);
+    assert_ok(&out);
+    let widen = ["policy", "grant", "*", "--op", "delete"];
+    assert!(
+        stdout(&out).contains("vaultly policy grant '*' --op delete"),
+        "{}",
+        stdout(&out)
+    );
+    assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
+
+    let out = run(&["policy", "list"]);
+    assert!(
+        stdout(&out).contains("sealed and verified")
+            && stdout(&out).contains("all vaults: list, read_keys, write, cf_api\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run(&["policy", "validate", "--json"]);
+    assert_ok(&out);
+    assert_eq!(json_of(&out)["findings"], serde_json::json!([]));
+
+    for operation in ["list", "read_keys", "write", "cf_api"] {
+        let granted = (true, "agent_grant".to_string());
+        assert_eq!(agent_may(env.dir(), operation), granted, "{operation}");
+    }
+    for operation in ["delete", "deploy", "run", "cf_write", "read_value"] {
+        let refused = (false, "not_granted".to_string());
+        assert_eq!(agent_may(env.dir(), operation), refused, "{operation}");
+    }
+    // The agent learns which grant is missing, and that no approval helps.
+    let out = run_as_agent(&["policy", "explain", "vault_delete", "--vault", "app"]);
+    assert!(
+        stdout(&out).contains("An approval cannot allow 'delete'")
+            && stdout(&out).contains("policy grant cli-agent --op delete --vault app"),
+        "{}",
+        stdout(&out)
+    );
+
+    assert_ok(&run(&widen));
+    assert!(agent_may(env.dir(), "delete").0);
+}
+
+#[test]
+fn a_store_without_a_policy_file_keeps_the_built_in_default() {
+    let env = VaultlyEnv::new();
+    init(&env);
+    // What a store of 1.3.0 looks like.
+    for file in ["agent-policy.json", "agent-policy.json.mac"] {
+        std::fs::remove_file(env.dir().join(file)).unwrap();
+    }
+    assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
+    for operation in ["list", "read_keys", "write", "delete", "cf_api"] {
+        let default = (true, "built_in_default".to_string());
+        assert_eq!(agent_may(env.dir(), operation), default, "{operation}");
+    }
+    assert!(!agent_may(env.dir(), "deploy").0);
+    assert!(!env.dir().join("agent-policy.json").exists());
+    // One command narrows it like a new store.
+    assert_ok(&run(&["policy", "revoke", "*", "--op", "delete"]));
+    assert!(!agent_may(env.dir(), "delete").0);
+    assert!(agent_may(env.dir(), "write").0);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_keeps_a_policy_file_that_was_there_and_does_not_seal_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = VaultlyEnv::new();
+    let path = env.dir().join("agent-policy.json");
+    let planted = r#"{"*": {"allowed_operations": ["list", "deploy"]}}"#;
+    std::fs::write(&path, planted).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = run(&["init"]);
+    assert_ok(&out);
+    assert!(stderr(&out).contains("policy seal"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), planted);
+    assert!(agent_may(env.dir(), "list").0);
+    assert!(!agent_may(env.dir(), "deploy").0);
+}
+
+#[test]
+fn moving_to_another_directory_keeps_or_names_the_agent_permissions() {
+    let env = VaultlyEnv::new();
+    init(&env);
+    assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
+    let backup = env.dir().join("backup.json");
+    let backup = backup.to_str().unwrap();
+    assert_ok(&run(&["backup", backup]));
+
+    // A restore into the store that made the backup keeps its policy.
+    assert_ok(&run(&["restore", backup, "--yes"]));
+    assert!(!agent_may(env.dir(), "delete").0);
+
+    // Restoring on a new machine makes a store without a policy file, as
+    // before, and says what that means.
+    let machine = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env("VAULTLY_DIR", machine.path())
+        .args(["restore", backup, "--yes"])
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    assert!(
+        stdout(&out).contains("vaultly policy revoke '*' --op delete"),
+        "{}",
+        stdout(&out)
+    );
+    let default = (true, "built_in_default".to_string());
+    assert_eq!(agent_may(machine.path(), "delete"), default);
+    // The policy and its seal can move by hand: a backup keeps the key.
+    for file in ["agent-policy.json", "agent-policy.json.mac"] {
+        std::fs::copy(env.dir().join(file), machine.path().join(file)).unwrap();
+    }
+    assert!(!agent_may(machine.path(), "delete").0);
+    assert_eq!(
+        agent_may(machine.path(), "write"),
+        (true, "agent_grant".into())
+    );
+
+    // `init` first, then a restore with --reencrypt, keeps the new policy.
+    let machine = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env("VAULTLY_DIR", machine.path())
+        .arg("init")
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    let password = machine.path().join("password");
+    std::fs::write(&password, format!("{PASSWORD}\n")).unwrap();
+    let out = bin()
+        .env("VAULTLY_DIR", machine.path())
+        .args(["restore", backup, "--yes", "--reencrypt"])
+        .arg("--backup-password-stdin")
+        .stdin(std::fs::File::open(&password).unwrap())
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    assert!(!agent_may(machine.path(), "delete").0);
+    assert!(agent_may(machine.path(), "write").0);
+}
+
 #[test]
 fn policy_seal_signs_a_hand_written_file() {
     let env = VaultlyEnv::new();
     assert_ok(&run(&["init"]));
     let path = env.dir().join("agent-policy.json");
+    // A file without a seal, as a store of an older version may have it.
+    std::fs::remove_file(env.dir().join("agent-policy.json.mac")).unwrap();
     std::fs::write(
         &path,
         r#"{"cli-agent": {"allowed_operations": ["list", "read_keys", "deploy"]}}"#,
@@ -1768,12 +1929,21 @@ fn init_reset_needs_typed_confirmation_and_spares_unknown_files() {
     let export = env.dir().join("exports/app.vaultly");
     std::fs::create_dir(env.dir().join("exports")).unwrap();
     std::fs::write(&export, "encrypted").unwrap();
-    let used = ["rate-limit.json", "agent-policy.json.mac"].map(|name| env.dir().join(name));
-    assert!(used.iter().all(|file| file.exists()));
+    let used = env.dir().join("rate-limit.json");
+    let policy = || std::fs::read_to_string(env.dir().join("agent-policy.json")).unwrap();
+    assert!(used.exists());
+    assert!(policy().contains("deploy"), "{}", policy());
     let out = run_stdin(&["init"], &format!("y\n{dir}\n"));
     assert_ok(&out);
     assert!(!env.dir().join("vaults/app.vault").exists());
-    assert!(!used.iter().any(|file| file.exists()));
+    assert!(!used.exists());
+    // No grant survives: the new store has its own policy, under its own key.
+    assert!(!policy().contains("deploy"), "{}", policy());
+    assert_eq!(agent_may(env.dir(), "write"), (true, "agent_grant".into()));
+    assert_eq!(
+        agent_may(env.dir(), "delete"),
+        (false, "not_granted".into())
+    );
     assert!(export.exists());
     assert!(!stdout(&out).contains("NEVER stored"), "{}", stdout(&out));
 }

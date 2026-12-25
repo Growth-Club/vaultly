@@ -6,8 +6,9 @@ it leaves behind. The table is generated from
 itself runs from, and a test fails when it is out of date
 (`apps/cli/rust/crates/vaultly/src/docs.rs`).
 
-Columns: **Default** is whether an agent may use the tool without an owner
-policy. **One approval** is whether the owner can allow a single call instead
+Columns: **Default** is whether an agent may use the tool in a store as
+`vaultly init` makes it. "In older stores" means only in a store without a policy
+file. **One approval** is whether the owner can allow a single call instead
 of granting the operation. **Broker** is whether the experimental broker, which
 runs as another OS user, offers the tool.
 
@@ -27,7 +28,7 @@ runs as another OS user, offers the tool.
 | `vault_generate` | Credential writes | `write` | yes | no | generates, never returns | `ADD` | `invalid_key_name` | yes |
 | `vault_rotate` | Credential writes | `write`, `read_keys` | yes | no | generates, never returns | `ROTATE` | `secret_not_found`, `vault_not_found` | yes |
 | `vault_import` | Credential writes | `write` | yes | no | accepts, never returns | `IMPORT` | `invalid_key_name`, `value_too_large` | no |
-| `vault_delete` | Credential writes | `delete` | yes | no | names only | `DELETE` | - | yes |
+| `vault_delete` | Credential writes | `delete` | in older stores | no | names only | `DELETE` | - | yes |
 | `vault_history` | Recovery | `read_keys` | yes | no | names only | `HISTORY` | - | yes |
 | `vault_rollback` | Recovery | `write` | yes | no | names only | `ROLLBACK` | - | yes |
 | `vault_trash_list` | Recovery | `read_keys` | yes | no | names only | `LIST_TRASH` | - | yes |

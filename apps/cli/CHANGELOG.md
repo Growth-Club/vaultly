@@ -7,6 +7,25 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
+### Upgrading from 1.3.0
+
+1. **Existing stores keep their permissions.** Only `vaultly init` starts
+   narrower (see below). To make an older store the same:
+   `VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete`.
+2. **`vaultly init` now writes `agent-policy.json`.** If you replace that file
+   with your own afterwards, agents are refused until you run `vaultly policy
+   seal`. Until now such a file could narrow the default without a seal.
+
+### Changed
+
+- **Agents start with less in a new store.** `vaultly init` writes and seals a
+  policy that lets every agent see names, store and replace credentials, and
+  read Cloudflare, but not delete. `init` says so, and `vaultly policy grant '*'
+  --op delete` gives the earlier default back. `restore` into an empty directory
+  makes a store without a policy file, as before, and now says what agents may
+  do in it.
+- A refusal says when no approval can allow the operation.
+
 ### Added
 
 - **Copies to GitLab, Render and Supabase.** `vaultly sync copy` and the tool

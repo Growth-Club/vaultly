@@ -32,6 +32,7 @@ fn a_store_of_1_2_4_opens_with_everything_in_it() {
     };
 
     let mut engine = VaultEngine::with_dir(None, store.clone());
+    engine.load_default_policy_file().unwrap();
     assert!(engine.unlock("another password").is_err());
     engine.unlock("container-only-password").unwrap();
     assert_eq!(engine.list_vaults(owner).unwrap(), ["cf-old", "demo"]);
@@ -48,5 +49,10 @@ fn a_store_of_1_2_4_opens_with_everything_in_it() {
     assert_eq!(value(&mut engine, "DEPLOY_TOKEN"), "old-value-1");
     engine.restore_trash("demo", "REMOVED", owner).unwrap();
     assert_eq!(value(&mut engine, "REMOVED"), "old-value-4");
+
+    // The narrower policy is for new stores: agents keep what they had here.
+    let agent = CallerContext::agent("mcp-agent");
+    assert!(engine.delete_secret("demo", "REMOVED", &agent).unwrap());
+    assert!(!store.join("agent-policy.json").exists());
     assert!(engine.verify_audit_chain().unwrap().is_empty());
 }

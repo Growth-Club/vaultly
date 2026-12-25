@@ -417,7 +417,7 @@ pub fn capabilities(json: bool, markdown: bool) {
     for category in Category::ALL {
         println!("\n{}", category.title().bold());
         for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
-            let permission = if tool.allowed_by_default() {
+            let permission = if tool.allowed_in_new_store() {
                 "default".green()
             } else {
                 permission(tool).yellow()
@@ -427,7 +427,7 @@ pub fn capabilities(json: bool, markdown: bool) {
     }
     if !quiet() {
         println!(
-            "\n{} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need{}.",
+            "\n{} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need{}. A store without a policy file, as older versions made it, also allows `delete`.",
             CAPABILITIES.len(),
             if agent_mode() { "" } else { " (vaultly policy grant)" }
         );
@@ -448,7 +448,10 @@ pub fn capabilities_markdown() -> String {
         for tool in CAPABILITIES.iter().filter(|c| c.category == category) {
             let mut needs = match tool.operation {
                 None => "none".to_string(),
-                Some(op) if tool.allowed_by_default() => format!("`{}` (default)", op.as_str()),
+                Some(op) if tool.allowed_in_new_store() => format!("`{}` (default)", op.as_str()),
+                Some(op) if tool.allowed_by_default() => {
+                    format!("`{}` (default in older stores)", op.as_str())
+                }
                 Some(op) => format!("`{}`", op.as_str()),
             };
             for (what, op) in tool.also {
