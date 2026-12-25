@@ -2,6 +2,7 @@
 //! Mirrors the TypeScript policy.ts.
 
 use crate::error::{Result, VaultError};
+use crate::pause::Pause;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -161,6 +162,10 @@ pub enum Operation {
     GithubSync,
     /// Copy a vault credential into a non-GitHub provider (e.g. Vercel env).
     SecretSync,
+    /// Reset a password at the provider that issued it and store the new one.
+    /// A grant has to name the role (see
+    /// [`needs_named_target`](Self::needs_named_target)).
+    ProviderRotate,
     /// Copy a whole vault out as an encrypted blob (`vault_export_encrypted`).
     /// The blob holds every value, so it is not covered by `read_keys`.
     ExportEncrypted,
@@ -182,6 +187,7 @@ impl Operation {
             Operation::CfWrite => "cf_write",
             Operation::GithubSync => "github_sync",
             Operation::SecretSync => "secret_sync",
+            Operation::ProviderRotate => "provider_rotate",
             Operation::ExportEncrypted => "export_encrypted",
             Operation::Admin => "admin",
         }
@@ -202,6 +208,7 @@ impl Operation {
             "cf_write" => Operation::CfWrite,
             "github_sync" => Operation::GithubSync,
             "secret_sync" => Operation::SecretSync,
+            "provider_rotate" => Operation::ProviderRotate,
             "export_encrypted" => Operation::ExportEncrypted,
             "admin" => Operation::Admin,
             _ => return None,
@@ -209,7 +216,7 @@ impl Operation {
     }
 
     /// Every operation, in display order.
-    pub const ALL: [Operation; 14] = [
+    pub const ALL: [Operation; 15] = [
         Operation::List,
         Operation::ReadKeys,
         Operation::ReadValue,
@@ -222,9 +229,17 @@ impl Operation {
         Operation::Run,
         Operation::GithubSync,
         Operation::SecretSync,
+        Operation::ProviderRotate,
         Operation::ExportEncrypted,
         Operation::Admin,
     ];
+
+    /// Whether a grant counts only when it names what it is for. One token
+    /// can reach every database of a company, so neither `*` nor a grant for
+    /// the whole vault is enough to change passwords.
+    pub fn needs_named_target(&self) -> bool {
+        *self == Operation::ProviderRotate
+    }
 
     /// Whether the owner can approve this operation case by case. Reading a
     /// stored value and administration are never available to agents, and no
@@ -238,6 +253,7 @@ impl Operation {
                 | Operation::CfWrite
                 | Operation::GithubSync
                 | Operation::SecretSync
+                | Operation::ProviderRotate
                 | Operation::ExportEncrypted
         )
     }
@@ -251,7 +267,7 @@ const DEFAULT_AGENT_OPS: &[Operation] = &[
     Operation::CfApi,
 ];
 // NOTE: read_value, delete_vault, admin, deploy, run, cf_write, github_sync,
-// secret_sync and export_encrypted are NOT in default agent ops. Credentialed
+// secret_sync, provider_rotate and export_encrypted are NOT in default agent ops. Credentialed
 // deploys, provider-side mutations and outbound copies must be granted
 // explicitly by the owner (`vaultly policy grant`) and scoped to the vault.
 
@@ -416,8 +432,10 @@ pub enum DecisionBasis {
     NoSyncRule,
     /// An explicit owner deny rule.
     DenyRule,
-    /// The owner paused the agent.
+    /// The owner blocked the agent.
     Blocked,
+    /// Too many of the agent's calls were refused in a short time.
+    Paused,
     /// A role assigned to the vault does not include the operation.
     Role,
     /// Narrowed by the VAULTLY_AGENT_POLICY file.
@@ -444,6 +462,7 @@ impl DecisionBasis {
             DecisionBasis::NoSyncRule => "no_sync_rule",
             DecisionBasis::DenyRule => "deny_rule",
             DecisionBasis::Blocked => "blocked",
+            DecisionBasis::Paused => "paused",
             DecisionBasis::Role => "role",
             DecisionBasis::EnvironmentRestriction => "environment_restriction",
             DecisionBasis::UnsealedPolicy => "unsealed_policy",
@@ -1555,6 +1574,9 @@ pub struct PolicyEngine {
     /// When set, every agent operation is denied with this reason (an owner
     /// policy file that is malformed or fails its seal check).
     agents_denied: Option<String>,
+    /// Agents that are paused after repeated refusals (see [`crate::pause`]),
+    /// or why that could not be read.
+    pauses: std::result::Result<Vec<Pause>, String>,
     rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// When set, the rate-limit window is persisted here (flock-protected)
     /// so short-lived processes (the agent-mode CLI) share one budget.
@@ -1572,6 +1594,7 @@ impl PolicyEngine {
             owner_names: Vec::new(),
             restrictions: Vec::new(),
             agents_denied: None,
+            pauses: Ok(Vec::new()),
             rate_limits: Mutex::new(HashMap::new()),
             rate_state_dir: None,
             clock: None,
@@ -1593,6 +1616,19 @@ impl PolicyEngine {
             name: name.to_string(),
             ..AgentPolicy::default()
         }
+    }
+
+    pub(crate) fn set_pauses(&mut self, pauses: std::result::Result<Vec<Pause>, String>) {
+        self.pauses = pauses;
+    }
+
+    /// Whether a refusal says something about what this agent tried. It does
+    /// not while every one of its calls is refused.
+    pub(crate) fn counts_refusals(&self, ctx: &CallerContext) -> bool {
+        self.agents_denied.is_none()
+            && !self
+                .deny_rule(Self::agent_name(ctx), Operation::List, "*")
+                .is_some_and(|d| matches!(d.basis, DecisionBasis::Blocked | DecisionBasis::Paused))
     }
 
     /// Persist the rate-limit window under `dir` (shared across processes).
@@ -1983,6 +2019,30 @@ impl PolicyEngine {
                 )),
             ));
         }
+        let paused = match &self.pauses {
+            Ok(pauses) => pauses
+                .iter()
+                .find(|p| p.agent == agent_name && p.until > self.now())
+                .map(|p| {
+                    format!(
+                        "agent '{agent_name}' is paused until {}: {} of its calls were refused within {} minutes. Stop, and tell the owner, who can end the pause.",
+                        p.until.format("%H:%M UTC"),
+                        crate::pause::REFUSALS,
+                        crate::pause::WINDOW_MINUTES
+                    )
+                }),
+            Err(e) => Some(format!("the record of refused calls cannot be read ({e})")),
+        };
+        if let Some(reason) = paused {
+            return Some(PolicyDecision::deny(
+                DecisionBasis::Paused,
+                op,
+                format!("🚫 Permission denied: {reason}"),
+                Some(format!(
+                    "VAULTLY_HUMAN_MODE=1 vaultly agent unblock '{agent_name}'"
+                )),
+            ));
+        }
         if let Some(policy) = owner_entries().find(|p| denies(p)) {
             let scoped = policy
                 .denied_operations
@@ -2125,9 +2185,16 @@ impl PolicyEngine {
         layer: Option<&Layer>,
     ) -> PolicyDecision {
         let grant_command = format!(
-            "VAULTLY_HUMAN_MODE=1 vaultly policy grant {agent_name} --op {} --vault {vault_name}",
-            op.as_str()
+            "VAULTLY_HUMAN_MODE=1 vaultly policy grant {agent_name} --op {} --vault {vault_name}{}",
+            op.as_str(),
+            match target {
+                _ if !op.needs_named_target() => String::new(),
+                Some(target) => format!(" --target {target}"),
+                None => " --target neon:<project>/<branch>/<role>".into(),
+            }
         );
+        // A narrowing layer grants nothing, so there `*` only does not narrow.
+        let must_name_target = layer.is_none() && op.needs_named_target();
         let hint = |what: &str| {
             match layer {
             None if op.is_approvable() => format!(" The owner can grant it with: {grant_command}"),
@@ -2174,9 +2241,9 @@ impl PolicyEngine {
             .get(vault_name)
             .is_some_and(|ops| ops_allowed(ops, op));
         let mut allowed = None;
-        if global_op && vault_listed {
+        if global_op && vault_listed && !must_name_target {
             allowed = Some((DecisionBasis::AgentGrant, None));
-        } else if vault_op {
+        } else if vault_op && !must_name_target {
             allowed = Some((DecisionBasis::VaultGrant, None));
         } else {
             // The longest-lived matching grant decides the reported expiry.
@@ -2185,6 +2252,7 @@ impl PolicyEngine {
                 .scoped_grants
                 .iter()
                 .filter(|g| g.is_about(op, vault_name, target) && g.is_active(now))
+                .filter(|g| !must_name_target || !g.targets.is_empty())
             {
                 best = match best {
                     Some(current)
@@ -2241,6 +2309,17 @@ impl PolicyEngine {
                         target
                             .map(|t| format!("; '{t}' is not covered"))
                             .unwrap_or_default(),
+                        hint("operation")
+                    ),
+                );
+            }
+            if must_name_target {
+                return deny(
+                    DecisionBasis::TargetNotCovered,
+                    format!(
+                        "🚫 Permission denied: agent '{agent_name}' may perform '{}' only for roles that a grant names, and none names {} on vault '{vault_name}'.{}",
+                        op.as_str(),
+                        target.map_or("one".into(), |t| format!("'{t}'")),
                         hint("operation")
                     ),
                 );

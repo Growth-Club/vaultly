@@ -4,8 +4,9 @@
 //! [`FakeCloud`] listens on a random loopback port and keeps one fictional
 //! Cloudflare account in memory: Pages projects and deployments, Workers and
 //! their secret names, D1 databases with applied migrations, and R2 buckets.
-//! It also takes the requests that copy a credential to another service. It implements only the
-//! requests Vaultly sends and never contacts a real provider, so a workflow
+//! It also takes the requests that copy a credential to another service, and
+//! those that reset the password of a Neon role, and holds fictional Netlify
+//! sites. It implements only the requests Vaultly sends and never contacts a real provider, so a workflow
 //! that passes here is evidence about Vaultly's behavior, not the provider's:
 //! where that is not documented, the fake encodes an assumption (partial
 //! project updates are merged, as Wrangler relies on).
@@ -44,7 +45,8 @@ pub struct FakeRequest {
 pub struct FakeFailure {
     pub method: String,
     pub path_contains: String,
-    /// HTTP status; `0` closes the connection without an answer.
+    /// HTTP status; `0` closes the connection without an answer, `1` does
+    /// what was asked and then closes it.
     pub status: u16,
     pub times: usize,
 }
@@ -71,6 +73,40 @@ impl FakeDatabase {
     }
 }
 
+/// The Neon side: one role of one branch.
+pub struct FakeNeon {
+    pub endpoint: String,
+    /// The password that works now. Each reset makes another one.
+    pub password: String,
+    pub resets: usize,
+    /// Status of the operation a reset starts, then of each later check; the
+    /// last entry repeats.
+    pub statuses: Vec<&'static str>,
+    checks: usize,
+    /// Called when a reset has changed the password, before the answer.
+    pub on_reset: Option<Box<dyn Fn() + Send>>,
+}
+
+impl Default for FakeNeon {
+    fn default() -> Self {
+        FakeNeon {
+            endpoint: NEON_ENDPOINT.into(),
+            password: NEON_PASSWORD.into(),
+            resets: 0,
+            statuses: vec!["running", "finished"],
+            checks: 0,
+            on_reset: None,
+        }
+    }
+}
+
+impl FakeNeon {
+    fn operation(&self) -> Value {
+        let status = self.statuses.get(self.checks).or(self.statuses.last());
+        json!({"id": "a07f8772-1877-4da9-a939-3a3ae62d1d8d", "action": "apply_config", "status": status})
+    }
+}
+
 /// The fictional account.
 #[derive(Default)]
 pub struct FakeAccount {
@@ -89,9 +125,18 @@ pub struct FakeAccount {
     /// Variables at the other services, as `gitlab/acme%2Fweb/production/NAME`
     /// or `render/srv-1/NAME`.
     pub copies: BTreeSet<String>,
+    pub neon: FakeNeon,
     /// `latest_stage` (name, status) of a new deployment, then of each later
     /// status check; the last entry repeats. Empty: live immediately.
     pub deployment_stages: Vec<(&'static str, &'static str)>,
+    /// Netlify sites by id, as Netlify would return them.
+    pub netlify_sites: BTreeMap<String, Value>,
+    /// Ids of the Netlify teams the token belongs to.
+    pub netlify_teams: Vec<String>,
+    /// States of a Netlify deploy that has all its files, one for each status
+    /// check; the last entry repeats. Empty: ready immediately.
+    pub netlify_states: Vec<&'static str>,
+    netlify_deploys: Vec<FakeNetlifyDeploy>,
     pub failures: Vec<FakeFailure>,
     pub requests: Vec<FakeRequest>,
     deployments: Vec<FakeDeployment>,
@@ -105,7 +150,151 @@ struct FakeDeployment {
     checks: usize,
 }
 
+/// A Netlify deploy: the announced digest of each path, and what is missing.
+#[derive(Debug)]
+struct FakeNetlifyDeploy {
+    id: String,
+    site: String,
+    files: BTreeMap<String, String>,
+    missing: BTreeSet<String>,
+    /// Announced with `async`: the first status check still compares.
+    comparing: bool,
+    checks: usize,
+}
+
 impl FakeAccount {
+    /// Add a Netlify site of a team the token belongs to. The answer has
+    /// fields that Vaultly must not repeat.
+    pub fn add_netlify_site(&mut self, id: &str, name: &str, team: &str) {
+        self.netlify_teams.push(team.to_string());
+        self.netlify_sites.insert(
+            id.to_string(),
+            json!({
+                "id": id, "name": name, "account_id": team,
+                "ssl_url": format!("https://{name}.netlify.app"),
+                "password": "fake-site-password", "deploy_hook": "https://fake-build-hook.example",
+                "build_settings": {"repo_url": "", "env": {"UI_VARIABLE": "fake-ui-variable"}},
+                "published_deploy": {"id": "previous", "locked": false},
+                "prevent_non_git_prod_deploys": false,
+            }),
+        );
+    }
+
+    /// Paths of the newest Netlify deploy, and whether all its files arrived.
+    pub fn netlify_deploy(&self) -> Option<(Vec<&str>, bool)> {
+        let deploy = self.netlify_deploys.last()?;
+        let paths = deploy.files.keys().map(String::as_str).collect();
+        Some((paths, deploy.missing.is_empty()))
+    }
+
+    fn answer_netlify(&mut self, method: &str, path: &[&str], body: &str) -> (u16, Value) {
+        let error = |status: u16, text: &str| (status, json!({"code": status, "message": text}));
+        match (method, path) {
+            ("GET", ["accounts"]) => (
+                200,
+                self.netlify_teams
+                    .iter()
+                    .map(|id| json!({"id": id, "name": "Acme", "billing_email": "billing@acme.example"}))
+                    .collect(),
+            ),
+            (_, ["sites", site, ..]) if !self.netlify_sites.contains_key(*site) => {
+                error(404, "Not Found")
+            }
+            ("GET", ["sites", site]) => (200, self.netlify_sites[*site].clone()),
+            ("POST", ["sites", site, "deploys"]) => {
+                let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let files: BTreeMap<String, String> =
+                    serde_json::from_value(request["files"].clone()).unwrap_or_default();
+                // Netlify has the files of earlier deploys.
+                let known = |sha1: &String| {
+                    self.netlify_deploys.iter().any(|deploy| {
+                        deploy.files.values().any(|v| v == sha1) && !deploy.missing.contains(sha1)
+                    })
+                };
+                let missing: BTreeSet<String> =
+                    files.values().filter(|sha1| !known(sha1)).cloned().collect();
+                let id = format!("netlify{:05}", self.netlify_deploys.len() + 1);
+                let comparing = request["async"] == true;
+                self.netlify_deploys.push(FakeNetlifyDeploy {
+                    id,
+                    site: site.to_string(),
+                    files,
+                    missing,
+                    comparing,
+                    checks: 0,
+                });
+                (200, self.netlify_answer(self.netlify_deploys.len() - 1))
+            }
+            ("GET", ["sites", _, "deploys", id]) => {
+                match self.netlify_deploys.iter().position(|d| d.id == *id) {
+                    Some(index) => {
+                        let answer = self.netlify_answer(index);
+                        let deploy = &mut self.netlify_deploys[index];
+                        if deploy.comparing {
+                            deploy.comparing = false;
+                        } else if deploy.missing.is_empty() {
+                            deploy.checks += 1;
+                        }
+                        (200, answer)
+                    }
+                    None => error(404, "Not Found"),
+                }
+            }
+            ("PUT", ["deploys", id, "files", file @ ..]) => {
+                let sha1 = crate::engine::netlify::sha1_hex(body.as_bytes());
+                let path = format!("/{}", file.join("/"));
+                let deploy = self.netlify_deploys.iter_mut().find(|d| d.id == *id);
+                let matches = |deploy: &&mut FakeNetlifyDeploy| {
+                    deploy.files.iter().any(|(name, digest)| {
+                        let name: Vec<String> =
+                            name.split('/').map(crate::engine::urlencode).collect();
+                        name.join("/") == path && *digest == sha1
+                    })
+                };
+                match deploy.filter(matches) {
+                    Some(deploy) => {
+                        deploy.missing.remove(&sha1);
+                        (200, json!({"path": path, "sha": sha1}))
+                    }
+                    None => error(422, "The file does not match the deploy"),
+                }
+            }
+            _ => error(404, "The sandbox does not implement this request"),
+        }
+    }
+
+    /// A Netlify deploy as it stands. A ready one becomes the site's
+    /// published deploy, unless publishing is locked.
+    fn netlify_answer(&mut self, index: usize) -> Value {
+        let deploy = &self.netlify_deploys[index];
+        let state = if deploy.comparing {
+            "preparing"
+        } else if !deploy.missing.is_empty() {
+            "uploading"
+        } else {
+            let states = &self.netlify_states;
+            let state = states.get(deploy.checks).or(states.last());
+            state.copied().unwrap_or("ready")
+        };
+        let mut answer = json!({
+            "id": deploy.id, "site_id": deploy.site, "state": state,
+            "deploy_ssl_url": format!("https://{}--acme.netlify.app", deploy.id),
+        });
+        if !deploy.comparing {
+            answer["required"] = json!(deploy.missing);
+        }
+        if state == "error" {
+            answer["error_message"] = json!("Simulated: processing failed");
+        }
+        if let Some(site) = self.netlify_sites.get_mut(&deploy.site) {
+            let published = &mut site["published_deploy"];
+            if state == "ready" && published["locked"] != true {
+                published["id"] = json!(deploy.id);
+            }
+        }
+        answer
+    }
+
     /// Add a Pages project whose production branch is `main`.
     pub fn add_project(&mut self, name: &str) {
         self.projects.insert(
@@ -316,12 +505,50 @@ impl FakeAccount {
                 "items": [{"id": "ver1", "created_on": "2026-01-01T00:00:00Z", "author_email": "dev@acme.example"}],
             })),
 
+            (_, ["api", "v1", netlify @ ..]) => self.answer_netlify(method, netlify, body),
             ("POST", ["v10", "projects", project, "env"]) => {
                 let request = json_body();
                 let name = request["key"].as_str().unwrap_or_default();
                 let target = request["target"][0].as_str().unwrap_or_default();
                 self.vercel_env.insert(format!("{project}/{target}/{name}"));
                 (201, json!({"created": {"key": name, "target": [target]}}))
+            }
+            (_, ["api", "v2", "projects", project, ..]) if *project != NEON_PROJECT => {
+                (404, json!({"code": "", "message": "project not found"}))
+            }
+            ("GET", ["api", "v2", "projects", _, "branches", NEON_BRANCH, "endpoints"]) => {
+                let id = &self.neon.endpoint;
+                let host = format!("{id}.eu-central-1.aws.neon.tech");
+                (200, json!({"endpoints": [{"id": id, "host": host}]}))
+            }
+            (
+                "POST",
+                ["api", "v2", "projects", _, "branches", NEON_BRANCH, "roles", NEON_ROLE, "reset_password"],
+            ) => {
+                self.neon.resets += 1;
+                self.neon.checks = 0;
+                self.neon.password = format!("{NEON_NEW_PASSWORD}{}", self.neon.resets);
+                if let Some(then) = &self.neon.on_reset {
+                    then();
+                }
+                (
+                    200,
+                    json!({
+                        "role": {"name": NEON_ROLE, "password": self.neon.password, "protected": false},
+                        "operations": [self.neon.operation()],
+                    }),
+                )
+            }
+            (
+                "GET",
+                ["api", "v2", "projects", _, "branches", NEON_BRANCH, "roles", NEON_ROLE, "reveal_password"],
+            ) => (200, json!({"password": self.neon.password})),
+            ("GET", ["api", "v2", "projects", _, "operations", _]) => {
+                self.neon.checks += 1;
+                (200, json!({"operation": self.neon.operation()}))
+            }
+            (_, ["api", "v2", "projects", ..]) => {
+                (404, json!({"code": "", "message": "role not found"}))
             }
             ("PUT", ["api", "v4", "projects", project, "variables", name]) => {
                 let request = json_body();
@@ -466,6 +693,10 @@ async fn serve(mut socket: TcpStream, account: Arc<Mutex<FakeAccount>>) {
         });
         match account.take_failure(&method, &path) {
             Some(0) => return,
+            Some(1) => {
+                account.answer(&method, &path, &body);
+                return;
+            }
             Some(status) => (
                 status,
                 json!({"success": false, "errors": [{"code": 1, "message": "simulated failure"}]}),
@@ -519,6 +750,15 @@ pub const PASSWORD: &str = "acme-demo-master-password";
 pub const STAGING: &str = "acme-staging";
 pub const PRODUCTION: &str = "acme-production";
 
+/// The role in [`FakeNeon`].
+pub const NEON_PROJECT: &str = "acme-orders-12345678";
+pub const NEON_BRANCH: &str = "br-acme-main-87654321";
+pub const NEON_ROLE: &str = "orders_owner";
+pub const NEON_ENDPOINT: &str = "ep-acme-orders-24681357";
+const NEON_PASSWORD: &str = "fake-npg-old-6Yt4Re2Wq9";
+/// Start of every password that a reset makes.
+pub const NEON_NEW_PASSWORD: &str = "fake-npg/new@7Uj5Hg3Fd1-";
+
 /// Every credential of the [`Workspace`]: vault, name, fictional value and
 /// days until it expires. Account ids are not secret; every other value is a
 /// marker that must never show up in an output, a log or a request body it
@@ -568,6 +808,19 @@ pub const CREDENTIALS: &[(&str, &str, &str, Option<i64>)] = &[
     ),
     (PRODUCTION, "VERCEL_TOKEN", "fake-vercel-8Kj9Hg1Fd2Sa", None),
     (PRODUCTION, "GITLAB_TOKEN", "fake-gitlab-3Rt6Yu8Io1Pw", None),
+    (
+        PRODUCTION,
+        "NETLIFY_AUTH_TOKEN",
+        "fake-netlify-6Hn4Jb2Vd9Qs",
+        None,
+    ),
+    (PRODUCTION, "NEON_API_KEY", "fake-neon-5Tg7Yh9Uj2Ik", None),
+    (
+        PRODUCTION,
+        "ORDERS_DATABASE_URL",
+        "postgresql://orders_owner:fake-npg-old-6Yt4Re2Wq9@ep-acme-orders-24681357-pooler.eu-central-1.aws.neon.tech/orders?sslmode=require",
+        None,
+    ),
 ];
 
 /// The values in [`CREDENTIALS`] that must stay secret.
@@ -815,6 +1068,10 @@ pub fn example_arguments(tool: &str) -> Value {
             "sourceVault": PRODUCTION, "sourceKey": key,
             "destination": "gitlab:acme/web", "environment": "production",
         }),
+        "secret_rotate_provider" => about(json!({
+            "role": format!("neon:{NEON_PROJECT}/{NEON_BRANCH}/{NEON_ROLE}"),
+            "keys": ["ORDERS_DATABASE_URL"],
+        })),
         "approval_request" => json!({
             "tool": "deploy_target", "arguments": { "targetId": "acme-web" }, "reason": "release",
         }),

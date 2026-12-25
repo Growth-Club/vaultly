@@ -180,8 +180,12 @@ impl VaultEngine {
         let worker = collect_pages_worker(output_dir)?;
         let bundle_attached = worker.as_ref().is_some_and(|(_, bundle)| *bundle);
         let worker_js = worker.map(|(bytes, _)| bytes);
-        let (files, skipped_source_maps) =
-            collect_deploy_files(output_dir, bundle_attached, !target.publishes_source_maps())?;
+        let (files, skipped_source_maps) = collect_deploy_files(
+            output_dir,
+            bundle_attached,
+            !target.publishes_source_maps(),
+            pages_asset_ignored,
+        )?;
         if skipped_source_maps > 0 {
             self.audit_required(
                 "DEPLOY",

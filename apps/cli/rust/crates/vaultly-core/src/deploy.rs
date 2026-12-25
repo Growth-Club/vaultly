@@ -16,6 +16,7 @@ use serde_json::Value;
 pub enum DeploymentProvider {
     Pages,
     Worker,
+    Netlify,
 }
 
 impl DeploymentProvider {
@@ -23,6 +24,22 @@ impl DeploymentProvider {
         match self {
             DeploymentProvider::Pages => "pages",
             DeploymentProvider::Worker => "worker",
+            DeploymentProvider::Netlify => "netlify",
+        }
+    }
+
+    pub fn company(&self) -> &'static str {
+        match self {
+            DeploymentProvider::Pages | DeploymentProvider::Worker => "Cloudflare",
+            DeploymentProvider::Netlify => "Netlify",
+        }
+    }
+
+    /// The kind of file a target is adopted from.
+    pub(crate) fn config_name(&self) -> &'static str {
+        match self {
+            DeploymentProvider::Pages | DeploymentProvider::Worker => "Wrangler config",
+            DeploymentProvider::Netlify => "Netlify config",
         }
     }
 }
@@ -33,13 +50,16 @@ pub struct DeploymentTarget {
     pub provider: DeploymentProvider,
     pub vault: String,
     pub account_id: String,
-    /// Pages project name or Worker script name.
+    /// Pages project name, Worker script name or Netlify site name.
     pub project: String,
+    /// Netlify only: the site's id. Its name can change hands; the id cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
     /// Repository/workspace directory used for the build.
     pub project_dir: String,
     /// Build command is executed without any vault credentials.
     pub build_command: String,
-    /// Pages output directory, relative to `project_dir`.
+    /// Pages or Netlify output directory, relative to `project_dir`.
     pub output_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -73,7 +93,7 @@ pub struct DeploymentTarget {
     /// re-adoption re-pins them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_files: Vec<PinnedFile>,
-    /// Pages only: whether `*.map` source maps (also `.map.gz`/`.map.br`) in
+    /// Pages and Netlify: whether `*.map` source maps (also `.map.gz`/`.map.br`) in
     /// the build output are published. `None` is a target registered before
     /// this setting existed and keeps publishing them (scanned like every
     /// asset); new registrations record `Some(false)` and skip them until
@@ -1026,7 +1046,21 @@ impl DeploymentTarget {
         if self.id.contains('/') || self.id.contains('\\') || self.id == "." || self.id == ".." {
             return Err("deployment target id must be a simple name".into());
         }
-        if self.account_id.len() != 32 || !self.account_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        if self.provider == DeploymentProvider::Netlify {
+            let plain = crate::engine::netlify::is_plain_id;
+            if !plain(&self.account_id)
+                || !plain(&self.project)
+                || !self.site_id.as_deref().is_some_and(plain)
+                || self.config_path.is_none()
+                || self.config_digest.is_none()
+            {
+                return Err("a Netlify target needs the ids that its adoption records".into());
+            }
+        } else if self.site_id.is_some() {
+            return Err("site_id is valid only for Netlify targets".into());
+        } else if self.account_id.len() != 32
+            || !self.account_id.chars().all(|c| c.is_ascii_hexdigit())
+        {
             return Err(
                 "deployment target account_id must be a 32-character hexadecimal ID".into(),
             );
@@ -1174,7 +1208,7 @@ pub fn discover_deployment_spec(
             }
             true
         }
-        DeploymentProvider::Pages => false,
+        DeploymentProvider::Pages | DeploymentProvider::Netlify => false,
     };
 
     let compatibility_date = config
@@ -1324,6 +1358,14 @@ pub fn required_worker_secrets(config_path: &Path) -> Result<Vec<String>, String
                 .collect()
         })
         .ok_or_else(|| "secrets.required in the Wrangler config is not a list of names".into())
+}
+
+/// Parse a TOML file that is not Wrangler's. The error never repeats a line of
+/// the file.
+pub(crate) fn read_toml(raw: &str) -> Result<Value, String> {
+    toml_edit::Document::parse(raw.to_string())
+        .map(|doc| toml_table_to_json(doc.as_table()))
+        .map_err(|e| e.message().to_string())
 }
 
 fn toml_table_to_json(table: &toml_edit::Table) -> Value {
@@ -2338,6 +2380,7 @@ mod tests {
             project: "site".into(),
             project_dir: "/tmp/site".into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: "dist".into(),
             branch: Some("main".into()),
             worker_package_deploy: false,

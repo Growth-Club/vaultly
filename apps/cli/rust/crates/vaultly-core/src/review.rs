@@ -102,6 +102,10 @@ fn check_names(policy: &AgentPolicy, known: &Known<'_>, add: &mut impl FnMut(Sev
         );
     }
     for grant in &policy.scoped_grants {
+        // Their targets are roles at a provider, not deployment targets.
+        if grant.operation.needs_named_target() {
+            continue;
+        }
         for id in &grant.targets {
             let message = match known.targets.iter().find(|target| &target.id == id) {
                 Some(target) if target.vault == grant.vault => continue,

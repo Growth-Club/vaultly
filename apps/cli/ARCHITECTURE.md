@@ -97,7 +97,8 @@ Wrangler config and package files. For **Pages**, Vaultly runs the build without
 credentials, scans the output, uploads it and polls the deployment. For
 **Workers** it runs the repository's `npm run deploy` with the target's scoped
 credentials, then compares the live Worker with the config.
-[docs/cloudflare.md](docs/cloudflare.md) has the details.
+[docs/cloudflare.md](docs/cloudflare.md) has the details. A **Netlify** site is
+handled like Pages, by `engine/netlify.rs` ([docs/netlify.md](docs/netlify.md)).
 
 ## Trust
 

@@ -49,6 +49,13 @@ stops at the first refusal:
 
 Then the engine writes the intent to the audit log. If that fails, nothing runs.
 
+A call that names one credential to use or change it also leaves a
+`CREDENTIAL_CALL` entry, allowed or refused. The entry is the same for every
+credential and is written without looking it up. Only the owner's view compares it with
+the [traps](../../apps/cli/docs/cli-reference.md#traps), so nothing an agent can see says
+which credential is one. For the same reason the policy does not refuse a call because it
+names a trap.
+
 A refusal carries its reason as data (`basis`), so an agent does not have to read
 prose:
 
@@ -106,7 +113,7 @@ description next to it.
   next step. Uses and revocations are in the audit log, so an older copy of the
   approvals file does not bring an approval back.
 - **What it can cover**: `deploy`, `run`, `cf_write` for Worker secrets,
-  `github_sync`, `secret_sync` and `export_encrypted`. Never reading a value, deleting a
+  `github_sync`, `secret_sync`, `provider_rotate` and `export_encrypted`. Never reading a value, deleting a
   vault or administration.
 
 Two decisions behind this:

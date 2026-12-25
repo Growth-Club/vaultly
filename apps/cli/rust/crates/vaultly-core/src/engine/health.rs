@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use super::copies::Service;
-use super::{VaultEngine, CF_CREDENTIAL_KEYS};
+use super::{target_credential_keys, VaultEngine};
 use crate::crypto::SecretMeta;
 use crate::deploy::DeploymentTarget;
 use crate::error::Result;
@@ -257,7 +257,7 @@ impl VaultEngine {
     ) -> Vec<Dependent> {
         let targets = targets
             .iter()
-            .filter(|t| t.vault == vault && CF_CREDENTIAL_KEYS.contains(&key))
+            .filter(|t| t.vault == vault && target_credential_keys(t).contains(&key))
             .map(|t| Dependent {
                 kind: "target",
                 name: t.id.clone(),
@@ -278,6 +278,21 @@ impl VaultEngine {
         let copies = self.known_copies(ctx, &[vault.to_string()]);
         let targets = self.store.load_deployment_targets().unwrap_or_default();
         Self::uses(&targets, &copies, vault, key)
+    }
+
+    /// Copies of `keys` that Vaultly made and that are therefore older than
+    /// the vault, now that these credentials have just changed.
+    pub(super) fn outdated_copies(
+        &mut self,
+        ctx: &CallerContext,
+        vault: &str,
+        keys: &[String],
+    ) -> Vec<Dependent> {
+        self.known_copies(ctx, &[vault.to_string()])
+            .into_iter()
+            .filter(|copy| copy.last_copied_at.is_some() && keys.contains(&copy.key))
+            .map(|copy| copy.destination)
+            .collect()
     }
 
     /// Expiry, age and dependents of every credential the caller may see,

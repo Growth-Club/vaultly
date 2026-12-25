@@ -23,7 +23,7 @@ shared D1 schema in `packages/db/`.
 
 ## What agents can do
 
-The MCP server has 44 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
+The MCP server has 45 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
 has the generated table with the permission each one needs. The ones marked
 *unreleased* there are in the source tree only.
 
@@ -39,6 +39,7 @@ has the generated table with the permission each one needs. The ones marked
 | Worker secrets | `cf_secrets` (lists names; sets and deletes) |
 | Deploy | `deploy_target_adopt`, `deploy_target_preflight`, `deploy_target`, `deploy_target_exec` |
 | Copy one credential outward | `github_secret_sync`, `vercel_env_sync`, `secret_copy` (GitLab, Render, Supabase) |
+| Rotate a password at its provider | `secret_rotate_provider` (Neon) |
 
 There is no tool that reads a value, runs a command you supply, or sends an
 arbitrary provider request. The retired names `vault_run`, `cf_deploy` and
@@ -60,6 +61,7 @@ says what applies to you. The owner grants the rest:
 | `cf_write` | Setting or deleting Worker secrets, DNS changes |
 | `run` | Every `deploy_target_exec` script, read-only ones too |
 | `github_sync`, `secret_sync` | Outbound copies, each also with a rule for that exact copy |
+| `provider_rotate` | Resetting a password at its provider. The grant has to name the role |
 | `export_encrypted` | An encrypted export file |
 
 A `policy_denied` error names the operation, the reason and what would help.
@@ -81,6 +83,11 @@ vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --json
 # When the Worker, Pages project, D1 database or R2 bucket does not exist yet:
 vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --create --json
 ```
+
+For a static site on Netlify, give `--config netlify.toml` and the vault with
+`NETLIFY_AUTH_TOKEN`; the project must be linked to its site
+([guide](apps/cli/docs/netlify.md)). It has no migrations or scripts, so skip
+step 2.
 
 The account comes from the vault and the names from the config. If adoption is
 rejected, stop and report the error. Do not invent account ids, project names
@@ -118,6 +125,7 @@ their dependencies reviewed.
 |---|---|
 | `locked` | Call `vault_unlock` once. If that fails, ask the owner to unlock |
 | `policy_denied` with the killswitch message | Stop. The owner has halted all work, and only the owner re-opens the vault |
+| `policy_denied`, "is paused until" | Stop. Too many of your calls were refused. Tell the owner what you were trying to do |
 | `integrity_violation` | Stop and report it. A vault file is older than it should be, or a removed one is back. Only the owner can inspect and accept the files |
 | `credential_expired` | Report which credential. The owner gets a new value from the provider |
 | `rate_limit` | Wait a minute, and make fewer calls |

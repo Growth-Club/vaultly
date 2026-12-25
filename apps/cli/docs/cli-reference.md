@@ -86,7 +86,7 @@ vaultly policy grant claude-code --op deploy --target acme-web-staging --for 8h
 vaultly policy grant claude-code --op cf_write --vault acme-staging --dry-run
 vaultly policy deny '*' --op delete_vault                # wins over every grant and approval
 vaultly policy revoke claude-code --op deploy
-vaultly agent block claude-code                          # stops it at once; `unblock` undoes it
+vaultly agent block claude-code                          # stops it at once; `unblock` undoes it, and ends a pause
 ```
 
 | Profile | Permissions |
@@ -206,6 +206,51 @@ whether it is safe to run again. Its states are in
 [mcp-tools.md](mcp-tools.md#results). Receipts are part of the audit log on
 this machine and reach as far back as that log.
 
+## Traps
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly trap add <VAULT> STRIPE_SECRET_KEY   # a made-up value that fits the name
+VAULTLY_HUMAN_MODE=1 vaultly trap list                            # which agent used one, how and when
+VAULTLY_HUMAN_MODE=1 vaultly trap remove <VAULT> STRIPE_SECRET_KEY
+```
+
+A trap is a made-up credential that nobody has a reason to use. An agent that
+names it in a call that would use, copy, change or delete it follows somebody
+else's instructions, or is looking around. You then see a warning with the
+agent, the tool and the time in `vaultly status` and `vaultly health` (as the
+owner), in the terminal interface, and in `trap list`. `vaultly audit` marks
+the entries with `"trap": true` for you.
+
+- **What counts:** storing, rotating, rolling back, deleting or restoring it,
+  copying it to a service, asking for an approval to copy it, and `vaultly get`.
+  Refused calls count too.
+- **What does not count:** listing names, dates and earlier versions, and
+  everything that works on a whole vault: export, import, deploy, scripts,
+  health. Your own commands never count.
+- **What the agent sees:** an ordinary credential. The call is refused or
+  carried out like any other, because a special refusal would give the trap
+  away. The value is worth nothing, and an earlier one stays in the history.
+- **A good name** is one an agent has no task for, such as the live key of a
+  service you do not use. Tell your team. A name that already exists is
+  refused, and so are the names Vaultly uses itself, such as
+  `CLOUDFLARE_API_TOKEN`.
+- **The value** follows the name. `--format` chooses another look, and
+  `--value-stdin` takes your own, for example a canary token.
+- **Settle a warning** with `trap add` on the same name, which sets a new trap,
+  or with `trap remove`. Deleting the trap does not end the warning, so an
+  agent cannot do it.
+
+**What a trap cannot notice.** Vaultly sees only calls that go through Vaultly.
+A program that runs as your OS user, reads the value in another way and uses it
+elsewhere is not noticed: the made-up value belongs to no service that could
+report it. A canary token from a service that watches it closes a part of that
+gap. When `vaultly scan` finds the value of a trap in a file, it says so.
+
+Warnings come from the audit log and reach as far back as it does. They need
+the master password: while the store is locked, `vaultly status` says that the
+traps were not checked. If a real credential was imported under the name of a
+trap, `trap list` shows that its value was replaced.
+
 ## Killswitch
 
 `VAULTLY_HUMAN_MODE=1 vaultly kill` stops every Vaultly process, removes the
@@ -233,6 +278,7 @@ vault.
 | `vaultly export <VAULT> <FILE> [--encrypted] [--force]` | Plaintext export (owner only) or an encrypted portable blob; refuses an existing file unless `--force` |
 | `vaultly generate [-l N] [-s]` (alias `gen`) | Print a fresh random value (16–4096 characters) in any mode; it is not stored. Agents should use `vault_generate`/`vault_rotate`, which never return the value |
 | `vaultly rotate <VAULT> <KEY>` / `--expired` | Replace an existing credential without displaying it. Changes only Vaultly's copy, not the credential at its provider. Never creates a key unless `--create`; the old value goes to history; the credential keeps its lifetime unless `--ttl`/`--expires`/`--no-expiry` |
+| `vaultly rotate <VAULT> <KEY> --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>` `[--also KEY]` `[--json]` | Reset the password at Neon and store the new one. See [below](#rotation-at-neon) |
 | `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle / restore it (restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. On a new machine, restore into an empty store with the backup's password; no `init` first. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
 | `vaultly backup --check <FILE>` | Open a backup with its password and count what it holds, without restoring it. See [recovery.md](recovery.md) |
 | `vaultly trash list [VAULT]` / `trash restore <VAULT> [KEY]` / `trash purge <VAULT>` | List, bring back or finally delete what `delete` removed. Without a key, `restore` brings back a whole deleted vault |
@@ -312,6 +358,45 @@ on protected branches and tags get it. GitLab refuses to mask a value that is
 shorter than 8 characters or has several lines; create such a variable there
 first. An existing variable keeps its settings. These copies were tested against
 a simulated service, not with a real account.
+
+### Rotation at Neon
+
+```bash
+vaultly rotate <VAULT> DATABASE_URL --also DIRECT_URL --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>
+vaultly policy grant cli-agent --op provider_rotate --vault <VAULT> --target neon:<PROJECT>/<BRANCH>/<ROLE>
+```
+
+Neon makes a new password for the role, and Vaultly stores it without showing
+it. `<PROJECT>` and `<BRANCH>` are ids, such as `quiet-forest-12345678` and
+`br-cool-sun-87654321`. The vault needs a `NEON_API_KEY`; a
+[project-scoped key](https://neon.com/docs/manage/api-keys) is enough and
+reaches no other project.
+
+Name every credential that holds the password, with `--also` for the second and
+later ones. In an address such as `postgresql://user:password@host/db` only the
+password changes. Any other value is taken for the password itself, so Vaultly
+cannot check that it belongs to this role. Before anything changes, it checks
+that each address does, and that the vault can be written.
+
+The old password stops working and open connections are dropped. Vaultly then
+lists the copies that are older than the vault. Copy those again, and restart
+what reads the address.
+
+The command exits with 0 when Neon has applied the password, with 3 when it was
+still working on it after a minute, and with 1 otherwise. An error says whether
+Neon changed the password:
+
+- *Nothing was changed*: correct the cause and run it again.
+- *The answer was lost*, or *the vault could not store the new one*: the vault
+  has the old password, and it may no longer work. Run the same command again.
+  It sets another new password and stores it; the lost one is not needed.
+
+*Not confirmed* is no error, but also exits with 1: a password is stored, and
+Vaultly could not make sure that it is the one that works. Test the connection.
+The previous value is in the history.
+
+An agent needs an approval, or a grant that names the role as above. This was
+tested against a simulated Neon, not with a real account.
 
 A vault that starts with `cf-` holds Cloudflare credentials. For a deployment
 the account and project come from the registered target, never from an agent's
@@ -395,9 +480,17 @@ cannot override its account ID, project, branch, paths, or build command.
 Pages builds run without Cloudflare environment variables; Vaultly performs the
 authenticated upload itself.
 
+### Netlify sites
+
+With `--config netlify.toml`, adoption registers the Netlify site the project is
+linked to (`.netlify/state.json`), with the `NETLIFY_AUTH_TOKEN` of the vault. The
+vault name is used as it is, without `cf-`. `preflight` and `deploy` work as they
+do for Pages and need only the `deploy` operation; `exec` and `--create` are
+refused. See [Deploy a static site to Netlify](netlify.md).
+
 ### Pages pre-publication scan and source maps
 
-Before a Pages upload, every asset, the Pages worker and the routing files are
+The same scan and the same source map setting apply to Netlify. Before a Pages upload, every asset, the Pages worker and the routing files are
 scanned for any value stored in any vault (raw and encoded forms).
 Pre-compressed assets (`.gz`, `.br`, and gzip detected by its magic bytes) are
 decompressed up to 64 MiB and scanned as well. An asset that expands beyond
@@ -569,7 +662,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly agent inspect` | Show the effective permissions of one agent, vault by vault |
 | `vaultly agent add` | Give a new agent identity a ready-made set of permissions |
 | `vaultly agent block` | Stop an agent at once: every operation is refused until `unblock` |
-| `vaultly agent unblock` | Give a blocked agent its permissions back |
+| `vaultly agent unblock` | Give a blocked or paused agent its permissions back |
 | `vaultly receipts show` | Show one receipt in full |
 | `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
 | `vaultly health` | Show expired and expiring credentials, and what uses each one |
@@ -580,6 +673,9 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly project check` | Say which required credentials are missing or expired; exits with 1 if any is |
 | `vaultly project diff` | Compare the credential names of two environments |
 | `vaultly scan` | Find stored values that lie in plain text in a project's files |
+| `vaultly trap add` | Store a made-up credential that raises an alarm when an agent uses it |
+| `vaultly trap list` | List the traps, and which agent used one, how and when |
+| `vaultly trap remove` | Delete a trap and end its warning |
 | `vaultly sync copy` | Copy one credential to GitLab, Render or Supabase. The value is never shown |
 | `vaultly sync status` | Show which copies are older than the credential in the vault |
 | `vaultly capabilities` | List every MCP tool with the permission it needs |
@@ -589,7 +685,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly exec` | Execute an approved maintenance script against a validated target (every script needs the human-granted `run` operation; script allowlist + typed confirmation for mutations) |
 | `vaultly preflight` | Read-only preflight for a validated target (no mutations; agents need the owner-granted deploy operation) |
 | `vaultly target add` | Register or replace a deployment target |
-| `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config. Account and project identity are resolved from the selected Cloudflare vault and live API |
+| `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config or netlify.toml. Account and project identity are resolved from the selected vault and live API |
 | `vaultly target pin` | Pin credential-receiving executables (npm, npx, gh and their interpreter, e.g. node) by path and SHA-256. Owner only; agents are refused a credentialed spawn of a program that no longer matches |
 | `vaultly target accept-migration` | Accept that a D1 database has applied a migration whose SQL file is lost. Owner only. Changes nothing in the database; pending migrations are checked as before |
 | `vaultly target list` | List registered deployment targets (never includes secret values) |
@@ -624,7 +720,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly version` | Print version and exit |
 | `vaultly completions` | Generate or install shell completions for vaultly |
 | `vaultly generate` | Generate a random secret |
-| `vaultly rotate` | Rotate an existing secret in place (overwrite with a new random value), or rotate every expired secret with --expired. The secret keeps its lifetime unless --ttl/--expires/--no-expiry says otherwise (agent-safe: never prints values) |
+| `vaultly rotate` | Rotate an existing secret in place (overwrite with a new random value), or rotate every expired secret with --expired. The secret keeps its lifetime unless --ttl/--expires/--no-expiry says otherwise (agent-safe: never prints values). With --at-provider, the provider resets the password and Vaultly stores the new one |
 | `vaultly inspect` | Show metadata about a vault (never secret values) |
 | `vaultly export` | Export all secrets from a vault to a file (blocked in agent mode) |
 | `vaultly stats` | Show aggregated usage stats (vault/key counts, meta only) |

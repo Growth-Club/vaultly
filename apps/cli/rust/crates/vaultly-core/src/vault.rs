@@ -2861,8 +2861,82 @@ impl VaultStore {
         let expires_at = expires_at.map(normalize_expiry).transpose()?;
         self.with_write_lock(|| {
             self.check_key_unlocked(key)?;
-            self.set_secret_ex_unlocked(vault_name, secret_key, value, expires_at.as_deref(), key)
+            self.set_secret_ex_unlocked(
+                vault_name,
+                secret_key,
+                value,
+                expires_at.as_deref(),
+                false,
+                key,
+            )
         })
+    }
+
+    /// Store a made-up credential as a trap, in place of an earlier trap of
+    /// that name. A real credential is never replaced. The caller writes the
+    /// error to the audit log, so it must not say what this is about.
+    pub fn add_trap(
+        &self,
+        vault_name: &str,
+        secret_key: &str,
+        value: &str,
+        key: &[u8],
+    ) -> Result<()> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            if self
+                .get_secret_entries(vault_name, key)?
+                .get(secret_key)
+                .is_some_and(|entry| !entry.is_trap())
+            {
+                return Err(VaultError::InvalidRequest(format!(
+                    "'{secret_key}' already exists in vault '{vault_name}'"
+                )));
+            }
+            self.remove_trap_unlocked(vault_name, secret_key, key)?;
+            self.set_secret_ex_unlocked(vault_name, secret_key, value, None, true, key)
+        })
+    }
+
+    /// Take the mark off every copy of a trap, current, earlier and deleted,
+    /// and move the current one to the trash like any other credential. A
+    /// real credential that took the name since then stays. Returns whether
+    /// there was a trap.
+    pub fn remove_trap(&self, vault_name: &str, secret_key: &str, key: &[u8]) -> Result<bool> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            self.remove_trap_unlocked(vault_name, secret_key, key)
+        })
+    }
+
+    fn remove_trap_unlocked(&self, vault_name: &str, secret_key: &str, key: &[u8]) -> Result<bool> {
+        let mut found = self
+            .get_secret_entries(vault_name, key)?
+            .get(secret_key)
+            .is_some_and(SecretEntry::is_trap);
+        if found {
+            self.delete_secret_unlocked(vault_name, secret_key, key)?;
+        }
+        for kind in [FileKind::History, FileKind::Trash] {
+            let mut map = self.load_sidecar_for_write(kind, vault_name, key)?;
+            let mut changed = false;
+            let copies = map.get_mut(secret_key).and_then(|v| v.as_array_mut());
+            for item in copies.into_iter().flatten() {
+                let in_trash = item.get("entry").is_some();
+                let stored = if in_trash { &mut item["entry"] } else { item };
+                let mut entry = SecretEntry::from_value(secret_key, stored)?;
+                if entry.is_trap() {
+                    entry.set_trap(false);
+                    *stored = entry.to_value();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_sidecar(kind, vault_name, &map, key)?;
+            }
+            found |= changed;
+        }
+        Ok(found)
     }
 
     fn set_secret_ex_unlocked(
@@ -2871,13 +2945,14 @@ impl VaultStore {
         secret_key: &str,
         value: &str,
         expires_at: Option<&str>,
+        trap: bool,
         key: &[u8],
     ) -> Result<()> {
         Self::validate_key_name(secret_key)?;
         Self::validate_value(value)?;
         let now = now_iso();
         let mut entries = self.get_secret_entries(vault_name, key)?;
-        let (next, previous) = match entries.get(secret_key) {
+        let (mut next, previous) = match entries.get(secret_key) {
             Some(existing) => (
                 SecretEntry {
                     value: value.to_string(),
@@ -2897,6 +2972,9 @@ impl VaultStore {
                 None,
             ),
         };
+        if trap {
+            next.set_trap(true);
+        }
         // A lost history copy is a lost previous value: abort the write
         // rather than report success without it.
         if let Some(prev) = previous {
@@ -2963,6 +3041,79 @@ impl VaultStore {
             self.audit_unlocked("ROTATE", &format!("{}/{}", vault_name, secret_key))?;
             self.save_vault_file_unlocked(vault_name, &file, key)?;
             Ok(expires_at)
+        })
+    }
+
+    /// Prove that [`store_rotated`](Self::store_rotated) can work, before a
+    /// provider changes the credentials `names`: they exist, `key` is
+    /// current, and the vault and its history can be written. Both files are
+    /// written again with what they hold.
+    pub fn check_rotation(&self, vault_name: &str, names: &[String], key: &[u8]) -> Result<()> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            let entries = self.get_secret_entries(vault_name, key)?;
+            if let Some(missing) = names.iter().find(|name| !entries.contains_key(*name)) {
+                return Err(VaultError::SecretNotFound(
+                    missing.clone(),
+                    vault_name.to_string(),
+                ));
+            }
+            self.ensure_dirs()?;
+            let history = self.load_sidecar_for_write(FileKind::History, vault_name, key)?;
+            if !history.is_empty() {
+                self.save_sidecar(FileKind::History, vault_name, &history, key)?;
+            }
+            let file = self.seal_vault(vault_name, &Self::encode_entries(&entries), key)?;
+            self.save_vault_file_unlocked(vault_name, &file, key)
+        })
+    }
+
+    /// Store values that a provider has already changed, all of them in one
+    /// write. Unlike [`rotate_secret`](Self::rotate_secret) nothing that can
+    /// be done without stops it, because the value exists nowhere else: a
+    /// lifetime that cannot be carried forward is dropped, and a failed audit
+    /// entry is reported on stderr (the caller recorded the intent before).
+    pub fn store_rotated(
+        &self,
+        vault_name: &str,
+        values: &[(String, Zeroizing<String>)],
+        key: &[u8],
+    ) -> Result<()> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            let mut entries = self.get_secret_entries(vault_name, key)?;
+            let now = chrono::Utc::now();
+            for (name, value) in values {
+                Self::validate_value(value)?;
+                let Some(existing) = entries.get(name).cloned() else {
+                    return Err(VaultError::SecretNotFound(
+                        name.clone(),
+                        vault_name.to_string(),
+                    ));
+                };
+                // An earlier attempt may have got this far.
+                let history = self.get_secret_history(vault_name, name, key)?;
+                if history.last() != Some(&existing) {
+                    self.append_secret_history_unlocked(vault_name, name, &existing, key)?;
+                }
+                entries.insert(
+                    name.clone(),
+                    SecretEntry {
+                        value: value.to_string(),
+                        expires_at: carried_expiry(&existing, now).unwrap_or_default(),
+                        created_at: existing.created_at,
+                        updated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    },
+                );
+            }
+            let file = self.seal_vault(vault_name, &Self::encode_entries(&entries), key)?;
+            self.save_vault_file_unlocked(vault_name, &file, key)?;
+            for (name, _) in values {
+                if let Err(e) = self.audit_unlocked("ROTATE", &format!("{vault_name}/{name}")) {
+                    eprintln!("⚠ Vaultly: failed to write audit entry: {e}");
+                }
+            }
+            Ok(())
         })
     }
 
@@ -3209,8 +3360,23 @@ impl VaultStore {
     /// Redaction input only (never returned to callers that print). Fails if
     /// a sidecar exists but cannot be decoded.
     pub fn sidecar_values(&self, vault_name: &str, key: &[u8]) -> Result<Vec<String>> {
+        Ok(self
+            .sidecar_items(vault_name, key)?
+            .iter()
+            .filter_map(|(_, entry)| entry.get("value").unwrap_or(entry).as_str())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Every credential kept in the history and trash sidecars, as stored,
+    /// with its name.
+    pub(crate) fn sidecar_items(
+        &self,
+        vault_name: &str,
+        key: &[u8],
+    ) -> Result<Vec<(String, serde_json::Value)>> {
         self.with_read_lock(|| {
-            let mut values = Vec::new();
+            let mut items = Vec::new();
             for (kind, path) in [
                 (FileKind::History, self.history_path(vault_name)?),
                 (FileKind::Trash, self.trash_path(vault_name)?),
@@ -3222,19 +3388,16 @@ impl VaultStore {
                 let file: VaultFile = serde_json::from_str(&raw).map_err(|_| {
                     VaultError::VaultCorrupt(vault_name.to_string(), "unreadable sidecar".into())
                 })?;
-                let map = self.open(kind, vault_name, &file, key)?;
-                for item in map.values().filter_map(|v| v.as_array()).flatten() {
-                    // History items are SecretEntry objects; trash items wrap
-                    // one in `entry`.
-                    let entry = item.get("entry").unwrap_or(item);
-                    if let Some(value) = entry.get("value").and_then(|v| v.as_str()) {
-                        values.push(value.to_string());
-                    } else if let Some(value) = entry.as_str() {
-                        values.push(value.to_string());
+                for (name, list) in self.open(kind, vault_name, &file, key)? {
+                    for item in list.as_array().into_iter().flatten() {
+                        // History items are SecretEntry objects; trash items
+                        // wrap one in `entry`.
+                        let entry = item.get("entry").unwrap_or(item);
+                        items.push((name.clone(), entry.clone()));
                     }
                 }
             }
-            Ok(values)
+            Ok(items)
         })
     }
 
@@ -3260,6 +3423,7 @@ impl VaultStore {
                 secret_key,
                 &entry.value,
                 expires_at.as_deref(),
+                entry.is_trap(),
                 key,
             )?;
             Ok(true)
@@ -3512,12 +3676,12 @@ impl VaultStore {
                             expires_at,
                         }
                     }
-                    None => SecretEntry {
-                        value: imported.value.clone(),
-                        created_at: now.clone(),
-                        updated_at: now.clone(),
-                        expires_at,
-                    },
+                    None => {
+                        let mut entry = SecretEntry::new(&imported.value, &now);
+                        entry.expires_at = expires_at;
+                        entry.set_trap(imported.is_trap());
+                        entry
+                    }
                 };
                 secrets.insert(k.clone(), next);
             }
@@ -4240,6 +4404,7 @@ impl VaultStore {
                 secret_key,
                 &item.entry.value,
                 expires_at.as_deref(),
+                item.entry.is_trap(),
                 key,
             )?;
             self.save_sidecar(FileKind::Trash, vault_name, &map, key)?;
@@ -5432,7 +5597,9 @@ mod tests {
         // A vault the restore never targeted must survive recovery. Written
         // below the check that refuses this, as an older version would.
         store
-            .with_write_lock(|| store.set_secret_ex_unlocked("c", "K", "untouched", None, &key))
+            .with_write_lock(|| {
+                store.set_secret_ex_unlocked("c", "K", "untouched", None, false, &key)
+            })
             .unwrap();
         assert!(backup.exists());
 
@@ -6308,7 +6475,9 @@ mod tests {
             .snapshot_vault_files(&backup, manifest, &config, &[])
             .unwrap();
         store
-            .with_write_lock(|| store.set_secret_ex_unlocked("b", "K", "half-restored", None, &key))
+            .with_write_lock(|| {
+                store.set_secret_ex_unlocked("b", "K", "half-restored", None, false, &key)
+            })
             .unwrap();
 
         store.rekey(PASSWORD, "new-master-password").unwrap();

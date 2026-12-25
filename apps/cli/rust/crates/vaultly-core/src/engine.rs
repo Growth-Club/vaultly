@@ -34,11 +34,14 @@ use zeroize::{Zeroize, Zeroizing};
 pub mod copies;
 pub mod health;
 mod ledger;
+pub mod netlify;
 mod operations;
 pub mod pages;
 pub mod preflight;
 pub mod project;
+pub mod rotation;
 pub mod scan;
+pub mod traps;
 
 pub use operations::{
     printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
@@ -62,8 +65,18 @@ const CF_CREDENTIAL_KEYS: &[&str] = &[
 pub fn credential_issuer(key: &str) -> Option<&'static str> {
     match key {
         "VERCEL_TOKEN" => Some("Vercel"),
+        netlify::TOKEN => Some("Netlify"),
+        rotation::NEON_KEY => Some("Neon"),
         _ if CF_CREDENTIAL_KEYS.contains(&key) => Some("Cloudflare"),
         _ => copies::Service::of_token(key).map(copies::Service::name),
+    }
+}
+
+/// The credentials a deployment of `target` uses.
+fn target_credential_keys(target: &DeploymentTarget) -> &'static [&'static str] {
+    match target.provider {
+        DeploymentProvider::Netlify => &[netlify::TOKEN],
+        DeploymentProvider::Pages | DeploymentProvider::Worker => CF_CREDENTIAL_KEYS,
     }
 }
 
@@ -531,7 +544,10 @@ pub struct VaultEngine {
     pub cf_base: String,
     /// Vercel API base URL. Overridable for tests.
     pub vercel_base: String,
-    /// Replaces the host of every [`copies::Service`]. Only for tests.
+    /// Netlify API host. Only tests change it.
+    netlify_base: String,
+    /// Replaces the host of every [`copies::Service`] and of Neon. Only for
+    /// tests.
     copy_base: Option<String>,
     /// Owner-configured extra directories searched for credential-receiving
     /// executables after the fixed system directories (`VAULTLY_TRUSTED_PATH`).
@@ -554,12 +570,14 @@ pub struct VaultEngine {
     last_receipt: Option<crate::receipt::Receipt>,
     /// Why the last agent call was refused, until a front end takes it.
     last_denial: Option<Denial>,
-    /// Pauses between status checks of a Pages deployment.
+    /// Pauses between status checks of a Pages or Netlify deployment.
     pub(crate) pages_status_waits: Vec<Duration>,
     /// DENY audit throttle: last entry per (agent, op, vault) and the number
     /// of denials suppressed since, so an agent cannot flood the log.
     deny_audit: std::collections::HashMap<String, Instant>,
     deny_suppressed: u64,
+    /// Refused calls recorded as [`traps::CREDENTIAL_CALL`] in the last minute.
+    refused_calls: std::collections::HashMap<String, Instant>,
     /// MCP protocol errors whose audit entry was throttled since the last
     /// `MCP_PROTOCOL_ERROR` entry.
     protocol_suppressed: u64,
@@ -598,6 +616,7 @@ impl VaultEngine {
             expired_scrub_set: None,
             cf_base: "https://api.cloudflare.com/client/v4".to_string(),
             vercel_base: "https://api.vercel.com".to_string(),
+            netlify_base: "https://api.netlify.com".to_string(),
             copy_base: None,
             trusted_extra_dirs: std::env::var_os("VAULTLY_TRUSTED_PATH")
                 .map(|p| std::env::split_paths(&p).collect())
@@ -611,6 +630,7 @@ impl VaultEngine {
             pages_status_waits: pages::STATUS_WAITS.to_vec(),
             deny_audit: std::collections::HashMap::new(),
             deny_suppressed: 0,
+            refused_calls: std::collections::HashMap::new(),
             protocol_suppressed: 0,
             session_started_at: None,
             owner_home_override: None,
@@ -659,6 +679,7 @@ impl VaultEngine {
             })?;
         self.cf_base = format!("http://127.0.0.1:{port}");
         self.vercel_base = self.cf_base.clone();
+        self.netlify_base = self.cf_base.clone();
         self.copy_base = Some(self.cf_base.clone());
         self.pages_status_waits.fill(Duration::ZERO);
         if let Some(programs) = programs {
@@ -1047,6 +1068,7 @@ impl VaultEngine {
         if !self.owner_policy.enabled {
             return;
         }
+        self.refresh_pauses();
         let path = self.owner_policy_path();
         let current = (
             std::fs::read(&path).ok(),
@@ -1055,6 +1077,48 @@ impl VaultEngine {
         if self.owner_policy.snapshot.as_ref() != Some(&current) {
             self.reload_owner_policy();
         }
+    }
+
+    fn refresh_pauses(&mut self) {
+        let pauses = crate::pause::pauses(self.store.dir(), self.now());
+        self.policy.set_pauses(pauses.map_err(|e| e.to_string()));
+    }
+
+    /// Agents that are paused after repeated refusals, or were in the last
+    /// days. An agent learns about itself only.
+    pub fn pauses(&self, ctx: &CallerContext) -> Result<Vec<crate::pause::Pause>> {
+        let mut pauses = crate::pause::pauses(self.store.dir(), self.now())?;
+        pauses.retain(|p| !ctx.is_agent() || Some(&p.agent) == ctx.agent_name.as_ref());
+        Ok(pauses)
+    }
+
+    /// Owner-only: end the pause of `agent` (`*`: of every agent) and forget
+    /// its refusals. Returns whether there was a pause, also one that is over.
+    pub fn end_pause(&mut self, ctx: &CallerContext, agent: &str) -> Result<bool> {
+        self.owner_only(ctx, "end a pause")?;
+        crate::pause::resume(self.store.dir(), agent, self.now())
+    }
+
+    /// Count a refused call. The one that is too many pauses the agent.
+    fn count_refusal(&mut self, ctx: &CallerContext) -> Result<()> {
+        if !self.owner_policy.enabled || !self.policy.counts_refusals(ctx) {
+            return Ok(());
+        }
+        let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
+        let Some(until) = crate::pause::count_refusal(self.store.dir(), agent, self.now())? else {
+            return Ok(());
+        };
+        self.refresh_pauses();
+        self.op_vault = None;
+        self.audit_required(
+            "AGENT_PAUSED",
+            &format!(
+                "refusals={} until={}",
+                crate::pause::REFUSALS,
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            ctx,
+        )
     }
 
     /// (Re)load the owner policy file and apply it according to its seal.
@@ -1328,6 +1392,13 @@ impl VaultEngine {
             return error;
         }
         self.last_denial = self.describe_denial(ctx, op, vault, &error);
+        if matches!(error, VaultError::Policy(_)) {
+            if let Err(e) = self.count_refusal(ctx) {
+                return VaultError::Audit(format!(
+                    "{error} (and the refusal could not be counted: {e})"
+                ));
+            }
+        }
         let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
         let now = Instant::now();
         let window = Duration::from_secs(60);
@@ -1906,8 +1977,9 @@ impl VaultEngine {
         expires_at: Option<&str>,
         ctx: &CallerContext,
     ) -> Result<()> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(ctx, Operation::Write, vault_name, secret_key, "vault_add")?;
         check_agent_key_name(ctx, secret_key)?;
+        self.keep_traps_apart(ctx, vault_name, [secret_key])?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "ADD",
@@ -1935,7 +2007,13 @@ impl VaultEngine {
         expiry: &crate::vault::RotationExpiry,
         ctx: &CallerContext,
     ) -> Result<Option<String>> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rotate",
+        )?;
         if let Some(issuer) = credential_issuer(secret_key) {
             return Err(VaultError::InvalidRequest(format!(
                 "'{secret_key}' comes from {issuer}, where a random value would not work. Create a new one at {issuer} and store it under the same name."
@@ -2039,7 +2117,7 @@ impl VaultEngine {
                 // Reuse SecretMeta shape; key carries version index.
                 SecretMeta {
                     key: format!("v{}", i),
-                    created_at: e.created_at.clone(),
+                    created_at: e.created_at_shown(),
                     updated_at: e.updated_at.clone(),
                     expires_at: e.expires_at.clone(),
                     expired: e.is_expired(&now),
@@ -2059,7 +2137,13 @@ impl VaultEngine {
         version: usize,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_rollback",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "ROLLBACK",
@@ -2084,7 +2168,7 @@ impl VaultEngine {
             .map(|t| TrashMeta {
                 key: t.key,
                 deleted_at: t.deleted_at,
-                created_at: t.entry.created_at.clone(),
+                created_at: t.entry.created_at_shown(),
                 expires_at: t.entry.expires_at.clone(),
             })
             .collect();
@@ -2103,7 +2187,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Write, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Write,
+            vault_name,
+            secret_key,
+            "vault_trash_restore",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "RESTORE_TRASH",
@@ -2153,7 +2243,13 @@ impl VaultEngine {
         secret_key: &str,
         ctx: &CallerContext,
     ) -> Result<bool> {
-        self.op(ctx, Operation::Delete, vault_name)?;
+        self.op_on_credential(
+            ctx,
+            Operation::Delete,
+            vault_name,
+            secret_key,
+            "vault_delete",
+        )?;
         let key = self.require_unlocked_copy()?;
         self.audited_change(
             "DELETE",
@@ -2210,6 +2306,7 @@ impl VaultEngine {
         for name in entries.keys() {
             check_agent_key_name(ctx, name)?;
         }
+        self.keep_traps_apart(ctx, vault_name, entries.keys().map(String::as_str))?;
         let key = self.require_unlocked_copy()?;
         self.audited_mutation(
             "IMPORT",
@@ -2456,13 +2553,16 @@ impl VaultEngine {
         self.run(vault_name, &cmd, &args, opts, ctx).await
     }
 
-    /// Run a fixed build command with a deliberately empty environment.
-    /// Deployment targets use this so project build scripts never receive
-    /// Cloudflare credentials.
+    /// Run a fixed build command without anything from a vault or from
+    /// Vaultly's own environment. Deployment targets use this so project build
+    /// scripts never receive a provider's credentials.
+    ///
+    /// `env` holds variables that the project's own config declares.
     async fn run_without_secrets(
         &mut self,
         target_id: &str,
         command_str: &str,
+        env: &[(String, String)],
         opts: &RunOptions<'_>,
         ctx: &CallerContext,
     ) -> Result<RunResult> {
@@ -2500,7 +2600,7 @@ impl VaultEngine {
             .spawn(
                 cmd,
                 args,
-                &[],
+                env,
                 opts.cwd,
                 opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
                 None,
@@ -2572,21 +2672,29 @@ impl VaultEngine {
         options: DeployOptions,
         ctx: &CallerContext,
     ) -> Result<DeploymentResult> {
-        // Before the build: the pipeline reads the account as well.
-        self.gate(ctx, Operation::CfApi, &target.vault)?;
+        let netlify = target.provider == DeploymentProvider::Netlify;
+        if !netlify {
+            // Before the build: the pipeline reads the account as well.
+            self.gate(ctx, Operation::CfApi, &target.vault)?;
+        }
         self.validate_agent_target(target, ctx)?;
-        if target.worker_package_deploy {
+        if target.worker_package_deploy || netlify {
             // Fail before the build; checked again right before the spawn.
             Self::verify_agent_package_pins(target, ctx)?;
         }
 
-        let account_id = self.cf_account_id(&target.vault)?;
-        if account_id != target.account_id {
-            return Err(VaultError::Policy(format!(
-                "Deployment target '{}' is bound to a different Cloudflare account",
-                target.id
-            )));
-        }
+        let build_env = if netlify {
+            self.netlify_build_environment(target)?
+        } else {
+            let account_id = self.cf_account_id(&target.vault)?;
+            if account_id != target.account_id {
+                return Err(VaultError::Policy(format!(
+                    "Deployment target '{}' is bound to a different Cloudflare account",
+                    target.id
+                )));
+            }
+            Vec::new()
+        };
 
         // Spawn in the canonical directory, never the raw stored path.
         let project_dir = fs::canonicalize(&target.project_dir)?;
@@ -2595,6 +2703,7 @@ impl VaultEngine {
             .run_without_secrets(
                 &target.id,
                 &target.build_command,
+                &build_env,
                 &RunOptions {
                     cwd: Some(&project_dir_str),
                     timeout_ms: Some(1_800_000),
@@ -2615,7 +2724,7 @@ impl VaultEngine {
         // change local target metadata.
         self.op(ctx, Operation::Deploy, &target.vault)?;
         self.validate_agent_target(target, ctx)?;
-        if self.cf_account_id(&target.vault)? != target.account_id {
+        if !netlify && self.cf_account_id(&target.vault)? != target.account_id {
             return Err(VaultError::Policy(
                 "Deployment account changed during build".into(),
             ));
@@ -2626,6 +2735,12 @@ impl VaultEngine {
             DeploymentProvider::Pages => {
                 let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
                 self.deploy_pages_files(target, &output_dir, options, ctx)
+                    .await
+            }
+            DeploymentProvider::Netlify => {
+                Self::verify_agent_package_pins(target, ctx)?;
+                let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
+                self.deploy_netlify_files(target, &output_dir, options, ctx)
                     .await
             }
             DeploymentProvider::Worker => {
@@ -2644,30 +2759,35 @@ impl VaultEngine {
     /// Agent callers get a credentialed `npm run` only while the repository
     /// files pinned at adoption (package.json with every script body, .npmrc,
     /// lockfile) are unchanged. Humans are trusted with their own repository.
+    /// A Netlify site is held to the same, although its build gets nothing.
     fn verify_agent_package_pins(target: &DeploymentTarget, ctx: &CallerContext) -> Result<()> {
         if !Self::is_agent(ctx) {
             return Ok(());
         }
         let readopt = format!(
             "An owner must review the repository and re-adopt the target in human mode \
-(VAULTLY_HUMAN_MODE=1 vaultly target adopt --vault {} --config <wrangler config>) to pin it; \
+(VAULTLY_HUMAN_MODE=1 vaultly target adopt --vault {} --config <{}>) to pin it; \
 agents cannot re-pin.",
-            target.vault
+            target.vault,
+            target.provider.config_name()
         );
+        let refused = if target.provider == DeploymentProvider::Netlify {
+            "so an agent cannot build and publish it"
+        } else {
+            "so its npm scripts cannot run with credentials for an agent"
+        };
         let package = fs::canonicalize(&target.project_dir)?.join("package.json");
         let package = package.to_string_lossy();
         if !target.pinned_files.iter().any(|pin| pin.path == package) {
             return Err(VaultError::Policy(format!(
-                "Deployment target '{}' has no pinned package.json, so its npm scripts cannot \
-run with credentials for an agent. {readopt}",
+                "Deployment target '{}' has no pinned package.json, {refused}. {readopt}",
                 target.id
             )));
         }
         let drifted = pinned_file_drift(&target.pinned_files).map_err(VaultError::Policy)?;
         if !drifted.is_empty() {
             return Err(VaultError::Policy(format!(
-                "Deployment target '{}': {} changed since adoption, so its npm scripts cannot \
-run with credentials for an agent. {readopt}",
+                "Deployment target '{}': {} changed since adoption, {refused}. {readopt}",
                 target.id,
                 drifted.join(", ")
             )));
@@ -3106,6 +3226,10 @@ deploy script and Wrangler config.",
         ctx: &CallerContext,
     ) -> Result<TargetExecResult> {
         target.validate().map_err(VaultError::Policy)?;
+        if target.provider == DeploymentProvider::Netlify {
+            // No grant or approval would help, so do not send anyone to ask.
+            Self::approved_script(target, script_name)?;
+        }
         Self::verify_target_config_digest(target)?;
         let scope = OperationScope::exec(target, script_name);
         let guard = self.begin_operation(ctx, scope, Purpose::Perform)?;
@@ -3128,6 +3252,12 @@ deploy script and Wrangler config.",
         target: &DeploymentTarget,
         script_name: &str,
     ) -> Result<ApprovedTargetScript> {
+        if target.provider == DeploymentProvider::Netlify {
+            return Err(VaultError::InvalidRequest(format!(
+                "'{}' is a Netlify site. The approved scripts are for Cloudflare: they run with its credentials, on its databases. A Netlify site has only preflight and deploy",
+                target.id
+            )));
+        }
         approved_target_script(script_name).ok_or_else(|| {
             VaultError::Policy(format!(
                 "Script '{}' is not an approved target maintenance script for '{}'. Approved: {}",
@@ -3516,16 +3646,21 @@ deploy script and Wrangler config.",
         let path = Path::new(path);
         let bytes = fs::read(path).map_err(|e| {
             VaultError::Policy(format!(
-                "recorded Wrangler config '{}' is unreadable: {e}",
+                "recorded {} '{}' is unreadable: {e}",
+                target.provider.config_name(),
                 path.display()
             ))
         })?;
         let actual = blake3::hash(&bytes).to_hex().to_string();
         if actual != *expected {
             return Err(VaultError::Policy(format!(
-                "Wrangler config '{}' changed since adoption; re-adopt the target",
+                "{} '{}' changed since adoption; re-adopt the target",
+                target.provider.config_name(),
                 path.display()
             )));
+        }
+        if target.provider == DeploymentProvider::Netlify {
+            return Ok(());
         }
         check_config_account(path, &target.account_id).map_err(VaultError::Policy)
     }
@@ -3862,6 +3997,11 @@ deploy script and Wrangler config.",
         allow_create: bool,
     ) -> Result<DeploymentTarget> {
         self.op(ctx, Operation::Deploy, vault_name)?;
+        if netlify::is_netlify_config(config_path) {
+            return self
+                .adopt_netlify_site(vault_name, config_path, allow_create, ctx)
+                .await;
+        }
         let account_id = self.cf_account_id(vault_name)?;
         let workspace = self.workspace()?;
         let config_path = &workspace.join(config_path);
@@ -3894,6 +4034,7 @@ deploy script and Wrangler config.",
                 }
                 workers.iter().any(|worker| worker == &spec.project)
             }
+            DeploymentProvider::Netlify => false,
         };
         if !resource_exists && !allow_create {
             return Err(VaultError::Policy(format!(
@@ -3901,6 +4042,7 @@ deploy script and Wrangler config.",
                 match spec.provider {
                     DeploymentProvider::Pages => "Pages project",
                     DeploymentProvider::Worker => "Worker",
+                    DeploymentProvider::Netlify => "site",
                 },
                 spec.project
             )));
@@ -3932,6 +4074,7 @@ deploy script and Wrangler config.",
             vault: vault_name.to_string(),
             account_id,
             project: spec.project,
+            site_id: None,
             project_dir: spec.project_dir.to_string_lossy().to_string(),
             build_command: spec.build_command,
             output_dir: spec.output_dir,
@@ -3948,6 +4091,18 @@ deploy script and Wrangler config.",
             accepted_migrations: Vec::new(),
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         };
+        self.register_adopted_target(target, provisioning, ctx)
+    }
+
+    /// Save a target that was read from a project's config, or refresh the
+    /// one that is there. See `adopt_deployment_target`.
+    fn register_adopted_target(
+        &mut self,
+        target: DeploymentTarget,
+        provisioning: bool,
+        ctx: &CallerContext,
+    ) -> Result<DeploymentTarget> {
+        let allow_create = target.allow_create;
         target.validate().map_err(VaultError::Policy)?;
         // Write-ahead record: no registry change without its audit entry.
         self.audit_required(
@@ -3970,7 +4125,7 @@ deploy script and Wrangler config.",
             let existing = targets[index].clone();
             if !same_target_identity(&existing, &target) {
                 return Err(VaultError::Policy(format!(
-                    "target '{}' already exists with different deployment metadata",
+                    "target '{}' already exists with different deployment metadata; the owner can remove it (`vaultly target remove`) and adopt it again",
                     target.id
                 )));
             }
@@ -4028,7 +4183,7 @@ deploy script and Wrangler config.",
         Ok(target)
     }
 
-    /// Refuse to publish Pages content that contains any value stored in ANY
+    /// Refuse to publish Pages or Netlify content that contains any value stored in ANY
     /// vault (exact, base64 at any offset, URL, JSON and hex forms): bundler-
     /// inlined `.env` values, source maps of code holding secrets, nested
     /// credential files. Pre-compressed assets (`.gz`, `.br`, gzip by magic
@@ -4050,22 +4205,25 @@ deploy script and Wrangler config.",
         options: DeployOptions,
         ctx: &CallerContext,
     ) -> Result<()> {
+        let provider = target.provider.as_str();
+        let refused = match target.provider {
+            DeploymentProvider::Netlify => "Netlify deployment refused",
+            _ => "Pages deployment refused",
+        };
         let key = self.require_unlocked_copy()?;
         let mut values: Vec<Zeroizing<String>> = Vec::new();
         let vaults = self.store.try_list_vaults().map_err(|_| {
-            VaultError::Policy(
-                "Pages deployment refused: the vault list could not be read for the \
+            VaultError::Policy(format!(
+                "{refused}: the vault list could not be read for the \
                  pre-publication secret scan"
-                    .into(),
-            )
+            ))
         })?;
         for vault in vaults {
             let unreadable = |_| {
-                VaultError::Policy(
-                    "Pages deployment refused: a vault could not be read for the \
+                VaultError::Policy(format!(
+                    "{refused}: a vault could not be read for the \
                      pre-publication secret scan"
-                        .into(),
-                )
+                ))
             };
             let secrets = self.store.get_secrets(&vault, &key).map_err(unreadable)?;
             // A replaced value may still be valid at its provider.
@@ -4091,7 +4249,7 @@ deploy script and Wrangler config.",
             };
             if pages_asset_hash(&file.relative, &bytes) != file.hash {
                 return Err(VaultError::InvalidRequest(format!(
-                    "Pages asset '{}' changed during the pre-publication scan",
+                    "Build output '{}' changed during the pre-publication scan",
                     file.relative
                 )));
             }
@@ -4127,7 +4285,7 @@ deploy script and Wrangler config.",
             self.audit_required(
                 "DEPLOY",
                 &format!(
-                    "target={} provider=pages status=override reason=secret_in_output \
+                    "target={} provider={provider} status=override reason=secret_in_output \
                      files={matched} unscannable={unscannable} confirmed_by=owner",
                     target.id
                 ),
@@ -4144,20 +4302,21 @@ deploy script and Wrangler config.",
         self.audit_required(
             "DEPLOY",
             &format!(
-                "target={} provider=pages status=refused reason=secret_in_output \
+                "target={} provider={provider} status=refused reason=secret_in_output \
                  files={matched} unscannable={unscannable}",
                 target.id
             ),
             ctx,
         )?;
         let mut message = if matched > 0 {
-            "Pages deployment refused: the build output contains a value stored in a \
-             Vaultly vault. Remove it from the build output (check bundled .env values, \
-             inlined environment variables and source maps) and deploy again."
-                .to_string()
+            format!(
+                "{refused}: the build output contains a value stored in a \
+                 Vaultly vault. Remove it from the build output (check bundled .env values, \
+                 inlined environment variables and source maps) and deploy again."
+            )
         } else {
             format!(
-                "Pages deployment refused: a pre-compressed asset (.gz/.br) in the build \
+                "{refused}: a pre-compressed asset (.gz/.br) in the build \
                  output could not be scanned for stored values (it does not decompress, or \
                  expands beyond the {} MiB scan limit). Remove it or ship it uncompressed.",
                 PAGES_MAX_DECOMPRESSED_BYTES / (1024 * 1024)
@@ -6968,6 +7127,7 @@ fn same_target_identity(left: &DeploymentTarget, right: &DeploymentTarget) -> bo
         && left.vault == right.vault
         && left.account_id == right.account_id
         && left.project == right.project
+        && left.site_id == right.site_id
         && left.project_dir == right.project_dir
         && left.build_command == right.build_command
         && left.output_dir == right.output_dir
@@ -7077,18 +7237,18 @@ fn resolve_output_dir(project_dir: &Path, output_dir: &str) -> Result<PathBuf> {
                 let meta = fs::symlink_metadata(&current).map_err(|e| {
                     VaultError::Io(std::io::Error::new(
                         e.kind(),
-                        format!("Pages output directory '{}': {e}", current.display()),
+                        format!("Build output directory '{}': {e}", current.display()),
                     ))
                 })?;
                 if meta.file_type().is_symlink() {
                     return Err(VaultError::Policy(format!(
-                        "Pages output directory component '{}' is a symlink",
+                        "Build output directory component '{}' is a symlink",
                         current.display()
                     )));
                 }
                 if !meta.is_dir() {
                     return Err(VaultError::Policy(format!(
-                        "Pages output directory component '{}' is not a directory",
+                        "Build output directory component '{}' is not a directory",
                         current.display()
                     )));
                 }
@@ -7114,7 +7274,7 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     };
     if meta.file_type().is_symlink() {
         return Err(VaultError::Policy(format!(
-            "Pages output contains unsupported symlink '{}'",
+            "Build output contains unsupported symlink '{}'",
             path.display()
         )));
     }
@@ -7132,13 +7292,13 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(VaultError::Policy(format!(
-            "Pages deployment input '{}' is not a regular file",
+            "Build output '{}' is not a regular file",
             path.display()
         )));
     }
     if opened.len() > max_bytes {
         return Err(VaultError::InvalidRequest(format!(
-            "Pages file '{}' exceeds the 25 MiB file limit",
+            "File '{}' exceeds the 25 MiB file limit",
             path.display()
         )));
     }
@@ -7146,14 +7306,15 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(VaultError::InvalidRequest(format!(
-            "Pages file '{}' exceeds the 25 MiB file limit",
+            "File '{}' exceeds the 25 MiB file limit",
             path.display()
         )));
     }
     Ok(Some(bytes))
 }
 
-/// Collect the Pages asset manifest. Every limit (per-file size, file
+/// Collect the files of a Pages or Netlify build, without those `ignored`
+/// names. Every limit (per-file size, file
 /// count, total size) is enforced from metadata before any content is read;
 /// each file is then read once to hash it and dropped. `exclude_bundle`
 /// drops a root `worker.bundle.js` that is attached as the Pages worker.
@@ -7161,15 +7322,16 @@ fn collect_deploy_files(
     root: &Path,
     exclude_bundle: bool,
     skip_source_maps: bool,
+    ignored: fn(&str) -> bool,
 ) -> Result<(Vec<DeployFile>, usize)> {
     let root_meta = fs::symlink_metadata(root)?;
     if root_meta.file_type().is_symlink() {
         return Err(VaultError::Policy(
-            "Pages output directory must not be a symlink".into(),
+            "Build output directory must not be a symlink".into(),
         ));
     }
     let mut paths = Vec::new();
-    collect_deploy_paths(root, root, &mut paths)?;
+    collect_deploy_paths(root, root, ignored, &mut paths)?;
     if exclude_bundle {
         paths.retain(|(rel, _)| rel != "worker.bundle.js");
     }
@@ -7180,7 +7342,7 @@ fn collect_deploy_files(
     let skipped = before - paths.len();
     if paths.len() > PAGES_MAX_FILES {
         return Err(VaultError::InvalidRequest(
-            "Pages deployment exceeds 20,000 files".into(),
+            "The build output exceeds 20,000 files".into(),
         ));
     }
     let mut sized = Vec::with_capacity(paths.len());
@@ -7189,14 +7351,14 @@ fn collect_deploy_files(
         let size = fs::symlink_metadata(&path)?.len();
         if size > PAGES_MAX_FILE_BYTES {
             return Err(VaultError::InvalidRequest(format!(
-                "Pages asset '{}' exceeds the 25 MiB file limit",
+                "File '{}' exceeds the 25 MiB file limit",
                 relative
             )));
         }
         total += size;
         if total > PAGES_MAX_TOTAL_BYTES {
             return Err(VaultError::InvalidRequest(
-                "Pages deployment exceeds the 2 GiB total size Vaultly uploads".into(),
+                "The build output exceeds the 2 GiB total size Vaultly uploads".into(),
             ));
         }
         sized.push((relative, path, size));
@@ -7204,9 +7366,7 @@ fn collect_deploy_files(
     let mut files = Vec::with_capacity(sized.len());
     for (relative, path, size) in sized {
         let bytes = read_regular_file(&path, PAGES_MAX_FILE_BYTES)?.ok_or_else(|| {
-            VaultError::InvalidRequest(format!(
-                "Pages asset '{relative}' disappeared during collection"
-            ))
+            VaultError::InvalidRequest(format!("File '{relative}' disappeared during collection"))
         })?;
         let hash = pages_asset_hash(&relative, &bytes);
         files.push(DeployFile {
@@ -7392,15 +7552,19 @@ fn pages_asset_ignored(rel: &str) -> bool {
     {
         return true;
     }
-    components.any(|component| {
-        let lower = component.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            ".git" | "node_modules" | ".ds_store" | ".env" | ".dev.vars" | ".npmrc"
-        ) || lower.starts_with(".env.")
-            || lower.starts_with(".dev.vars.")
-            || lower.starts_with(".npmrc.")
-    })
+    components.any(never_published)
+}
+
+/// A part of a path that no provider gets: version control, dependencies and
+/// files that hold credentials.
+fn never_published(component: &str) -> bool {
+    let lower = component.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".git" | "node_modules" | ".ds_store" | ".env" | ".dev.vars" | ".npmrc"
+    ) || lower.starts_with(".env.")
+        || lower.starts_with(".dev.vars.")
+        || lower.starts_with(".npmrc.")
 }
 
 /// Build the multipart blob Cloudflare expects in the `_worker.bundle` field
@@ -7459,7 +7623,7 @@ fn collect_pages_worker(output_dir: &Path) -> Result<Option<(Vec<u8>, bool)>> {
         .is_some_and(|meta| meta.file_type().is_symlink())
     {
         return Err(VaultError::Policy(format!(
-            "Pages output contains unsupported symlink '{}'",
+            "Build output contains unsupported symlink '{}'",
             worker_path.display()
         )));
     }
@@ -7493,6 +7657,7 @@ fn collect_pages_worker(output_dir: &Path) -> Result<Option<(Vec<u8>, bool)>> {
 fn collect_deploy_paths(
     root: &Path,
     current: &Path,
+    ignored: fn(&str) -> bool,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
     for entry in fs::read_dir(current)? {
@@ -7509,7 +7674,7 @@ fn collect_deploy_paths(
         // error rather than silently skipped and then read through the link.
         if meta.file_type().is_symlink() {
             return Err(VaultError::Policy(format!(
-                "Pages output contains unsupported symlink '{}'",
+                "Build output contains unsupported symlink '{}'",
                 path.display()
             )));
         }
@@ -7517,11 +7682,11 @@ fn collect_deploy_paths(
         // configuration/worker inputs, not assets. Uploading them as assets
         // (as older Vaultly versions did) is inert at best and leaks the
         // Nitro worker source at worst.
-        if pages_asset_ignored(&rel) {
+        if ignored(&rel) {
             continue;
         }
         if meta.is_dir() {
-            collect_deploy_paths(root, &path, out)?;
+            collect_deploy_paths(root, &path, ignored, out)?;
         } else if meta.is_file() {
             out.push((rel, path));
         }
@@ -8041,6 +8206,7 @@ mod tests {
             project: "site".into(),
             project_dir: dir.to_string_lossy().into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: "dist".into(),
             branch: None,
             worker_package_deploy: false,
@@ -8241,7 +8407,8 @@ mod tests {
         fs::write(dir.path().join("app.js"), b"1").unwrap();
         fs::write(dir.path().join("app.js.map"), b"{}").unwrap();
         fs::write(dir.path().join("app.js.map.gz"), gzip(b"{}")).unwrap();
-        let (files, skipped) = collect_deploy_files(dir.path(), false, true).unwrap();
+        let (files, skipped) =
+            collect_deploy_files(dir.path(), false, true, pages_asset_ignored).unwrap();
         assert_eq!(skipped, 2);
         assert_eq!(
             files
@@ -8250,7 +8417,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["app.js"]
         );
-        let (files, skipped) = collect_deploy_files(dir.path(), false, false).unwrap();
+        let (files, skipped) =
+            collect_deploy_files(dir.path(), false, false, pages_asset_ignored).unwrap();
         assert_eq!((files.len(), skipped), (3, 0));
     }
 
@@ -8290,6 +8458,7 @@ mod tests {
             project: "site".into(),
             project_dir: dir.to_string_lossy().into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: "dist".into(),
             branch: None,
             worker_package_deploy: false,
@@ -8431,6 +8600,7 @@ mod tests {
             project: "site".into(),
             project_dir: dir.to_string_lossy().into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: "dist".into(),
             branch: None,
             worker_package_deploy: false,
@@ -9206,6 +9376,7 @@ mod tests {
             project: "test-worker".into(),
             project_dir: dir.to_string_lossy().into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: ".".into(),
             branch: None,
             worker_package_deploy: true,
@@ -9638,6 +9809,7 @@ mod tests {
             .run_without_secrets(
                 "site",
                 "sh -c 'echo repo-copy-secret-4242 old-pw-77; echo repo-copy-secret-4242 >&2; exit 3'",
+                &[],
                 &RunOptions {
                     cwd: Some(dir.to_str().unwrap()),
                     ..Default::default()
@@ -10924,6 +11096,7 @@ mod tests {
             project: "api".into(),
             project_dir: project.to_string_lossy().into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: ".".into(),
             branch: None,
             worker_package_deploy: true,
@@ -11300,6 +11473,7 @@ mod tests {
             project: "api-exec-test".into(),
             project_dir: project_dir.to_string_lossy().to_string(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: ".".into(),
             branch: None,
             worker_package_deploy: true,
@@ -12003,6 +12177,7 @@ mod tests {
             project: "w".to_string(),
             project_dir: proj.to_string_lossy().to_string(),
             build_command: "npm run build".to_string(),
+            site_id: None,
             output_dir: ".".to_string(),
             branch: None,
             worker_package_deploy: true,
@@ -12815,6 +12990,7 @@ mod tests {
             project: "gk-worker".into(),
             project_dir: "/nonexistent".into(),
             build_command: "npm run build".into(),
+            site_id: None,
             output_dir: ".".into(),
             branch: None,
             worker_package_deploy: true,
@@ -13116,7 +13292,7 @@ mod pages_deploy_tests {
             fs::write(&full, b"x").unwrap();
         }
         let mut paths = Vec::new();
-        collect_deploy_paths(dir.path(), dir.path(), &mut paths).unwrap();
+        collect_deploy_paths(dir.path(), dir.path(), pages_asset_ignored, &mut paths).unwrap();
         let names: Vec<&str> = paths.iter().map(|(rel, _)| rel.as_str()).collect();
         assert_eq!(names, vec!["assets/app.js", "index.html"]);
     }
@@ -13128,12 +13304,13 @@ mod pages_deploy_tests {
         // (`_worker.js/` directory); otherwise it is an ordinary asset.
         fs::write(dir.path().join("worker.bundle.js"), b"export default {}").unwrap();
         assert_eq!(collect_pages_worker(dir.path()).unwrap(), None);
-        let names: Vec<String> = collect_deploy_files(dir.path(), false, false)
-            .unwrap()
-            .0
-            .into_iter()
-            .map(|f| f.relative)
-            .collect();
+        let names: Vec<String> =
+            collect_deploy_files(dir.path(), false, false, pages_asset_ignored)
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|f| f.relative)
+                .collect();
         assert_eq!(names, vec!["worker.bundle.js"]);
         fs::create_dir_all(dir.path().join("_worker.js")).unwrap();
         fs::write(dir.path().join("_worker.js/index.js"), b"chunk").unwrap();
@@ -13142,10 +13319,12 @@ mod pages_deploy_tests {
             Some((b"export default {}".to_vec(), true))
         );
         // The attached bundle never appears in the asset manifest.
-        assert!(collect_deploy_files(dir.path(), true, false)
-            .unwrap()
-            .0
-            .is_empty());
+        assert!(
+            collect_deploy_files(dir.path(), true, false, pages_asset_ignored)
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -13168,7 +13347,8 @@ mod pages_deploy_tests {
             let link = dir.path().join(special);
             std::os::unix::fs::symlink(outside.path().join("secret"), &link).unwrap();
             let mut paths = Vec::new();
-            let err = collect_deploy_paths(dir.path(), dir.path(), &mut paths).unwrap_err();
+            let err = collect_deploy_paths(dir.path(), dir.path(), pages_asset_ignored, &mut paths)
+                .unwrap_err();
             assert!(err.to_string().contains("symlink"), "{special}: {err}");
             assert!(read_regular_file(&link, 1024).is_err(), "{special}");
             fs::remove_file(&link).unwrap();
@@ -13188,7 +13368,7 @@ mod pages_deploy_tests {
         let dir = tempfile::tempdir().unwrap();
         let big = fs::File::create(dir.path().join("big.bin")).unwrap();
         big.set_len(PAGES_MAX_FILE_BYTES + 1).unwrap();
-        let err = collect_deploy_files(dir.path(), false, false).unwrap_err();
+        let err = collect_deploy_files(dir.path(), false, false, pages_asset_ignored).unwrap_err();
         assert!(err.to_string().contains("25 MiB"), "{err}");
     }
 

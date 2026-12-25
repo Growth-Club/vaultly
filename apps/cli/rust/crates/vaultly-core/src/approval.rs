@@ -118,10 +118,12 @@ impl OperationScope {
                 match target.provider {
                     crate::deploy::DeploymentProvider::Pages => "cloudflare-pages",
                     crate::deploy::DeploymentProvider::Worker => "cloudflare-worker",
+                    crate::deploy::DeploymentProvider::Netlify => "netlify",
                 },
             )
             .with("account", &target.account_id)
             .with("project", &target.project)
+            .with_opt("site", target.site_id.as_deref())
             .with("directory", &target.project_dir)
             .with_opt("branch", target.branch.as_deref())
             .with("targetMetadata", digest)
@@ -184,6 +186,15 @@ impl OperationScope {
             .with_opt("environment", environment)
     }
 
+    /// Resetting a password at its provider and storing the new one in the
+    /// credentials `keys` of the vault. `role` names the provider, such as
+    /// `neon:<project>/<branch>/<role>`.
+    pub fn provider_rotation(vault: &str, role: &str, keys: &[&str]) -> Self {
+        Self::new(Operation::ProviderRotate, vault)
+            .with("destination", role)
+            .with("key", keys.join(", "))
+    }
+
     /// Setting or deleting one Worker secret.
     pub fn worker_secret(vault: &str, action: &str, worker: &str, name: &str) -> Self {
         Self::new(Operation::CfWrite, vault)
@@ -205,6 +216,15 @@ impl OperationScope {
     /// The approved maintenance script, for `run` scopes.
     pub fn script(&self) -> Option<&str> {
         self.params.get("script").map(String::as_str)
+    }
+
+    /// What a grant that is limited to named targets has to name: the
+    /// deployment target, or the role whose password is rotated.
+    pub fn grant_target(&self) -> Option<&str> {
+        match self.operation {
+            Operation::ProviderRotate => self.params.get("destination").map(String::as_str),
+            _ => self.target.as_deref(),
+        }
     }
 
     /// The outbound copy this scope describes, for the sync-rule check.
@@ -272,6 +292,11 @@ impl OperationScope {
                         "Runs the repository's deploy step for Cloudflare Worker '{}', with the scoped Cloudflare credentials",
                         param("project")
                     )
+                } else if param("provider") == "netlify" {
+                    format!(
+                        "Uploads the result to Netlify site '{}', which then serves it to everybody",
+                        param("project")
+                    )
                 } else {
                     let branch = self
                         .params
@@ -310,6 +335,17 @@ impl OperationScope {
                 param("destination"),
                 param("name")
             )],
+            Operation::ProviderRotate => vec![
+                format!(
+                    "Resets the password of {} at the provider: the old one stops working and open connections are dropped",
+                    param("destination")
+                ),
+                format!(
+                    "Stores the new password in {}, without showing it; the previous version stays in the history",
+                    param("key")
+                ),
+                "Everything else that uses the old password needs the new one".into(),
+            ],
             Operation::CfWrite => {
                 let mut effects = vec![format!(
                     "Will {} secret '{}' of {}; Cloudflare cannot give the previous value back",
@@ -399,7 +435,7 @@ impl OperationScope {
 }
 
 /// Characters that can rewrite or reorder terminal text.
-fn misleading_char(c: char) -> bool {
+pub(crate) fn misleading_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
@@ -1298,5 +1334,34 @@ mod tests {
                 .find("a", &scope("main"), KEY, at("2026-12-22T10:00:00Z"))
                 .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod saved_targets {
+    use super::*;
+
+    /// Targets and approvals saved before Netlify targets existed mean the
+    /// same afterwards: the record keeps its form, and so its digest.
+    #[test]
+    fn a_cloudflare_target_keeps_its_form_and_its_digest() {
+        let saved = r#"{"id":"acme-web","provider":"pages","vault":"acme-production","account_id":"acedacedacedacedacedacedacedaced","project":"acme-web","project_dir":"/nowhere/acme/web","build_command":"npm run build","output_dir":"dist","branch":"main","worker_package_deploy":false,"config_path":"/nowhere/acme/web/wrangler.jsonc","config_digest":"00ff","pinned_files":[{"path":"/nowhere/acme/web/package.json","digest":"11ee"}],"publish_source_maps":false,"created_at":""}"#;
+        let target: DeploymentTarget = serde_json::from_str(saved).unwrap();
+        assert_eq!(serde_json::to_string(&target).unwrap(), saved);
+        let scope = OperationScope::deploy(&target);
+        assert_eq!(scope.params["targetMetadata"], "cdf0d1dcb3cf11c7");
+        assert_eq!(scope.params["provider"], "cloudflare-pages");
+        assert_eq!(
+            scope.params.keys().collect::<Vec<_>>(),
+            [
+                "account",
+                "branch",
+                "command",
+                "directory",
+                "project",
+                "provider",
+                "targetMetadata"
+            ]
+        );
     }
 }

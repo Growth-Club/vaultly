@@ -288,6 +288,51 @@ fn a_new_request_shows_up_without_a_key_press() {
 }
 
 #[test]
+fn a_used_trap_shows_up_in_the_terminal_interface() {
+    let (dir, _) = store_with_request();
+    let set = ["trap", "add", VAULT, "STRIPE_SECRET_KEY"];
+    let (ok, shown) = at_terminal(dir.path(), &set, &[("Master password", TYPED)]);
+    assert!(ok && shown.contains("is a trap now"), "{shown}");
+
+    let store = dir.path().to_path_buf();
+    let unlocks = |store: &Path| {
+        let log = std::fs::read_to_string(store.join("audit.log")).expect("read log");
+        log.matches("\"UNLOCK\"").count()
+    };
+    let before = unlocks(&store);
+    let agent = std::thread::spawn(move || {
+        // The browser can tell only once the owner has unlocked it.
+        while unlocks(&store) == before {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut engine = VaultEngine::with_dir(None, store);
+        engine.unlock(PASSWORD).expect("unlock");
+        let agent = CallerContext::agent("mcp-agent");
+        engine
+            .delete_secret(VAULT, "STRIPE_SECRET_KEY", &agent)
+            .expect("delete");
+    });
+    let alarm = "TRAP USED: mcp-agent called vault_delete on app/STRIPE_SECRET_KEY";
+    let (ok, shown) = at_terminal(
+        dir.path(),
+        &["tui"],
+        &[
+            ("Type a Vaultly command", "/vaults\r"),
+            ("Local vaults", "h"),
+            ("Vault locked. Press u", "u"),
+            ("Master password", TYPED),
+            (alarm, "q"),
+            ("Type a Vaultly command", "\x04"),
+        ],
+    );
+    agent.join().expect("agent thread");
+    assert!(ok, "{shown}");
+    // The first screen says so too when the store opens without a question.
+    let (ok, shown) = at_terminal(dir.path(), &["status"], &[]);
+    assert!(ok && shown.contains(alarm), "{shown}");
+}
+
+#[test]
 fn the_demo_needs_no_store_and_leaves_nothing_behind() {
     let dir = tempfile::tempdir().expect("make tempdir");
     let (ok, shown) = at_terminal(dir.path(), &["demo"], &[]);

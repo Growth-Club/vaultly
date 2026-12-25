@@ -12,10 +12,11 @@ you need depends on who made the value:
 | The value | Steps |
 |---|---|
 | A provider issued it: an API token, an OAuth secret, a database password | 1. Create a new one at the provider. 2. `vaultly add <VAULT> <KEY>` and type it. 3. Copy it again wherever `vaultly sync status` says *out of date*. 4. Check that it works, for example with `vaultly cf zones <VAULT>`. 5. Revoke the old one at the provider |
+| A password of a Neon database | `vaultly rotate <VAULT> <KEY> --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>` does steps 1, 2 and 5. Then step 3 ([details](cli-reference.md#rotation-at-neon)) |
 | Your own software made it up: a session key, a webhook secret | 1. `vaultly rotate <VAULT> <KEY>`. 2. Copy it again wherever it is used. 3. Restart what reads it |
 
-`vaultly rotate` says every time that only Vaultly's copy changed. It refuses
-the Cloudflare and Vercel credentials that Vaultly itself uses, because a random
+Without `--at-provider`, `vaultly rotate` says every time that only Vaultly's
+copy changed. It refuses the provider credentials that Vaultly itself uses, because a random
 value cannot work there. For any other provider's token it cannot know: use
 `add`.
 

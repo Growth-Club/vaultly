@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 const PASSWORD: &str = "mcp-test-password";
 const SECRET_VALUE: &str = "sk-e2e-super-secret-token-1234567890";
 const SECRET_KEY: &str = "E2E_SECRET_KEY";
-const EXPECTED_TOOLS: [&str; 44] = [
+const EXPECTED_TOOLS: [&str; 45] = [
     "approval_cancel",
     "approval_list",
     "approval_request",
@@ -57,6 +57,7 @@ const EXPECTED_TOOLS: [&str; 44] = [
     "vault_unlock",
     "vercel_env_sync",
     "secret_copy",
+    "secret_rotate_provider",
 ];
 
 /// The server under test with a cleared, explicit environment: exported

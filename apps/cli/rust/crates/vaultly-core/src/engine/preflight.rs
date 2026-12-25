@@ -102,7 +102,7 @@ pub struct TargetPreflight {
 }
 
 #[derive(Default)]
-struct Report {
+pub(super) struct Report {
     checks: Vec<PreflightCheck>,
     next: Vec<String>,
     refused: Option<Readiness>,
@@ -117,22 +117,28 @@ impl Report {
         });
     }
 
-    fn ok(&mut self, name: &'static str, detail: impl Into<String>) {
+    pub(super) fn ok(&mut self, name: &'static str, detail: impl Into<String>) {
         self.add(name, CheckStatus::Ok, detail);
     }
 
-    fn attention(&mut self, name: &'static str, detail: String, next: Option<String>) {
+    pub(super) fn attention(&mut self, name: &'static str, detail: String, next: Option<String>) {
         self.add(name, CheckStatus::Attention, detail);
         self.next.extend(next);
     }
 
-    fn refuse(&mut self, why: Readiness, name: &'static str, detail: String, next: String) {
+    pub(super) fn refuse(
+        &mut self,
+        why: Readiness,
+        name: &'static str,
+        detail: String,
+        next: String,
+    ) {
         self.add(name, CheckStatus::Blocked, detail);
         self.refused.get_or_insert(why);
         self.next.push(next);
     }
 
-    fn unknown(&mut self, name: &'static str, detail: impl Into<String>) {
+    pub(super) fn unknown(&mut self, name: &'static str, detail: impl Into<String>) {
         self.add(name, CheckStatus::Unknown, detail);
     }
 
@@ -151,9 +157,10 @@ impl Report {
 }
 
 /// The error text without its category prefix.
-fn reason(error: VaultError) -> String {
+pub(super) fn reason(error: VaultError) -> String {
     match error {
         VaultError::Policy(text)
+        | VaultError::InvalidRequest(text)
         | VaultError::CloudflareResponse(text)
         | VaultError::CredentialExpired(text) => text,
         other => other.to_string(),
@@ -162,9 +169,9 @@ fn reason(error: VaultError) -> String {
 
 /// What the live account says about a target.
 #[derive(Default)]
-struct Account {
-    environment: Option<String>,
-    project_found: Option<bool>,
+pub(super) struct Account {
+    pub(super) environment: Option<String>,
+    pub(super) project_found: Option<bool>,
     worker_found: Option<bool>,
     worker_secret_names: Vec<String>,
     databases: Vec<D1Preflight>,
@@ -183,7 +190,10 @@ impl VaultEngine {
         // Held to the end: an approval for the deploy also covers looking at
         // it first, without being used up.
         let _guard = self.begin_operation(ctx, scope.clone(), Purpose::Preview)?;
-        self.gate(ctx, Operation::CfApi, &target.vault)?;
+        let netlify = target.provider == DeploymentProvider::Netlify;
+        if !netlify {
+            self.gate(ctx, Operation::CfApi, &target.vault)?;
+        }
         self.validate_agent_target(target, ctx)?;
         self.audit(
             "TARGET_PREFLIGHT",
@@ -195,7 +205,10 @@ impl VaultEngine {
         report.ok("permission", self.authorized_by());
         let config_unchanged = self.check_repository(target, ctx, &mut report);
         self.check_requirements(target, ctx, &mut report)?;
-        let account = if self.check_credential(target, ctx, &mut report)? {
+        let account = if netlify {
+            self.check_netlify_target(target, config_unchanged, &mut report)
+                .await?
+        } else if self.check_credential(target, ctx, &mut report)? {
             self.check_account(target, config_unchanged, ctx, &mut report)
                 .await
         } else {
@@ -225,6 +238,7 @@ impl VaultEngine {
             changes: scope.side_effects(),
             verification: match target.provider {
                 DeploymentProvider::Pages => "Vaultly asks Cloudflare until the deployment is live, for about a minute; one that is still processing is reported as submitted, not as successful",
+                DeploymentProvider::Netlify => "Vaultly asks Netlify until the deploy is ready and the site serves it, for about a minute; one that is still processing is reported as submitted, not as successful",
                 DeploymentProvider::Worker => "Vaultly compares the live Worker, its routes and custom domains with the adopted config, and reports what it could not check",
             },
             provider: target.provider.clone(),
@@ -243,6 +257,9 @@ impl VaultEngine {
     }
 
     fn maintenance_scripts(target: &DeploymentTarget) -> Vec<String> {
+        if target.provider == DeploymentProvider::Netlify {
+            return Vec::new();
+        }
         let dir = Path::new(&target.project_dir);
         APPROVED_TARGET_SCRIPTS
             .iter()
@@ -269,7 +286,7 @@ impl VaultEngine {
                     format!(
                         "Review the config change, then adopt the target again: deploy_target_adopt, or `vaultly target adopt --vault {} --config {}`",
                         target.vault,
-                        target.config_path.as_deref().unwrap_or("<wrangler config>")
+                        target.config_path.as_deref().unwrap_or("<config>")
                     ),
                 );
                 false
@@ -278,7 +295,10 @@ impl VaultEngine {
         if unchanged && target.config_digest.is_some() {
             report.ok(
                 "config",
-                "The Wrangler config has not changed since adoption",
+                format!(
+                    "The {} has not changed since adoption",
+                    target.provider.config_name()
+                ),
             );
         }
 
@@ -311,7 +331,8 @@ impl VaultEngine {
                 format!("Add the '{script}' script to {}/package.json; the owner must then adopt the target again", target.project_dir),
             );
         }
-        if !target.worker_package_deploy {
+        let netlify = target.provider == DeploymentProvider::Netlify;
+        if !target.worker_package_deploy && !netlify {
             return unchanged;
         }
 
@@ -331,7 +352,7 @@ impl VaultEngine {
                 );
             }
         }
-        if Self::is_agent(ctx) {
+        if Self::is_agent(ctx) && !netlify {
             self.check_programs(report);
         }
         unchanged
@@ -528,6 +549,8 @@ impl VaultEngine {
                 self.check_worker(target, config_unchanged, ctx, report, &mut account)
                     .await
             }
+            // `check_netlify_target` takes the place of this function.
+            DeploymentProvider::Netlify => return account,
         }
         if !config_unchanged {
             report.unknown(

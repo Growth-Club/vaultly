@@ -24,15 +24,15 @@ runs as another OS user, offers the tool.
 | `policy_info` | Metadata | - | yes | no | names only | - | - | yes |
 | `project_check` | Metadata | `list`, `read_keys` | yes | no | names only | `LIST_VAULTS`, `PROJECT_CHECK` | - | no |
 | `receipt_list` | Metadata | `list` | yes | no | names only | `LIST_VAULTS` | - | yes |
-| `vault_add` | Credential writes | `write` | yes | no | accepts, never returns | `ADD` | `invalid_key_name`, `value_too_large`, `required_field` | yes |
-| `vault_generate` | Credential writes | `write` | yes | no | generates, never returns | `ADD` | `invalid_key_name` | yes |
-| `vault_rotate` | Credential writes | `write`, `read_keys` | yes | no | generates, never returns | `ROTATE` | `secret_not_found`, `vault_not_found` | yes |
+| `vault_add` | Credential writes | `write` | yes | no | accepts, never returns | `CREDENTIAL_CALL`, `ADD` | `invalid_key_name`, `value_too_large`, `required_field` | yes |
+| `vault_generate` | Credential writes | `write` | yes | no | generates, never returns | `CREDENTIAL_CALL`, `ADD` | `invalid_key_name` | yes |
+| `vault_rotate` | Credential writes | `write`, `read_keys` | yes | no | generates, never returns | `CREDENTIAL_CALL`, `ROTATE` | `secret_not_found`, `vault_not_found` | yes |
 | `vault_import` | Credential writes | `write` | yes | no | accepts, never returns | `IMPORT` | `invalid_key_name`, `value_too_large` | no |
-| `vault_delete` | Credential writes | `delete` | in older stores | no | names only | `DELETE` | - | yes |
+| `vault_delete` | Credential writes | `delete` | in older stores | no | names only | `CREDENTIAL_CALL`, `DELETE` | - | yes |
 | `vault_history` | Recovery | `read_keys` | yes | no | names only | `HISTORY` | - | yes |
-| `vault_rollback` | Recovery | `write` | yes | no | names only | `ROLLBACK` | - | yes |
+| `vault_rollback` | Recovery | `write` | yes | no | names only | `CREDENTIAL_CALL`, `ROLLBACK` | - | yes |
 | `vault_trash_list` | Recovery | `read_keys` | yes | no | names only | `LIST_TRASH` | - | yes |
-| `vault_trash_restore` | Recovery | `write` | yes | no | names only | `RESTORE_TRASH` | - | yes |
+| `vault_trash_restore` | Recovery | `write` | yes | no | names only | `CREDENTIAL_CALL`, `RESTORE_TRASH` | - | yes |
 | `vault_export_encrypted` | Recovery | `export_encrypted` | no | yes | uses internally | `EXPORT`, `RECEIPT` | `vault_not_found` | no |
 | `vault_import_encrypted` | Recovery | `write` | yes | no | uses internally | `IMPORT_ENCRYPTED` | `decrypt`, `wrong_password` | no |
 | `vault_lock` | Session, approvals and labels | - | yes | no | names only | `LOCK` | - | no |
@@ -51,15 +51,16 @@ runs as another OS user, offers the tool.
 | `cf_d1_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_D1`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
 | `cf_r2_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_R2`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
 | `cf_kv_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_KV`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
-| `cf_secrets` | Cloudflare changes | `cf_api`, `cf_write` | without `cf_write` | yes | accepts, never returns | `CF_SECRETS`, `CF_API` | `cloudflare_error`, `cf_credentials`, `credential_expired`, `required_field`, `unknown_secret_action` | yes |
+| `cf_secrets` | Provider changes | `cf_api`, `cf_write` | without `cf_write` | yes | accepts, never returns | `CF_SECRETS`, `CF_API` | `cloudflare_error`, `cf_credentials`, `credential_expired`, `required_field`, `unknown_secret_action` | yes |
 | `deploy_targets` | Deployment | - | yes | no | names only | `MCP_TARGETS` | - | yes |
-| `deploy_target_adopt` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_ADOPT_REQUEST`, `TARGET_ADOPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
-| `deploy_target_preflight` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_PREFLIGHT` | `preflight_incomplete`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
-| `deploy_target` | Deployment | `deploy`, `cf_api` | no | yes | uses internally | `BUILD`, `DEPLOY`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
-| `deploy_target_exec` | Maintenance | `run`, `deploy`, `cf_api` | no | yes | uses internally | `EXEC_SCRIPTS`, `EXEC_RUN`, `EXEC`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
-| `github_secret_sync` | Outbound sync | `github_sync` | no | yes | uses internally | `GITHUB_SYNC`, `GITHUB_SYNC_RESULT`, `RECEIPT` | `command_failed`, `command_spawn`, `secret_not_found`, `credential_expired` | yes |
-| `vercel_env_sync` | Outbound sync | `secret_sync` | no | yes | uses internally | `VERCEL_SYNC`, `VERCEL_SYNC_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
-| `secret_copy` | Outbound sync | `secret_sync` | no | yes | uses internally | `SECRET_COPY`, `SECRET_COPY_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
+| `deploy_target_adopt` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_ADOPT_REQUEST`, `TARGET_ADOPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
+| `deploy_target_preflight` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_PREFLIGHT` | `preflight_incomplete`, `cloudflare_error`, `cf_credentials`, `provider_error`, `credential_expired` | no |
+| `deploy_target` | Deployment | `deploy`, `cf_api` | no | yes | uses internally | `BUILD`, `DEPLOY`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
+| `deploy_target_exec` | Maintenance | `run`, `deploy`, `cf_api` | no | yes | uses internally | `EXEC_SCRIPTS`, `EXEC_RUN`, `EXEC`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
+| `github_secret_sync` | Outbound sync | `github_sync` | no | yes | uses internally | `CREDENTIAL_CALL`, `GITHUB_SYNC`, `GITHUB_SYNC_RESULT`, `RECEIPT` | `command_failed`, `command_spawn`, `secret_not_found`, `credential_expired` | yes |
+| `vercel_env_sync` | Outbound sync | `secret_sync` | no | yes | uses internally | `CREDENTIAL_CALL`, `VERCEL_SYNC`, `VERCEL_SYNC_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
+| `secret_copy` | Outbound sync | `secret_sync` | no | yes | uses internally | `CREDENTIAL_CALL`, `SECRET_COPY`, `SECRET_COPY_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
+| `secret_rotate_provider` | Provider changes | `provider_rotate`, `write` | no | yes | generates, never returns | `CREDENTIAL_CALL`, `PROVIDER_ROTATE`, `PROVIDER_ROTATE_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired`, `io` | yes |
 
 Every tool can also return: `policy_denied`, `rate_limit`, `locked`, `session_expired`, `stale_key`, `invalid_request`, `invalid_vault_name`, `store_busy`, `integrity_violation`, `audit`, `redaction_unavailable`.
 
