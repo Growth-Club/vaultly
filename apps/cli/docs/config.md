@@ -9,6 +9,7 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── agent-policy.json           # owner-managed per-agent operation grants
 ├── agent-policy.json.mac       # its seal (HMAC keyed from the vault key)
 ├── approvals.json              # approval requests and your sealed decisions
+├── phones.json                 # phones that may approve: name, page and public key, sealed
 ├── agent-identities.json       # names given out with `mcp install --agent`
 ├── audit.log                   # hash-chained audit log; receipts are part of it
 ├── audit.log.1 … audit.log.5   # rotated generations (each chains to the next)
@@ -27,7 +28,7 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── exports/                    # MCP encrypted export/import files; a reset keeps them
 ├── .write.lock, .queue.lock    # empty: one process writes, one is next, the rest line up
 ├── .provision.lock             # empty: one process at a time creates cloud resources
-├── agent-policy.lock, approvals.lock, agent-identities.lock   # empty: one change at a time
+├── agent-policy.lock, approvals.lock, agent-identities.lock, phones.lock   # empty: one change at a time
 └── broker.lock                 # the running broker, if there is one (experimental)
 ```
 

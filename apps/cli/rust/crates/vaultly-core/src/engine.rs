@@ -900,6 +900,9 @@ impl VaultEngine {
         if let Err(e) = self.void_approvals() {
             eprintln!("⚠ Vaultly: old approvals could not be marked as ended: {e}");
         }
+        if let Err(e) = self.forget_phones() {
+            eprintln!("⚠ Vaultly: the list of paired phones could not be removed: {e}");
+        }
         Ok(count)
     }
 

@@ -92,6 +92,10 @@ throwaway container.
   description from the real request and the target's current state and compares
   them. A one-time approval is marked as used in the audit log before the
   operation starts, so putting back an old approvals file does not revive it.
+- A paired phone can give an approval too. It signs the same record with a
+  passkey, after a fingerprint, a face or the phone's code, and the engine checks
+  that signature each time the approval is used. The list of phones is sealed, so
+  adding one takes the master password. The page's server holds no vault key.
 - An owner command that reads a value or grants something takes the master
   password typed at the terminal. The stored copy and
   `VAULTLY_MASTER_PASSWORD` do not count.
@@ -161,7 +165,11 @@ throwaway container.
    made-up value and uses it outside Vaultly raises no alarm, because the value
    belongs to no service. With the master password it can also find out what is
    a trap. A name that an agent never tries tells you nothing.
-10. **Releases before 1.2.4** trust a withdrawn TLS root
+10. **A phone shows what the page shows.** A program that runs as you can answer
+    in place of `vaultly phone serve` and have you sign another operation than
+    the one on the screen. A passkey is also as safe as the account that keeps it
+    in step between devices.
+11. **Releases before 1.2.4** trust a withdrawn TLS root
     (RUSTSEC-2026-0381, RUSTSEC-2026-0382). Upgrade.
 
 ## What to do

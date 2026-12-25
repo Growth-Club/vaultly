@@ -141,6 +141,55 @@ when the agent acts, the approval does not apply. A request waits for 24 hours.
 In the interactive terminal, press `a` in `/vaults` to see new requests as they
 arrive.
 
+### Approving on a phone
+
+You can also decide on a phone, with a fingerprint, a face or the phone's code.
+Your computer serves a small web page for it; there is no app and no server of
+ours in between.
+
+1. **Give the page an HTTPS address.** Phones refuse passkeys without one, and
+   Vaultly itself answers only on this computer, port 8787. With
+   [Tailscale](https://tailscale.com/kb/1242/tailscale-serve) on both devices:
+
+   ```bash
+   tailscale serve --bg 8787
+   ```
+
+   Any other reverse proxy with a certificate works too. Keep it inside your own
+   network.
+2. **Pair the phone.** This needs the master password and shows a code to scan,
+   with a link that works once, within 10 minutes:
+
+   ```bash
+   VAULTLY_HUMAN_MODE=1 vaultly phone pair --url https://computer.example.ts.net
+   ```
+
+3. **Serve the page** for as long as you want to be asked. Over SSH, run it in
+   `tmux` so that it outlives the connection:
+
+   ```bash
+   VAULTLY_HUMAN_MODE=1 vaultly phone serve
+   ```
+
+The page shows nothing before a paired phone unlocks it. It then lists the open
+requests with the same details as `approvals show`, and you approve, deny or
+take back. Each approval asks for the fingerprint again and lasts 60 minutes at
+most. The page looks for new requests every five seconds while it is open; it
+does not send notifications.
+
+```bash
+VAULTLY_HUMAN_MODE=1 vaultly phone list
+VAULTLY_HUMAN_MODE=1 vaultly phone remove <ID>
+```
+
+**A lost phone:** remove it. The approvals it gave end at once. Up to five phones
+can be paired. A new master password forgets all of them, so pair them again.
+
+**What to know.** The phone signs the operation, but it shows what the page
+shows. A program that runs as your OS user could answer on that port in place of
+Vaultly and show you something else. `phone serve` refuses to start when the
+port is taken: find out by whom before you open the page.
+
 ## Projects and environments
 
 `vaultly.json` in the root of a repository says which vault belongs to which
@@ -676,6 +725,10 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly trap add` | Store a made-up credential that raises an alarm when an agent uses it |
 | `vaultly trap list` | List the traps, and which agent used one, how and when |
 | `vaultly trap remove` | Delete a trap and end its warning |
+| `vaultly phone pair` | Pair a phone: shows a one-time link for it |
+| `vaultly phone serve` | Serve the approval page until you stop it |
+| `vaultly phone list` | List the paired phones |
+| `vaultly phone remove` | Remove a phone; approvals it gave end at once |
 | `vaultly sync copy` | Copy one credential to GitLab, Render or Supabase. The value is never shown |
 | `vaultly sync status` | Show which copies are older than the credential in the vault |
 | `vaultly capabilities` | List every MCP tool with the permission it needs |

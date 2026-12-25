@@ -10,7 +10,7 @@ should rely on it yet. State: 23 December 2026.
 | [ADR 2](#adr-2-an-approval-covers-an-operation) | An approval covers one described operation | Built |
 | [ADR 3](#adr-3-operations-not-a-proxy) | Named operations, no general request proxy | Built; revisit with user evidence |
 | [ADR 4](#adr-4-one-registry-for-agent-tools) | One registry describes every agent tool | Built |
-| [ADR 5](#adr-5-approving-from-another-device) | A paired device signs; the relay is not trusted | Proposed |
+| [ADR 5](#adr-5-approving-from-another-device) | A paired phone signs with a passkey, on a page that the owner's computer serves | Built |
 | [ADR 6](#adr-6-the-platform-stays-optional-and-blind) | The Platform stores names and events, never values | Built; its client is proposed |
 | [ADR 7](#adr-7-no-sdk-for-now) | The CLI's JSON and MCP are the interface for programs | Built |
 
@@ -107,18 +107,34 @@ kept by hand, and the website's was missing 9 of the tools that existed.
 
 ## ADR 5: Approving from another device
 
-**Status: proposed, not built.** Useful when an agent works for an hour while its owner
-is elsewhere.
+**Problem.** An agent works for an hour while its owner is elsewhere, and stops at the
+first operation that needs an approval.
 
-**Sketch.** The owner pairs a phone or second computer at the terminal; it keeps its
-own signing key. Vaultly publishes the request (names, no values) to a relay, for
-example the owner's own Platform. The device shows it, signs the decision over the
-digest of the operation, and the engine checks that signature like it checks the seal
-today. The relay can delay or drop a request. It cannot approve one.
+**Decision.** `vaultly phone pair` shows a one-time link at the owner's terminal. The
+phone's browser makes a passkey, and its public key goes into `phones.json`, sealed like
+the policy. `vaultly phone serve` serves the page. To approve, the phone signs a digest of
+the whole approval: request, agent, scope, mode and expiry. The engine checks the
+signature against the sealed list when an agent uses the approval, not only when it
+arrives, so nothing between phone and engine has to be trusted with the decision.
 
-**Open.** Whether people want it enough to run a relay; how a lost phone is removed; and
-whether a browser with a passkey is enough, so that no app is needed. Ask users before
-building it.
+**Why a page on the owner's computer, not a relay.** The first sketch published requests
+to a relay such as the Platform. Then somebody has to run one, and names leave the
+computer. Many people already reach their computer through a private network such as
+Tailscale, which also gives it the HTTPS address that passkeys need. A relay can be added
+later without changing what is signed.
+
+**Why a passkey, not an app.** Browsers on current phones have them, the private key stays
+in the phone's secure hardware or the passkey account, and each use needs a fingerprint, a
+face or a code. Vaultly checks for that flag and refuses a signature without it.
+
+**Limits it sets.** 60 minutes for each approval, five phones, nothing shown before a
+paired phone has unlocked the page. Removing a phone ends its approvals, also when an
+older `phones.json` is put back, because the log has the removal.
+
+**What it does not solve.** The phone shows what the page shows. A program that runs as
+the owner can serve its own page on that port; ADR 1 is the answer to that program. The
+page sends no notifications: they would need a push service, and so a third party that
+learns when an agent asks.
 
 ## ADR 6: The Platform stays optional and blind
 

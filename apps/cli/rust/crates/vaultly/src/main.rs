@@ -73,6 +73,7 @@ mod clients;
 mod demo;
 #[cfg(test)]
 mod docs;
+mod phone;
 mod projects;
 mod prompt;
 mod reports;
@@ -1247,6 +1248,11 @@ enum Command {
     Trap {
         #[command(subcommand)]
         sub: traps::TrapCommand,
+    },
+    /// Approve requests on a phone, with a fingerprint or a face
+    Phone {
+        #[command(subcommand)]
+        sub: phone::PhoneCommand,
     },
     /// Copy a credential to another service, and follow the copies
     Sync {
@@ -2472,6 +2478,7 @@ async fn main() {
             reports::scan(path.unwrap_or_else(|| ".".into()), json);
         }
         Some(Command::Trap { sub }) => traps::trap(sub),
+        Some(Command::Phone { sub }) => phone::phone(sub).await,
         Some(Command::Sync { sub }) => match sub {
             SyncCommand::Status { json } => reports::sync_status(json),
             SyncCommand::Copy {
@@ -2980,6 +2987,8 @@ const STORE_ENTRIES: &[&str] = &[
     "agent-policy.lock",
     "approvals.json",
     "approvals.lock",
+    "phones.json",
+    "phones.lock",
     "agent-identities.json",
     "agent-identities.lock",
     "audit.log",

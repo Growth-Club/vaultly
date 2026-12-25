@@ -48,7 +48,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | Narrower default permissions for a new store | Varlock and Agent Vault start with nothing allowed | Medium | Low | P1 | Built for stores made by `vaultly init`: a sealed policy without `delete`. Existing stores are unchanged. Agents may still write in every vault ([05](05-trust-and-authorization-model.md#what-a-new-store-allows)) |
 | Tool descriptions that a client can check | Not compared. Proposed in research, for example [ETDI](https://arxiv.org/abs/2506.01333) | Low until clients compare by themselves | Low | P2 | Built: `vaultly capabilities --verify <FILE>`, and an attested list with each release ([what it proves](../../apps/cli/docs/mcp-tools.md#check-the-tool-list)) |
 | A signed and notarized macOS program | 1Password, gh | Medium: no Gatekeeper warning, and a requirement for Touch ID | Low, costs money | P1 | Owner decides |
-| Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Validate with users: [ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device) |
+| Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Built: `vaultly phone`, a page that the owner's computer serves ([ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device)). No notifications |
 | Touch ID or polkit when a stored password is used | 1Password, KeyValet | Medium | Medium | P2 | After signing |
 | Team activity in the Platform | Infisical, Doppler | Medium for teams | Medium | P2 | Validate: [ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind) |
 | Moving in from Doppler, Infisical or Bitwarden | Infisical, Doppler | Medium at the start | None | - | Done by documentation: all three write `.env`, which `vaultly import --dry-run` reads ([commands](../../apps/cli/docs/cli-reference.md#moving-from-another-tool)) |
@@ -84,7 +84,6 @@ scripts `vaultly deploy`.
 **P1, next.** An older C library for the build machine; deployments in the broker for
 Pages; signing for macOS.
 
-**P2, after talking to users.** Approval from another device, activity in the Platform,
-Touch ID, bill of materials.
+**P2, after talking to users.** Activity in the Platform, Touch ID, bill of materials.
 
 **P3, only on request.** Windows, libraries, editor extensions, named HTTP requests.

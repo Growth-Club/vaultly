@@ -13,8 +13,9 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::approval::{
     new_id, ApprovalMatch, ApprovalMode, ApprovalRecord, ApprovalStatus, ApprovalStore,
-    OperationScope,
+    OperationScope, UnsignedApproval,
 };
+use crate::phone::{Assertion, Phone, PhoneStore, MAX_PHONE_MINUTES};
 use crate::policy::{DecisionBasis, PolicyDecision};
 use crate::receipt::{
     OperationState, Receipt, ReceiptEntry, ReceiptFilter, ReceiptLog, RetryAdvice, Verification,
@@ -24,6 +25,8 @@ use crate::receipt::{
 const RECEIPT_ACTION: &str = "RECEIPT";
 /// Audit action recording that an approval authorized an operation.
 const APPROVAL_USED_ACTION: &str = "APPROVAL_USED";
+/// Its detail is the id of the phone.
+const PHONE_REMOVED: &str = "PHONE_REMOVE";
 
 /// Scope parameters copied into receipts: identifiers a reader needs, never
 /// the build command, local paths or the account id.
@@ -530,7 +533,10 @@ impl VaultEngine {
         };
         let mut end = None;
         for line in self.read_all_audit_lines() {
-            if !line.contains("\"APPROVAL_") && !line.contains("\"KILL\"") {
+            if !["\"APPROVAL_", "\"KILL\"", PHONE_REMOVED]
+                .iter()
+                .any(|action| line.contains(action))
+            {
                 continue;
             }
             let Ok(entry) = serde_json::from_str::<AuditEntry>(&line) else {
@@ -545,6 +551,11 @@ impl VaultEngine {
                 }
                 "APPROVAL_REVOKE" if about_it(&entry.detail) => end = Some("was revoked"),
                 "APPROVAL_REVOKE_ALL" | "KILL" => end = end.or(Some("was revoked")),
+                // For good: a removed phone cannot approve again, even when an
+                // older copy of the list of phones was put back.
+                PHONE_REMOVED if approval.approved_on() == Some(entry.detail.as_str()) => {
+                    return Some("came from a phone that was removed");
+                }
                 _ => {}
             }
         }
@@ -980,8 +991,18 @@ impl VaultEngine {
             )));
         }
         self.op_vault = Some(request.scope.vault.clone());
-        let detail = format!(
-            "approval={id} agent={} op={} target={} mode={} minutes={minutes}",
+        let detail = Self::grant_detail(request, mode, minutes);
+        self.audited_mutation("APPROVAL_GRANT", &detail, ctx, |engine| {
+            engine
+                .approvals()
+                .approve(shown, mode, minutes, &key, engine.now())
+        })
+    }
+
+    fn grant_detail(request: &ApprovalRecord, mode: ApprovalMode, minutes: i64) -> String {
+        format!(
+            "approval={} agent={} op={} target={} mode={} minutes={minutes}",
+            request.id,
             request.agent,
             request.scope.operation.as_str(),
             request.scope.target.as_deref().unwrap_or("-"),
@@ -989,11 +1010,124 @@ impl VaultEngine {
                 ApprovalMode::Once => "once",
                 ApprovalMode::Until => "until",
             }
+        )
+    }
+
+    // ─── Approving on a phone ─────────────────────────────
+
+    fn phone_store(&self) -> PhoneStore {
+        PhoneStore::new(self.store.dir())
+    }
+
+    /// The paired phones as their file names them, for showing them.
+    pub fn phones(&mut self, ctx: &CallerContext) -> Result<Vec<Phone>> {
+        self.owner_only(ctx, "list phones")?;
+        self.phone_store().listed()
+    }
+
+    /// The phones whose approvals count. Needs an unlocked store.
+    pub fn trusted_phones(&mut self, ctx: &CallerContext) -> Result<Vec<Phone>> {
+        self.owner_only(ctx, "list phones")?;
+        let key = self.require_unlocked_copy()?;
+        self.phone_store().sealed(&key)
+    }
+
+    /// Owner decision: let `phone` approve requests from now on. The caller
+    /// must have proved it is the owner, as for `approve_request`.
+    pub fn pair_phone(&mut self, ctx: &CallerContext, phone: &Phone) -> Result<()> {
+        self.owner_only(ctx, "pair a phone")?;
+        if self.store.is_killed() {
+            return Err(Self::killswitch_error());
+        }
+        let key = self.require_unlocked_copy()?;
+        self.op_vault = None;
+        self.audited_mutation("PHONE_ADD", &phone.id, ctx, |engine| {
+            engine.phone_store().add(phone.clone(), &key)
+        })
+    }
+
+    /// Forget every phone: their seal belongs to a master password that is
+    /// no longer in use.
+    pub(super) fn forget_phones(&self) -> Result<()> {
+        self.phone_store().clear()
+    }
+
+    /// Owner decision: a phone may no longer approve. Its approvals end too.
+    pub fn remove_phone(&mut self, ctx: &CallerContext, id: &str) -> Result<Phone> {
+        self.owner_only(ctx, "remove a phone")?;
+        let key = self.require_unlocked_copy()?;
+        let removed = self.phone_store().remove(id, &key)?;
+        self.op_vault = None;
+        self.audit_required(PHONE_REMOVED, id, ctx)?;
+        Ok(removed)
+    }
+
+    /// The approval of a pending request, for a phone to sign. The request is
+    /// compared with the target as it is now, as in `approve_request`.
+    pub fn unsigned_approval(
+        &mut self,
+        ctx: &CallerContext,
+        shown: &ApprovalRecord,
+        mode: ApprovalMode,
+        minutes: i64,
+    ) -> Result<UnsignedApproval> {
+        self.owner_only(ctx, "approve requests")?;
+        if self.store.is_killed() {
+            return Err(Self::killswitch_error());
+        }
+        if !(1..=MAX_PHONE_MINUTES).contains(&minutes) {
+            return Err(VaultError::InvalidRequest(format!(
+                "an approval from a phone lasts between 1 and {MAX_PHONE_MINUTES} minutes"
+            )));
+        }
+        if let Some(changes) = self.scope_changes(&shown.scope, mode == ApprovalMode::Until)? {
+            return Err(VaultError::InvalidRequest(format!(
+                "the target changed since this was requested ({changes}); the agent must file a new request"
+            )));
+        }
+        let now = self.now();
+        self.approvals().unsigned(shown, mode, minutes, now)
+    }
+
+    /// Store an approval that a paired phone signed. Needs no vault key. The
+    /// signature is checked here to answer the phone, and again with the
+    /// sealed list of phones when an agent uses the approval.
+    pub fn approve_on_phone(
+        &mut self,
+        ctx: &CallerContext,
+        approval: &UnsignedApproval,
+        assertion: &Assertion,
+    ) -> Result<ApprovalRecord> {
+        self.owner_only(ctx, "approve requests")?;
+        if self.store.is_killed() {
+            return Err(Self::killswitch_error());
+        }
+        let challenge = approval.challenge()?;
+        let phone = self
+            .phone_store()
+            .listed()?
+            .into_iter()
+            .find(|phone| phone.credential_id == assertion.credential_id)
+            .ok_or_else(|| VaultError::Policy("this phone is not paired".into()))?;
+        phone
+            .verify(&challenge, assertion)
+            .map_err(|why| VaultError::Policy(format!("the phone's signature {why}")))?;
+        let record = approval.record();
+        let (mode, minutes) = (
+            record.mode.unwrap_or(ApprovalMode::Once),
+            approval.minutes(),
+        );
+        self.op_vault = Some(record.scope.vault.clone());
+        let detail = format!(
+            "{} phone={}",
+            Self::grant_detail(record, mode, minutes),
+            phone.id
         );
         self.audited_mutation("APPROVAL_GRANT", &detail, ctx, |engine| {
+            let now = engine.now();
             engine
                 .approvals()
-                .approve(shown, mode, minutes, &key, engine.now())
+                .approve_signed(approval, &phone, assertion, now)
         })
     }
 
@@ -1218,6 +1352,7 @@ impl VaultEngine {
 mod tests {
     use super::*;
     use crate::approval::{ApprovalMode::*, APPROVALS_FILE};
+    use crate::phone::fake::FakePhone;
     use crate::test_support::{agent, Site, CF_TOKEN, DB_URL, PASSWORD, VAULT};
 
     fn at(text: &str) -> chrono::DateTime<chrono::Utc> {
@@ -1547,6 +1682,147 @@ mod tests {
             assert!(matches!(asked, ApprovalRequested::Pending { .. }), "{n}");
         }
         assert_eq!(site.cloud.account().deployment_count(), 4);
+    }
+
+    /// Approve `scope` on `phone`, as the page does: without the vault key.
+    fn approve_by_phone(
+        site: &mut Site,
+        phone: &FakePhone,
+        scope: OperationScope,
+        mode: ApprovalMode,
+    ) -> Result<ApprovalRecord> {
+        let id = site.request(&agent("a"), scope);
+        let owner = CallerContext::owner();
+        let mut page = VaultEngine::with_dir(None, site.store.clone());
+        page.set_clock(Some(site.engine.now()));
+        assert!(!page.is_unlocked());
+        let shown = page.approval(owner, &id)?;
+        let approval = page.unsigned_approval(owner, &shown, mode, 30)?;
+        let assertion = phone.sign(&crate::phone::encode(&approval.challenge()?));
+        page.approve_on_phone(owner, &approval, &assertion)
+    }
+
+    fn pair(site: &mut Site, phone: &FakePhone) -> Phone {
+        let passkey = phone.create(&crate::phone::encode(b"pair"));
+        let now = site.engine.now();
+        let paired =
+            crate::phone::new_phone("Phone", &phone.origin, b"pair", &passkey, now).unwrap();
+        site.engine
+            .pair_phone(CallerContext::owner(), &paired)
+            .unwrap();
+        paired
+    }
+
+    #[tokio::test]
+    async fn a_paired_phone_approves_without_the_vault_key() {
+        let mut site = Site::new().await;
+        let a = agent("a");
+        let phone = FakePhone::new("https://desk.example.ts.net");
+        let deploy = OperationScope::deploy(&site.target);
+        let stranger = approve_by_phone(&mut site, &phone, deploy.clone(), Once);
+        assert!(denied(stranger).contains("not paired"));
+
+        let paired = pair(&mut site, &phone);
+        let record = approve_by_phone(&mut site, &phone, deploy.clone(), Once).unwrap();
+        assert_eq!(record.approved_on(), Some(paired.id.as_str()));
+        site.deploy(&a).await.unwrap();
+        assert!(denied(site.deploy(&a).await).contains("is used"));
+
+        // Longer, more often, another agent or another operation: each is
+        // something the phone did not sign.
+        let file = site.store.join(APPROVALS_FILE);
+        approve_by_phone(&mut site, &phone, deploy.clone(), Once).unwrap();
+        let signed = std::fs::read_to_string(&file).unwrap();
+        for (from, to) in [
+            ("\"mode\": \"once\"", "\"mode\": \"until\""),
+            ("\"branch\": \"main\"", "\"branch\": \"other\""),
+        ] {
+            assert!(signed.contains(from), "{from}");
+            crate::policy::write_private_atomic(&file, signed.replace(from, to).as_bytes())
+                .unwrap();
+            denied(site.deploy(&a).await);
+        }
+        crate::policy::write_private_atomic(&file, signed.as_bytes()).unwrap();
+        site.deploy(&a).await.unwrap();
+        assert_eq!(site.cloud.account().deployment_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_removed_phone_approves_nothing_even_from_an_older_file() {
+        let mut site = Site::new().await;
+        let a = agent("a");
+        let owner = CallerContext::owner();
+        let phone = FakePhone::new("https://desk.example.ts.net");
+        let paired = pair(&mut site, &phone);
+        let deploy = OperationScope::deploy(&site.target);
+        approve_by_phone(&mut site, &phone, deploy.clone(), Until).unwrap();
+        site.deploy(&a).await.unwrap();
+
+        let file = site.store.join(crate::phone::PHONES_FILE);
+        let before = std::fs::read(&file).unwrap();
+        site.engine.remove_phone(owner, &paired.id).unwrap();
+        denied(site.deploy(&a).await);
+        crate::policy::write_private_atomic(&file, &before).unwrap();
+        assert!(denied(site.deploy(&a).await).contains("was removed"));
+        approve_by_phone(&mut site, &phone, deploy, Until).unwrap();
+        assert!(denied(site.deploy(&a).await).contains("was removed"));
+        assert_eq!(site.cloud.account().deployment_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_master_password_forgets_the_phones() {
+        let mut site = Site::new().await;
+        let owner = CallerContext::owner();
+        pair(&mut site, &FakePhone::new("https://desk.example.ts.net"));
+        assert_eq!(site.engine.trusted_phones(owner).unwrap().len(), 1);
+        site.engine.rekey(PASSWORD, "another-password-1").unwrap();
+        assert!(site.engine.phones(owner).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn phones_are_the_owners_business_and_stop_with_everything_else() {
+        let mut site = Site::new().await;
+        let (a, owner) = (agent("a"), CallerContext::owner());
+        let phone = FakePhone::new("https://desk.example.ts.net");
+        let paired = pair(&mut site, &phone);
+        denied(site.engine.pair_phone(&a, &paired));
+        denied(site.engine.remove_phone(&a, &paired.id));
+        denied(site.engine.phones(&a));
+        let deploy = OperationScope::deploy(&site.target);
+        let id = site.request(&a, deploy.clone());
+        let shown = site.engine.approval(owner, &id).unwrap();
+        denied(site.engine.unsigned_approval(&a, &shown, Once, 30));
+        for minutes in [0, 61] {
+            let asked = site.engine.unsigned_approval(owner, &shown, Until, minutes);
+            assert!(asked.is_err(), "{minutes}");
+        }
+        // The target changed after the request.
+        let reviewed = site.target.clone();
+        site.target.output_dir = "public".into();
+        site.register();
+        let stale = site.engine.unsigned_approval(owner, &shown, Once, 30);
+        assert!(stale.unwrap_err().to_string().contains("target changed"));
+        site.target = reviewed;
+        site.register();
+
+        // Signed, but the owner stopped everything before it arrived.
+        let approval = site
+            .engine
+            .unsigned_approval(owner, &shown, Once, 30)
+            .unwrap();
+        let assertion = phone.sign(&crate::phone::encode(&approval.challenge().unwrap()));
+        site.engine.kill(owner).unwrap();
+        assert!(site
+            .engine
+            .approve_on_phone(owner, &approval, &assertion)
+            .is_err());
+        site.engine.reopen_after_killswitch(PASSWORD).unwrap();
+        // The request was withdrawn by the stop.
+        assert!(site
+            .engine
+            .approve_on_phone(owner, &approval, &assertion)
+            .is_err());
+        denied(site.deploy(&a).await);
     }
 
     #[tokio::test]

@@ -96,8 +96,9 @@ ends them all.
 and terminal tests that drive the real program. B04.
 
 **Left.** An approval names the commit, but files that are not committed are deployed too.
-The request says so; Vaultly does not detect it. Approving from a phone is
-[ADR 5](06-proposed-architecture.md), a proposal. No fingerprint or face unlock.
+The request says so; Vaultly does not detect it. A phone can approve
+([ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device)), but gets no
+notification. No fingerprint or face unlock on the computer.
 
 <a id="t05"></a>
 

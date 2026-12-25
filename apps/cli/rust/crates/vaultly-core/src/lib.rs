@@ -16,6 +16,7 @@ pub mod master_password;
 pub mod output_guard;
 pub mod pattern_index;
 pub mod pause;
+pub mod phone;
 pub mod policy;
 pub mod receipt;
 pub mod review;

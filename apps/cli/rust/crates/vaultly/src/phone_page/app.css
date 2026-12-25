@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #1f1a30);
+  --soft: light-dark(#f4f2f9, #292340);
+  --ink: light-dark(#231942, #f4f0fb);
+  --muted: light-dark(#5b5273, #bdb5d1);
+  --line: light-dark(#dcd7e8, #443c60);
+  --yes: light-dark(#ffd35c, #805d1c);
+  --info: light-dark(#a8dcf0, #285f78);
+  --bad: light-dark(#ffb3c1, #7a3650);
+  --on: light-dark(#231942, #ffffff);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 34rem;
+  padding: 1rem max(1rem, env(safe-area-inset-right)) 6rem max(1rem, env(safe-area-inset-left));
+  background: var(--bg);
+  color: var(--ink);
+  font: 1.0625rem/1.5 system-ui, sans-serif;
+}
+header { display: flex; align-items: center; gap: .75rem; margin: .5rem 0 1.5rem; }
+h1 { font-size: 1.25rem; margin: 0; }
+h2 { font-size: 1.5rem; line-height: 1.25; margin: 0 0 .5rem; overflow-wrap: anywhere; }
+h3 { font-size: 1rem; margin: 1.25rem 0 .25rem; }
+p { margin: 0 0 1rem; }
+ul { margin: 0; padding-left: 1.2rem; }
+.muted { color: var(--muted); }
+.card { background: var(--soft); border-radius: 0 18px 18px 18px; padding: 1.25rem; margin: 0 0 1.25rem; }
+dl { display: grid; grid-template-columns: minmax(6rem, auto) 1fr; gap: .35rem 1rem; margin: 1rem 0 0; }
+.until { margin-top: 1.25rem; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+blockquote { margin: 0; padding: .5rem .9rem; border-left: 4px solid var(--line); overflow-wrap: anywhere; }
+label { display: block; font-weight: 600; margin: 1.25rem 0 .35rem; }
+select, input {
+  width: 100%; min-height: 3rem; padding: 0 .75rem; font: inherit;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--muted); border-radius: 10px;
+}
+button {
+  width: 100%; min-height: 3.25rem; margin-top: .75rem; padding: .5rem 1rem;
+  font: inherit; font-weight: 700; color: var(--on); background: var(--yes);
+  border: 0; border-radius: 0 14px 0 0; cursor: pointer;
+}
+button.second { background: transparent; color: var(--ink); border: 1px solid var(--muted); border-radius: 10px; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+#message { position: fixed; inset: auto 0 0; margin: 0; }
+#message:not(:empty) { padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom)); background: var(--info); color: var(--on); text-align: center; }
+#message.bad:not(:empty) { background: var(--bad); }
