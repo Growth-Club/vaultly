@@ -19,8 +19,8 @@ Vaultly is and how to install the release, start with the
 | Change the code | [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md) |
 | See what changed, and upgrade steps | [CHANGELOG.md](CHANGELOG.md) |
 
-These documents describe version 1.3.0. The changelog lists what release 1.2.4
-does not have.
+These documents describe the source next to them. The changelog lists under
+`[Unreleased]` what the latest release, 1.3.0, does not have.
 
 ## How it works
 
@@ -49,8 +49,7 @@ VAULTLY_HUMAN_MODE=1 vaultly get app API_KEY  # you, with your master password
 
 Owner commands ask for the master password at the terminal.
 `VAULTLY_MASTER_PASSWORD` and the copy in the operating system's credential
-store never count as proof that you are the owner. (Release 1.2.4 also needs
-`VAULTLY_HUMAN_MODE=1 vaultly human approve` first, every 15 minutes.)
+store never count as proof that you are the owner.
 
 In an emergency, `VAULTLY_HUMAN_MODE=1 vaultly kill` stops every Vaultly
 process. `VAULTLY_HUMAN_MODE=1 vaultly unlock` opens the vault again. Never use

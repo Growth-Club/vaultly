@@ -7,16 +7,17 @@ import { pageMetadata } from "@/lib/site";
 export const metadata = pageMetadata({
   title: "Agent quickstart",
   description:
-    "Connect Claude Code, Codex, Cursor or another MCP client to Vaultly. 38 tools with a policy check, none of which returns a stored value. Machine-readable docs at llms.txt.",
+    "Connect Claude Code, Codex, Cursor or another MCP client to Vaultly. 43 tools with a policy check, none of which returns a stored value. Machine-readable docs at llms.txt.",
   path: "/agents/",
 });
 
 // Every released tool. A test in apps/cli compares this page with the program.
 const surface = [
-  ["Look", "allowed from the start", "vault_list · vault_keys · vault_meta · vault_status · vault_audit · vault_history · vault_trash_list · deploy_targets · policy_info"],
+  ["Look", "allowed from the start", "vault_list · vault_keys · vault_meta · vault_status · vault_audit · vault_history · vault_trash_list · deploy_targets · receipt_list · project_check · policy_info"],
   ["Store and replace", "allowed from the start", "vault_add · vault_generate · vault_rotate · vault_import"],
   ["Undo", "allowed from the start", "vault_delete · vault_trash_restore · vault_rollback · vault_import_encrypted"],
   ["Read Cloudflare", "allowed from the start", "cf_health · cf_accounts · cf_account_label · cf_zones · cf_pages_projects · cf_workers_list · cf_worker_versions · cf_d1_list · cf_r2_list · cf_kv_list · cf_dns_list"],
+  ["Ask the owner", "allowed from the start", "approval_request · approval_list · approval_cancel"],
   ["Deploy", "needs your grant", "deploy_target_adopt · deploy_target_preflight · deploy_target · deploy_target_exec"],
   ["Change or copy outside", "needs your grant", "cf_secrets · github_secret_sync · vercel_env_sync · vault_export_encrypted"],
   ["Session", "allowed from the start", "vault_unlock · vault_lock"],
@@ -39,7 +40,7 @@ export default function Agents() {
 
       <div className="frame page-body">
         <section aria-labelledby="connect">
-          <h2 id="connect">One command, 38 tools</h2>
+          <h2 id="connect">One command, 43 tools</h2>
           <p>
             Vaultly speaks MCP over stdio: your client starts <code>vaultly mcp</code> itself. Calls run as the
             agent named in the client&apos;s configuration, and no tool changes that name.
@@ -61,7 +62,7 @@ export default function Agents() {
               <ul>
                 <li>Never ask for a stored value. No tool returns one.</li>
                 <li>Use <code>vault_keys</code> for names and expiry, <code>cf_health</code> to validate credentials.</li>
-                <li>Deploy, run, Cloudflare writes and sync need an owner grant. A denial names the grant.</li>
+                <li>Deploy, run, Cloudflare writes and sync need an owner grant. A denial names it, and says when <code>approval_request</code> can help.</li>
                 <li>If a call fails with <code>locked</code>, call <code>vault_unlock</code> once. If that fails, or the killswitch is on, stop and tell the owner.</li>
                 <li>Report <code>targetId</code>, <code>status</code>, and safe error codes, never raw tokens.</li>
               </ul>

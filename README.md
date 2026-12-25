@@ -33,7 +33,7 @@ telemetry. Your vaults are encrypted files on your disk.
 macOS (Intel and Apple silicon), or Linux on x86-64 with glibc 2.34 or newer:
 
 ```bash
-curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.2.4/install-release.sh -o install-release.sh && bash install-release.sh v1.2.4
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.3.0/install-release.sh -o install-release.sh && bash install-release.sh v1.3.0
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
@@ -47,7 +47,6 @@ In your own terminal:
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly init                   # choose a master password
-VAULTLY_HUMAN_MODE=1 vaultly human approve          # proves that you are the owner, for 15 minutes
 VAULTLY_HUMAN_MODE=1 vaultly keychain store         # lets agents unlock without the password
 VAULTLY_HUMAN_MODE=1 vaultly add my-app API_TOKEN   # asks for the value
 ```
@@ -87,8 +86,6 @@ vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## New in 1.3.0
 
-The install command above gives you 1.2.4 until 1.3.0 is published.
-
 - `vaultly demo`: the whole workflow on a made-up project, in half a minute.
 - Approvals: an agent asks for one exact operation, and you allow it once or for
   a few hours.
@@ -99,7 +96,8 @@ The install command above gives you 1.2.4 until 1.3.0 is published.
 - `vaultly.json`: which credentials each environment needs, and what is missing.
 - `vaultly health`: what expires soon, and which copies are out of date.
 
-The [changelog](apps/cli/CHANGELOG.md) has the full list.
+The [changelog](apps/cli/CHANGELOG.md) has the full list, and
+[what to know before you upgrade](apps/cli/CHANGELOG.md#upgrading-from-124).
 
 ## This repository
 

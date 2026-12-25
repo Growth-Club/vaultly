@@ -17,9 +17,9 @@ const columns = ["What the agent gets", "Who approves", "Where secrets are store
 
 const products: [name: string, ...cells: string[]][] = [
   [
-    "Vaultly 1.2.4",
+    "Vaultly 1.3.0",
     "Names and results. Vaultly calls the provider itself. Scripts of your own, such as a Worker’s deploy, run with that project’s token.",
-    "The owner grants an operation for a vault. This release cannot approve a single call.",
+    "The owner, for one exact call at the terminal, or as a grant for a vault, a deployment target or a limited time",
     "Encrypted files on your computer",
     "Free, MIT, no account",
     "Agents work on your own machine, and you deploy to Cloudflare.",
