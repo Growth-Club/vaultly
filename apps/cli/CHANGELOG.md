@@ -7,6 +7,8 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-25
+
 Agents can ask for one exact operation, and every operation with consequences
 ends in a receipt. Owner commands no longer need `human approve` first.
 
@@ -1022,7 +1024,9 @@ port preserves:
 - Agent-first model: agents can use secrets (via scrubbed `run`) but cannot
   read raw values.
 
-[Unreleased]: https://github.com/Growth-Club/vaultly/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/Growth-Club/vaultly/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/Growth-Club/vaultly/releases/tag/v1.3.0
+[1.2.4]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.4
 [1.2.3]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.3
 [1.2.2]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.2
 [1.2.0]: https://github.com/Growth-Club/vaultly/releases/tag/v1.2.0

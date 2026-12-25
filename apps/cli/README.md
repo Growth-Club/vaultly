@@ -19,8 +19,8 @@ Vaultly is and how to install the release, start with the
 | Change the code | [CONTRIBUTING.md](CONTRIBUTING.md), [ARCHITECTURE.md](ARCHITECTURE.md) |
 | See what changed, and upgrade steps | [CHANGELOG.md](CHANGELOG.md) |
 
-These documents describe the source tree. Entries under *Unreleased* in the
-changelog are not in release 1.2.4.
+These documents describe version 1.3.0. The changelog lists what release 1.2.4
+does not have.
 
 ## How it works
 

@@ -5,10 +5,10 @@ through approved operations. No tool returns a stored credential, the master
 password, or any part of either.
 
 The tables on this page are generated from the server's own registry
-(`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(unreleased)*
-are in the source tree and not in a release yet; the latest release, 1.2.4,
-has the others. `vaultly capabilities` prints the same list for the binary you
-run, and `vaultly capabilities --json` prints it for programs.
+(`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
+need that version; the latest release, 1.2.4, has the others.
+`vaultly capabilities` prints the same list for the binary you run, and
+`vaultly capabilities --json` prints it for programs.
 
 ## How a call is decided
 
@@ -48,8 +48,8 @@ only narrow them.
 | `vault_status` | Show lock and session state, the vaults you may see, and how many of their credentials are expired or expire within 14 days. | none | nothing |
 | `vault_audit` | Read recent audit entries for vaults you may see. verify=true only checks the hash chain. For the outcome of one operation use receipt_list. | `list` (default) | nothing |
 | `policy_info` | Show who you are and what you may do in each vault. Pass tool (and vaultName or targetId) to learn whether one call is allowed, why, and what the owner would have to do. | none | nothing |
-| `project_check` *(unreleased)* | Compare this repository's vaultly.json with the vaults: for each environment, which required credentials are missing or expired and which deployment targets it has. Names only. | `list` (default), `read_keys` for the credential names of an environment | nothing |
-| `receipt_list` *(unreleased)* | Show what deploys, scripts, copies, Worker secret changes and exports did: state, what was verified, and whether a retry is safe. Newest first. | `list` (default) | nothing |
+| `project_check` *(new in 1.3.0)* | Compare this repository's vaultly.json with the vaults: for each environment, which required credentials are missing or expired and which deployment targets it has. Names only. | `list` (default), `read_keys` for the credential names of an environment | nothing |
+| `receipt_list` *(new in 1.3.0)* | Show what deploys, scripts, copies, Worker secret changes and exports did: state, what was verified, and whether a retry is safe. Newest first. | `list` (default) | nothing |
 
 ### Credential writes
 
@@ -78,9 +78,9 @@ only narrow them.
 |---|---|---|---|
 | `vault_lock` | Lock Vaultly now and wipe the key from memory. | none | this machine |
 | `vault_unlock` | Unlock through the operating system's credential store, if the owner set that up. You never handle the password. Refused while the killswitch is set. | none | this machine |
-| `approval_request` *(unreleased)* | Ask the owner to approve one call you may not make yourself. Pass the tool and the arguments you would use, without any credential value. Nothing runs: the owner decides at their terminal (`vaultly approvals`). Then make the same call; approval_list shows the decision. | `list` (default) | this machine |
-| `approval_list` *(unreleased)* | Show your own approval requests and the owner's decisions. | none | nothing |
-| `approval_cancel` *(unreleased)* | Withdraw one of your open requests, or give up an approval you no longer need. | none | this machine |
+| `approval_request` *(new in 1.3.0)* | Ask the owner to approve one call you may not make yourself. Pass the tool and the arguments you would use, without any credential value. Nothing runs: the owner decides at their terminal (`vaultly approvals`). Then make the same call; approval_list shows the decision. | `list` (default) | this machine |
+| `approval_list` *(new in 1.3.0)* | Show your own approval requests and the owner's decisions. | none | nothing |
+| `approval_cancel` *(new in 1.3.0)* | Withdraw one of your open requests, or give up an approval you no longer need. | none | this machine |
 | `cf_account_label` | Read or set a note such as "client A" on a Cloudflare vault. Not secret. | `read_keys` (default), `write` for setting a label | this machine |
 
 ### Cloudflare discovery

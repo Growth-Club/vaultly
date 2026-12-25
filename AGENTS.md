@@ -25,7 +25,7 @@ shared D1 schema in `packages/db/`.
 
 The MCP server has 43 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
 has the generated table with the permission each one needs. The ones marked
-*unreleased* there are in the source tree only.
+*new in 1.3.0* there need that version.
 
 | Purpose | Tools |
 |---|---|

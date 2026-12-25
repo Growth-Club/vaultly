@@ -201,15 +201,16 @@ For maintainers. Everything up to the tag is an ordinary pull request.
 
 1. Set `version` in `rust/Cargo.toml`, run `cargo +stable check` so that
    `Cargo.lock` follows, and give the `[Unreleased]` section of the changelog
-   the version and date.
+   the version and date. Replace `UNRELEASED` in the tool list of
+   `vaultly-core/src/capability.rs` with the version and write the
+   documentation tables again.
 2. After the merge, tag that commit of `main` as `vX.Y.Z` and push the tag. The
    [release workflow](../../.github/workflows/release.yml) runs both test
    suites on Linux and macOS, builds the archives with an explicit toolchain,
    signs their provenance and publishes the release.
 3. When it is out: update the install command in the README and on the
    website, the website's changelog, and `Formula/vaultly.rb` (the workflow's
-   summary shows the values). Empty `UNRELEASED` in
-   `vaultly-core/src/capability.rs` and write the documentation tables again.
+   summary shows the values). The website then also has to list the new tools.
    A test fails while these name different releases.
 
 A published archive is never replaced. A mistake gets a new patch release.

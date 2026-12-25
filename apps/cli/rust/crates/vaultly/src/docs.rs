@@ -264,9 +264,10 @@ fn documents_name_only_tools_that_exist() {
     // Fields of the policy file, and reasons for a decision.
     known.extend(["vault_operations", "vault_roles"]);
     known.extend(["vault_grant", "vault_not_allowed"]);
+    let latest = latest_release();
     let released: BTreeSet<&str> = CAPABILITIES
         .iter()
-        .filter(|tool| tool.since != UNRELEASED)
+        .filter(|tool| is_released(tool, &latest))
         .map(|tool| tool.tool)
         .collect();
     let all: BTreeSet<&str> = CAPABILITIES.iter().map(|tool| tool.tool).collect();
@@ -313,9 +314,10 @@ fn stated_tool_counts_are_right() {
         stated_counts("MCP-38_tools, 7 MCP tools and 9 agent tools; some tools; 3 other tools"),
         [38, 7, 9]
     );
+    let latest = latest_release();
     let released = CAPABILITIES
         .iter()
-        .filter(|tool| tool.since != UNRELEASED)
+        .filter(|tool| is_released(tool, &latest))
         .count();
     for (places, right) in [(SOURCE_DOCS, CAPABILITIES.len()), (WEBSITE, released)] {
         for (document, text) in documents(places) {
@@ -457,19 +459,61 @@ fn links_lead_somewhere() {
     assert!(broken.is_empty(), "broken links:\n{}", broken.join("\n"));
 }
 
+/// The version number that follows `before` in a text.
+fn version_after(text: &str, before: &str) -> String {
+    let rest = text.split(before).nth(1).unwrap_or_default();
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect()
+}
+
+/// The release that the README installs.
+fn latest_release() -> String {
+    let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
+    version_after(&readme, "/releases/download/v")
+}
+
+fn number(version: &str) -> Vec<u32> {
+    let parts = version.split('.').map(|part| part.parse().unwrap());
+    parts.collect()
+}
+
+/// While a release is prepared, its new tools already carry its version, but
+/// the published program does not have them yet.
+fn is_released(tool: &Capability, latest: &str) -> bool {
+    tool.since != UNRELEASED && number(tool.since) <= number(latest)
+}
+
+/// No tool claims a later version than the program, and a version that is
+/// ready for its release leaves no tool marked as unreleased.
+#[test]
+fn a_release_names_the_version_of_every_tool() {
+    let source = env!("CARGO_PKG_VERSION");
+    let changelog = std::fs::read_to_string(root().join("apps/cli/CHANGELOG.md")).unwrap();
+    let pending = changelog
+        .split("\n## [")
+        .find_map(|section| section.strip_prefix("Unreleased]"))
+        .is_some_and(|section| !section.trim().is_empty());
+    for tool in CAPABILITIES {
+        if tool.since == UNRELEASED {
+            assert!(
+                pending,
+                "{}: the changelog has no unreleased changes",
+                tool.tool
+            );
+        } else {
+            assert!(number(tool.since) <= number(source), "{}", tool.tool);
+        }
+    }
+}
+
 /// The install commands, the formula and the website name the same release,
 /// and the changelog describes both that one and the source tree's version.
 /// They may be one release behind the source while a new one is published.
 #[test]
 fn one_released_version_is_stated_everywhere() {
     let read = |file: &str| std::fs::read_to_string(root().join(file)).unwrap();
-    let after = |text: &str, before: &str| -> String {
-        let rest = text.split(before).nth(1).unwrap_or_default();
-        rest.chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect()
-    };
-    let released = after(&read("README.md"), "/releases/download/v");
+    let released = latest_release();
     let install = format!(
         "/releases/download/v{released}/install-release.sh -o install-release.sh && bash install-release.sh v{released}"
     );
@@ -477,22 +521,22 @@ fn one_released_version_is_stated_everywhere() {
         assert!(read(file).contains(&install), "{file}: {install}");
     }
     let website = read("apps/web/src/app/changelog/page.tsx");
-    assert_eq!(after(&website, "ver: \"v"), released, "website changelog");
+    assert_eq!(
+        version_after(&website, "ver: \"v"),
+        released,
+        "website changelog"
+    );
     let formula = read("Formula/vaultly.rb");
-    let archive = after(&formula, "/archive/refs/tags/v");
+    let archive = version_after(&formula, "/archive/refs/tags/v");
     assert_eq!(
         archive.trim_end_matches('.'),
         released,
         "Formula/vaultly.rb"
     );
     let tools = read("apps/cli/docs/mcp-tools.md");
-    let latest = after(&tools, "the latest release, ");
+    let latest = version_after(&tools, "the latest release, ");
     assert_eq!(latest, released, "apps/cli/docs/mcp-tools.md");
 
-    let number = |version: &str| -> Vec<u32> {
-        let parts = version.split('.').map(|part| part.parse().unwrap());
-        parts.collect()
-    };
     let source = env!("CARGO_PKG_VERSION");
     assert!(number(source) >= number(&released), "{source} is older");
     let changelog = read("apps/cli/CHANGELOG.md");
@@ -540,7 +584,8 @@ fn repository_automation_covers_what_exists() {
 #[test]
 fn the_website_lists_every_released_tool_with_its_permission() {
     let page = std::fs::read_to_string(root().join("apps/web/src/app/agents/page.tsx")).unwrap();
-    for tool in CAPABILITIES.iter().filter(|c| c.since != UNRELEASED) {
+    let latest = latest_release();
+    for tool in CAPABILITIES.iter().filter(|c| is_released(c, &latest)) {
         let groups: Vec<&str> = page
             .lines()
             .filter(|line| line.contains(" · "))

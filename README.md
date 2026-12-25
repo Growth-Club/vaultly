@@ -85,7 +85,9 @@ VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-examp
 The [threat model](apps/cli/docs/threat-model.md) has the details. Report
 vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
-## In the source tree, not released yet
+## New in 1.3.0
+
+The install command above gives you 1.2.4 until 1.3.0 is published.
 
 - `vaultly demo`: the whole workflow on a made-up project, in half a minute.
 - Approvals: an agent asks for one exact operation, and you allow it once or for
