@@ -20,7 +20,7 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── refusals.json               # refused calls of each agent, and pauses
 ├── executable-pins.json        # owner pins of npm/npx/gh/node (path + SHA-256), sealed
 ├── killswitch                  # present while `vaultly kill` is in effect
-├── platform.json               # Platform URL (the token is in the OS credential store)
+├── platform.json               # Platform URL and the last operation sent there (the token is in the OS credential store)
 ├── vaults/                     # encrypted credential files
 ├── history/                    # encrypted previous versions (100 per key, 2,000 per vault)
 ├── trash/                      # encrypted soft-deleted secrets (500 per vault)

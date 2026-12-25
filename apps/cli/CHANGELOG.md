@@ -34,6 +34,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Team activity.** `vaultly platform send` sends the receipts since the last time
+  to a self-hosted Platform, and `--preview` shows exactly what would leave the
+  computer: the operation's id, the time, and one line with the agent, operation,
+  target, vault and result. Credential names, destinations and addresses are never
+  sent, and nothing is sent when a name contains a stored value. `vaultly platform
+  activity` lists what everyone sent. Both need the Platform's admin token and a
+  Platform with the new endpoint `POST /v1/admin/receipts`, which records each
+  operation once ([what is sent](docs/cli-reference.md#team-activity)).
 - **Approve on a phone.** `vaultly phone pair` pairs a phone with a one-time link,
   and `vaultly phone serve` serves a page that lists what agents ask for. You
   approve with a fingerprint, a face or the phone's code. The phone signs the

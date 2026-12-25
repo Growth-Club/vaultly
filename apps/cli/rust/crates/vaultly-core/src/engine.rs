@@ -31,6 +31,7 @@ use crate::scrubber::{scrub_output, SecretDetector};
 use crate::vault::VaultStore;
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod activity;
 pub mod copies;
 pub mod health;
 mod ledger;
