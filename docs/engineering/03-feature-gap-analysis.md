@@ -30,7 +30,7 @@ What Vaultly has, what it lacks compared with the products in
 | Audit | Hash chain with a keyed head, receipts, filters | Run |
 | Traps | Made-up credentials that warn the owner when an agent uses, changes or deletes one. Agents cannot tell them apart. Uses of the value outside Vaultly are not noticed | Run |
 | Isolation | Container advice; broker for another OS user | Experimental, Linux |
-| Platform | Users, roles, vault names, events; Docker or Cloudflare | Run locally in three builds; no client sends events yet |
+| Platform | Users, roles, vault names, events; Docker or Cloudflare. The CLI sends receipts when asked | Run locally in three builds |
 | Platforms | Linux x86-64, macOS on both processors | Linux run; macOS only in the project's CI |
 
 ## What is missing
@@ -50,7 +50,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | A signed and notarized macOS program | 1Password, gh | Medium: no Gatekeeper warning, and a requirement for Touch ID | Low, costs money | P1 | Owner decides |
 | Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Built: `vaultly phone`, a page that the owner's computer serves ([ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device)). No notifications |
 | Touch ID or polkit when a stored password is used | 1Password, KeyValet | Medium | Medium | P2 | After signing |
-| Team activity in the Platform | Infisical, Doppler | Medium for teams | Medium | P2 | Validate: [ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind) |
+| Team activity in the Platform | Infisical, Doppler | Medium for teams | Medium | P2 | Built, without a web page: [ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind) |
 | Moving in from Doppler, Infisical or Bitwarden | Infisical, Doppler | Medium at the start | None | - | Done by documentation: all three write `.env`, which `vaultly import --dry-run` reads ([commands](../../apps/cli/docs/cli-reference.md#moving-from-another-tool)) |
 | A software bill of materials for releases | gh, uv | Low to medium | Low | P2 | Built: a CycloneDX file for each platform, made from the lock file. The next release is its first real run |
 | Windows | Almost everybody | Medium | High: locks, file permissions, the credential store and process handling are Unix code | P3 | Defer until people ask; WSL works with the Linux build but was not tested |
@@ -84,6 +84,6 @@ scripts `vaultly deploy`.
 **P1, next.** An older C library for the build machine; deployments in the broker for
 Pages; signing for macOS.
 
-**P2, after talking to users.** Activity in the Platform, Touch ID.
+**P2, after talking to users.** Touch ID.
 
 **P3, only on request.** Windows, libraries, editor extensions, named HTTP requests.

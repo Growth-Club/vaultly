@@ -1,9 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import pkg from "../package.json";
-import { indexAuditEvent, listVaults, upsertVault } from "./registry.mjs";
+import { indexAuditEvents, listVaults, upsertVault } from "./registry.mjs";
 
 const encoder = new TextEncoder();
 const maxBody = 64 * 1024;
+const maxSentEvents = 100;
 // Offsets scan rows inside the single Durable Object; larger ones are rejected
 // (use the `after` cursor instead). Matches the Rust service.
 const maxOffset = 1_000_000;
@@ -15,6 +16,7 @@ const routes = new Map([
   ["/v1/admin/vaults", "PUT"],
   ["/v1/admin/events", "GET"],
   ["/v1/admin/record", "POST"],
+  ["/v1/admin/receipts", "POST"],
 ]);
 
 export class AuditLog extends DurableObject {
@@ -22,6 +24,8 @@ export class AuditLog extends DurableObject {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)");
+    // Ids of the events that a CLI sent, so that none is recorded twice.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS sent_ids (id TEXT PRIMARY KEY) WITHOUT ROWID");
   }
 
   hasEvents() {
@@ -38,12 +42,19 @@ export class AuditLog extends DurableObject {
     return this.sql.exec("SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?", limit, offset).toArray();
   }
 
-  append(label) {
-    const ts = Math.floor(Date.now() / 1000);
+  append(label, ts = Math.floor(Date.now() / 1000)) {
     this.sql.exec("INSERT INTO events (ts, label) VALUES (?, ?)", ts, label);
     const { id } = this.sql.exec("SELECT last_insert_rowid() AS id").one();
     this.present = true;
     return { id: Number(id), ts, label };
+  }
+
+  // Adds the events whose id is new, all or none, and returns them.
+  appendSent(events) {
+    return this.ctx.storage.transactionSync(() => {
+      const isNew = ({ id }) => this.sql.exec("INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id", id).toArray().length === 1;
+      return events.filter(isNew).map(({ label, ts }) => this.append(label, ts));
+    });
   }
 }
 
@@ -126,14 +137,53 @@ async function readJson(request) {
   }
 }
 
+function labelIsValid(label) {
+  return typeof label === "string" && label !== "" && encoder.encode(label).length <= 256 && !/\p{Cc}|\p{Cs}/u.test(label);
+}
+
 async function readLabel(request) {
   const body = await readJson(request);
   if (body instanceof Response) return body;
-  const label = body?.label;
-  if (typeof label !== "string" || !label || encoder.encode(label).length > 256 || /\p{Cc}|\p{Cs}/u.test(label)) {
-    return reply("invalid label", 400);
+  return labelIsValid(body?.label) ? body.label : reply("invalid label", 400);
+}
+
+// Whether `value` is an object with exactly these fields. Another field is
+// refused, not ignored, so that nothing else can be sent by mistake.
+function hasExactly(value, fields) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.keys(value).sort().join() === fields.toSorted().join();
+}
+
+// Finished operations, as `vaultly platform send` reports them.
+async function readSentEvents(request) {
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const valid =
+    hasExactly(body, ["events"]) &&
+    Array.isArray(body.events) &&
+    body.events.length >= 1 &&
+    body.events.length <= maxSentEvents &&
+    body.events.every(
+      (event) =>
+        hasExactly(event, ["id", "ts", "label"]) &&
+        typeof event.id === "string" &&
+        /^[A-Za-z0-9_-]{8,64}$/.test(event.id) &&
+        Number.isSafeInteger(event.ts) &&
+        event.ts >= 0 &&
+        labelIsValid(event.label),
+    );
+  return valid ? body.events : reply("invalid events", 400);
+}
+
+// D1 is a queryable mirror, not the source of truth. A failed index write
+// must not turn a recorded audit event into a client error.
+async function mirror(env, events) {
+  if (!env.DB || events.length === 0) return;
+  try {
+    await indexAuditEvents(env.DB, events);
+  } catch (error) {
+    console.error("audit index write failed", error?.name, error?.message);
   }
-  return label;
 }
 
 // Vault names are metadata keys, not paths. Keep them predictable so they can
@@ -187,18 +237,16 @@ async function route(request, env) {
     if (!page) return reply("Invalid pagination", 400);
     return reply(await audit.list(page.limit, page));
   }
+  if (pathname === "/v1/admin/receipts") {
+    const sent = await readSentEvents(request);
+    if (sent instanceof Response) return sent;
+    const added = await audit.appendSent(sent);
+    await mirror(env, added);
+    return reply({ recorded: added.length, known: sent.length - added.length });
+  }
   const label = await readLabel(request);
   if (label instanceof Response) return label;
-  const event = await audit.append(label);
-  // D1 is a queryable mirror, not the source of truth. A failed index write
-  // must not turn a recorded audit event into a client error.
-  if (env.DB) {
-    try {
-      await indexAuditEvent(env.DB, event);
-    } catch (error) {
-      console.error("audit index write failed", error?.name, error?.message);
-    }
-  }
+  await mirror(env, [await audit.append(label)]);
   return reply("recorded", 201);
 }
 
