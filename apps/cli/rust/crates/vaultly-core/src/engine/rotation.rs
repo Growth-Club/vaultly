@@ -186,7 +186,7 @@ struct Ended {
     outcome: Outcome,
     /// Set when the caller must see an error.
     error: Option<VaultError>,
-    still_old: Vec<String>,
+    still_old: Option<Vec<String>>,
 }
 
 /// A finished rotation. Names only.
@@ -200,7 +200,9 @@ pub struct ProviderRotation {
     /// What could not be checked.
     pub unverified: Vec<String>,
     /// Other credentials of the vault that still contain the old password.
-    pub still_old: Vec<String>,
+    /// Only for the owner: an agent chooses what it stores in the credential
+    /// it rotates, so the answer would tell it whether a guess is right.
+    pub still_old: Option<Vec<String>>,
     /// Copies at other services, all older than the vault now.
     pub outdated_copies: Vec<Dependent>,
 }
@@ -224,12 +226,17 @@ impl std::fmt::Display for ProviderRotation {
             )?,
             _ => write!(f, "\nNot confirmed: {}.", self.unverified.join("; "))?,
         }
-        if !self.still_old.is_empty() {
-            write!(
+        match self.still_old.as_deref() {
+            Some([]) => {}
+            Some(names) => write!(
                 f,
                 "\nStill with the old password in this vault: {}. Update them, or rotate again and name them too.",
-                self.still_old.join(", ")
-            )?;
+                names.join(", ")
+            )?,
+            None => write!(
+                f,
+                "\nNo other credential was changed. If one holds the same password, it needs the new one too."
+            )?,
         }
         if !self.outdated_copies.is_empty() {
             write!(f, "\nCopies that are now older than the vault:")?;
@@ -392,7 +399,7 @@ impl VaultEngine {
                             "the answer to the password reset of '{}' was lost, and {seen}. Vault '{vault}' was not changed. Check whether the database still accepts the stored password. If it does not, run the same rotation again: it sets another new password and stores it",
                             role.name
                         ))),
-                        still_old: Vec::new(),
+                        still_old: None,
                     });
                 }
             },
@@ -415,7 +422,7 @@ impl VaultEngine {
                     "Neon changed the password of '{}', but vault '{vault}' could not store the new one: {e}. The vault still has the old password, which stops working, and the new one was not kept anywhere. Correct the cause, then run the same rotation again: it sets another new password and stores it",
                     role.name
                 )))),
-                still_old: Vec::new(),
+                still_old: None,
             });
         }
         self.audit(
@@ -448,7 +455,7 @@ impl VaultEngine {
                 }];
             }
         }
-        let still_old = secrets
+        let old_ones = secrets
             .iter()
             .filter(|(key, value)| {
                 !keys.contains(key)
@@ -458,8 +465,8 @@ impl VaultEngine {
                         })
                     })
             })
-            .map(|(key, _)| key.clone())
-            .collect();
+            .map(|(key, _)| key.clone());
+        let still_old = (!ctx.is_agent()).then(|| old_ones.collect());
         Ok(Ended {
             outcome,
             error: None,
@@ -785,7 +792,7 @@ mod tests {
         assert_eq!(done.state, OperationState::Succeeded);
         assert_eq!(done.replaced, ["DATABASE_URL", "PGPASSWORD"]);
         // The one that was forgotten.
-        assert_eq!(done.still_old, ["DIRECT_URL"]);
+        assert_eq!(done.still_old, Some(vec!["DIRECT_URL".to_string()]));
         assert!(done.to_string().contains("DIRECT_URL"), "{done}");
 
         let new = site.cloud.account().neon.password.clone();
@@ -1118,7 +1125,12 @@ mod tests {
         site.fail("GET", "/endpoints", 401);
         assert!(site.rotate_as(&a, &role(), &["PGPASSWORD"]).await.is_err());
         site.cloud.account().failures.clear();
-        site.rotate_as(&a, &role(), &["PGPASSWORD"]).await.unwrap();
+        let done = site.rotate_as(&a, &role(), &["PGPASSWORD"]).await;
+        // Two addresses have the old password too. That confirms a guess, so
+        // only the owner is told.
+        let done = done.unwrap();
+        assert_eq!(done.still_old, None);
+        assert!(!done.to_string().contains("DIRECT_URL"), "{done}");
     }
 
     #[tokio::test]

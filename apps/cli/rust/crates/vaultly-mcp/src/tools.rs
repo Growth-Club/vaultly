@@ -1737,7 +1737,6 @@ async fn secret_rotate_provider(
             "role": done.role,
             "replaced": done.replaced,
             "changedAtProvider": true,
-            "stillOld": done.still_old,
             "outdatedCopies": done.outdated_copies,
         }),
     ))

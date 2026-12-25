@@ -1474,7 +1474,6 @@ pub static CAPABILITIES: &[Capability] = &[
                     ("role", string()),
                     ("replaced", list(string())),
                     ("changedAtProvider", flag()),
-                    ("stillOld", list(string())),
                     ("outdatedCopies", list(any_object())),
                 ],
                 &[("receipt", any_object())],

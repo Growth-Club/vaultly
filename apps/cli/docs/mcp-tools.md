@@ -241,8 +241,9 @@ another role or branch is refused before anything changes.
   `vaultly policy grant <agent> --op provider_rotate --vault … --target neon:<project>/<branch>/<role>`.
   With a grant the agent also needs `write` in the vault, which is a default.
 - **What to do afterwards.** `outdatedCopies` lists copies at other services
-  that have the old password: copy the credential again. `stillOld` lists other
-  credentials of the vault that contain it.
+  that have the old password: copy the credential again. Which other
+  credentials of the vault contain it is shown to the owner only: the answer
+  would confirm an agent's guess.
 - **`submitted`**: the vault has the new password, and Neon is still applying
   it. Until then the old one works.
 - **An error with `retry: check_first`** says what Neon did. The password may
