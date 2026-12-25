@@ -5976,7 +5976,10 @@ fn cmd_status(json: bool) {
         .sum();
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
-    let pauses = engine.pauses(&ctx).unwrap_or_default();
+    let pauses = engine.pauses(&ctx).unwrap_or_else(|e| {
+        eprintln!("{} The record of refused calls: {e}", "✗".red());
+        Vec::new()
+    });
     if json {
         print_json(&serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -6042,7 +6045,6 @@ fn cmd_status(json: bool) {
     println!("  Keychain:    {} ({})", kc, keychain::backend_name());
     println!("  Auto-unlock: {}", auto_unlock_state());
     println!("  Platform:    {}", std::env::consts::OS);
-    crate::access::warn_paused(&pauses);
     println!(
         "  Agent mode:  {}",
         if agent_mode() {
@@ -6058,6 +6060,7 @@ fn cmd_status(json: bool) {
     }
     scan.report();
     println!();
+    crate::access::warn_paused(&pauses);
     if !scan.errors.is_empty() {
         exit(1);
     }
