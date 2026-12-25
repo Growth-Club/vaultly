@@ -9,6 +9,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Static sites on Netlify.** `vaultly target adopt --config netlify.toml`, or
+  `deploy_target_adopt`, registers the site a project is linked to. `preflight`
+  and `deploy` then work as they do for Pages: a build without credentials, a
+  search for stored values, an upload by Vaultly, and success only when the site
+  serves the deploy. Functions, build plugins and rules in `netlify.toml` are
+  refused by name instead of being left out ([guide](docs/netlify.md)). Tested
+  against a simulated Netlify only. An older version cannot read the list of
+  targets while it holds a Netlify site.
 - **Copies to GitLab, Render and Supabase.** `vaultly sync copy` and the tool
   `secret_copy` put one credential into a GitLab CI/CD variable, a Render
   environment variable or a Supabase Edge Function secret, with that service's
@@ -19,10 +27,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 - **Rotation at Neon.** `vaultly rotate <VAULT> <KEY> --at-provider
   neon:<project>/<branch>/<role>` and the tool `secret_rotate_provider` reset
   the password of a Neon role and store the new one, in connection addresses
-  and as a plain password. The result says which copies still have the old
-  one and, to the owner, which other credentials of the vault do. An agent needs an approval,
-  or the new operation `provider_rotate` granted for exactly this role; `*` and
-  a grant for a whole vault do not count. When Neon's answer is lost, Vaultly
+  and as a plain password. The result says which copies still have the old one
+  and, to the owner, which other credentials of the vault do. An agent needs an
+  approval, or the new operation `provider_rotate` granted for exactly this
+  role; `*` and a grant for a whole vault do not count. When Neon's answer is lost, Vaultly
   reads the password back, or reports the outcome as `unknown`. Tested against
   a simulated Neon only.
 - **`vaultly scan`** finds stored values that lie in plain text in a project,
@@ -47,8 +55,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 - Each call in which an agent names one credential to use or change it leaves a
   `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call
   is refused.
-- `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY`, which Vaultly now
-  uses itself.
+- `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY` and
+  `NETLIFY_AUTH_TOKEN`, where a random value would not work.
+- A deploy whose answer from Netlify was lost ends in the state `unknown`, with
+  the advice to check first. Until now only a process that ended early did.
 
 ## [1.3.0] - 2026-12-25
 

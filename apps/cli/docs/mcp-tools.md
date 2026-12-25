@@ -114,9 +114,9 @@ only narrow them.
 | Tool | What it does | Permission | Changes |
 |---|---|---|---|
 | `deploy_targets` | List the registered deployment targets and whether you may deploy each one now. | none | nothing |
-| `deploy_target_adopt` | Register the Pages project or Worker of a Wrangler config in this workspace as a deployment target. Account and project come from the vault and the config, never from you. Registration pins package.json, .npmrc and the lockfile. allowCreate=true registers a resource that does not exist yet; its first deploy creates it. | `deploy`, `cf_api` for the live account check | this machine |
-| `deploy_target_preflight` | Check one target without changing anything: whether it is ready, what is missing, which migrations are pending and whether they are safe, and what to do next. | `deploy`, `cf_api` for the live account check | nothing |
-| `deploy_target` | Build and deploy one registered target. You cannot choose its account, project, branch or command. status "submitted" means the provider has not finished: it is not a success yet. The receipt says what was verified. | `deploy`, `cf_api` for the account lookup and upload; or one approval | the provider, can remove or replace |
+| `deploy_target_adopt` | Register the Pages project or Worker of a Wrangler config, or the Netlify site of a netlify.toml, in this workspace as a deployment target. Account and project come from the vault and the config, never from you. Registration pins package.json, .npmrc and the lockfile. allowCreate=true registers a Cloudflare resource that does not exist yet; its first deploy creates it. | `deploy`, `cf_api` for the live check of a Cloudflare account | this machine |
+| `deploy_target_preflight` | Check one target without changing anything: whether it is ready, what is missing, which migrations are pending and whether they are safe, and what to do next. | `deploy`, `cf_api` for the live check of a Cloudflare account | nothing |
+| `deploy_target` | Build and deploy one registered target. You cannot choose its account, project, branch or command. status "submitted" means the provider has not finished: it is not a success yet. The receipt says what was verified. | `deploy`, `cf_api` for the Cloudflare account lookup and upload; or one approval | the provider, can remove or replace |
 
 ### Maintenance
 

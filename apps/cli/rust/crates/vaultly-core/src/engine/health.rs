@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use super::copies::Service;
-use super::{VaultEngine, CF_CREDENTIAL_KEYS};
+use super::{target_credential_keys, VaultEngine};
 use crate::crypto::SecretMeta;
 use crate::deploy::DeploymentTarget;
 use crate::error::Result;
@@ -257,7 +257,7 @@ impl VaultEngine {
     ) -> Vec<Dependent> {
         let targets = targets
             .iter()
-            .filter(|t| t.vault == vault && CF_CREDENTIAL_KEYS.contains(&key))
+            .filter(|t| t.vault == vault && target_credential_keys(t).contains(&key))
             .map(|t| Dependent {
                 kind: "target",
                 name: t.id.clone(),

@@ -474,9 +474,17 @@ cannot override its account ID, project, branch, paths, or build command.
 Pages builds run without Cloudflare environment variables; Vaultly performs the
 authenticated upload itself.
 
+### Netlify sites
+
+With `--config netlify.toml`, adoption registers the Netlify site the project is
+linked to (`.netlify/state.json`), with the `NETLIFY_AUTH_TOKEN` of the vault. The
+vault name is used as it is, without `cf-`. `preflight` and `deploy` work as they
+do for Pages and need only the `deploy` operation; `exec` and `--create` are
+refused. See [Deploy a static site to Netlify](netlify.md).
+
 ### Pages pre-publication scan and source maps
 
-Before a Pages upload, every asset, the Pages worker and the routing files are
+The same scan and the same source map setting apply to Netlify. Before a Pages upload, every asset, the Pages worker and the routing files are
 scanned for any value stored in any vault (raw and encoded forms).
 Pre-compressed assets (`.gz`, `.br`, and gzip detected by its magic bytes) are
 decompressed up to 64 MiB and scanned as well. An asset that expands beyond
@@ -671,7 +679,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly exec` | Execute an approved maintenance script against a validated target (every script needs the human-granted `run` operation; script allowlist + typed confirmation for mutations) |
 | `vaultly preflight` | Read-only preflight for a validated target (no mutations; agents need the owner-granted deploy operation) |
 | `vaultly target add` | Register or replace a deployment target |
-| `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config. Account and project identity are resolved from the selected Cloudflare vault and live API |
+| `vaultly target adopt` | Discover and idempotently adopt the target described by a Wrangler config or netlify.toml. Account and project identity are resolved from the selected vault and live API |
 | `vaultly target pin` | Pin credential-receiving executables (npm, npx, gh and their interpreter, e.g. node) by path and SHA-256. Owner only; agents are refused a credentialed spawn of a program that no longer matches |
 | `vaultly target accept-migration` | Accept that a D1 database has applied a migration whose SQL file is lost. Owner only. Changes nothing in the database; pending migrations are checked as before |
 | `vaultly target list` | List registered deployment targets (never includes secret values) |

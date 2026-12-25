@@ -1284,7 +1284,7 @@ enum Command {
         json: bool,
         #[arg(
             long,
-            help = "Owner only (human mode, typed confirmation): publish a Pages build even if the pre-publication scan finds a stored value or an unscannable compressed asset (audited)"
+            help = "Owner only (human mode, typed confirmation): publish a Pages or Netlify build even if the pre-publication scan finds a stored value or an unscannable compressed asset (audited)"
         )]
         allow_secret_in_output: bool,
     },
@@ -1651,14 +1651,14 @@ enum TargetCommand {
         )]
         source_maps: Option<String>,
     },
-    /// Discover and idempotently adopt the target described by a Wrangler config.
-    /// Account and project identity are resolved from the selected Cloudflare vault and live API.
+    /// Discover and idempotently adopt the target described by a Wrangler config or netlify.toml.
+    /// Account and project identity are resolved from the selected vault and live API.
     Adopt {
-        #[arg(long, help = "Cloudflare vault name (cf- prefix optional)")]
+        #[arg(long, help = "Vault name (for Cloudflare the cf- prefix is optional)")]
         vault: String,
         #[arg(
             long,
-            help = "Local Wrangler JSON/JSONC/TOML config inside the current workspace"
+            help = "Local Wrangler JSON/JSONC/TOML config or netlify.toml inside the current workspace"
         )]
         config: String,
         #[arg(
@@ -1669,7 +1669,7 @@ enum TargetCommand {
         #[arg(
             long,
             value_parser = ["publish", "skip"],
-            help = "Owner only (human mode). Pages: publish or skip *.map source maps; new targets skip them"
+            help = "Owner only (human mode). Pages and Netlify: publish or skip *.map source maps; new targets skip them"
         )]
         source_maps: Option<String>,
         #[arg(long, help = "Output one JSON object for automation")]
@@ -4402,6 +4402,7 @@ fn cmd_target_list(json_output: bool) {
             match target.provider {
                 DeploymentProvider::Pages => "Pages",
                 DeploymentProvider::Worker => "Worker",
+                DeploymentProvider::Netlify => "Netlify",
             }
         );
     }
@@ -4448,6 +4449,7 @@ fn cmd_target_add(
         project_dir: dir.to_string_lossy().to_string(),
         build_command: build_command.to_string(),
         output_dir: output_dir.to_string(),
+        site_id: None,
         branch: branch.map(str::to_string),
         worker_package_deploy: false,
         compatibility_date: None,
@@ -4504,7 +4506,12 @@ async fn cmd_target_adopt(
     source_maps: Option<bool>,
     json_output: bool,
 ) {
-    let vault_name = cf_vault(vault);
+    let netlify = vaultly_core::engine::netlify::is_netlify_config(Path::new(config));
+    let vault_name = if netlify {
+        vault.to_string()
+    } else {
+        cf_vault(vault)
+    };
     let mut engine = require_unlock();
     let adopted = engine
         .adopt_deployment_target(
@@ -4523,7 +4530,8 @@ async fn cmd_target_adopt(
         }
         _ => Ok(target),
     });
-    if adopted.is_ok() && !agent_mode() {
+    // No program receives a credential for a Netlify site.
+    if adopted.is_ok() && !netlify && !agent_mode() {
         pin_target_executables(&mut engine, json_output);
     }
     match adopted {
@@ -4549,6 +4557,7 @@ async fn cmd_target_adopt(
                     match target.provider {
                         DeploymentProvider::Pages => "Pages project",
                         DeploymentProvider::Worker => "Worker",
+                        DeploymentProvider::Netlify => "Netlify site",
                     },
                     target.project
                 );
@@ -4724,10 +4733,10 @@ fn print_preflight(result: &vaultly_core::engine::preflight::TargetPreflight) {
         .bold()
     );
     let destination = [
-        Some(format!(
-            "Cloudflare {:?} '{}'",
-            result.provider, result.project
-        )),
+        Some(match result.provider {
+            DeploymentProvider::Netlify => format!("Netlify site '{}'", result.project),
+            _ => format!("Cloudflare {:?} '{}'", result.provider, result.project),
+        }),
         result.environment.clone(),
         result.branch.as_ref().map(|b| format!("branch {b}")),
         result
@@ -4945,9 +4954,10 @@ fn print_deployment(result: &vaultly_core::DeploymentResult, live: bool) {
         println!("{} Deployed '{}'{place}", "✓".green(), result.target);
     } else {
         println!(
-            "{} Submitted '{}'{place}. Cloudflare is still working on it, so it is not live yet.",
+            "{} Submitted '{}'{place}. {} is still working on it, so it is not live yet.",
             "…".yellow(),
-            result.target
+            result.target,
+            result.provider.company()
         );
     }
     if let Some(url) = &result.url {
