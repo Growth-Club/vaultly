@@ -127,7 +127,7 @@ fn json_variants(value: &str) -> Vec<String> {
 }
 
 /// Offset-independent base64 fragments: the characters of
-/// base64(filler[k] + value) that do not depend on neighbouring bytes, for
+/// `base64(filler[k] + value)` that do not depend on neighbouring bytes, for
 /// k = 0, 1, 2 leading bytes. A value embedded anywhere inside a larger
 /// base64 payload (Basic auth `user:pass`, `.npmrc` `_auth`, docker auths)
 /// contains one of these.

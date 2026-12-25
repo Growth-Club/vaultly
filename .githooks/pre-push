@@ -1,0 +1,57 @@
+#!/bin/sh
+# Lint and test every part of the repository that the pushed commits change.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+hooks=$PWD/.githooks
+# Git sets these for hooks; they would point the tests' own repositories here.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+changed=""
+while read -r _ local_sha _ _; do
+  case "$local_sha" in
+    *[!0]*) ;;
+    *) continue ;; # The push deletes a branch.
+  esac
+  base=$(git merge-base origin/main "$local_sha")
+  message=$(mktemp)
+  for commit in $(git rev-list "$base..$local_sha"); do
+    git log -1 --format=%B "$commit" >"$message"
+    sh "$hooks/commit-msg" "$message" || {
+      echo "pre-push: in commit $commit" >&2
+      rm -f "$message"
+      exit 1
+    }
+  done
+  rm -f "$message"
+  changed="$changed
+$(git diff --name-only "$base" "$local_sha")"
+done
+
+touches() {
+  printf '%s\n' "$changed" | grep -qE "$1"
+}
+
+# The CLI's tests also read the documents, the workflows and the website.
+if touches '^(apps/cli/|apps/web/src/|\.github/|docs/|[^/]+\.md$)'; then
+  (
+    cd apps/cli/rust
+    cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
+    cargo +stable test --locked --workspace --quiet
+    cargo +stable test --locked -p vaultly --features test-hooks --quiet
+  )
+fi
+if touches '^apps/platform/'; then
+  (
+    cd apps/platform
+    cargo +stable clippy --locked --all-targets -- -D warnings
+    cargo +stable test --locked --quiet
+    npm run --silent test:worker
+  )
+fi
+if touches '^packages/db/'; then
+  (cd packages/db && npm run --silent check && npm test --silent)
+fi
+if touches '^apps/web/'; then
+  (cd apps/web && npm run --silent lint -- --max-warnings 0 && npx --no-install tsc --noEmit)
+fi

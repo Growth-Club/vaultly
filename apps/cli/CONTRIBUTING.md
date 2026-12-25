@@ -53,6 +53,20 @@ is shared by all crates via `version.workspace = true`.
   rustup toolchain install stable
   ```
 
+Then turn on the repository's Git hooks, once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+| Hook | What it checks |
+|---|---|
+| `pre-commit` | Formatting, whitespace and lint of the files you commit; a few seconds |
+| `commit-msg` | No AI attribution, such as a `Co-Authored-By` line for an assistant |
+| `pre-push` | Clippy and the tests of every part you changed; a few minutes |
+
+CI runs the same checks and more, so a skipped hook only delays the answer.
+
 ---
 
 ## Build
@@ -122,7 +136,10 @@ cargo +stable clippy --locked --workspace --all-targets -- -D warnings
 cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-Treat clippy warnings as errors — the CI job fails on warnings.
+Treat clippy warnings as errors — the CI job fails on warnings. The lints beyond
+clippy's defaults are in `[workspace.lints]` in `rust/Cargo.toml`: among them, no
+`unwrap()` outside tests, a `SAFETY` comment on every `unsafe` block and a
+`reason` on every `#[allow]`.
 
 ## Format
 

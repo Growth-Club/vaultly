@@ -1,0 +1,63 @@
+name: Quality
+
+# Checks of the repository itself, on every change. The code has its own
+# workflows: ci.yml, platform-ci.yml and website-ci.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # `edited` too, because the description is checked.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs and images to digests (tag in the
+# trailing comment); update a pin and its comment together, by hand.
+jobs:
+  quality:
+    name: Workflows, scripts and commit messages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Lint the workflows
+        env:
+          IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        run: docker run --rm --network none -v "$PWD:/repo:ro" -w /repo "$IMAGE" -color
+      - name: Lint every shell script
+        if: ${{ !cancelled() }}
+        env:
+          IMAGE: koalaman/shellcheck@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d # v0.11.0
+        run: |
+          git ls-files -z '*.sh' '.githooks/*' |
+            xargs -0 docker run --rm --network none -v "$PWD:/mnt:ro" "$IMAGE"
+      - name: Parse every Python and JavaScript file
+        if: ${{ !cancelled() }}
+        run: |
+          git ls-files -z '*.py' | xargs -0 -n 1 python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])'
+          git ls-files -z '*.mjs' | xargs -0 -n 1 node --check
+      - name: No AI attribution in commits or the description
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          message="$RUNNER_TEMP/message"
+          status=0
+          for commit in $(git rev-list "$BASE..$HEAD"); do
+            git log -1 --format=%B "$commit" > "$message"
+            .githooks/commit-msg "$message" || { echo "::error::in commit $commit"; status=1; }
+          done
+          printf '%s\n\n%s\n' "$TITLE" "$BODY" > "$message"
+          .githooks/commit-msg "$message" || { echo "::error::in the title or description"; status=1; }
+          exit "$status"

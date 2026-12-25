@@ -4,6 +4,7 @@
 //! temp `VAULTLY_DIR`, with the master password supplied via env so no command
 //! ever prompts. Every assertion is a plain `std::process::Command` round-trip,
 //! matching the repo's test style.
+#![allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

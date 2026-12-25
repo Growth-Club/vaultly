@@ -107,6 +107,7 @@ jobs:
         working-directory: packages/db
         run: |
           npm ci
+          npm run check
           npm test
       - name: Verify Cloudflare Worker
         run: |

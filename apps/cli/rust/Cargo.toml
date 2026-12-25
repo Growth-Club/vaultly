@@ -11,6 +11,23 @@ edition = "2021"
 rust-version = "1.89"
 license = "MIT"
 
+# Beyond the default lints; CI turns every warning into an error. clippy.toml
+# lets tests unwrap.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+elided_lifetimes_in_paths = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+await_holding_lock = "warn"
+mem_forget = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

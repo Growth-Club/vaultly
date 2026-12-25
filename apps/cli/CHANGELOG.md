@@ -124,6 +124,10 @@ working, with these exceptions:
 - Setting a label with `cf_account_label` needed only `write`. It now needs
   `read_keys` too, like reading one.
 - The interactive terminal ignored `VAULTLY_MASTER_PASSWORD`.
+- An interrupted `run`, `exec` or `deploy` could exit with 1 instead of the
+  status of its signal, such as 143 for SIGTERM.
+- `vaultly health` and the interactive terminal counted a started day as a whole
+  one: a credential that expired an hour ago had "expired 1 day(s) ago".
 - The final check of the output slowed every agent-mode command and the start of
   the MCP server: by 0.4 seconds of processor time with 1,000 stored credentials
   and by 8 seconds and 470 MB of memory with 10,000. It now takes 0.02 and 0.5

@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [nuc, data2, repo-growth-club-vaultly]

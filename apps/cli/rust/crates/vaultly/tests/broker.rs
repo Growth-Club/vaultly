@@ -3,6 +3,7 @@
 //! Every process here runs as one user, so these tests cover the protocol,
 //! the identity each user gets and the life cycle. That another user cannot
 //! read the store is checked in a container by `scripts/isolation-check.sh`.
+#![allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};

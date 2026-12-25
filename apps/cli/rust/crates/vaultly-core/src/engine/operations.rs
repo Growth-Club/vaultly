@@ -70,7 +70,9 @@ pub(super) struct ActiveOperation {
 
 /// Keeps an operation active while its caller holds it.
 #[must_use = "the operation ends when the guard is dropped"]
-pub(super) struct OperationGuard(#[allow(dead_code)] Arc<()>);
+pub(super) struct OperationGuard(
+    #[allow(dead_code, reason = "held only for its lifetime")] Arc<()>,
+);
 
 /// How a successful operation ended, for its receipt.
 #[derive(Debug, Clone)]
@@ -1140,6 +1142,7 @@ impl VaultEngine {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
     use super::*;
     use crate::approval::{ApprovalMode::*, APPROVALS_FILE};

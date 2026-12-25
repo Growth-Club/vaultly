@@ -1,4 +1,5 @@
 //! Stores of earlier releases (`fixtures/README.md`) must open unchanged.
+#![allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 
 use std::fs;
 use std::path::Path;

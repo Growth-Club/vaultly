@@ -1,0 +1,13 @@
+#!/bin/sh
+# Refuse AI attribution in a commit message. CI runs this on every commit and
+# on the description of a pull request (.github/workflows/quality.yml).
+# Usage: commit-msg <file with the message>
+set -eu
+
+assistants='claude (code|opus|sonnet|haiku|fable)|@anthropic\.com|chatgpt|@openai\.com|codex|copilot|cursoragent|@cursor\.(com|sh)|gemini-code-assist|devin-ai|aider'
+
+if grep -nEi "^[[:space:]]*(co-authored-by|assisted-by|generated-by):.*($assistants)" "$1" ||
+  grep -nEi 'generated (with|by) .*(claude|chatgpt|codex|copilot|cursor|gemini|devin|aider)' "$1"; then
+  echo "commit-msg: remove the AI attribution shown above." >&2
+  exit 1
+fi
