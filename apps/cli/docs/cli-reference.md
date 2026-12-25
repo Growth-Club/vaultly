@@ -84,7 +84,7 @@ vaultly policy grant claude-code --op deploy --target acme-web-staging --for 8h
 vaultly policy grant claude-code --op cf_write --vault acme-staging --dry-run
 vaultly policy deny '*' --op delete_vault                # wins over every grant and approval
 vaultly policy revoke claude-code --op deploy
-vaultly agent block claude-code                          # stops it at once; `unblock` undoes it
+vaultly agent block claude-code                          # stops it at once; `unblock` undoes it, and ends a pause
 ```
 
 | Profile | Permissions |
@@ -563,7 +563,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly agent inspect` | Show the effective permissions of one agent, vault by vault |
 | `vaultly agent add` | Give a new agent identity a ready-made set of permissions |
 | `vaultly agent block` | Stop an agent at once: every operation is refused until `unblock` |
-| `vaultly agent unblock` | Give a blocked agent its permissions back |
+| `vaultly agent unblock` | Give a blocked or paused agent its permissions back |
 | `vaultly receipts show` | Show one receipt in full |
 | `vaultly receipts` | Show deployments, scripts and copies with their verified outcome |
 | `vaultly health` | Show expired and expiring credentials, and what uses each one |

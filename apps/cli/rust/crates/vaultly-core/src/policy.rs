@@ -2,6 +2,7 @@
 //! Mirrors the TypeScript policy.ts.
 
 use crate::error::{Result, VaultError};
+use crate::pause::Pause;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -388,8 +389,10 @@ pub enum DecisionBasis {
     NoSyncRule,
     /// An explicit owner deny rule.
     DenyRule,
-    /// The owner paused the agent.
+    /// The owner blocked the agent.
     Blocked,
+    /// Too many of the agent's calls were refused in a short time.
+    Paused,
     /// A role assigned to the vault does not include the operation.
     Role,
     /// Narrowed by the VAULTLY_AGENT_POLICY file.
@@ -416,6 +419,7 @@ impl DecisionBasis {
             DecisionBasis::NoSyncRule => "no_sync_rule",
             DecisionBasis::DenyRule => "deny_rule",
             DecisionBasis::Blocked => "blocked",
+            DecisionBasis::Paused => "paused",
             DecisionBasis::Role => "role",
             DecisionBasis::EnvironmentRestriction => "environment_restriction",
             DecisionBasis::UnsealedPolicy => "unsealed_policy",
@@ -1527,6 +1531,9 @@ pub struct PolicyEngine {
     /// When set, every agent operation is denied with this reason (an owner
     /// policy file that is malformed or fails its seal check).
     agents_denied: Option<String>,
+    /// Agents that are paused after repeated refusals (see [`crate::pause`]),
+    /// or why that could not be read.
+    pauses: std::result::Result<Vec<Pause>, String>,
     rate_limits: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// When set, the rate-limit window is persisted here (flock-protected)
     /// so short-lived processes (the agent-mode CLI) share one budget.
@@ -1544,6 +1551,7 @@ impl PolicyEngine {
             owner_names: Vec::new(),
             restrictions: Vec::new(),
             agents_denied: None,
+            pauses: Ok(Vec::new()),
             rate_limits: Mutex::new(HashMap::new()),
             rate_state_dir: None,
             clock: None,
@@ -1565,6 +1573,19 @@ impl PolicyEngine {
             name: name.to_string(),
             ..AgentPolicy::default()
         }
+    }
+
+    pub(crate) fn set_pauses(&mut self, pauses: std::result::Result<Vec<Pause>, String>) {
+        self.pauses = pauses;
+    }
+
+    /// Whether a refusal says something about what this agent tried. It does
+    /// not while every one of its calls is refused.
+    pub(crate) fn counts_refusals(&self, ctx: &CallerContext) -> bool {
+        self.agents_denied.is_none()
+            && !self
+                .deny_rule(Self::agent_name(ctx), Operation::List, "*")
+                .is_some_and(|d| matches!(d.basis, DecisionBasis::Blocked | DecisionBasis::Paused))
     }
 
     /// Persist the rate-limit window under `dir` (shared across processes).
@@ -1952,6 +1973,30 @@ impl PolicyEngine {
                 Some(format!(
                     "VAULTLY_HUMAN_MODE=1 vaultly agent unblock '{}'",
                     policy.name
+                )),
+            ));
+        }
+        let paused = match &self.pauses {
+            Ok(pauses) => pauses
+                .iter()
+                .find(|p| p.agent == agent_name && p.until > self.now())
+                .map(|p| {
+                    format!(
+                        "agent '{agent_name}' is paused until {}: {} of its calls were refused within {} minutes. Stop, and tell the owner, who can end the pause.",
+                        p.until.format("%H:%M UTC"),
+                        crate::pause::REFUSALS,
+                        crate::pause::WINDOW_MINUTES
+                    )
+                }),
+            Err(e) => Some(format!("the record of refused calls cannot be read ({e})")),
+        };
+        if let Some(reason) = paused {
+            return Some(PolicyDecision::deny(
+                DecisionBasis::Paused,
+                op,
+                format!("🚫 Permission denied: {reason}"),
+                Some(format!(
+                    "VAULTLY_HUMAN_MODE=1 vaultly agent unblock '{agent_name}'"
                 )),
             ));
         }

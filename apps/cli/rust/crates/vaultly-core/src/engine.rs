@@ -1047,6 +1047,7 @@ impl VaultEngine {
         if !self.owner_policy.enabled {
             return;
         }
+        self.refresh_pauses();
         let path = self.owner_policy_path();
         let current = (
             std::fs::read(&path).ok(),
@@ -1055,6 +1056,48 @@ impl VaultEngine {
         if self.owner_policy.snapshot.as_ref() != Some(&current) {
             self.reload_owner_policy();
         }
+    }
+
+    fn refresh_pauses(&mut self) {
+        let pauses = crate::pause::pauses(self.store.dir(), self.now());
+        self.policy.set_pauses(pauses.map_err(|e| e.to_string()));
+    }
+
+    /// Agents that are paused after repeated refusals, or were in the last
+    /// days. An agent learns about itself only.
+    pub fn pauses(&self, ctx: &CallerContext) -> Result<Vec<crate::pause::Pause>> {
+        let mut pauses = crate::pause::pauses(self.store.dir(), self.now())?;
+        pauses.retain(|p| !ctx.is_agent() || Some(&p.agent) == ctx.agent_name.as_ref());
+        Ok(pauses)
+    }
+
+    /// Owner-only: end the pause of `agent` (`*`: of every agent) and forget
+    /// its refusals. Returns whether there was a pause, also one that is over.
+    pub fn end_pause(&mut self, ctx: &CallerContext, agent: &str) -> Result<bool> {
+        self.owner_only(ctx, "end a pause")?;
+        crate::pause::resume(self.store.dir(), agent, self.now())
+    }
+
+    /// Count a refused call. The one that is too many pauses the agent.
+    fn count_refusal(&mut self, ctx: &CallerContext) -> Result<()> {
+        if !self.owner_policy.enabled || !self.policy.counts_refusals(ctx) {
+            return Ok(());
+        }
+        let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
+        let Some(until) = crate::pause::count_refusal(self.store.dir(), agent, self.now())? else {
+            return Ok(());
+        };
+        self.refresh_pauses();
+        self.op_vault = None;
+        self.audit_required(
+            "AGENT_PAUSED",
+            &format!(
+                "refusals={} until={}",
+                crate::pause::REFUSALS,
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+            ctx,
+        )
     }
 
     /// (Re)load the owner policy file and apply it according to its seal.
@@ -1328,6 +1371,13 @@ impl VaultEngine {
             return error;
         }
         self.last_denial = self.describe_denial(ctx, op, vault, &error);
+        if matches!(error, VaultError::Policy(_)) {
+            if let Err(e) = self.count_refusal(ctx) {
+                return VaultError::Audit(format!(
+                    "{error} (and the refusal could not be counted: {e})"
+                ));
+            }
+        }
         let agent = ctx.agent_name.as_deref().unwrap_or("unknown");
         let now = Instant::now();
         let window = Duration::from_secs(60);

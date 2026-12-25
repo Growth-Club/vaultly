@@ -116,6 +116,7 @@ their dependencies reviewed.
 |---|---|
 | `locked` | Call `vault_unlock` once. If that fails, ask the owner to unlock |
 | `policy_denied` with the killswitch message | Stop. The owner has halted all work, and only the owner re-opens the vault |
+| `policy_denied`, "is paused until" | Stop. Too many of your calls were refused. Tell the owner what you were trying to do |
 | `integrity_violation` | Stop and report it. A vault file is older than it should be, or a removed one is back. Only the owner can inspect and accept the files |
 | `credential_expired` | Report which credential. The owner gets a new value from the provider |
 | `rate_limit` | Wait a minute, and make fewer calls |
