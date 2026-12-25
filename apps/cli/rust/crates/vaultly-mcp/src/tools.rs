@@ -1615,7 +1615,7 @@ fn deploy_targets(engine: &mut VaultEngine, ctx: &CallerContext) -> ToolResult {
     }
     Ok(Reply::new(
         if lines.is_empty() {
-            "No deployment targets. deploy_target_adopt registers one from a Wrangler config."
+            "No deployment targets. deploy_target_adopt registers one from a Wrangler config or netlify.toml."
                 .to_string()
         } else {
             listing("Deployment targets", false, &lines)

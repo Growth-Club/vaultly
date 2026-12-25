@@ -101,11 +101,12 @@ throwaway container.
 
 - A target fixes the provider, account, project, directory, build command and
   branch. An agent supplies its id. Adoption takes the account from the vault
-  and the names from the Wrangler config, and checks that they exist.
+  and the names from the Wrangler config, and checks that they exist. For a
+  Netlify site it takes the team from the site, which must belong to the token.
 - The target pins `package.json`, `.npmrc` and the lockfile. When one changes, or
   when `npm`, `npx` or `gh` is no longer the program the owner pinned, agents are
   refused until the owner has looked.
-- A Pages build is scanned for stored values, also inside compressed files,
+- A Pages or Netlify build is scanned for stored values, also inside compressed files,
   before anything is uploaded.
 - After a deploy, Vaultly asks the provider what is live. What it could not
   confirm is reported as submitted or unverified, not as success.

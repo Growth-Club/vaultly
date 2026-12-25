@@ -4,7 +4,8 @@
 //! [`FakeCloud`] listens on a random loopback port and keeps one fictional
 //! Cloudflare account in memory: Pages projects and deployments, Workers and
 //! their secret names, D1 databases with applied migrations, and R2 buckets.
-//! It also takes the requests that copy a credential to another service. It implements only the
+//! It also takes the requests that copy a credential to another service, and
+//! holds fictional Netlify sites. It implements only the
 //! requests Vaultly sends and never contacts a real provider, so a workflow
 //! that passes here is evidence about Vaultly's behavior, not the provider's:
 //! where that is not documented, the fake encodes an assumption (partial
@@ -92,6 +93,14 @@ pub struct FakeAccount {
     /// `latest_stage` (name, status) of a new deployment, then of each later
     /// status check; the last entry repeats. Empty: live immediately.
     pub deployment_stages: Vec<(&'static str, &'static str)>,
+    /// Netlify sites by id, as Netlify would return them.
+    pub netlify_sites: BTreeMap<String, Value>,
+    /// Ids of the Netlify teams the token belongs to.
+    pub netlify_teams: Vec<String>,
+    /// States of a Netlify deploy that has all its files, one for each status
+    /// check; the last entry repeats. Empty: ready immediately.
+    pub netlify_states: Vec<&'static str>,
+    netlify_deploys: Vec<FakeNetlifyDeploy>,
     pub failures: Vec<FakeFailure>,
     pub requests: Vec<FakeRequest>,
     deployments: Vec<FakeDeployment>,
@@ -105,7 +114,151 @@ struct FakeDeployment {
     checks: usize,
 }
 
+/// A Netlify deploy: the announced digest of each path, and what is missing.
+#[derive(Debug)]
+struct FakeNetlifyDeploy {
+    id: String,
+    site: String,
+    files: BTreeMap<String, String>,
+    missing: BTreeSet<String>,
+    /// Announced with `async`: the first status check still compares.
+    comparing: bool,
+    checks: usize,
+}
+
 impl FakeAccount {
+    /// Add a Netlify site of a team the token belongs to. The answer has
+    /// fields that Vaultly must not repeat.
+    pub fn add_netlify_site(&mut self, id: &str, name: &str, team: &str) {
+        self.netlify_teams.push(team.to_string());
+        self.netlify_sites.insert(
+            id.to_string(),
+            json!({
+                "id": id, "name": name, "account_id": team,
+                "ssl_url": format!("https://{name}.netlify.app"),
+                "password": "fake-site-password", "deploy_hook": "https://fake-build-hook.example",
+                "build_settings": {"repo_url": "", "env": {"UI_VARIABLE": "fake-ui-variable"}},
+                "published_deploy": {"id": "previous", "locked": false},
+                "prevent_non_git_prod_deploys": false,
+            }),
+        );
+    }
+
+    /// Paths of the newest Netlify deploy, and whether all its files arrived.
+    pub fn netlify_deploy(&self) -> Option<(Vec<&str>, bool)> {
+        let deploy = self.netlify_deploys.last()?;
+        let paths = deploy.files.keys().map(String::as_str).collect();
+        Some((paths, deploy.missing.is_empty()))
+    }
+
+    fn answer_netlify(&mut self, method: &str, path: &[&str], body: &str) -> (u16, Value) {
+        let error = |status: u16, text: &str| (status, json!({"code": status, "message": text}));
+        match (method, path) {
+            ("GET", ["accounts"]) => (
+                200,
+                self.netlify_teams
+                    .iter()
+                    .map(|id| json!({"id": id, "name": "Acme", "billing_email": "billing@acme.example"}))
+                    .collect(),
+            ),
+            (_, ["sites", site, ..]) if !self.netlify_sites.contains_key(*site) => {
+                error(404, "Not Found")
+            }
+            ("GET", ["sites", site]) => (200, self.netlify_sites[*site].clone()),
+            ("POST", ["sites", site, "deploys"]) => {
+                let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let files: BTreeMap<String, String> =
+                    serde_json::from_value(request["files"].clone()).unwrap_or_default();
+                // Netlify has the files of earlier deploys.
+                let known = |sha1: &String| {
+                    self.netlify_deploys.iter().any(|deploy| {
+                        deploy.files.values().any(|v| v == sha1) && !deploy.missing.contains(sha1)
+                    })
+                };
+                let missing: BTreeSet<String> =
+                    files.values().filter(|sha1| !known(sha1)).cloned().collect();
+                let id = format!("netlify{:05}", self.netlify_deploys.len() + 1);
+                let comparing = request["async"] == true;
+                self.netlify_deploys.push(FakeNetlifyDeploy {
+                    id,
+                    site: site.to_string(),
+                    files,
+                    missing,
+                    comparing,
+                    checks: 0,
+                });
+                (200, self.netlify_answer(self.netlify_deploys.len() - 1))
+            }
+            ("GET", ["sites", _, "deploys", id]) => {
+                match self.netlify_deploys.iter().position(|d| d.id == *id) {
+                    Some(index) => {
+                        let answer = self.netlify_answer(index);
+                        let deploy = &mut self.netlify_deploys[index];
+                        if deploy.comparing {
+                            deploy.comparing = false;
+                        } else if deploy.missing.is_empty() {
+                            deploy.checks += 1;
+                        }
+                        (200, answer)
+                    }
+                    None => error(404, "Not Found"),
+                }
+            }
+            ("PUT", ["deploys", id, "files", file @ ..]) => {
+                let sha1 = crate::engine::netlify::sha1_hex(body.as_bytes());
+                let path = format!("/{}", file.join("/"));
+                let deploy = self.netlify_deploys.iter_mut().find(|d| d.id == *id);
+                let matches = |deploy: &&mut FakeNetlifyDeploy| {
+                    deploy.files.iter().any(|(name, digest)| {
+                        let name: Vec<String> =
+                            name.split('/').map(crate::engine::urlencode).collect();
+                        name.join("/") == path && *digest == sha1
+                    })
+                };
+                match deploy.filter(matches) {
+                    Some(deploy) => {
+                        deploy.missing.remove(&sha1);
+                        (200, json!({"path": path, "sha": sha1}))
+                    }
+                    None => error(422, "The file does not match the deploy"),
+                }
+            }
+            _ => error(404, "The sandbox does not implement this request"),
+        }
+    }
+
+    /// A Netlify deploy as it stands. A ready one becomes the site's
+    /// published deploy, unless publishing is locked.
+    fn netlify_answer(&mut self, index: usize) -> Value {
+        let deploy = &self.netlify_deploys[index];
+        let state = if deploy.comparing {
+            "preparing"
+        } else if !deploy.missing.is_empty() {
+            "uploading"
+        } else {
+            let states = &self.netlify_states;
+            let state = states.get(deploy.checks).or(states.last());
+            state.copied().unwrap_or("ready")
+        };
+        let mut answer = json!({
+            "id": deploy.id, "site_id": deploy.site, "state": state,
+            "deploy_ssl_url": format!("https://{}--acme.netlify.app", deploy.id),
+        });
+        if !deploy.comparing {
+            answer["required"] = json!(deploy.missing);
+        }
+        if state == "error" {
+            answer["error_message"] = json!("Simulated: processing failed");
+        }
+        if let Some(site) = self.netlify_sites.get_mut(&deploy.site) {
+            let published = &mut site["published_deploy"];
+            if state == "ready" && published["locked"] != true {
+                published["id"] = json!(deploy.id);
+            }
+        }
+        answer
+    }
+
     /// Add a Pages project whose production branch is `main`.
     pub fn add_project(&mut self, name: &str) {
         self.projects.insert(
@@ -316,6 +469,7 @@ impl FakeAccount {
                 "items": [{"id": "ver1", "created_on": "2026-01-01T00:00:00Z", "author_email": "dev@acme.example"}],
             })),
 
+            (_, ["api", "v1", netlify @ ..]) => self.answer_netlify(method, netlify, body),
             ("POST", ["v10", "projects", project, "env"]) => {
                 let request = json_body();
                 let name = request["key"].as_str().unwrap_or_default();
@@ -568,6 +722,12 @@ pub const CREDENTIALS: &[(&str, &str, &str, Option<i64>)] = &[
     ),
     (PRODUCTION, "VERCEL_TOKEN", "fake-vercel-8Kj9Hg1Fd2Sa", None),
     (PRODUCTION, "GITLAB_TOKEN", "fake-gitlab-3Rt6Yu8Io1Pw", None),
+    (
+        PRODUCTION,
+        "NETLIFY_AUTH_TOKEN",
+        "fake-netlify-6Hn4Jb2Vd9Qs",
+        None,
+    ),
 ];
 
 /// The values in [`CREDENTIALS`] that must stay secret.

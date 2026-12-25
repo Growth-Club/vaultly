@@ -10,6 +10,7 @@ documentation. Nothing here was tried against a live account.
 |---|---|---|---|
 | Cloudflare | Read accounts, zones, DNS, Pages, Workers, D1, R2, KV; set and delete Worker secrets; create resources a target declares | HTTPS request from Vaultly | The API's answer |
 | Cloudflare Pages | Deploy | HTTPS request from Vaultly. The build runs without credentials | Vaultly polls the deployment until it is live, failed or a minute has passed |
+| Netlify | Deploy a static site to production | HTTPS request from Vaultly. The build runs without credentials | Vaultly polls until the deploy is ready, then checks that the site serves it |
 | Cloudflare Workers | Deploy | Environment of the repository's `npm run deploy` | Vaultly compares the live Worker, routes and domains with the config |
 | Cloudflare D1 | Migrations, backups and checks, through named scripts | Environment of the script | Exit code, then the list of pending migrations |
 | GitHub Actions | Copy one credential to a repository or environment secret | Standard input of the pinned `gh`, signed in as the owner | `gh` reports success. GitHub does not show a secret again, so the receipt says `accepted` |
@@ -37,7 +38,7 @@ the provider. A copy somebody made by hand is unknown to it.
 
 | Provider | What Vaultly would do | Fit | Decision |
 |---|---|---|---|
-| **Netlify** | Build without credentials, scan, upload, wait for `ready` | Good. The API takes a list of files with digests, asks for the missing ones and reports the state ([docs](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/)). This is how Pages works today | **Next** |
+| **Netlify** (built) | Build without credentials, scan, upload, wait for `ready` | Good. The API takes a list of files with digests, asks for the missing ones and reports the state ([docs](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/)). This is how Pages works today. Functions, plugins and rules in `netlify.toml` need Netlify's own build ([docs](https://docs.netlify.com/build/configure-builds/file-based-configuration/)), so Vaultly refuses them | **Next** |
 | **GitLab CI/CD** (built) | Copy to a project variable | Good. One request, with `environment_scope`, `protected` and `masked_and_hidden` ([docs](https://docs.gitlab.com/api/project_level_variables/)) | **Next** |
 | **Neon** | Reset a role's password, store the new one, update the copies | Good, and the first rotation that is real at the provider: the old password works until the reset is complete ([docs](https://neon.com/docs/reference/api/branches/reset-project-branch-role-password)) | **Next** |
 | **Vercel** deployments | Build without credentials, scan, deploy the finished output, wait for `PROMOTED` | Good. `READY` is not enough: it does not mean that production serves the deployment ([docs](https://vercel.com/docs/rest-api/deployments/create-a-new-deployment)). Uploading a finished build is documented only for their CLI, which would have to be pinned like `gh` | **Next** |
@@ -57,7 +58,8 @@ the provider. A copy somebody made by hand is unknown to it.
 
 1. **Netlify** reuses the Pages path almost completely: credential-free build, output
    scan, upload, polling. It also shows whether that path is really independent of
-   Cloudflare.
+   Cloudflare. Built in `engine/netlify.rs`: the build, the scan, the approval and the
+   receipt are shared, and the requests, the config and the preflight are its own.
 2. **GitLab** is one request, and the third kind of outbound copy.
 3. **Neon** closes the most honest gap in the product: `vaultly rotate` changes only
    Vaultly's copy, and says so. With Neon, "rotated" would mean rotated.

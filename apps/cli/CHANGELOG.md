@@ -9,6 +9,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Static sites on Netlify.** `vaultly target adopt --config netlify.toml`, or
+  `deploy_target_adopt`, registers the site a project is linked to. `preflight`
+  and `deploy` then work as they do for Pages: a build without credentials, a
+  search for stored values, an upload by Vaultly, and success only when the site
+  serves the deploy. Functions, build plugins and rules in `netlify.toml` are
+  refused by name instead of being left out ([guide](docs/netlify.md)). Tested
+  against a simulated Netlify only. An older version cannot read the list of
+  targets while it holds a Netlify site.
 - **Copies to GitLab, Render and Supabase.** `vaultly sync copy` and the tool
   `secret_copy` put one credential into a GitLab CI/CD variable, a Render
   environment variable or a Supabase Edge Function secret, with that service's
@@ -21,6 +29,13 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+
+### Changed
+
+- A deploy whose answer from Netlify was lost ends in the state `unknown`, with
+  the advice to check first. Until now only a process that ended early did.
+- `vaultly rotate` refuses `NETLIFY_AUTH_TOKEN`, where a random value would not
+  work.
 
 ## [1.3.0] - 2026-12-25
 

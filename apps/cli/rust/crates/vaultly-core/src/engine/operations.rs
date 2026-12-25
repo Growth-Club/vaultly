@@ -30,6 +30,7 @@ const APPROVAL_USED_ACTION: &str = "APPROVAL_USED";
 const RECEIPT_DETAILS: &[&str] = &[
     "provider",
     "project",
+    "site",
     "branch",
     "revision",
     "script",
@@ -63,6 +64,8 @@ pub(super) struct ActiveOperation {
     started_at: chrono::DateTime<chrono::Utc>,
     started: Instant,
     provider_change: bool,
+    /// The provider's answer to the change was lost.
+    outcome_unknown: bool,
     /// Dies with the [`OperationGuard`] the caller holds, so a dropped
     /// future cannot leave its authorization behind for a later call.
     alive: Weak<()>,
@@ -253,6 +256,14 @@ impl VaultEngine {
         }
     }
 
+    /// Record that nobody can tell from here whether the change took place.
+    /// If the operation then ends with an error, its receipt says so.
+    pub(super) fn note_outcome_unknown(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.outcome_unknown = true;
+        }
+    }
+
     /// Checks every operation starts with: killswitch, canonical vault name,
     /// idle auto-lock and, for agents, the owner's current policy file.
     pub(super) fn enter(&mut self, ctx: &CallerContext, vault: &str) -> Result<()> {
@@ -417,6 +428,7 @@ impl VaultEngine {
             started_at: self.now(),
             started: Instant::now(),
             provider_change: false,
+            outcome_unknown: false,
             alive: Arc::downgrade(&alive),
             scope,
             purpose,
@@ -534,6 +546,10 @@ impl VaultEngine {
             Err(e) if e.code() == "policy_denied" && !active.provider_change => Outcome {
                 state: OperationState::Denied,
                 ..Outcome::failed("policy_denied")
+            },
+            Err(e) if active.outcome_unknown => Outcome {
+                state: OperationState::Unknown,
+                ..Outcome::failed(e.code())
             },
             Err(e) => Outcome::failed(e.code()),
         };

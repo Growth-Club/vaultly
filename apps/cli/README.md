@@ -13,6 +13,7 @@ Vaultly is and how to install the release, start with the
 | Look up a command | [docs/cli-reference.md](docs/cli-reference.md) |
 | See every agent tool, its permission and its errors | [docs/mcp-tools.md](docs/mcp-tools.md) |
 | Manage Cloudflare accounts, Workers and Pages | [docs/cloudflare.md](docs/cloudflare.md) |
+| Deploy a static site to Netlify | [docs/netlify.md](docs/netlify.md) |
 | Know the files, settings and policy format | [docs/config.md](docs/config.md) |
 | Rotate, back up and recover | [docs/recovery.md](docs/recovery.md) |
 | Know what Vaultly does and does not protect | [docs/threat-model.md](docs/threat-model.md) |

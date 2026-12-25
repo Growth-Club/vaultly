@@ -80,6 +80,11 @@ vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --json
 vaultly target adopt --vault cf-example --config apps/api/wrangler.jsonc --create --json
 ```
 
+For a static site on Netlify, give `--config netlify.toml` and the vault with
+`NETLIFY_AUTH_TOKEN`; the project must be linked to its site
+([guide](apps/cli/docs/netlify.md)). It has no migrations or scripts, so skip
+step 2.
+
 The account comes from the vault and the names from the config. If adoption is
 rejected, stop and report the error. Do not invent account ids, project names
 or credentials. Then, in this order:

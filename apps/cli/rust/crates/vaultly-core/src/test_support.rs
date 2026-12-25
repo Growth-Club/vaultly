@@ -93,6 +93,7 @@ impl Site {
             project: "site".into(),
             project_dir: std::fs::canonicalize(&*repo).unwrap().display().to_string(),
             build_command: "true".into(),
+            site_id: None,
             output_dir: "dist".into(),
             branch: Some("main".into()),
             worker_package_deploy: false,
