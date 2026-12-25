@@ -2894,6 +2894,7 @@ const STORE_ENTRIES: &[&str] = &[
     "deployment-targets.json",
     "keychain-auto-unlock.json",
     "rate-limit.json",
+    "refusals.json",
     "executable-pins.json",
     "killswitch",
     "platform.json",
@@ -5975,6 +5976,7 @@ fn cmd_status(json: bool) {
         .sum();
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
+    let pauses = engine.pauses(&ctx).unwrap_or_default();
     if json {
         print_json(&serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -5991,6 +5993,7 @@ fn cmd_status(json: bool) {
             "platform": std::env::consts::OS,
             "agentMode": agent_mode(),
             "expiredSecrets": unlocked.then_some(expired),
+            "pausedAgents": pauses,
             "hiddenVaults": scan.hidden,
             "errors": scan.errors_json(),
         }));
@@ -6039,6 +6042,7 @@ fn cmd_status(json: bool) {
     println!("  Keychain:    {} ({})", kc, keychain::backend_name());
     println!("  Auto-unlock: {}", auto_unlock_state());
     println!("  Platform:    {}", std::env::consts::OS);
+    crate::access::warn_paused(&pauses);
     println!(
         "  Agent mode:  {}",
         if agent_mode() {

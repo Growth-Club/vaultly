@@ -6,6 +6,7 @@ use colored::Colorize;
 use serde_json::json;
 use vaultly_core::approval::{ApprovalMode, ApprovalRecord, ApprovalStatus, DEFAULT_ONCE_MINUTES};
 use vaultly_core::engine::{ApprovalRequested, VaultPermissions};
+use vaultly_core::pause::Pause;
 use vaultly_core::policy::{self, Operation};
 use vaultly_core::{capability, CallerContext, VaultEngine};
 
@@ -114,7 +115,7 @@ pub enum AgentCommand {
         #[arg(help = "Agent identity, or '*' for every agent")]
         name: String,
     },
-    /// Give a blocked agent its permissions back
+    /// Give a blocked or paused agent its permissions back
     Unblock { name: String },
 }
 
@@ -458,6 +459,10 @@ fn list_agents(json: bool) {
         names.retain(|name| Some(name) == own.agent_name.as_ref());
     }
     let vaults = visible_vaults(&mut engine, &own, json);
+    let pauses = match engine.pauses(&own) {
+        Ok(pauses) => pauses,
+        Err(e) => fail(&e, json),
+    };
     let mut rows = Vec::new();
     for name in &names {
         let ctx = CallerContext::agent(name);
@@ -485,6 +490,7 @@ fn list_agents(json: bool) {
             "usedBy": identity_source(&engine, name),
             "ownEntry": entry.is_some(),
             "blocked": blocked,
+            "pausedUntil": pauses.iter().find(|p| p.active && &p.agent == name).map(|p| p.until),
             "vaults": usable,
             "beyondDefault": beyond,
         }));
@@ -501,6 +507,8 @@ fn list_agents(json: bool) {
             .collect();
         let state = if row["blocked"] == true {
             "blocked".red().to_string()
+        } else if !row["pausedUntil"].is_null() {
+            "paused after repeated refusals".red().to_string()
         } else if beyond.is_empty() {
             "default operations or fewer".to_string()
         } else {
@@ -649,6 +657,30 @@ fn add_agent(name: &str, profile: &str, vaults: Option<&Vec<String>>) {
     }
 }
 
+/// Tell the owner about agents that were refused too often.
+pub fn warn_paused(pauses: &[Pause]) {
+    for Pause {
+        agent,
+        until,
+        active,
+    } in pauses
+    {
+        let when = until.format("%Y-%m-%d %H:%M UTC");
+        println!(
+            "{} {}",
+            "⚠".yellow(),
+            if *active {
+                format!("'{agent}' is paused until {when}: too many of its calls were refused.")
+            } else {
+                format!("'{agent}' was paused until {when}: too many of its calls were refused.")
+            }
+        );
+        println!(
+            "  What it tried: vaultly audit. End the pause or this notice: vaultly agent unblock '{agent}'. Stop it for good: vaultly agent block '{agent}'"
+        );
+    }
+}
+
 fn set_blocked(name: &str, blocked: bool) {
     let command = if blocked {
         "agent block"
@@ -656,9 +688,15 @@ fn set_blocked(name: &str, blocked: bool) {
         "agent unblock"
     };
     let mut engine = run_as_owner_unlocked(command);
+    // Unblocking also ends a pause after repeated refusals.
+    let resumed = !blocked
+        && match engine.end_pause(&target_context(), name) {
+            Ok(resumed) => resumed,
+            Err(e) => fail(&e, false),
+        };
     match engine.update_owner_policy(|agents| policy::set_blocked(agents, name, blocked)) {
-        Ok(true) => {}
-        Ok(false) => {
+        Ok(changed) if changed || resumed => {}
+        Ok(_) => {
             println!(
                 "'{name}' is {} blocked.",
                 if blocked { "already" } else { "not" }

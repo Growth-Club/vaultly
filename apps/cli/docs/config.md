@@ -16,6 +16,7 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── deployment-targets.json     # non-secret validated deployment targets
 ├── keychain-auto-unlock.json   # Linux only: the owner's auto-unlock opt-in
 ├── rate-limit.json             # agent-mode CLI rate-limit window
+├── refusals.json               # refused calls of each agent, and pauses
 ├── executable-pins.json        # owner pins of npm/npx/gh/node (path + SHA-256), sealed
 ├── killswitch                  # present while `vaultly kill` is in effect
 ├── platform.json               # Platform URL (the token is in the OS credential store)
@@ -165,6 +166,15 @@ from the `run` grant, or from an approval for that one script.
 The agent rate limit (default 60 operations per minute, per agent) is a
 sliding window. In the agent-mode CLI it is shared across invocations through
 `rate-limit.json` in the store.
+
+An agent whose calls are refused by the policy 20 times within 10 minutes is
+paused for 30 minutes: every call is refused with the basis `paused`. This holds
+for its name in all its processes. Such a series is a sign of a confused or
+hijacked agent, and every refusal tells it something. `vaultly status`,
+`vaultly health`, `vaultly agent list` and the interactive terminal show the
+pause, and the audit log has an `AGENT_PAUSED` entry. End it early with
+`VAULTLY_HUMAN_MODE=1 vaultly agent unblock <NAME>`. Calls refused by the rate
+limit, malformed calls, and calls during the pause do not count.
 
 ## Environment variables
 

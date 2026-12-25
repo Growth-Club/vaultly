@@ -229,9 +229,14 @@ pub fn health(vault: Option<&str>, all: bool, json: bool) {
         Ok(credentials) => credentials,
         Err(e) => fail(&e, json),
     };
+    let pauses = match engine.pauses(&ctx) {
+        Ok(pauses) => pauses,
+        Err(e) => fail(&e, json),
+    };
     if json {
-        return print_json(&json!({ "credentials": credentials }));
+        return print_json(&json!({ "credentials": credentials, "pausedAgents": pauses }));
     }
+    crate::access::warn_paused(&pauses);
     let count = |state| credentials.iter().filter(|c| c.state == state).count();
     println!(
         "{} credential(s): {} expired, {} expiring soon, {} without an expiry date",

@@ -21,6 +21,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+- **An agent that is refused 20 times within 10 minutes is paused for 30
+  minutes.** `vaultly status`, `health`, `agent list` and the interactive
+  terminal tell the owner, who can end the pause with `vaultly agent unblock` or
+  stop the agent for good with `vaultly agent block`.
 
 ## [1.3.0] - 2026-12-25
 
