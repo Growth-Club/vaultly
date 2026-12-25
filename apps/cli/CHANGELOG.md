@@ -40,6 +40,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   can hold the master password after an opt-in. `vaultly broker` and `vaultly
   tui` refuse to run there. There is no Windows release
   ([what differs](docs/threat-model.md#on-windows-experimental)).
+- **Deployments through the experimental broker** (Linux) for Pages projects and
+  static Netlify sites. `vaultly broker connect` builds as the agent's user and
+  sends the finished files. The broker opens nothing in the repository: it checks
+  a private copy and uploads that. Which commit was built is the agent's
+  statement, and the approval and the receipt say so (`builtBy`,
+  `claimedRevision`). Workers and maintenance scripts stay refused
+  ([limits](docs/threat-model.md#a-deployment-through-the-broker)). Tested against
+  a simulated provider only. Both sides need this version.
 - **Team activity.** `vaultly platform send` sends the receipts since the last time
   to a self-hosted Platform, and `--preview` shows exactly what would leave the
   computer: the operation's id, the time, and one line with the agent, operation,
@@ -113,6 +121,9 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Fixed
 
+- Through the broker, `approval_request` for a deploy or a script made the broker
+  read files of the agent's repository as the user that owns the store. It now
+  opens none, and refuses requests for tools it does not offer.
 - `vaultly mcp` listens for a request to stop before it reads the first message.
   Until now one that came right at the start ended the process at once, without
   the orderly shutdown.

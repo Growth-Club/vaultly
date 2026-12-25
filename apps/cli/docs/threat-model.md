@@ -43,10 +43,34 @@ already runs as you.
 | **Agent can read the vault files** | Yes, encrypted | No | No, if they are not mounted |
 | **Agent can read the stored password** | On Linux, while the keyring is unlocked | No | No, without the session bus |
 | **Agent's identity** | Selected in the client's configuration | The OS user, reported by the kernel | Selected in the configuration |
-| **Limits** | See above | No deployments, scripts, imports or exports: they run repository code or touch files. You start the broker yourself, and it stops after 120 minutes, when its session ends. Not tested on macOS | Depends on the container. Mounting your home directory or the Docker socket undoes it |
+| **Limits** | See above | Deployments only of Pages projects and Netlify sites, [built by the agent](#a-deployment-through-the-broker). No Workers, scripts, imports or exports: they run repository code with credentials or touch files. You start the broker yourself, and it stops after 120 minutes, when its session ends. Not tested on macOS | Depends on the container. Mounting your home directory or the Docker socket undoes it |
 
-`apps/cli/scripts/isolation-check.sh` checks the broker with two real users in a
-throwaway container.
+`apps/cli/scripts/isolation-check.sh` checks the broker with three real users in a
+throwaway container, and with a deployment to a simulated provider.
+
+### A deployment through the broker
+
+`vaultly broker connect` runs the target's build command as the agent's user, in
+the agent's repository, and sends the contents of the finished files through the
+socket. The broker opens no file of the repository and runs nothing from it.
+
+- **Checked by the broker.** The target, the permission or approval, and the
+  digest of the config. It writes the files to a private directory in its store,
+  searches them for stored values and uploads that copy, so a change made after
+  they were sent has no effect. It refuses paths that lead elsewhere, files over
+  25 MiB, more than 2 GiB or about 20,000 files, and a build that needs more than
+  half of the free disk space. Each agent can send one build at a time.
+- **Only claimed by the agent's side.** Which commit was built, and that the
+  registered command built it. For Netlify, also that `package.json` and the
+  lockfile are unchanged. An agent can write to the socket itself and send other
+  files. **So `deploy` through the broker allows an agent to publish any content
+  on that site**, except stored values that the search finds. Approval and receipt
+  say `builtBy: agent` and `claimedRevision`.
+- **Left to you.** D1 migrations and new D1 databases, because both need the
+  repository. When you adopt a target as the store's user, Vaultly reads the
+  config and package files once as that user, so look at the repository first.
+- **The agent's user trusts the broker** to name the registered build command,
+  and runs it.
 
 ## Protections
 

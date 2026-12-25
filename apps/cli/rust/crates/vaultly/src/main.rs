@@ -932,7 +932,7 @@ enum BrokerCommand {
         )]
         agents: Vec<(u32, String)>,
     },
-    /// Join an agent's MCP client (stdio) to a broker
+    /// Join an agent's MCP client (stdio) to a broker. Builds here what the agent deploys
     Connect {
         #[arg(long, value_name = "PATH", help = "The broker's socket")]
         socket: std::path::PathBuf,
@@ -3021,6 +3021,7 @@ const STORE_ENTRIES: &[&str] = &[
     ".queue.lock",
     ".provision.lock",
     "broker.lock",
+    "broker-builds",
 ];
 
 /// Whether `name` (an entry directly inside the store directory) is

@@ -143,6 +143,11 @@ Every result has text for the model and the same facts as
 `structuredContent`, which matches the tool's `outputSchema`. An unknown
 argument, or one of the wrong type, is refused and never ignored.
 
+Through the experimental broker, `deploy_target` and `deploy_target_preflight` work
+for Pages and Netlify targets when the client is connected with `vaultly broker
+connect` and that program runs in the target's repository. It builds there and sends
+the files ([what that means](threat-model.md#a-deployment-through-the-broker)).
+
 Operations with consequences end with a **receipt**: deploys, maintenance
 scripts, outbound copies, Worker secret changes, encrypted exports and vault
 deletions. `receipt_list` shows them later. A receipt has one of these states:

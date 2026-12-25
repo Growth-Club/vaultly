@@ -81,8 +81,7 @@ These are in 1.2.4. They now have a place in the documentation:
 against real test accounts (owner). Review the change to exit code 3 with anyone who
 scripts `vaultly deploy`.
 
-**P1, next.** An older C library for the build machine; deployments in the broker for
-Pages; signing for macOS.
+**P1, next.** An older C library for the build machine; signing for macOS.
 
 **P2, after talking to users.** Touch ID.
 

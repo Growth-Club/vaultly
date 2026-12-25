@@ -185,7 +185,7 @@ fn matrix_markdown() -> String {
 }
 
 fn offered_by_broker(tool: &Capability) -> bool {
-    !vaultly_mcp::broker::NOT_OFFERED.contains(&tool.tool)
+    !vaultly_mcp::NOT_OFFERED_BY_BROKER.contains(&tool.tool)
 }
 
 #[test]

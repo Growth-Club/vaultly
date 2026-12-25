@@ -37,7 +37,7 @@ impl VaultEngine {
                 "Give a reason of one line, at most {REASON_MAX} characters"
             )));
         }
-        let databases = self.target_d1_verdicts(target, ctx).await?;
+        let databases = self.target_d1_verdicts(target, None, ctx).await?;
         let db = Self::database_missing(&databases, database, migration)?;
         if let Some(existing) = target
             .accepted_migrations

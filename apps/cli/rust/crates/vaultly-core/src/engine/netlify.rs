@@ -271,20 +271,25 @@ impl SiteConfig {
     }
 }
 
+/// The parts of `dir` that are not static files.
+pub(super) fn not_static(dir: &Path) -> impl Iterator<Item = &'static str> + '_ {
+    NOT_STATIC
+        .iter()
+        .copied()
+        .filter(|name| match fs::read_dir(dir.join(name)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        })
+}
+
 /// Refuse a project with parts that are not static files.
 fn refuse_non_static(dirs: [&Path; 2]) -> Result<()> {
     for dir in dirs {
-        for name in NOT_STATIC {
-            let found = match fs::read_dir(dir.join(name)) {
-                Ok(mut entries) => entries.next().is_some(),
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            };
-            if found {
-                return Err(VaultError::InvalidRequest(format!(
-                    "'{name}' in {} needs more of Netlify than static files (functions, edge functions, a server, blobs or a database), and Vaultly would leave it out. Let Netlify build this site; or delete the directory if it is left over",
-                    dir.display()
-                )));
-            }
+        if let Some(name) = not_static(dir).next() {
+            return Err(VaultError::InvalidRequest(format!(
+                "'{name}' in {} needs more of Netlify than static files (functions, edge functions, a server, blobs or a database), and Vaultly would leave it out. Let Netlify build this site; or delete the directory if it is left over",
+                dir.display()
+            )));
         }
     }
     Ok(())
@@ -624,6 +629,13 @@ impl VaultEngine {
         target: &DeploymentTarget,
     ) -> Result<Vec<(String, String)>> {
         self.netlify_token(&target.vault)?;
+        Self::netlify_config_environment(target)
+    }
+
+    /// The part of it that needs no credential.
+    pub(super) fn netlify_config_environment(
+        target: &DeploymentTarget,
+    ) -> Result<Vec<(String, String)>> {
         Self::netlify_config(target).map(|config| config.environment)
     }
 
@@ -1446,6 +1458,58 @@ mod tests {
         let env = fs::read_to_string(site.repo.join("dist/env.txt")).unwrap();
         assert!(env.contains("MODE=live"), "{env}");
         assert!(!env.contains("marker-") && !env.contains(TOKEN), "{env}");
+    }
+
+    /// The agent's side of a broker builds and sends the files.
+    #[tokio::test]
+    async fn a_build_that_was_handed_over_is_published() {
+        use crate::engine::handover::{read_entry, Entries, HandedFiles, Handover};
+        let hand_over = |site: &Site, entries: Entries| {
+            let mut files = HandedFiles::new(site.engine.store().dir()).unwrap();
+            for (path, file) in entries {
+                let contents = read_entry(file.as_deref()).unwrap();
+                let size = contents.len() as u64;
+                files.add(&path, size, &contents[..]).unwrap();
+            }
+            Handover {
+                revision: None,
+                files: Ok(files),
+            }
+        };
+        let mut site = adopted().await;
+        let target = site.target.clone();
+        let entries = site.engine.build_for_handover(&target).await.unwrap();
+        let handover = hand_over(&site, entries);
+        fs::remove_dir_all(site.repo.join("dist")).unwrap();
+        let done = site
+            .engine
+            .deploy_handed_over(&target, &handover, &agent("a"))
+            .await
+            .unwrap();
+        assert_eq!(done.status, "success");
+        assert_eq!(
+            site.cloud.account().netlify_deploy(),
+            Some((vec!["/index.html"], true))
+        );
+
+        // Parts that Vaultly would leave out are reported on both sides.
+        site.write("dist/index.html", "again");
+        site.write("netlify/functions/hello.js", "");
+        let build = site.engine.build_for_handover(&target).await;
+        assert!(build.unwrap_err().to_string().contains("netlify/functions"));
+        let entries = site.engine.settings_for_handover(&target).unwrap();
+        let handover = hand_over(&site, entries);
+        let found = site
+            .engine
+            .preflight_handed_over(&target, &handover, &agent("a"))
+            .await
+            .unwrap();
+        assert_eq!(found.readiness, Readiness::Blocked);
+
+        fs::remove_dir_all(site.repo.join("netlify")).unwrap();
+        site.write("package.json", r#"{"scripts":{"build":"other"}}"#);
+        let build = site.engine.build_for_handover(&target).await;
+        assert!(build.unwrap_err().to_string().contains("package.json"));
     }
 
     #[tokio::test]

@@ -23,6 +23,7 @@ flowchart LR
 |---|---|---|
 | `vaultly-core` | `engine` | Every operation: checks the caller, decrypts, acts, audits |
 | | `engine/operations` | One id, one authorization and one receipt for each consequential operation; the approval workflow |
+| | `engine/handover` | Deploys a build that another OS user made, for the broker |
 | | `engine/preflight`, `engine/pages`, `engine/health`, `engine/project` | Preflight, Pages publishing, credential health, `vaultly.json` |
 | | `capability` | The contract of every agent tool. `tools/list`, `vaultly capabilities` and the documentation tables come from it |
 | | `policy`, `approval`, `review` | Grants and deny rules, one-time approvals, `policy validate` |
@@ -41,7 +42,7 @@ flowchart LR
 | `vaultly-mcp` | `lib` | JSON-RPC, protocol versions, sessions |
 | | `tools` | One function for each tool |
 | | `redact` | The last check of every answer |
-| | `broker` | Experimental, not on Windows: serves agents that run as other OS users |
+| | `broker`, `handover` | Experimental, not on Windows: serves agents that run as other OS users, and takes their finished builds |
 | `vaultly-bench` | | Ten scenarios with made-up data. Never released |
 
 There is no HTTP server. The optional team service is a separate program in

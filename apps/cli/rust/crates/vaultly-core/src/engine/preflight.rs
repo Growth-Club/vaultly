@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::handover::HandedFiles;
 use super::health::ExpiryState;
 use super::operations::Purpose;
 use super::project::MANIFEST_FILE;
@@ -187,6 +188,18 @@ impl VaultEngine {
     ) -> Result<TargetPreflight> {
         target.validate().map_err(VaultError::Policy)?;
         let scope = OperationScope::deploy(target);
+        self.preflight(target, None, scope, ctx).await
+    }
+
+    /// `files` holds what a preflight reads of the repository when that
+    /// belongs to another OS user; `target` is then the one that points there.
+    pub(super) async fn preflight(
+        &mut self,
+        target: &DeploymentTarget,
+        files: Option<&HandedFiles>,
+        scope: OperationScope,
+        ctx: &CallerContext,
+    ) -> Result<TargetPreflight> {
         // Held to the end: an approval for the deploy also covers looking at
         // it first, without being used up.
         let _guard = self.begin_operation(ctx, scope.clone(), Purpose::Preview)?;
@@ -194,7 +207,9 @@ impl VaultEngine {
         if !netlify {
             self.gate(ctx, Operation::CfApi, &target.vault)?;
         }
-        self.validate_agent_target(target, ctx)?;
+        if files.is_none() {
+            self.validate_agent_target(target, ctx)?;
+        }
         self.audit(
             "TARGET_PREFLIGHT",
             &format!("target={} project={}", target.id, target.project),
@@ -203,13 +218,17 @@ impl VaultEngine {
 
         let mut report = Report::default();
         report.ok("permission", self.authorized_by());
-        let config_unchanged = self.check_repository(target, ctx, &mut report);
+        let config_unchanged = match files {
+            None => self.check_repository(target, ctx, &mut report),
+            Some(_) => Self::check_handed_over(target, &scope, &mut report),
+        };
         self.check_requirements(target, ctx, &mut report)?;
         let account = if netlify {
             self.check_netlify_target(target, config_unchanged, &mut report)
                 .await?
         } else if self.check_credential(target, ctx, &mut report)? {
-            self.check_account(target, config_unchanged, ctx, &mut report)
+            let root = files.map(HandedFiles::dir);
+            self.check_account(target, config_unchanged, root, ctx, &mut report)
                 .await
         } else {
             report.unknown("project", "The account was not read; see 'credential'");
@@ -268,14 +287,9 @@ impl VaultEngine {
             .collect()
     }
 
-    /// The checks a deploy makes on local files. Returns whether the Wrangler
-    /// config is the adopted one, so that its contents mean anything.
-    fn check_repository(
-        &mut self,
-        target: &DeploymentTarget,
-        ctx: &CallerContext,
-        report: &mut Report,
-    ) -> bool {
+    /// Whether the Wrangler or Netlify config is the adopted one, so that its
+    /// contents mean anything.
+    fn check_config(target: &DeploymentTarget, report: &mut Report) -> bool {
         let unchanged = match Self::verify_target_config_digest(target) {
             Ok(()) => true,
             Err(e) => {
@@ -301,18 +315,69 @@ impl VaultEngine {
                 ),
             );
         }
+        unchanged
+    }
 
-        let dir = Path::new(&target.project_dir);
+    fn check_functions(target: &DeploymentTarget, instead: &str, report: &mut Report) {
+        let output = Path::new(&target.project_dir).join(&target.output_dir);
         if target.provider == DeploymentProvider::Pages
             && super::pages::has_pages_functions(target)
-            && !dir.join(&target.output_dir).join("_worker.js").exists()
+            && !output.join("_worker.js").exists()
         {
             report.attention(
                 "functions",
                 "The project has Pages Functions (functions/), which Vaultly cannot build; a deploy is refused unless the build writes _worker.js".into(),
-                Some("Publish it with the script wrangler:pages-deploy (deploy_target_exec)".into()),
+                Some(instead.into()),
             );
         }
+    }
+
+    /// The checks a broker makes on the files it was given. The rest of the
+    /// repository belongs to the agent, whose user also runs the build.
+    fn check_handed_over(
+        target: &DeploymentTarget,
+        scope: &OperationScope,
+        report: &mut Report,
+    ) -> bool {
+        let unchanged = Self::check_config(target, report);
+        Self::check_functions(
+            target,
+            "Let the build write _worker.js; a broker runs no maintenance scripts",
+            report,
+        );
+        if let Err(e) = Self::check_storage_exists(target) {
+            report.refuse(
+                Readiness::MissingConfiguration,
+                "storage",
+                reason(e),
+                "Owner: deploy it once without the broker, or put the id of an existing database in the config, then adopt the target again".into(),
+            );
+        }
+        report.ok(
+            "build",
+            match scope.claimed_revision() {
+                Some(commit) => format!("The agent builds it and says that it is commit {commit}; Vaultly cannot check that"),
+                None => "The agent builds it and named no commit; Vaultly cannot check what it is built from".into(),
+            },
+        );
+        unchanged
+    }
+
+    /// The checks a deploy makes on local files. Returns
+    /// [`check_config`](Self::check_config).
+    fn check_repository(
+        &mut self,
+        target: &DeploymentTarget,
+        ctx: &CallerContext,
+        report: &mut Report,
+    ) -> bool {
+        let unchanged = Self::check_config(target, report);
+        Self::check_functions(
+            target,
+            "Publish it with the script wrangler:pages-deploy (deploy_target_exec)",
+            report,
+        );
+        let dir = Path::new(&target.project_dir);
         let build = target
             .build_command
             .strip_prefix("npm run ")
@@ -536,6 +601,7 @@ impl VaultEngine {
         &mut self,
         target: &DeploymentTarget,
         config_unchanged: bool,
+        root: Option<&Path>,
         ctx: &CallerContext,
         report: &mut Report,
     ) -> Account {
@@ -565,7 +631,7 @@ impl VaultEngine {
             // A Pages target registered by hand need not have a config.
             return account;
         }
-        match self.target_d1_verdicts(target, ctx).await {
+        match self.target_d1_verdicts(target, root, ctx).await {
             Ok(databases) => {
                 Self::check_migrations(target, &databases, report);
                 account.databases = databases;
@@ -785,7 +851,7 @@ impl VaultEngine {
                         target.id
                     )
                 } else {
-                    "A deploy does not apply migrations, and the repository has no migrate:apply script: ask the owner to apply them first".into()
+                    "A deploy does not apply migrations, and there is no migrate:apply script to run here: ask the owner to apply them first".into()
                 },
             );
         }

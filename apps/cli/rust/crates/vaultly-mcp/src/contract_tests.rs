@@ -15,7 +15,7 @@ use vaultly_core::sandbox::{example_arguments, secret_values, Workspace, PRODUCT
 use vaultly_core::{AllowedOperations, CallerContext};
 
 use crate::redact::{request_echoes, Redactor};
-use crate::tools::call_tool;
+use crate::tools::{call_tool, Repository};
 
 fn agent_ctx() -> CallerContext {
     CallerContext::agent(MCP_AGENT)
@@ -117,7 +117,14 @@ impl Bench {
     /// One call, through the redaction boundary.
     async fn call(&mut self, tool: &str, args: &Value) -> Value {
         self.redactor.refresh(&mut self.ws.engine);
-        let mut result = call_tool(&mut self.ws.engine, &agent_ctx(), tool, args).await;
+        let mut result = call_tool(
+            &mut self.ws.engine,
+            &agent_ctx(),
+            tool,
+            args,
+            &Repository::Here,
+        )
+        .await;
         let before = result.clone();
         let echoes = request_echoes(&json!({ "arguments": args }));
         self.redactor.refresh(&mut self.ws.engine);
@@ -505,20 +512,21 @@ async fn the_tool_list_states_its_own_fingerprint() {
     let mut bench = Bench::new().await;
     let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
     let mut whole = crate::Session::new(MCP_AGENT).unwrap();
-    let mut shorter = crate::Session::new(MCP_AGENT)
-        .unwrap()
-        .without(&["vault_import"]);
+    let mut shorter = crate::Session::new(MCP_AGENT).unwrap().behind_broker();
+    let mut withheld: Vec<String> = crate::NOT_OFFERED_BY_BROKER
+        .iter()
+        .map(|tool| tool.to_string())
+        .collect();
+    withheld.sort();
     let here = ToolList::current();
-    for (session, missing) in [
-        (&mut whole, Vec::new()),
-        (&mut shorter, vec!["vault_import".to_string()]),
-    ] {
+    for (session, missing) in [(&mut whole, Vec::new()), (&mut shorter, withheld)] {
         let answer = session.answer(&mut bench.ws.engine, list.as_bytes()).await;
         let answer = answer.unwrap();
         let saved = ToolList::parse(&answer.to_string()).unwrap();
         let stated = &answer["result"]["_meta"]["dev.usevaultly/toolsFingerprint"];
         assert_eq!(stated, &json!(saved.fingerprint()));
-        let found = here.difference(&saved);
+        let mut found = here.difference(&saved);
+        found.added.sort();
         assert_eq!(found.added, missing);
         assert!(found.removed.is_empty() && found.changed.is_empty());
     }

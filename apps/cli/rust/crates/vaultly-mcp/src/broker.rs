@@ -7,7 +7,9 @@
 //! which user connects. That user decides the policy identity.
 //!
 //! Tools that work on the caller's files or run repository code are not
-//! offered ([`NOT_OFFERED`]).
+//! offered ([`NOT_OFFERED_BY_BROKER`](crate::NOT_OFFERED_BY_BROKER)). For a
+//! deployment, [`connect`] builds as the agent's user and sends the finished
+//! files (`crate::handover`).
 
 use std::path::Path;
 
@@ -16,23 +18,9 @@ use vaultly_core::platform::try_lock_shared;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+pub(crate) use unix::lock;
+#[cfg(unix)]
 pub use unix::{connect, serve};
-
-/// Tools a broker does not offer. It sees the file system as another user,
-/// code from a repository must not run as the user that owns the store, and
-/// one agent must not lock the store for the others.
-pub const NOT_OFFERED: &[&str] = &[
-    "vault_lock",
-    "vault_unlock",
-    "vault_import",
-    "vault_export_encrypted",
-    "vault_import_encrypted",
-    "project_check",
-    "deploy_target_adopt",
-    "deploy_target_preflight",
-    "deploy_target",
-    "deploy_target_exec",
-];
 
 /// Held while a broker serves a store. It names the agents served.
 pub const LOCK_FILE: &str = "broker.lock";

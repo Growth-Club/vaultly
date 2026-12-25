@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use vaultly_core::engine::handover::HandedFiles;
 use vaultly_core::platform::{open_private, try_lock, Private};
 use vaultly_core::{CallerContext, VaultEngine};
 
-use super::{LOCK_FILE, NOT_OFFERED};
+use super::LOCK_FILE;
+use crate::handover::{self, Receiving, Sending};
 use crate::{read_capped_line, Inbound, Session, MAX_MESSAGE_BYTES, SHUTDOWN_GRACE};
 
 /// Connections one agent may have open, so that it cannot shut out the others.
@@ -39,12 +41,14 @@ pub async fn serve(
         );
     }
     let _lock = hold_lock(engine.store().dir(), &served.join(", "))?;
+    HandedFiles::clear(engine.store().dir())?;
     let listener = bind(&socket)?;
     let engine = Arc::new(Mutex::new(engine));
-    // Each open connection holds a copy of its agent's counter.
-    let agents: BTreeMap<u32, (String, Arc<()>)> = agents
+    // Each open connection holds a copy of its agent's lock, which also
+    // counts them. Whoever sends a build takes the lock.
+    let agents: BTreeMap<u32, (String, Arc<Mutex<()>>)> = agents
         .into_iter()
-        .map(|(uid, name)| (uid, (name, Arc::new(()))))
+        .map(|(uid, name)| (uid, (name, Arc::default())))
         .collect();
     let runtime = tokio::runtime::Handle::current();
     let shutdown = crate::shutdown_signal_handler();
@@ -102,7 +106,7 @@ pub async fn serve(
                 let stream = stream.into_std()?;
                 stream.set_nonblocking(false)?;
                 stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-                Ok((stream, session.without(NOT_OFFERED)))
+                Ok((stream, session.behind_broker()))
             });
         let (stream, session) = match prepared {
             Ok(prepared) => prepared,
@@ -115,8 +119,7 @@ pub async fn serve(
         // A thread for each client: one that is slow only delays itself. The
         // calls themselves run one at a time.
         std::thread::spawn(move || {
-            let _open = open;
-            let _ = serve_client(stream, session, &engine, &runtime);
+            let _ = serve_client(stream, session, &engine, &open, &runtime);
         });
     }
     let _ = std::fs::remove_file(&socket);
@@ -144,13 +147,31 @@ fn serve_client(
     stream: std::os::unix::net::UnixStream,
     mut session: Session,
     engine: &Mutex<VaultEngine>,
+    place: &Mutex<()>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
+    let ctx = session.ctx.clone();
     let mut out = stream;
     loop {
         let answer = match read_capped_line(&mut reader, MAX_MESSAGE_BYTES) {
-            Inbound::Line(raw) => runtime.block_on(session.answer(&mut lock(engine), &raw)),
+            Inbound::Line(raw) => match handover::opened(&raw) {
+                None => runtime.block_on(session.answer(&mut lock(engine), &raw)),
+                Some(message) => {
+                    let mut receiving = Receiving {
+                        reader: &mut reader,
+                        stream: &out,
+                        engine,
+                        ctx: &ctx,
+                        place,
+                    };
+                    let Some(received) = receiving.receive(&message)? else {
+                        continue;
+                    };
+                    let handover = received.handover;
+                    runtime.block_on(session.answer_with(&mut lock(engine), &message, handover))
+                }
+            },
             Inbound::TooLong => Some(session.refuse_oversized(&mut lock(engine))),
             Inbound::Eof => return Ok(()),
             Inbound::Failed(e) => return Err(e),
@@ -162,7 +183,7 @@ fn serve_client(
 }
 
 /// A call that panicked must not stop the broker for the other agents.
-fn lock(engine: &Mutex<VaultEngine>) -> std::sync::MutexGuard<'_, VaultEngine> {
+pub(crate) fn lock(engine: &Mutex<VaultEngine>) -> std::sync::MutexGuard<'_, VaultEngine> {
     engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -211,7 +232,8 @@ fn bind(socket: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// The agent's side: join its MCP client's stdio to the broker.
+/// The agent's side: join its MCP client's stdio to the broker, and build here
+/// what a call deploys.
 pub async fn connect(socket: &Path) -> Result<()> {
     let owner = check_directory(socket)?.uid();
     let stream = UnixStream::connect(socket).await?;
@@ -220,17 +242,48 @@ pub async fn connect(socket: &Path) -> Result<()> {
             "the broker does not run as the user that owns the socket's directory",
         ));
     }
-    let (mut from_broker, mut to_broker) = stream.into_split();
-    let (mut stdin, mut stdout) = (tokio::io::stdin(), tokio::io::stdout());
+    let (from_broker, to_broker) = stream.into_split();
+    let (replies_in, replies) = tokio::sync::mpsc::channel(1);
+    let stdout = tokio::sync::Mutex::new(tokio::io::stdout());
+    let print = async |line: &[u8]| {
+        let mut stdout = stdout.lock().await;
+        stdout.write_all(line).await?;
+        stdout.flush().await
+    };
+    let answers = async {
+        let mut from_broker = tokio::io::BufReader::new(from_broker);
+        let mut line = Vec::new();
+        while from_broker.read_until(b'\n', &mut line).await? > 0 {
+            match handover::from_broker(&line) {
+                Some(reply) => _ = replies_in.send(reply).await,
+                None => print(&line).await?,
+            }
+            line.clear();
+        }
+        Ok(())
+    };
     let requests = async {
-        let _ = tokio::io::copy(&mut stdin, &mut to_broker).await;
-        let _ = to_broker.shutdown().await;
-        // The broker closes the connection after its last answer.
-        std::future::pending::<()>().await
+        let mut sending = Sending {
+            to_broker,
+            replies,
+            engine: VaultEngine::new(None),
+        };
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut line = Vec::new();
+        while stdin.read_until(b'\n', &mut line).await? > 0 {
+            if let Some(answer) = sending.forward(&line).await? {
+                print(format!("{answer}\n").as_bytes()).await?;
+            }
+            line.clear();
+        }
+        sending.to_broker.shutdown().await
     };
+    tokio::pin!(answers);
     tokio::select! {
-        copied = tokio::io::copy(&mut from_broker, &mut stdout) => copied?,
-        () = requests => unreachable!("pending"),
-    };
-    stdout.flush().await
+        ended = &mut answers => return ended,
+        // An error means that the broker is gone, which `answers` sees too.
+        _ = requests => {}
+    }
+    // The broker closes the connection after its last answer.
+    answers.await
 }

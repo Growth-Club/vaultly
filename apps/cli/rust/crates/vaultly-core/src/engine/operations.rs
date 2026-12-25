@@ -36,6 +36,8 @@ const RECEIPT_DETAILS: &[&str] = &[
     "site",
     "branch",
     "revision",
+    "builtBy",
+    "claimedRevision",
     "script",
     "destination",
     "name",
@@ -385,7 +387,11 @@ impl VaultEngine {
 
     /// The policy's answer for a fully described operation, including the
     /// sync rule an outbound copy needs.
-    fn decide_scope(&self, ctx: &CallerContext, scope: &OperationScope) -> PolicyDecision {
+    pub(super) fn decide_scope(
+        &self,
+        ctx: &CallerContext,
+        scope: &OperationScope,
+    ) -> PolicyDecision {
         let decision = self
             .policy
             .decide(ctx, scope.operation, &scope.vault, scope.grant_target());
@@ -469,7 +475,7 @@ impl VaultEngine {
 
     /// The owner approval that authorizes `scope`, or the denial to report:
     /// the policy's reason plus what the caller can do about it.
-    fn matching_approval(
+    pub(super) fn matching_approval(
         &self,
         ctx: &CallerContext,
         scope: &OperationScope,
@@ -1188,11 +1194,7 @@ impl VaultEngine {
         let Some(target) = targets.iter().find(|t| t.id == id) else {
             return Ok(Some(format!("target '{id}' is no longer registered")));
         };
-        let current = match scope.script() {
-            Some(script) => OperationScope::exec(target, script),
-            None => OperationScope::deploy(target),
-        };
-        let changes = scope.differences(&current, ignore_revision);
+        let changes = scope.differences(&scope.again(target), ignore_revision);
         Ok((!changes.is_empty()).then(|| changes.join("; ")))
     }
 

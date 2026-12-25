@@ -10,7 +10,8 @@ Columns: **Default** is whether an agent may use the tool in a store as
 `vaultly init` makes it. "In older stores" means only in a store without a policy
 file. **One approval** is whether the owner can allow a single call instead
 of granting the operation. **Broker** is whether the experimental broker, which
-runs as another OS user, offers the tool.
+runs as another OS user, offers the tool. `deploy_target` and
+`deploy_target_preflight` work there for Pages and Netlify targets, not for Workers.
 
 <!-- generated: matrix -->
 
@@ -54,8 +55,8 @@ runs as another OS user, offers the tool.
 | `cf_secrets` | Provider changes | `cf_api`, `cf_write` | without `cf_write` | yes | accepts, never returns | `CF_SECRETS`, `CF_API` | `cloudflare_error`, `cf_credentials`, `credential_expired`, `required_field`, `unknown_secret_action` | yes |
 | `deploy_targets` | Deployment | - | yes | no | names only | `MCP_TARGETS` | - | yes |
 | `deploy_target_adopt` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_ADOPT_REQUEST`, `TARGET_ADOPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
-| `deploy_target_preflight` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_PREFLIGHT` | `preflight_incomplete`, `cloudflare_error`, `cf_credentials`, `provider_error`, `credential_expired` | no |
-| `deploy_target` | Deployment | `deploy`, `cf_api` | no | yes | uses internally | `BUILD`, `DEPLOY`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
+| `deploy_target_preflight` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_PREFLIGHT` | `preflight_incomplete`, `cloudflare_error`, `cf_credentials`, `provider_error`, `credential_expired` | yes |
+| `deploy_target` | Deployment | `deploy`, `cf_api` | no | yes | uses internally | `BUILD`, `DEPLOY`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | yes |
 | `deploy_target_exec` | Maintenance | `run`, `deploy`, `cf_api` | no | yes | uses internally | `EXEC_SCRIPTS`, `EXEC_RUN`, `EXEC`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `provider_error`, `secret_not_found`, `credential_expired` | no |
 | `github_secret_sync` | Outbound sync | `github_sync` | no | yes | uses internally | `CREDENTIAL_CALL`, `GITHUB_SYNC`, `GITHUB_SYNC_RESULT`, `RECEIPT` | `command_failed`, `command_spawn`, `secret_not_found`, `credential_expired` | yes |
 | `vercel_env_sync` | Outbound sync | `secret_sync` | no | yes | uses internally | `CREDENTIAL_CALL`, `VERCEL_SYNC`, `VERCEL_SYNC_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
