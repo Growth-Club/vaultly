@@ -25,9 +25,9 @@ use windows_sys::Win32::Security::{
     PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    ReOpenFile, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    ReOpenFile, DELETE, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -282,17 +282,22 @@ pub(super) fn strangers(handle: HANDLE, right: Right) -> io::Result<Vec<String>>
     Ok(found)
 }
 
-/// Open the same file or directory once more to read or change its access
-/// list, which the handle of an ordinary open does not allow.
-pub(super) fn reopen(file: &File, change: bool) -> io::Result<File> {
-    let rights = READ_CONTROL | if change { WRITE_DAC | WRITE_OWNER } else { 0 };
+/// What it takes to read an access list.
+pub(super) const INSPECT: u32 = READ_CONTROL | SYNCHRONIZE;
+/// What it takes to replace an access list and the owner.
+const REPLACE: u32 = INSPECT | WRITE_DAC | WRITE_OWNER;
+
+/// Open the same file once more with `rights` to its access list, which the
+/// handle of an ordinary open does not have. Windows cannot do this with a
+/// directory.
+fn reopen(file: &File, rights: u32) -> io::Result<File> {
     // SAFETY: `file` is open, and the new handle belongs to the new `File`.
     unsafe {
         let handle = ReOpenFile(
             file.as_raw_handle(),
             rights,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT,
         );
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -301,15 +306,21 @@ pub(super) fn reopen(file: &File, change: bool) -> io::Result<File> {
     }
 }
 
-/// Take what is behind `file` away from everyone but this user, and check that
+/// Take an open file away from everyone but this user. Returns whether
+/// anything had to change.
+pub(super) fn make_file_private(file: &File) -> io::Result<bool> {
+    make_private(|rights| reopen(file, rights))
+}
+
+/// Take what `open` opens away from everyone but this user, and check that
 /// this worked: a file system without access lists cannot keep the promise.
 /// Returns whether anything had to change.
-pub(super) fn make_private(file: &File) -> io::Result<bool> {
-    if strangers(reopen(file, false)?.as_raw_handle(), Right::Any)?.is_empty() {
+pub(super) fn make_private(open: impl Fn(u32) -> io::Result<File>) -> io::Result<bool> {
+    if strangers(open(INSPECT)?.as_raw_handle(), Right::Any)?.is_empty() {
         return Ok(false);
     }
-    let reopened = reopen(file, true)?;
-    let handle = reopened.as_raw_handle();
+    let file = open(REPLACE)?;
+    let handle = file.as_raw_handle();
     Descriptor::private(file.metadata()?.is_dir())?.apply(handle, true)?;
     let left = strangers(handle, Right::Any)?;
     if !left.is_empty() {
@@ -322,7 +333,7 @@ pub(super) fn make_private(file: &File) -> io::Result<bool> {
 }
 
 fn described(path: &Path, right: Right, what: &str) -> io::Result<Option<String>> {
-    let file = super::files::open_to_inspect(path)?;
+    let file = super::files::open_itself(path, INSPECT)?;
     let who = strangers(file.as_raw_handle(), right)?;
     Ok((!who.is_empty()).then(|| format!("{what} by {}", who.join(", "))))
 }
@@ -337,8 +348,9 @@ pub fn writable_by_others(path: &Path) -> io::Result<Option<String>> {
     described(path, Right::Change, "writable")
 }
 
-/// Let everyone do everything with what is behind `file`.
+/// Let everyone do everything with what is at `path`.
 #[cfg(any(test, feature = "insecure-test-kdf"))]
-pub(super) fn expose(file: &File) -> io::Result<()> {
-    Descriptor::from_text("D:P(A;;FA;;;WD)")?.apply(reopen(file, true)?.as_raw_handle(), false)
+pub(super) fn expose(path: &Path) -> io::Result<()> {
+    let file = super::files::open_itself(path, REPLACE)?;
+    Descriptor::from_text("D:P(A;;FA;;;WD)")?.apply(file.as_raw_handle(), false)
 }

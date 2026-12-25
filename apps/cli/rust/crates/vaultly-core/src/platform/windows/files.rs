@@ -22,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
 };
 
-use super::access::{make_private, strangers, Descriptor, Right};
+use super::access::{make_file_private, make_private, strangers, Descriptor, Right, INSPECT};
 use super::check;
 use crate::platform::Private;
 
@@ -93,7 +93,7 @@ pub fn open_private(path: &Path, how: Private) -> io::Result<File> {
         File::from_raw_handle(handle)
     };
     refuse_link(&file)?;
-    make_private(&file)?;
+    make_file_private(&file)?;
     Ok(file)
 }
 
@@ -114,10 +114,10 @@ fn refuse_link(file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// A handle that can only look at a file or directory, or at a link itself.
-pub(super) fn open_to_inspect(path: &Path) -> io::Result<File> {
+/// Open a file, a directory or a link itself with `rights` to its access list.
+pub(super) fn open_itself(path: &Path, rights: u32) -> io::Result<File> {
     OpenOptions::new()
-        .access_mode(READ_CONTROL | SYNCHRONIZE)
+        .access_mode(rights)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
@@ -129,7 +129,7 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     // SAFETY: the path ends with a NUL; the attributes and the descriptor
     // outlive the call.
     check(unsafe { CreateDirectoryW(wide.as_ptr(), &security(&descriptor)) })?;
-    make_private(&open_to_inspect(dir)?).map(drop)
+    restrict(dir).map(drop)
 }
 
 /// Create `dir` (and missing parents) for this user only.
@@ -149,7 +149,7 @@ pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
 
 /// Take a file away from everyone but its owner.
 pub fn restrict_file(file: &File) -> io::Result<()> {
-    make_private(file).map(drop)
+    make_file_private(file).map(drop)
 }
 
 /// Take a directory away from everyone but its owner.
@@ -159,15 +159,17 @@ pub fn restrict_dir(dir: &Path) -> io::Result<()> {
 
 /// Make the file or directory at `path` private. Returns whether it was not.
 pub fn restrict(path: &Path) -> io::Result<bool> {
-    let file = open_to_inspect(path)?;
-    refuse_link(&file)?;
-    make_private(&file)
+    make_private(|rights| {
+        let file = open_itself(path, rights)?;
+        refuse_link(&file)?;
+        Ok(file)
+    })
 }
 
 /// Check that a file which was just created is private and belongs to this
 /// user, before anything is written to it. Says how it is protected.
 pub fn ensure_private(file: &File) -> io::Result<&'static str> {
-    make_private(file).map(|_| "only you have access")
+    make_file_private(file).map(|_| "only you have access")
 }
 
 /// Create the file `new` with the access list of `original`.
@@ -258,7 +260,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
 
 /// A number that changes when another file takes the place of this one.
 pub fn file_id(path: &Path) -> io::Result<u64> {
-    let file = open_to_inspect(path)?;
+    let file = open_itself(path, INSPECT)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `file` is open, and `info` receives the answer.
     check(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) })?;
@@ -270,7 +272,7 @@ pub fn file_id(path: &Path) -> io::Result<u64> {
 pub(super) fn changeable(path: &Path) -> io::Result<bool> {
     // Follows links: the program behind them is what runs.
     let file = OpenOptions::new()
-        .access_mode(READ_CONTROL | SYNCHRONIZE)
+        .access_mode(INSPECT)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     Ok(!strangers(file.as_raw_handle(), Right::Change)?.is_empty())
@@ -279,8 +281,7 @@ pub(super) fn changeable(path: &Path) -> io::Result<bool> {
 /// Let everyone change what is at `path`.
 #[cfg(any(test, feature = "insecure-test-kdf"))]
 pub fn expose(path: &Path) {
-    let file = open_to_inspect(path).expect("open");
-    super::access::expose(&file).expect("change the access list");
+    super::access::expose(path).expect("change the access list");
 }
 
 /// Make `link` point to `target`. Needs an administrator or developer mode.

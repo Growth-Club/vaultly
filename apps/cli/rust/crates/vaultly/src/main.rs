@@ -2057,7 +2057,8 @@ fn quiet_broken_pipe() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         let message = panic.payload().downcast_ref::<String>();
-        if !message.is_some_and(|text| text.contains(platform::BROKEN_PIPE)) {
+        let mut marks = platform::BROKEN_PIPE.iter();
+        if !message.is_some_and(|text| marks.any(|mark| text.contains(mark))) {
             report(panic);
         }
     }));

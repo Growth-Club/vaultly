@@ -61,6 +61,9 @@ fn a_pipe_named_like_a_terminal_is_not_a_person() {
 fn the_memory_of_a_running_server_is_closed() {
     assert!(testing::can_read_memory(std::process::id()));
     let dir = tempfile::tempdir().unwrap();
+    vaultly_core::vault::VaultStore::with_dir(dir.path().to_path_buf())
+        .init_vault("made-up-password")
+        .unwrap();
     let mut server = vaultly(dir.path())
         .arg("mcp")
         .stdin(Stdio::piped())

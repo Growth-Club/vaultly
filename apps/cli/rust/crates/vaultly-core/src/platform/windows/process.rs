@@ -22,7 +22,7 @@ use super::wide;
 
 /// What the error of a write says when nobody reads the pipe any more. The rest
 /// of the text depends on the language of the system.
-pub const BROKEN_PIPE: &str = "(os error 232)";
+pub const BROKEN_PIPE: &[&str] = &["(os error 232)", "code: 232,"];
 
 /// Run `main` of a program. The first thread of a Windows program has a stack
 /// of 1 MiB, an eighth of what it has on Unix, and a debug build needs more.

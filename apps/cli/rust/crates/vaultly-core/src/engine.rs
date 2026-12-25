@@ -4423,7 +4423,7 @@ CLI runs ignore it); it {}.",
                 dirs.iter()
                     .map(|d| d.display().to_string())
                     .collect::<Vec<_>>()
-                    .join(":"),
+                    .join(if cfg!(windows) { ";" } else { ":" }),
                 platform::TRUST_RULE
             ),
         ))
@@ -9085,6 +9085,7 @@ mod tests {
     async fn validated_deploy_spawn_handles_signals_and_descendant_pipes() {
         let temp = temp_dir();
         let mut engine = VaultEngine::with_dir(None, temp.clone());
+        engine.trusted_extra_dirs = platform::shell_tool_dirs();
         let signaled = engine
             .spawn(
                 "sh",

@@ -403,7 +403,7 @@ pub fn read_terminal_line() -> Option<String> {
 // ─── The process itself ───────────────────────────────────
 
 /// What the error of a write says when nobody reads the pipe any more.
-pub const BROKEN_PIPE: &str = "Broken pipe";
+pub const BROKEN_PIPE: &[&str] = &["Broken pipe"];
 
 /// Run `main` of a program.
 pub fn run_main(main: fn()) {
