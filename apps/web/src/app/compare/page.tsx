@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { Scale } from "lucide-react";
 import PageHead from "@/components/PageHead";
 import { REPO_URL, pageMetadata } from "@/lib/site";
 
@@ -88,55 +87,52 @@ export default function Compare() {
   return (
     <>
       <PageHead
-        eyebrow={<><Scale size={17} aria-hidden="true" />Compare</>}
         title="How Vaultly compares"
         intro="The question that matters with an AI agent is what ends up in its hands: the credential, a stand-in, or only a result."
       />
-      <div className="guide-paper">
-        <div className="frame page-body">
-          <div className="table-scroll" role="region" aria-labelledby="compare-caption" tabIndex={0}>
-            <table className="matrix comparison">
-              <caption id="compare-caption">From each vendor’s documentation, checked on {CHECKED}</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Product</th>
-                  {columns.map((column) => <th scope="col" key={column}>{column}</th>)}
+      <div className="frame page-body">
+        <div className="table-scroll" role="region" aria-labelledby="compare-caption" tabIndex={0}>
+          <table className="matrix comparison">
+            <caption id="compare-caption">From each vendor’s documentation, checked on {CHECKED}</caption>
+            <thead>
+              <tr>
+                <th scope="col">Product</th>
+                {columns.map((column) => <th scope="col" key={column}>{column}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {products.map(([name, ...cells], row) => (
+                <tr key={name} className={row === 0 ? "ours" : undefined}>
+                  <th scope="row">{name}</th>
+                  {cells.map((cell, i) => <td key={columns[i]}>{cell}</td>)}
                 </tr>
-              </thead>
-              <tbody>
-                {products.map(([name, ...cells], row) => (
-                  <tr key={name} className={row === 0 ? "ours" : undefined}>
-                    <th scope="row">{name}</th>
-                    {cells.map((cell, i) => <td key={columns[i]}>{cell}</td>)}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <section className="page-section" aria-labelledby="missing">
-            <h2 id="missing">What Vaultly does not have</h2>
-            <ul className="plain-list">
-              {missing.map((item) => <li key={item}>{item}</li>)}
-            </ul>
-            <p>Read the <Link href="/security/#master-password">security model</Link> before you let an agent run code.</p>
-          </section>
-
-          <section className="page-section" aria-labelledby="sources">
-            <h2 id="sources">Sources</h2>
-            <ul className="plain-list">
-              {sources.map(([name, links]) => (
-                <li key={name}>
-                  {name}:{" "}
-                  {links.map(([label, href], i) => (
-                    <span key={href}>{i > 0 && ", "}<a href={href}>{label}</a></span>
-                  ))}
-                </li>
               ))}
-            </ul>
-            <p>These products change quickly. If a cell is wrong, <a href={`${REPO_URL}/issues`}>open an issue</a>.</p>
-          </section>
+            </tbody>
+          </table>
         </div>
+
+        <section className="page-section" aria-labelledby="missing">
+          <h2 id="missing">What Vaultly does not have</h2>
+          <ul className="plain-list">
+            {missing.map((item) => <li key={item}>{item}</li>)}
+          </ul>
+          <p>Read the <Link href="/security/#master-password">security model</Link> before you let an agent run code.</p>
+        </section>
+
+        <section className="page-section" aria-labelledby="sources">
+          <h2 id="sources">Sources</h2>
+          <ul className="plain-list">
+            {sources.map(([name, links]) => (
+              <li key={name}>
+                {name}:{" "}
+                {links.map(([label, href], i) => (
+                  <span key={href}>{i > 0 && ", "}<a href={href}>{label}</a></span>
+                ))}
+              </li>
+            ))}
+          </ul>
+          <p>These products change quickly. If a cell is wrong, <a href={`${REPO_URL}/issues`}>open an issue</a>.</p>
+        </section>
       </div>
     </>
   );
