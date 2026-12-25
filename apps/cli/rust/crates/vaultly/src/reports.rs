@@ -408,10 +408,10 @@ pub fn capabilities_markdown() -> String {
                 (Effect::Provider, false) => "the provider",
                 (Effect::Provider, true) => "the provider, can remove or replace",
             };
-            let since = if tool.since == UNRELEASED {
-                " *(unreleased)*"
-            } else {
-                ""
+            let since = match tool.since {
+                UNRELEASED => " *(unreleased)*",
+                env!("CARGO_PKG_VERSION") => concat!(" *(new in ", env!("CARGO_PKG_VERSION"), ")*"),
+                _ => "",
             };
             let _ = writeln!(
                 out,

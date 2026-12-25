@@ -12,7 +12,8 @@ use serde_json::{json, Map, Value};
 use crate::deploy::APPROVED_TARGET_SCRIPTS;
 use crate::policy::{default_agent_operations, Operation};
 
-/// `since` of a tool that no release contains yet.
+/// `since` of a tool that no release contains yet. A release replaces it with
+/// its own version, so that the shipped program does not call it unreleased.
 pub const UNRELEASED: &str = "unreleased";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -679,7 +680,7 @@ pub static CAPABILITIES: &[Capability] = &[
         operation: Some(Operation::List),
         also: &[("the credential names of an environment", Operation::ReadKeys)],
         audit: &["LIST_VAULTS", "PROJECT_CHECK"],
-        since: UNRELEASED,
+        since: "1.3.0",
         input: || {
             object(
                 &[],
@@ -721,7 +722,7 @@ pub static CAPABILITIES: &[Capability] = &[
         description: "Show what deploys, scripts, copies, Worker secret changes and exports did: state, what was verified, and whether a retry is safe. Newest first.",
         operation: Some(Operation::List),
         audit: &["LIST_VAULTS"],
-        since: UNRELEASED,
+        since: "1.3.0",
         input: || {
             object(
                 &[],
@@ -1019,7 +1020,7 @@ pub static CAPABILITIES: &[Capability] = &[
         operation: Some(Operation::List),
         effect: Effect::Local,
         audit: &["APPROVAL_REQUEST"],
-        since: UNRELEASED,
+        since: "1.3.0",
         input: || {
             object(
                 &[
@@ -1059,7 +1060,7 @@ pub static CAPABILITIES: &[Capability] = &[
         description: "Show your own approval requests and the owner's decisions.",
         category: Category::Administrative,
         operation: None,
-        since: UNRELEASED,
+        since: "1.3.0",
         input: nothing,
         output: || object(&[("requests", list(approval()))], &[]),
         ..READS_NAMES
@@ -1072,7 +1073,7 @@ pub static CAPABILITIES: &[Capability] = &[
         operation: None,
         effect: Effect::Local,
         audit: &["APPROVAL_CANCEL"],
-        since: UNRELEASED,
+        since: "1.3.0",
         input: || object(&[("id", text("Request id"))], &[]),
         output: || object(&[("id", string()), ("status", string())], &[]),
         ..READS_NAMES

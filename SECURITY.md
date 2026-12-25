@@ -29,7 +29,7 @@ you can.
 
 | Version | Supported |
 | --- | --- |
-| Latest 1.2.x release | Yes |
+| Latest release | Yes |
 | Older releases | No |
 
 ## Scope
