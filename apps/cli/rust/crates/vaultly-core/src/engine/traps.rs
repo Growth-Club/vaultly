@@ -143,17 +143,22 @@ impl TrapFormat {
     }
 }
 
-/// The tool and credential of an operation on one credential.
-pub(super) fn named_credential(scope: &OperationScope) -> Option<(&'static str, String)> {
+/// The tool of an operation on named credentials, and their names.
+pub(super) fn named_credentials(scope: &OperationScope) -> Option<(&'static str, Vec<String>)> {
     let param = |name: &str| scope.params.get(name).map(String::as_str);
-    let key = param("key")?.to_string();
+    let key = param("key")?;
+    if scope.operation == Operation::ProviderRotate {
+        // `provider_rotation_scope` refuses a name with a comma.
+        let keys = key.split(", ").map(str::to_string).collect();
+        return Some(("secret_rotate_provider", keys));
+    }
     let to_vercel = param("destination").is_some_and(|to| to.starts_with("vercel:"));
     let tool = match scope.operation {
         Operation::GithubSync => "github_secret_sync",
         _ if to_vercel => "vercel_env_sync",
         _ => "secret_copy",
     };
-    Some((tool, key))
+    Some((tool, vec![key.to_string()]))
 }
 
 fn time(at: &str) -> Option<DateTime<Utc>> {
@@ -478,6 +483,15 @@ mod tests {
         engine.rollback_secret(VAULT, TRAP, 0, &bot).unwrap();
         engine.delete_secret(VAULT, TRAP, &bot).unwrap();
         engine.restore_trash(VAULT, TRAP, &bot).unwrap();
+        // One name of several.
+        let keys = ["DATABASE_URL".to_string(), TRAP.to_string()];
+        let role = "neon:calm-river-1/br-calm-1/app";
+        let scope = VaultEngine::provider_rotation_scope(VAULT, role, &keys).unwrap();
+        engine
+            .rotate_at_provider(VAULT, role, &keys, &bot)
+            .await
+            .unwrap_err();
+        engine.request_approval(&bot, scope, None).unwrap();
         let trap = the_trap(&mut site);
         assert_eq!(
             tools(&trap),
@@ -491,6 +505,8 @@ mod tests {
                 "vault_rollback",
                 "vault_delete",
                 "vault_trash_restore",
+                "secret_rotate_provider",
+                "approval_request",
             ]
         );
         assert!(trap.uses.iter().all(|used| used.agent == "bot"));
@@ -552,6 +568,11 @@ mod tests {
         engine
             .import_secrets(VAULT, entries.as_object().unwrap(), owner)
             .unwrap_err();
+        let role = "neon:calm-river-1/br-calm-1/app";
+        let keys = [TRAP.to_string()];
+        let rotated = engine.rotate_at_provider(VAULT, role, &keys, owner);
+        let refused = rotated.await.unwrap_err().to_string();
+        assert!(refused.contains("is a trap"), "{refused}");
         assert!(!the_trap(&mut site).value_replaced);
     }
 

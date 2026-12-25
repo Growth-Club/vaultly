@@ -23,7 +23,7 @@ shared D1 schema in `packages/db/`.
 
 ## What agents can do
 
-The MCP server has 44 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
+The MCP server has 45 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
 has the generated table with the permission each one needs. The ones marked
 *unreleased* there are in the source tree only.
 
@@ -39,6 +39,7 @@ has the generated table with the permission each one needs. The ones marked
 | Worker secrets | `cf_secrets` (lists names; sets and deletes) |
 | Deploy | `deploy_target_adopt`, `deploy_target_preflight`, `deploy_target`, `deploy_target_exec` |
 | Copy one credential outward | `github_secret_sync`, `vercel_env_sync`, `secret_copy` (GitLab, Render, Supabase) |
+| Rotate a password at its provider | `secret_rotate_provider` (Neon) |
 
 There is no tool that reads a value, runs a command you supply, or sends an
 arbitrary provider request. The retired names `vault_run`, `cf_deploy` and
@@ -58,6 +59,7 @@ read-only `cf_api`. The owner grants the rest:
 | `cf_write` | Setting or deleting Worker secrets, DNS changes |
 | `run` | Every `deploy_target_exec` script, read-only ones too |
 | `github_sync`, `secret_sync` | Outbound copies, each also with a rule for that exact copy |
+| `provider_rotate` | Resetting a password at its provider. The grant has to name the role |
 | `export_encrypted` | An encrypted export file |
 
 A `policy_denied` error names the operation, the reason and what would help.

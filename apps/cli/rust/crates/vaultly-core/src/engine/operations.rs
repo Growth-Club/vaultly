@@ -253,6 +253,14 @@ impl VaultEngine {
         }
     }
 
+    /// Take [`note_provider_change`](Self::note_provider_change) back: the
+    /// provider said for certain that it changed nothing.
+    pub(super) fn note_nothing_changed(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.provider_change = false;
+        }
+    }
+
     /// Checks every operation starts with: killswitch, canonical vault name,
     /// idle auto-lock and, for agents, the owner's current policy file.
     pub(super) fn enter(&mut self, ctx: &CallerContext, vault: &str) -> Result<()> {
@@ -297,7 +305,9 @@ impl VaultEngine {
         if let Some((active, approval)) = active.and_then(|a| Some((a, a.approval.as_deref()?))) {
             let covered = op == active.scope.operation
                 || (op == Operation::CfApi && active.scope.uses_cloudflare())
-                || (op == Operation::Deploy && active.scope.publishes_by_script());
+                || (op == Operation::Deploy && active.scope.publishes_by_script())
+                // The scope names the credentials it replaces.
+                || (op == Operation::Write && active.scope.operation == Operation::ProviderRotate);
             if covered && decision.only_grant_missing {
                 if self.approval_stands(active, approval)? {
                     return Ok(());
@@ -362,9 +372,9 @@ impl VaultEngine {
     /// The policy's answer for a fully described operation, including the
     /// sync rule an outbound copy needs.
     fn decide_scope(&self, ctx: &CallerContext, scope: &OperationScope) -> PolicyDecision {
-        let decision =
-            self.policy
-                .decide(ctx, scope.operation, &scope.vault, scope.target.as_deref());
+        let decision = self
+            .policy
+            .decide(ctx, scope.operation, &scope.vault, scope.grant_target());
         match scope.sync_request() {
             Some(request) => self
                 .policy
@@ -384,10 +394,12 @@ impl VaultEngine {
         purpose: Purpose,
     ) -> Result<OperationGuard> {
         let vault = scope.vault.clone();
-        let named = traps::named_credential(&scope);
+        let named = traps::named_credentials(&scope);
         let started = self.start_operation(ctx, scope, purpose);
-        if let Some((tool, key)) = named {
-            self.note_credential_call(ctx, tool, &vault, &key, started.is_ok())?;
+        if let Some((tool, keys)) = named {
+            for key in keys {
+                self.note_credential_call(ctx, tool, &vault, &key, started.is_ok())?;
+            }
         }
         started
     }
@@ -776,6 +788,19 @@ impl VaultEngine {
                     optional("environment")?,
                 )
             }
+            "secret_rotate_provider" => {
+                let keys = arguments
+                    .get("keys")
+                    .and_then(Value::as_array)
+                    .and_then(|keys| {
+                        let name = |key: &Value| key.as_str().map(str::to_string);
+                        keys.iter().map(name).collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| {
+                        VaultError::InvalidRequest("the call needs 'keys', a list of names".into())
+                    })?;
+                Self::provider_rotation_scope(required("vaultName")?, required("role")?, &keys)
+            }
             "vault_export_encrypted" => {
                 Ok(OperationScope::export_encrypted(required("vaultName")?))
             }
@@ -827,8 +852,11 @@ impl VaultEngine {
             .policy
             .authorize(ctx, Operation::List, &scope.vault)
             .and_then(|()| self.policy.charge(ctx));
-        if let Some((_, key)) = traps::named_credential(&scope) {
-            self.note_credential_call(ctx, "approval_request", &scope.vault, &key, gate.is_ok())?;
+        if let Some((_, keys)) = traps::named_credentials(&scope) {
+            let vault = &scope.vault;
+            for key in keys {
+                self.note_credential_call(ctx, "approval_request", vault, &key, gate.is_ok())?;
+            }
         }
         if let Err(e) = gate {
             return Err(self.audit_denial(ctx, scope.operation, &scope.vault, e));

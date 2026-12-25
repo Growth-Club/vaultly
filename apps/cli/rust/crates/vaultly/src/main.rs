@@ -323,14 +323,23 @@ fn fail_target(
     error: &VaultError,
     json: bool,
 ) -> ! {
+    let mut out = serde_json::json!({ "target": id });
+    if let Some(script) = script {
+        out["script"] = script.into();
+    }
+    fail_operation(engine, out, error, json)
+}
+
+/// Report a failed operation, with its receipt, and exit. `out` says what it
+/// was about.
+fn fail_operation(engine: &mut VaultEngine, mut out: Value, error: &VaultError, json: bool) -> ! {
     let receipt = engine.take_last_receipt();
     let denial = engine.take_last_denial();
     if json || agent_mode() {
-        let mut out = serde_json::json!({
-            "target": id, "status": "failed", "error": error.to_string(), "code": error.code(),
-        });
+        out["status"] = "failed".into();
+        out["error"] = error.to_string().into();
+        out["code"] = error.code().into();
         for (field, value) in [
-            ("script", script.map(|s| serde_json::json!(s))),
             ("denial", denial.map(|d| serde_json::json!(d))),
             ("receipt", receipt.map(|r| serde_json::json!(r))),
         ] {
@@ -423,9 +432,21 @@ fn approvable_call(command: &[String]) -> Result<(&'static str, Value), String> 
                 "name": name, "environment": env,
             }),
         ),
+        Some(Command::Rotate {
+            vault_name,
+            secret_key: Some(key),
+            at_provider: Some(role),
+            also,
+            ..
+        }) => (
+            "secret_rotate_provider",
+            serde_json::json!({
+                "vaultName": vault_name, "role": role, "keys": ([vec![key], also].concat()),
+            }),
+        ),
         _ => {
             return Err(
-                "an owner can approve these commands one by one: deploy, exec, sync copy, cf sync-github-secret, cf sync-vercel-env"
+                "an owner can approve these commands one by one: deploy, exec, rotate --at-provider, sync copy, cf sync-github-secret, cf sync-vercel-env"
                     .into(),
             )
         }
@@ -1346,7 +1367,8 @@ enum Command {
     /// Rotate an existing secret in place (overwrite with a new random value),
     /// or rotate every expired secret with --expired. The secret keeps its
     /// lifetime unless --ttl/--expires/--no-expiry says otherwise
-    /// (agent-safe: never prints values).
+    /// (agent-safe: never prints values). With --at-provider, the provider
+    /// resets the password and Vaultly stores the new one.
     Rotate {
         vault_name: String,
         #[arg(
@@ -1385,6 +1407,27 @@ enum Command {
             help = "Create the key if it does not exist yet (rotation never creates keys otherwise)"
         )]
         create: bool,
+        #[arg(
+            long,
+            value_name = "ROLE",
+            requires = "secret_key",
+            conflicts_with_all = ["length", "symbols", "expired", "ttl", "expires", "no_expiry", "create"],
+            help = "Reset the password at Neon, with the vault's NEON_API_KEY: neon:<project id>/<branch id>/<role name>"
+        )]
+        at_provider: Option<String>,
+        #[arg(
+            long,
+            value_name = "KEY",
+            requires = "at_provider",
+            help = "Another credential of the vault that holds the same password (repeatable)"
+        )]
+        also: Vec<String>,
+        #[arg(
+            long,
+            requires = "at_provider",
+            help = "Output one JSON object for automation"
+        )]
+        json: bool,
     },
     /// Show metadata about a vault (never secret values)
     Inspect {
@@ -1761,7 +1804,7 @@ enum PolicyCommand {
         sync_team: Option<String>,
         #[arg(
             long,
-            help = "Only for this deployment target (repeatable; its vault is implied)"
+            help = "Only for this deployment target (repeatable; its vault is implied), or for provider_rotate this role: neon:<project id>/<branch id>/<role name>"
         )]
         target: Vec<String>,
         #[arg(
@@ -2796,6 +2839,14 @@ async fn main() {
         }
         Some(Command::Rotate {
             vault_name,
+            secret_key: Some(key),
+            at_provider: Some(role),
+            also,
+            json,
+            ..
+        }) => cmd_rotate_at_provider(&vault_name, &role, &[vec![key], also].concat(), json).await,
+        Some(Command::Rotate {
+            vault_name,
             secret_key,
             length,
             symbols,
@@ -2804,6 +2855,7 @@ async fn main() {
             expires,
             no_expiry,
             create,
+            ..
         }) => cmd_rotate(
             &vault_name,
             secret_key.as_deref(),
@@ -4059,6 +4111,45 @@ fn cmd_rotate(
             eprintln!("{} {}", "✗".red(), e);
             exit(1);
         }
+    }
+}
+
+/// Reset a password at its provider and store the new one. Exits like
+/// `deploy`: 0 when the provider confirmed it, 3 when it is not finished.
+async fn cmd_rotate_at_provider(vault: &str, role: &str, keys: &[String], json: bool) {
+    use vaultly_core::receipt::OperationState;
+    let mut engine = require_unlock();
+    let done = match engine
+        .rotate_at_provider(vault, role, keys, &target_context())
+        .await
+    {
+        Ok(done) => done,
+        Err(e) => fail_operation(&mut engine, serde_json::json!({ "role": role }), &e, json),
+    };
+    let receipt = engine.take_last_receipt();
+    if json || agent_mode() {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": done.state.as_str(), "vault": done.vault, "role": done.role,
+                "replaced": done.replaced, "stillOld": done.still_old,
+                "outdatedCopies": done.outdated_copies, "receipt": receipt,
+            })
+        );
+    } else {
+        let sign = match done.state {
+            OperationState::Succeeded => "✓".green(),
+            _ => "!".yellow(),
+        };
+        println!("{sign} {done}");
+        if let Some(receipt) = receipt {
+            println!("  Receipt: vaultly receipts show {}", receipt.operation_id);
+        }
+    }
+    match done.state {
+        OperationState::Succeeded => {}
+        OperationState::Submitted => exit(3),
+        _ => exit(1),
     }
 }
 
@@ -8140,6 +8231,12 @@ fn cmd_policy_grant(
         None
     };
     let mut scoped = Vec::new();
+    if operation.needs_named_target() && limits.targets.is_empty() {
+        usage_error(&format!(
+            "{} needs --target neon:<project id>/<branch id>/<role name>: a grant for a whole vault does not count",
+            operation.as_str()
+        ));
+    }
     if !limits.targets.is_empty() || limits.minutes.is_some() {
         scoped = scoped_grants(operation, &mut vaults, &limits);
     }
@@ -8279,11 +8376,22 @@ fn scoped_grants(
             .map(|vault| grant(vault, Vec::new()))
             .collect();
     }
+    if operation.needs_named_target() {
+        let [vault] = vaults.as_slice() else {
+            usage_error("a role needs exactly one --vault: the one with its credentials");
+        };
+        for role in &limits.targets {
+            if let Err(e) = VaultEngine::check_provider_role(role) {
+                usage_error(&e.to_string());
+            }
+        }
+        return vec![grant(vault, limits.targets.clone())];
+    }
     if !matches!(
         operation,
         vaultly_core::Operation::Deploy | vaultly_core::Operation::Run
     ) {
-        usage_error("--target applies to deploy and run only");
+        usage_error("--target applies to deploy, run and provider_rotate only");
     }
     let mut by_vault: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for id in &limits.targets {

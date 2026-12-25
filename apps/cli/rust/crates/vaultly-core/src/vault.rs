@@ -2983,6 +2983,79 @@ impl VaultStore {
         })
     }
 
+    /// Prove that [`store_rotated`](Self::store_rotated) can work, before a
+    /// provider changes the credentials `names`: they exist, `key` is
+    /// current, and the vault and its history can be written. Both files are
+    /// written again with what they hold.
+    pub fn check_rotation(&self, vault_name: &str, names: &[String], key: &[u8]) -> Result<()> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            let entries = self.get_secret_entries(vault_name, key)?;
+            if let Some(missing) = names.iter().find(|name| !entries.contains_key(*name)) {
+                return Err(VaultError::SecretNotFound(
+                    missing.clone(),
+                    vault_name.to_string(),
+                ));
+            }
+            self.ensure_dirs()?;
+            let history = self.load_sidecar_for_write(FileKind::History, vault_name, key)?;
+            if !history.is_empty() {
+                self.save_sidecar(FileKind::History, vault_name, &history, key)?;
+            }
+            let file = self.seal_vault(vault_name, &Self::encode_entries(&entries), key)?;
+            self.save_vault_file_unlocked(vault_name, &file, key)
+        })
+    }
+
+    /// Store values that a provider has already changed, all of them in one
+    /// write. Unlike [`rotate_secret`](Self::rotate_secret) nothing that can
+    /// be done without stops it, because the value exists nowhere else: a
+    /// lifetime that cannot be carried forward is dropped, and a failed audit
+    /// entry is reported on stderr (the caller recorded the intent before).
+    pub fn store_rotated(
+        &self,
+        vault_name: &str,
+        values: &[(String, Zeroizing<String>)],
+        key: &[u8],
+    ) -> Result<()> {
+        self.with_write_lock(|| {
+            self.check_key_unlocked(key)?;
+            let mut entries = self.get_secret_entries(vault_name, key)?;
+            let now = chrono::Utc::now();
+            for (name, value) in values {
+                Self::validate_value(value)?;
+                let Some(existing) = entries.get(name).cloned() else {
+                    return Err(VaultError::SecretNotFound(
+                        name.clone(),
+                        vault_name.to_string(),
+                    ));
+                };
+                // An earlier attempt may have got this far.
+                let history = self.get_secret_history(vault_name, name, key)?;
+                if history.last() != Some(&existing) {
+                    self.append_secret_history_unlocked(vault_name, name, &existing, key)?;
+                }
+                entries.insert(
+                    name.clone(),
+                    SecretEntry {
+                        value: value.to_string(),
+                        expires_at: carried_expiry(&existing, now).unwrap_or_default(),
+                        created_at: existing.created_at,
+                        updated_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    },
+                );
+            }
+            let file = self.seal_vault(vault_name, &Self::encode_entries(&entries), key)?;
+            self.save_vault_file_unlocked(vault_name, &file, key)?;
+            for (name, _) in values {
+                if let Err(e) = self.audit_unlocked("ROTATE", &format!("{vault_name}/{name}")) {
+                    eprintln!("⚠ Vaultly: failed to write audit entry: {e}");
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete_secret(&self, vault_name: &str, secret_key: &str, key: &[u8]) -> Result<bool> {
         self.with_write_lock(|| {
             self.check_key_unlocked(key)?;

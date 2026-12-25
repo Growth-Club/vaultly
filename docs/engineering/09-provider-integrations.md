@@ -14,6 +14,7 @@ documentation. Nothing here was tried against a live account.
 | Cloudflare D1 | Migrations, backups and checks, through named scripts | Environment of the script | Exit code, then the list of pending migrations |
 | GitHub Actions | Copy one credential to a repository or environment secret | Standard input of the pinned `gh`, signed in as the owner | `gh` reports success. GitHub does not show a secret again, so the receipt says `accepted` |
 | GitLab, Render, Supabase | Copy one credential to a CI/CD variable, an environment variable or an Edge Function secret | HTTPS request from Vaultly | The API's answer; the receipt says `accepted` |
+| Neon | Reset a role's password, store the new one | HTTPS request from Vaultly | Vaultly polls Neon's operations until they are finished, one has failed or a minute has passed |
 | Vercel | Copy one credential to one environment of a project | HTTPS request from Vaultly | The API's answer; the receipt says `accepted` |
 
 All of it is tested against a server on the loopback interface that answers in the
@@ -39,7 +40,7 @@ the provider. A copy somebody made by hand is unknown to it.
 |---|---|---|---|
 | **Netlify** | Build without credentials, scan, upload, wait for `ready` | Good. The API takes a list of files with digests, asks for the missing ones and reports the state ([docs](https://docs.netlify.com/api-and-cli-guides/api-guides/get-started-with-api/)). This is how Pages works today | **Next** |
 | **GitLab CI/CD** (built) | Copy to a project variable | Good. One request, with `environment_scope`, `protected` and `masked_and_hidden` ([docs](https://docs.gitlab.com/api/project_level_variables/)) | **Next** |
-| **Neon** | Reset a role's password, store the new one, update the copies | Good, and the first rotation that is real at the provider: the old password works until the reset is complete ([docs](https://neon.com/docs/reference/api/branches/reset-project-branch-role-password)) | **Next** |
+| **Neon** (built) | Reset a role's password, store the new one, name the copies that are now old | Good, and the first rotation that is real at the provider: the old password works until the reset is complete ([docs](https://neon.com/docs/reference/api/branches/reset-project-branch-role-password)) | **Next** |
 | **Vercel** deployments | Build without credentials, scan, deploy the finished output, wait for `PROMOTED` | Good. `READY` is not enough: it does not mean that production serves the deployment ([docs](https://vercel.com/docs/rest-api/deployments/create-a-new-deployment)). Uploading a finished build is documented only for their CLI, which would have to be pinned like `gh` | **Next** |
 | **Supabase** (built) | Set Edge Function secrets | Good. A token can be limited to `edge_functions_secrets_write` ([docs](https://supabase.com/docs/reference/api/v1-bulk-create-secrets)) | **Next** |
 | Cloudflare token roll | Replace a token at Cloudflare and in the vault in one step | Possible: `PUT …/tokens/{id}/value` returns the new value ([docs](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/subresources/value/)). It needs a token that may change tokens, which is worth more than the one it protects | Owner only, after Neon |
@@ -63,6 +64,47 @@ the provider. A copy somebody made by hand is unknown to it.
    Vaultly's copy, and says so. With Neon, "rotated" would mean rotated.
 4. **Vercel deployments** complete a provider whose users already have Vaultly rules.
 5. **Supabase** has the narrowest token of all candidates.
+
+## How the Neon rotation works
+
+Read on 25 December 2026 in Neon's documentation; nothing was tried with a real account.
+
+- `POST /api/v2/projects/{project}/branches/{branch}/roles/{role}/reset_password` answers
+  with `role.password` and a list of `operations`. The old password is valid until the
+  last operation has finished
+  ([docs](https://neon.com/docs/reference/api/branches/reset-project-branch-role-password)).
+  Statuses are `scheduling`, `running`, `finished`, `failed`, `cancelling`, `cancelled` and
+  `skipped` ([docs](https://neon.com/docs/reference/api/key-concepts)), read with
+  `GET …/operations/{id}`
+  ([docs](https://neon.com/docs/reference/api/operations/get-project-operation)).
+- `423` and `503` are safe to send again. After any other failure of a POST the change may
+  have happened, so Vaultly sends it once.
+- `GET …/reveal_password` returns the present password, or `412` when the project does not
+  store passwords
+  ([docs](https://neon.com/docs/reference/api/branches/get-project-branch-role-password)).
+- A project-scoped key reaches one project, and only an organization's administrator can
+  create one ([docs](https://neon.com/docs/manage/api-keys)).
+
+**Losing access is the risk.** For a moment Vaultly has the only copy of the new password.
+
+| When | What Vaultly does |
+|---|---|
+| Before the reset | Reads the branch's endpoints with the key, compares every stored address with the role and the branch, writes the vault and its history once, and only then uses up the approval |
+| Right after the answer | Stores the password, in all named credentials with one write and up to four attempts, before it asks Neon for anything else |
+| The answer is lost | Reads the password back. A new one is stored and reported as `unverified`. Otherwise the receipt says `unknown` and `check_first` |
+| The vault fails after the reset | Reports an error, a receipt with `failed` and `check_first`, and an audit entry `changed_at_provider_not_stored` |
+
+In the last two cases the way back is the same call again: the API key is still in the
+vault, and a new reset needs neither the old nor the lost password. The database refuses
+connections until then. If the process is killed between the answer and the write, the log
+shows a start without an outcome (`unknown`), and the same applies.
+
+**A permission of its own.** No existing operation fits. `cf_write` is about Cloudflare,
+and policies already grant it for that. `secret_sync` sends a value out under a rule for one
+copy, and nothing at the other end is changed by it except the copy. `write` is a default
+for agents and changes only the vault. `provider_rotate` is therefore new, and a grant
+counts only when it names the role, because one `NEON_API_KEY` often reaches every
+database of a company. So `*` in an old policy does not include it either.
 
 ## A shared interface
 

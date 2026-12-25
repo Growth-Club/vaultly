@@ -38,6 +38,7 @@ mod operations;
 pub mod pages;
 pub mod preflight;
 pub mod project;
+pub mod rotation;
 pub mod scan;
 pub mod traps;
 
@@ -63,6 +64,7 @@ const CF_CREDENTIAL_KEYS: &[&str] = &[
 pub fn credential_issuer(key: &str) -> Option<&'static str> {
     match key {
         "VERCEL_TOKEN" => Some("Vercel"),
+        rotation::NEON_KEY => Some("Neon"),
         _ if CF_CREDENTIAL_KEYS.contains(&key) => Some("Cloudflare"),
         _ => copies::Service::of_token(key).map(copies::Service::name),
     }
@@ -532,7 +534,8 @@ pub struct VaultEngine {
     pub cf_base: String,
     /// Vercel API base URL. Overridable for tests.
     pub vercel_base: String,
-    /// Replaces the host of every [`copies::Service`]. Only for tests.
+    /// Replaces the host of every [`copies::Service`] and of Neon. Only for
+    /// tests.
     copy_base: Option<String>,
     /// Owner-configured extra directories searched for credential-receiving
     /// executables after the fixed system directories (`VAULTLY_TRUSTED_PATH`).

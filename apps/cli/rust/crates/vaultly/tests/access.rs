@@ -750,3 +750,57 @@ async fn pages_bindings_are_listed_without_values() {
         assert!(!out.contains("marker-plain-text"), "{out}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_password_is_rotated_at_neon_for_one_named_role() {
+    use vaultly_core::sandbox::NEON_NEW_PASSWORD;
+    let acme = Acme::new().await;
+    let role = "neon:acme-orders-12345678/br-acme-main-87654321/orders_owner";
+    let rotate = [
+        "rotate",
+        "acme-production",
+        "ORDERS_DATABASE_URL",
+        "--at-provider",
+        role,
+        "--json",
+    ];
+    let quiet = |ran: Ran| {
+        assert!(!ran.stdout.contains(NEON_NEW_PASSWORD), "{}", ran.stdout);
+        assert!(!ran.stderr.contains(NEON_NEW_PASSWORD), "{}", ran.stderr);
+        ran
+    };
+    let refused = acme.agent(&rotate).exits(1).json();
+    assert_eq!(refused["code"], "policy_denied", "{refused}");
+    // A request for exactly this command can be filed.
+    let id = acme.request(&rotate);
+    acme.owner(&["approvals", "show", &id])
+        .ok()
+        .says("Resets the password of neon:")
+        .says("ORDERS_DATABASE_URL");
+
+    let grant = |target: &[&str]| {
+        let start = ["policy", "grant", "cli-agent", "--op", "provider_rotate"];
+        let vault = ["--vault", "acme-production"];
+        acme.owner(&[&start[..], &vault, target].concat())
+    };
+    grant(&[]).exits(2).says("--target");
+    grant(&["--target", "acme-web"]).exits(2).says("neon:");
+    grant(&["--target", role]).ok();
+    let done = quiet(acme.agent(&rotate)).ok().json();
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["replaced"][0], "ORDERS_DATABASE_URL", "{done}");
+    assert_eq!(done["receipt"]["operation"], "provider_rotate", "{done}");
+    let other_role = role.replace("orders_owner", "neondb_owner");
+    let mut elsewhere = rotate;
+    elsewhere[4] = &other_role;
+    acme.agent(&elsewhere).exits(1);
+    assert_eq!(acme.ws.cloud.account().neon.resets, 1);
+
+    // Neon is slow: not finished is not success.
+    acme.ws.cloud.account().neon.statuses = vec!["running"];
+    let slow = quiet(acme.owner(&rotate[..5])).exits(3);
+    slow.says("still applying").says("vaultly receipts show");
+    // A random value and a provider's own do not mix.
+    acme.agent(&[&rotate[..], &["--length", "40"]].concat())
+        .exits(2);
+}
