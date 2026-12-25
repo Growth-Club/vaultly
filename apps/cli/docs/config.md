@@ -127,8 +127,9 @@ refusal is audited as a `DENY` entry; the owner is never affected.
 The built-in default (`*`) allows `list`, `read_keys`, `write`, `delete`
 and `cf_api` (read-only Cloudflare API calls). These need an explicit grant:
 `deploy` (target adoption, preflight and deploy), `cf_write` (Worker secret set/delete, DNS upsert/delete),
-`run` (maintenance `exec`), `export_encrypted` and
-`github_sync`/`secret_sync`. (`delete_vault` is a valid name too, for deny
+`run` (maintenance `exec`), `export_encrypted`, `github_sync`/`secret_sync` and
+`provider_rotate`, which counts only in a `scoped_grants` entry whose `targets`
+name the role (`neon:<project>/<branch>/<role>`). (`delete_vault` is a valid name too, for deny
 rules, but no agent tool or command deletes a vault.)
 
 ```bash

@@ -50,7 +50,7 @@ runs as another OS user, offers the tool.
 | `cf_d1_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_D1`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
 | `cf_r2_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_R2`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
 | `cf_kv_list` | Cloudflare discovery | `cf_api` | yes | no | uses internally | `CF_KV`, `CF_API` | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `credential_expired` | yes |
-| `cf_secrets` | Cloudflare changes | `cf_api`, `cf_write` | without `cf_write` | yes | accepts, never returns | `CF_SECRETS`, `CF_API` | `cloudflare_error`, `cf_credentials`, `credential_expired`, `required_field`, `unknown_secret_action` | yes |
+| `cf_secrets` | Provider changes | `cf_api`, `cf_write` | without `cf_write` | yes | accepts, never returns | `CF_SECRETS`, `CF_API` | `cloudflare_error`, `cf_credentials`, `credential_expired`, `required_field`, `unknown_secret_action` | yes |
 | `deploy_targets` | Deployment | - | yes | no | names only | `MCP_TARGETS` | - | yes |
 | `deploy_target_adopt` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_ADOPT_REQUEST`, `TARGET_ADOPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
 | `deploy_target_preflight` | Deployment | `deploy`, `cf_api` | no | no | uses internally | `TARGET_PREFLIGHT` | `preflight_incomplete`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
@@ -59,6 +59,7 @@ runs as another OS user, offers the tool.
 | `github_secret_sync` | Outbound sync | `github_sync` | no | yes | uses internally | `GITHUB_SYNC`, `GITHUB_SYNC_RESULT`, `RECEIPT` | `command_failed`, `command_spawn`, `secret_not_found`, `credential_expired` | yes |
 | `vercel_env_sync` | Outbound sync | `secret_sync` | no | yes | uses internally | `VERCEL_SYNC`, `VERCEL_SYNC_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
 | `secret_copy` | Outbound sync | `secret_sync` | no | yes | uses internally | `SECRET_COPY`, `SECRET_COPY_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
+| `secret_rotate_provider` | Provider changes | `provider_rotate`, `write` | no | yes | generates, never returns | `PROVIDER_ROTATE`, `PROVIDER_ROTATE_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired`, `io` | yes |
 
 Every tool can also return: `policy_denied`, `rate_limit`, `locked`, `session_expired`, `stale_key`, `invalid_request`, `invalid_vault_name`, `store_busy`, `integrity_violation`, `audit`, `redaction_unavailable`.
 

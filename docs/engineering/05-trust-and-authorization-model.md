@@ -82,7 +82,7 @@ description next to it.
   next step. Uses and revocations are in the audit log, so an older copy of the
   approvals file does not bring an approval back.
 - **What it can cover**: `deploy`, `run`, `cf_write` for Worker secrets,
-  `github_sync`, `secret_sync` and `export_encrypted`. Never reading a value, deleting a
+  `github_sync`, `secret_sync`, `provider_rotate` and `export_encrypted`. Never reading a value, deleting a
   vault or administration.
 
 Two decisions behind this:

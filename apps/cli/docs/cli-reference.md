@@ -227,6 +227,7 @@ vault.
 | `vaultly export <VAULT> <FILE> [--encrypted] [--force]` | Plaintext export (owner only) or an encrypted portable blob; refuses an existing file unless `--force` |
 | `vaultly generate [-l N] [-s]` (alias `gen`) | Print a fresh random value (16–4096 characters) in any mode; it is not stored. Agents should use `vault_generate`/`vault_rotate`, which never return the value |
 | `vaultly rotate <VAULT> <KEY>` / `--expired` | Replace an existing credential without displaying it. Changes only Vaultly's copy, not the credential at its provider. Never creates a key unless `--create`; the old value goes to history; the credential keeps its lifetime unless `--ttl`/`--expires`/`--no-expiry` |
+| `vaultly rotate <VAULT> <KEY> --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>` `[--also KEY]` `[--json]` | Reset the password at Neon and store the new one. See [below](#rotation-at-neon) |
 | `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle / restore it (restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. On a new machine, restore into an empty store with the backup's password; no `init` first. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
 | `vaultly backup --check <FILE>` | Open a backup with its password and count what it holds, without restoring it. See [recovery.md](recovery.md) |
 | `vaultly trash list [VAULT]` / `trash restore <VAULT> [KEY]` / `trash purge <VAULT>` | List, bring back or finally delete what `delete` removed. Without a key, `restore` brings back a whole deleted vault |
@@ -306,6 +307,45 @@ on protected branches and tags get it. GitLab refuses to mask a value that is
 shorter than 8 characters or has several lines; create such a variable there
 first. An existing variable keeps its settings. These copies were tested against
 a simulated service, not with a real account.
+
+### Rotation at Neon
+
+```bash
+vaultly rotate <VAULT> DATABASE_URL --also DIRECT_URL --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>
+vaultly policy grant cli-agent --op provider_rotate --vault <VAULT> --target neon:<PROJECT>/<BRANCH>/<ROLE>
+```
+
+Neon makes a new password for the role, and Vaultly stores it without showing
+it. `<PROJECT>` and `<BRANCH>` are ids, such as `quiet-forest-12345678` and
+`br-cool-sun-87654321`. The vault needs a `NEON_API_KEY`; a
+[project-scoped key](https://neon.com/docs/manage/api-keys) is enough and
+reaches no other project.
+
+Name every credential that holds the password, with `--also` for the second and
+later ones. In an address such as `postgresql://user:password@host/db` only the
+password changes. Any other value is taken for the password itself, so Vaultly
+cannot check that it belongs to this role. Before anything changes, it checks
+that each address does, and that the vault can be written.
+
+The old password stops working and open connections are dropped. Vaultly then
+lists the copies that are older than the vault. Copy those again, and restart
+what reads the address.
+
+The command exits with 0 when Neon has applied the password, with 3 when it was
+still working on it after a minute, and with 1 otherwise. An error says whether
+Neon changed the password:
+
+- *Nothing was changed*: correct the cause and run it again.
+- *The answer was lost*, or *the vault could not store the new one*: the vault
+  has the old password, and it may no longer work. Run the same command again.
+  It sets another new password and stores it; the lost one is not needed.
+
+*Not confirmed* is no error, but also exits with 1: a password is stored, and
+Vaultly could not make sure that it is the one that works. Test the connection.
+The previous value is in the history.
+
+An agent needs an approval, or a grant that names the role as above. This was
+tested against a simulated Neon, not with a real account.
 
 A vault that starts with `cf-` holds Cloudflare credentials. For a deployment
 the account and project come from the registered target, never from an agent's
@@ -618,7 +658,7 @@ Generated from the program. `vaultly <command> --help` lists the options.
 | `vaultly version` | Print version and exit |
 | `vaultly completions` | Generate or install shell completions for vaultly |
 | `vaultly generate` | Generate a random secret |
-| `vaultly rotate` | Rotate an existing secret in place (overwrite with a new random value), or rotate every expired secret with --expired. The secret keeps its lifetime unless --ttl/--expires/--no-expiry says otherwise (agent-safe: never prints values) |
+| `vaultly rotate` | Rotate an existing secret in place (overwrite with a new random value), or rotate every expired secret with --expired. The secret keeps its lifetime unless --ttl/--expires/--no-expiry says otherwise (agent-safe: never prints values). With --at-provider, the provider resets the password and Vaultly stores the new one |
 | `vaultly inspect` | Show metadata about a vault (never secret values) |
 | `vaultly export` | Export all secrets from a vault to a file (blocked in agent mode) |
 | `vaultly stats` | Show aggregated usage stats (vault/key counts, meta only) |

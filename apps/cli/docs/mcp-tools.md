@@ -1,6 +1,6 @@
 # Vaultly MCP tools
 
-`vaultly mcp` serves 44 tools over stdio. They let an agent use credentials
+`vaultly mcp` serves 45 tools over stdio. They let an agent use credentials
 through approved operations. No tool returns a stored credential, the master
 password, or any part of either.
 
@@ -19,9 +19,10 @@ configuration. Nothing a client sends can change it.
 
 1. **Default.** Without an owner policy an agent may `list`, `read_keys`,
    `write`, `delete` and use the read-only `cf_api`.
-2. **Grants.** `deploy`, `cf_write`, `run`, `export_encrypted`, `github_sync`
-   and `secret_sync` need an owner grant. A grant can cover every vault, one
-   vault or one deployment target, and can end after a set time.
+2. **Grants.** `deploy`, `cf_write`, `run`, `export_encrypted`, `github_sync`,
+   `secret_sync` and `provider_rotate` need an owner grant. A grant can cover
+   every vault, one vault or one deployment target, and can end after a set
+   time. A grant for `provider_rotate` has to name the role.
 3. **Approvals.** Without a grant, an agent can ask for one call with
    `approval_request`. The owner decides with `vaultly approvals`. An approval
    covers exactly the call it shows. It works once, or for a time the owner
@@ -99,11 +100,12 @@ only narrow them.
 | `cf_r2_list` | List R2 buckets by name. | `cf_api` (default) | nothing |
 | `cf_kv_list` | List Workers KV namespaces: titles and ids. | `cf_api` (default) | nothing |
 
-### Cloudflare changes
+### Provider changes
 
 | Tool | What it does | Permission | Changes |
 |---|---|---|---|
 | `cf_secrets` | List the secret names of one Worker, or set or delete one. A value you set is never returned, and Cloudflare cannot give the old one back. | `cf_api` (default), `cf_write` for set and delete; or one approval | the provider, can remove or replace |
+| `secret_rotate_provider` *(unreleased)* | Reset the password of a Neon role and store the new one, with the NEON_API_KEY of the same vault. Name every credential that holds this password: a Postgres address keeps the rest, any other value is the password itself. The old password stops working and open connections drop. The value is never returned. | `provider_rotate`, `write` for storing the new password; or one approval | the provider, can remove or replace |
 
 ### Deployment
 
@@ -147,7 +149,7 @@ deletions. `receipt_list` shows them later. A receipt has one of these states:
 | `unverified` | It ran, but part of the result could not be checked. The receipt names that part |
 | `failed` | It did not complete. The receipt says whether the provider may already have changed something |
 | `denied` | Policy refused it, and nothing ran |
-| `unknown` | The log shows a start and no outcome: the process ended early or is still running |
+| `unknown` | The log shows a start and no outcome: the process ended early or is still running. Or the provider's answer was lost, and Vaultly could not find out what it did |
 
 `verification` says what the state rests on: `confirmed` (read back from the
 provider), `accepted` (the provider acknowledged a write it never shows again,
@@ -160,7 +162,7 @@ such as a secret), `partial`, `pending`, `exit_code_only` (a script ended with
   inside Vaultly, for a caller who must not see them. A value an agent passes
   to `vault_add` or `cf_secrets` is known to that agent by definition.
 - `vault_rotate` replaces Vaultly's copy. It does not change the credential at
-  the provider that issued it. Vaultly cannot rotate anything upstream.
+  the provider that issued it. `secret_rotate_provider` does, at Neon.
 - An expiry is `ttlSeconds` (a non-negative whole number) or `expiresAt`
   (RFC 3339), never both. A rotated credential keeps its lifetime unless the
   call passes a new one. Expired credentials are refused where Vaultly uses
@@ -226,6 +228,28 @@ or an approval for it. `vercel_env_sync` needs an explicit `target`; there is no
 default, so nothing reaches production by omission. `vaultly sync status` shows
 which copies are older than the credential in the vault.
 
+## Rotation at the provider
+
+`secret_rotate_provider` resets the password of a Neon role with the
+`NEON_API_KEY` of the same vault and stores the new one. `keys` names every
+credential that holds this password. In a Postgres address only the password
+changes; any other value is replaced as a whole. An address that belongs to
+another role or branch is refused before anything changes.
+
+- **Permission.** An approval for the exact role and credentials, or a grant
+  that names the role:
+  `vaultly policy grant <agent> --op provider_rotate --vault … --target neon:<project>/<branch>/<role>`.
+  With a grant the agent also needs `write` in the vault, which is a default.
+- **What to do afterwards.** `outdatedCopies` lists copies at other services
+  that have the old password: copy the credential again. `stillOld` lists other
+  credentials of the vault that contain it.
+- **`submitted`**: the vault has the new password, and Neon is still applying
+  it. Until then the old one works.
+- **An error with `retry: check_first`** says what Neon did. The password may
+  have changed while the vault has the old one. Report it at once: the same
+  rotation, run again, sets another password and stores it. A used approval
+  does not cover that second run.
+
 ## Session
 
 The owner unlocks Vaultly once through the operating system's credential store
@@ -283,7 +307,7 @@ step.
 | `store_busy`, `backup_conflict`, `recovery_pending`, `invalid_store_dir` | Store lock, restore and directory state |
 | `integrity_violation` | A vault, history or trash file is older than the store's seal records, or a removed file reappeared. Stop and report it; only the owner can inspect it (`vaultly integrity`) |
 | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `unknown_secret_action` | Cloudflare request or credential problems |
-| `provider_error` | Vercel, GitLab, Render, Supabase or another provider failed |
+| `provider_error` | Vercel, GitLab, Render, Supabase, Neon or another provider failed |
 | `command_spawn`, `command_failed` | A deploy or maintenance program could not start or exited non-zero (its output is scrubbed) |
 | `preflight_incomplete` | Preflight could not check everything. Do not read it as "nothing pending" |
 | `redaction_unavailable` | The response was withheld because a vault could not be read to check it for credentials |

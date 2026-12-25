@@ -46,6 +46,7 @@ const TOOL_PREFIXES: &[&str] = &[
     "github_secret",
     "vercel_env",
     "secret_copy",
+    "secret_rotate",
 ];
 
 fn root() -> PathBuf {

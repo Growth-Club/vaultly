@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use vaultly_core::capability::{find, Capability, Effect, CAPABILITIES};
 use vaultly_core::engine::ApprovalRequested;
-use vaultly_core::policy::{AgentPolicy, Operation, SyncRule, MCP_AGENT};
+use vaultly_core::policy::{AgentPolicy, Operation, ScopedGrant, SyncRule, MCP_AGENT};
 use vaultly_core::sandbox::{example_arguments, secret_values, Workspace, PRODUCTION};
 use vaultly_core::{AllowedOperations, CallerContext};
 
@@ -78,7 +78,7 @@ impl Bench {
     }
 
     /// Give the MCP agent exactly `operations` on every vault, with rules
-    /// for the example copies.
+    /// for the example copies and the role of the example rotation.
     fn allow(&mut self, operations: Vec<Operation>) {
         let rule = |destination: &str, environment: Option<&str>| SyncRule {
             vault: PRODUCTION.into(),
@@ -88,9 +88,22 @@ impl Bench {
             environment: environment.map(Into::into),
             team: None,
         };
+        let role = example_arguments("secret_rotate_provider")["role"].clone();
+        let grant = ScopedGrant {
+            operation: Operation::ProviderRotate,
+            vault: PRODUCTION.into(),
+            targets: vec![role.as_str().unwrap().into()],
+            expires_at: None,
+        };
+        let scoped_grants = operations
+            .contains(&grant.operation)
+            .then_some(grant)
+            .into_iter()
+            .collect();
         self.ws.engine.set_agent_policies([AgentPolicy {
             name: MCP_AGENT.into(),
             allowed_operations: AllowedOperations::List(operations),
+            scoped_grants,
             sync_rules: vec![
                 rule("acme/web", None),
                 rule("acme", Some("preview")),
@@ -427,9 +440,11 @@ async fn rotation_leaves_provider_credentials_to_their_provider() {
         "value": "fake-vercel-replacement", "expiresAt": "2026-01-01T00:00:00Z",
     });
     bench.call("vault_add", &expired).await;
-    let one = json!({ "vaultName": PRODUCTION, "key": "VERCEL_TOKEN" });
-    let refused = bench.call("vault_rotate", &one).await;
-    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    for key in ["VERCEL_TOKEN", "GITLAB_TOKEN", "NEON_API_KEY"] {
+        let one = json!({ "vaultName": PRODUCTION, "key": key });
+        let refused = bench.call("vault_rotate", &one).await;
+        assert_eq!(refused["code"], "invalid_request", "{refused}");
+    }
     let all = json!({ "vaultName": PRODUCTION, "expired": true, "ttlSeconds": 86400 });
     let result = &bench.call("vault_rotate", &all).await["structuredContent"];
     assert_eq!(result["replaced"], json!(["SENTRY_AUTH_TOKEN"]), "{result}");

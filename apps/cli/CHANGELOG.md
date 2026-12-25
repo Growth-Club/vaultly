@@ -16,11 +16,25 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   (`gitlab:acme/web`), so none fits a project of the same name elsewhere. A new
   GitLab variable is protected, masked and hidden; an existing one keeps its
   settings. Tested against a simulated service only.
+- **Rotation at Neon.** `vaultly rotate <VAULT> <KEY> --at-provider
+  neon:<project>/<branch>/<role>` and the tool `secret_rotate_provider` reset
+  the password of a Neon role and store the new one, in connection addresses
+  and as a plain password. The result says which copies and which other
+  credentials of the vault still have the old one. An agent needs an approval,
+  or the new operation `provider_rotate` granted for exactly this role; `*` and
+  a grant for a whole vault do not count. When Neon's answer is lost, Vaultly
+  reads the password back, or reports the outcome as `unknown`. Tested against
+  a simulated Neon only.
 - **`vaultly scan`** finds stored values that lie in plain text in a project,
   for example in an old `.env` or in the address of a Git remote. It names the
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+
+### Changed
+
+- `vaultly rotate` and `vault_rotate` refuse `NEON_API_KEY`, which Vaultly now
+  uses itself.
 
 ## [1.3.0] - 2026-12-25
 

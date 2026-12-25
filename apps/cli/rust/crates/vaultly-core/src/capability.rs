@@ -63,7 +63,7 @@ impl Category {
             Category::Recovery => "Recovery",
             Category::Administrative => "Session, approvals and labels",
             Category::ProviderRead => "Cloudflare discovery",
-            Category::ProviderWrite => "Cloudflare changes",
+            Category::ProviderWrite => "Provider changes",
             Category::Deployment => "Deployment",
             Category::Maintenance => "Maintenance",
             Category::OutboundSync => "Outbound sync",
@@ -162,8 +162,9 @@ impl Capability {
     pub fn agent_description(&self) -> String {
         let default = default_agent_operations();
         let missing = |op: &Operation| !default.contains(op);
-        let rule = match self.category {
-            Category::OutboundSync => " and a rule for this exact copy",
+        let rule = match (self.category, self.operation) {
+            (Category::OutboundSync, _) => " and a rule for this exact copy",
+            (_, Some(op)) if op.needs_named_target() => " for this exact role",
             _ => "",
         };
         let mut needs = Vec::new();
@@ -299,7 +300,7 @@ pub const ERROR_CODES: &[(&[&str], &str)] = &[
     ),
     (
         &["provider_error"],
-        "Vercel, GitLab, Render, Supabase or another provider failed",
+        "Vercel, GitLab, Render, Supabase, Neon or another provider failed",
     ),
     (
         &["command_spawn", "command_failed"],
@@ -1438,6 +1439,47 @@ pub static CAPABILITIES: &[Capability] = &[
             )
         },
         ..COPIES_OUT
+    },
+    // ─── Rotation at a provider ───────────────────────────
+    Capability {
+        tool: "secret_rotate_provider",
+        title: "Rotate a database password at Neon",
+        description: "Reset the password of a Neon role and store the new one, with the NEON_API_KEY of the same vault. Name every credential that holds this password: a Postgres address keeps the rest, any other value is the password itself. The old password stops working and open connections drop. The value is never returned.",
+        category: Category::ProviderWrite,
+        operation: Some(Operation::ProviderRotate),
+        also: &[("storing the new password", Operation::Write)],
+        effect: Effect::Provider,
+        destructive: true,
+        idempotent: false,
+        contacts_provider: true,
+        approvable: true,
+        credentials: CredentialHandling::Generated,
+        audit: &["PROVIDER_ROTATE", "PROVIDER_ROTATE_RESULT", "RECEIPT"],
+        errors: &["provider_error", "secret_not_found", "credential_expired", "io"],
+        since: UNRELEASED,
+        input: || {
+            object(
+                &[
+                    vault(),
+                    ("role", text("neon:<project id>/<branch id>/<role name>")),
+                    ("keys", list(text("Name of a stored credential with this password"))),
+                ],
+                &[],
+            )
+        },
+        output: || {
+            object(
+                &[
+                    ("vault", string()),
+                    ("role", string()),
+                    ("replaced", list(string())),
+                    ("changedAtProvider", flag()),
+                    ("stillOld", list(string())),
+                    ("outdatedCopies", list(any_object())),
+                ],
+                &[("receipt", any_object())],
+            )
+        },
     },
 ];
 
