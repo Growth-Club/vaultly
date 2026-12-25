@@ -1,4 +1,3 @@
-import { History } from "lucide-react";
 import PageHead from "@/components/PageHead";
 import { REPO_URL, pageMetadata } from "@/lib/site";
 
@@ -36,21 +35,19 @@ const entries = [
 export default function Changelog() {
   return (
     <>
-      <PageHead eyebrow={<><History size={17} aria-hidden="true" />Changelog</>} title="Changelog" intro="Release notes and updates." />
-      <div className="guide-paper">
-        <div className="frame page-body narrow">
-          {entries.map((e) => (
-            <article key={e.ver} className="paper-card">
-              <p className="card-meta">
-                <span className="version-tag">{e.ver}</span>
-                {e.date && <time dateTime={e.date}>{e.date}</time>}
-              </p>
-              <h2>{e.title}</h2>
-              <p>{e.desc}</p>
-              <a className="text-link" href={e.href}>{e.date ? `${e.ver} release notes` : "Full changelog"}</a>
-            </article>
-          ))}
-        </div>
+      <PageHead title="Changelog" intro="Release notes and updates." />
+      <div className="frame page-body narrow">
+        {entries.map((e) => (
+          <article key={e.ver} className="card">
+            <p className="card-meta">
+              <span className="version-tag">{e.ver}</span>
+              {e.date && <time dateTime={e.date}>{e.date}</time>}
+            </p>
+            <h2>{e.title}</h2>
+            <p>{e.desc}</p>
+            <a className="text-link" href={e.href}>{e.date ? `${e.ver} release notes` : "Full changelog"}</a>
+          </article>
+        ))}
       </div>
     </>
   );

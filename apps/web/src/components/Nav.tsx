@@ -1,6 +1,6 @@
-import Image from "next/image";
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import Logo from "./Logo";
+import ThemeToggle from "./ThemeToggle";
 
 function GitHubMark({ size = 17 }: { size?: number }) {
   return (
@@ -15,24 +15,22 @@ export default function Nav() {
     <header className="site-header">
       <nav aria-label="Main navigation" className="site-nav frame">
         <Link className="wordmark" href="/">
-          <Image src="/logo.svg" width={34} height={34} alt="" />
+          <Logo />
           <span>Vaultly</span>
-          <span className="wordmark-tag">100% open source</span>
         </Link>
         <div className="nav-links">
           <Link href="/docs/">CLI</Link>
           <Link href="/self-hosted/">Platform</Link>
-          <Link className="wide-link" href="/security/">Security</Link>
-          <Link className="wide-link" href="/pricing/">Pricing</Link>
-          <Link className="agents-link" href="/agents/">Agents</Link>
+          <Link href="/security/">Security</Link>
+          <Link href="/pricing/">Pricing</Link>
+          <Link href="/agents/">Agents</Link>
           <a className="nav-github" href="https://github.com/Growth-Club/vaultly" aria-label="Vaultly on GitHub">
-            <GitHubMark />
-            <span>GitHub</span>
+            <GitHubMark size={19} />
           </a>
-          <Link className="nav-cta" href="/docs/">
-            Install
-            <ArrowUpRight size={16} aria-hidden="true" />
-          </Link>
+        </div>
+        <div className="nav-actions">
+          <ThemeToggle />
+          <Link className="nav-cta" href="/docs/">Install</Link>
         </div>
       </nav>
     </header>

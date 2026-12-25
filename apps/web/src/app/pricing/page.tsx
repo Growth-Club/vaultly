@@ -1,5 +1,4 @@
 import Link from "next/link";
-import { Tag } from "lucide-react";
 import PageHead from "@/components/PageHead";
 import { REPO_URL, pageMetadata } from "@/lib/site";
 
@@ -31,24 +30,22 @@ const tiers = [
 export default function Pricing() {
   return (
     <>
-      <PageHead eyebrow={<><Tag size={17} aria-hidden="true" />Pricing</>} title="Completely free, forever." intro="Vaultly costs nothing and always will: MIT-licensed end to end, with no paid tiers and nothing to buy. Anyone can run everything it ships on their own machine and infrastructure — no account, no vendor lock-in." />
-      <div className="guide-paper">
-        <div className="frame page-body">
-          <div className="card-grid">
-            {tiers.map((t) => (
-              <article key={t.name} className="paper-card">
-                <h2>{t.name}</h2>
-                <p className="price">{t.price}</p>
-                <p>{t.desc}</p>
-                <ul className={t.roadmap ? "plain-list" : "check-list"}>
-                  {t.items.map((i) => <li key={i}>{i}{t.roadmap && <span className="sr-only"> (not built)</span>}</li>)}
-                </ul>
-                {t.cta.href.startsWith("/")
-                  ? <Link className="text-link" href={t.cta.href}>{t.cta.label}</Link>
-                  : <a className="text-link" href={t.cta.href}>{t.cta.label}</a>}
-              </article>
-            ))}
-          </div>
+      <PageHead title="Completely free, forever." intro="Vaultly costs nothing and always will: MIT-licensed end to end, with no paid tiers and nothing to buy. Anyone can run everything it ships on their own machine and infrastructure — no account, no vendor lock-in." />
+      <div className="frame page-body">
+        <div className="card-grid">
+          {tiers.map((t) => (
+            <article key={t.name} className="card">
+              <h2>{t.name}</h2>
+              <p className="price">{t.price}</p>
+              <p>{t.desc}</p>
+              <ul className={t.roadmap ? "plain-list" : "check-list"}>
+                {t.items.map((i) => <li key={i}>{i}{t.roadmap && <span className="sr-only"> (not built)</span>}</li>)}
+              </ul>
+              {t.cta.href.startsWith("/")
+                ? <Link className="text-link" href={t.cta.href}>{t.cta.label}</Link>
+                : <a className="text-link" href={t.cta.href}>{t.cta.label}</a>}
+            </article>
+          ))}
         </div>
       </div>
     </>

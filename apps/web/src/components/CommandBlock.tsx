@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { Copy, Check, Terminal } from "lucide-react";
+import { Copy, Check } from "lucide-react";
 
 export default function CommandBlock({ code, label = "Terminal" }: { code: string; label?: string }) {
   const codeRef = useRef<HTMLElement>(null);
@@ -25,7 +25,7 @@ export default function CommandBlock({ code, label = "Terminal" }: { code: strin
 
   return (
     <div className="command">
-      <div className="command-bar"><span><Terminal size={15} />{label}</span>
+      <div className="command-bar"><span>{label}</span>
         <button type="button" onClick={copy} aria-live="polite">
           {status === "Copied" ? <Check size={14} /> : <Copy size={14} />}{status}
         </button>

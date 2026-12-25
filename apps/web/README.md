@@ -29,7 +29,14 @@ to a `vX.Y.Z` tag at build time, and the build-from-source steps otherwise.
 - `src/app/not-found.tsx`: exported as `out/404.html`, which Pages serves for
   unknown paths.
 - `src/app/launch.css`: all site styles. `globals.css` only loads Tailwind's
-  reset and the font stacks.
+  reset and the font stacks. Every colour is a token with a light and a dark
+  value (`light-dark()`); check both themes when you add one.
+- `src/lib/theme.ts`, `src/components/ThemeToggle.tsx`: the page follows the
+  system theme. The button saves a choice in the browser, and a script in
+  `<head>` applies it before the first paint.
+- `src/components/Tiles.tsx`: the key-and-lock pattern. The homepage shows it
+  large, and every other page only as a strip. `Logo.tsx` and
+  `public/logo.svg` are the same drawing.
 - `public/_headers`: Cloudflare Pages response headers (CSP, HSTS, frame and
   permissions policy, and `noindex` for the `pages.dev` aliases). The CSP allows
   inline scripts and styles because the static export inlines its hydration

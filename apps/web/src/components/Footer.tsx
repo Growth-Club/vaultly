@@ -1,6 +1,6 @@
-import Image from "next/image";
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import Logo from "./Logo";
+import { TileStrip } from "./Tiles";
 
 const columns = [
   {
@@ -45,19 +45,14 @@ const columns = [
 export default function Footer() {
   return (
     <footer className="site-footer">
+      <TileStrip />
       <div className="frame footer-top">
         <div className="footer-brand">
           <Link className="wordmark" href="/">
-            <Image src="/logo.svg" width={34} height={34} alt="" />
+            <Logo />
             <span>Vaultly</span>
           </Link>
           <p>Vaultly lets AI agents work with your credentials without returning the values to them. Free forever and open source.</p>
-          <div className="footer-badges" aria-label="Project attributes">
-            <span>Completely free</span>
-            <span>100% open source</span>
-            <span>Self-hosted</span>
-            <span>Local-first</span>
-          </div>
         </div>
         <div className="footer-cols">
           {columns.map((column) => (
@@ -69,10 +64,7 @@ export default function Footer() {
                     {link.href.startsWith("/") ? (
                       <Link href={link.href}>{link.label}</Link>
                     ) : (
-                      <a href={link.href}>
-                        {link.label}
-                        <ArrowUpRight size={12} aria-hidden="true" />
-                      </a>
+                      <a href={link.href}>{link.label}</a>
                     )}
                   </li>
                 ))}

@@ -1,9 +1,18 @@
 import type { Metadata } from "next";
+import localFont from "next/font/local";
 import Nav from "@/components/Nav";
 import Footer from "@/components/Footer";
 import { HOME_DESCRIPTION, REPO_URL, SITE_URL, pageMetadata } from "@/lib/site";
+import { THEME_SCRIPT } from "@/lib/theme";
 import "./globals.css";
 import "./launch.css";
+
+// Served from this origin: the CSP allows no other font source.
+const albertSans = localFont({
+  src: "../../node_modules/@fontsource-variable/albert-sans/files/albert-sans-latin-wght-normal.woff2",
+  weight: "100 900",
+  variable: "--font-albert",
+});
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
@@ -36,8 +45,11 @@ const softwareSchema = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
-      <body className="launch">
+    <html lang="en" className={albertSans.variable} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
+      </head>
+      <body>
         <a className="skip-link" href="#main">Skip to content</a>
         <Nav />
         <main id="main" tabIndex={-1}>{children}</main>
