@@ -74,7 +74,9 @@ for file in "$name.tar.gz" "$name.sha256"; do
   if [[ -n "${VAULTLY_RELEASE_DIR:-}" ]]; then
     cp "$VAULTLY_RELEASE_DIR/$file" "$work/$file"
   else
+    # A connection that sends nothing for 15 seconds is given up and tried again.
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 15 --speed-limit 1 --speed-time 15 --retry 3 --retry-all-errors \
       "https://github.com/Growth-Club/vaultly/releases/download/$tag/$file" -o "$work/$file"
   fi
 done
