@@ -52,7 +52,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | Touch ID or polkit when a stored password is used | 1Password, KeyValet | Medium | Medium | P2 | After signing |
 | Team activity in the Platform | Infisical, Doppler | Medium for teams | Medium | P2 | Validate: [ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind) |
 | Moving in from Doppler, Infisical or Bitwarden | Infisical, Doppler | Medium at the start | None | - | Done by documentation: all three write `.env`, which `vaultly import --dry-run` reads ([commands](../../apps/cli/docs/cli-reference.md#moving-from-another-tool)) |
-| A software bill of materials for releases | gh, uv | Low to medium | Low | P2 | Together with ARM64 |
+| A software bill of materials for releases | gh, uv | Low to medium | Low | P2 | Built: a CycloneDX file for each platform, made from the lock file. The next release is its first real run |
 | Windows | Almost everybody | Medium | High: locks, file permissions, the credential store and process handling are Unix code | P3 | Defer until people ask; WSL works with the Linux build but was not tested |
 | Any HTTP API through a proxy | Agent Vault, Varlock, KeyValet | High for them | High | P3 | Left out: [ADR 3](06-proposed-architecture.md#adr-3-operations-not-a-proxy) |
 | Libraries for programs | All companies | Low for this product | High | P3 | Left out: [ADR 7](06-proposed-architecture.md#adr-7-no-sdk-for-now) |
@@ -83,6 +83,6 @@ scripts `vaultly deploy`.
 
 **P1, next.** An older C library for the build machine; signing for macOS.
 
-**P2, after talking to users.** Activity in the Platform, Touch ID, bill of materials.
+**P2, after talking to users.** Activity in the Platform, Touch ID.
 
 **P3, only on request.** Windows, libraries, editor extensions, named HTTP requests.

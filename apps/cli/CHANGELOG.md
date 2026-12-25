@@ -42,6 +42,13 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   `claimedRevision`). Workers and maintenance scripts stay refused
   ([limits](docs/threat-model.md#a-deployment-through-the-broker)). Tested against
   a simulated provider only. Both sides need this version.
+- **A short install command:** `curl -fsSL https://usevaultly.dev/install.sh | bash`
+  finds the newest release and runs its installer. Downloads that stall are given
+  up after 15 seconds and tried again.
+- **A bill of materials with each release.** `vaultly-<target>-vX.Y.Z.cdx.json`
+  lists the crates in the program for that platform with version, licence and
+  checksum, in the CycloneDX format, and has the same signed build provenance as
+  the archives.
 - **Approve on a phone.** `vaultly phone pair` pairs a phone with a one-time link,
   and `vaultly phone serve` serves a page that lists what agents ask for. You
   approve with a fingerprint, a face or the phone's code. The phone signs the
@@ -103,6 +110,9 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 - Through the broker, `approval_request` for a deploy or a script made the broker
   read files of the agent's repository as the user that owns the store. It now
   opens none, and refuses requests for tools it does not offer.
+- `vaultly mcp` listens for a request to stop before it reads the first message.
+  Until now one that came right at the start ended the process at once, without
+  the orderly shutdown.
 
 ## [1.3.0] - 2026-12-25
 
