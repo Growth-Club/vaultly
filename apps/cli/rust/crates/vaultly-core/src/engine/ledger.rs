@@ -165,11 +165,9 @@ impl VaultEngine {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
     use crate::engine::preflight::{Readiness, TargetPreflight};
     use crate::policy::Operation;
@@ -185,9 +183,7 @@ mod tests {
         // A stand-in, so that the tests do not depend on an installed npm.
         let programs = site.store.join("bin");
         std::fs::create_dir(&programs).unwrap();
-        let npm = programs.join("npm");
-        std::fs::write(&npm, "#!/bin/sh\necho applied\n").unwrap();
-        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::platform::testing::write_script(&programs.join("npm"), "echo applied");
         let provider = site.cloud.base_url().to_string();
         site.engine
             .use_fake_provider(&provider, Some(programs))

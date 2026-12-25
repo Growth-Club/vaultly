@@ -33,11 +33,8 @@ impl Scratch {
             chrono::Utc::now().timestamp_subsec_nanos()
         );
         let dir = std::env::temp_dir().join(name);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         // Fails if anything has that name already.
-        builder.create(&dir)?;
+        vaultly_core::platform::create_private_dir(&dir)?;
         Ok(Scratch(dir))
     }
 }

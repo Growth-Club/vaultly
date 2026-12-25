@@ -2,7 +2,7 @@
 //! Rust port of src/index.ts (clap). All commands route through vaultly_core::VaultEngine
 //! for identical audit + policy + encryption behavior.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 /// Set once a signal is ending the process (see `stop_children_on_signal`).
@@ -66,6 +66,7 @@ use colored::Colorize;
 use serde_json::{Map, Value};
 use vaultly_core::keychain;
 use vaultly_core::master_password;
+use vaultly_core::platform;
 use vaultly_core::{CallerContext, DeploymentProvider, DeploymentTarget, VaultEngine, VaultError};
 
 mod access;
@@ -101,28 +102,14 @@ where
         .any(|a| a == "--value-stdin")
 }
 
-/// The process has a controlling terminal a person can type into.
-fn has_controlling_terminal() -> bool {
-    #[cfg(unix)]
-    {
-        std::fs::File::open("/dev/tty")
-            .map(|tty| tty.is_terminal())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
 /// An owner is at a terminal. Normally stdin must be that terminal; with
 /// `--value-stdin`, stdin carries the credential instead, so presence (and
 /// every confirmation prompt) uses the controlling terminal.
 fn owner_terminal_present() -> bool {
     static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PRESENT.get_or_init(|| {
-        std::io::stdin().is_terminal()
-            || (value_stdin_requested(std::env::args_os().skip(1)) && has_controlling_terminal())
+        platform::stdin_is_terminal()
+            || (value_stdin_requested(std::env::args_os().skip(1)) && platform::has_terminal())
     })
 }
 
@@ -560,7 +547,7 @@ enum ApprovalState {
 /// The store this process operates on, canonicalized when possible.
 fn approval_scope() -> String {
     let dir = vaultly_core::vault::VaultStore::new().dir().clone();
-    std::fs::canonicalize(&dir)
+    platform::canonicalize(&dir)
         .unwrap_or(dir)
         .to_string_lossy()
         .into_owned()
@@ -654,39 +641,29 @@ mod test_hooks {
 /// process, so without this the child would keep running with its injected
 /// credentials after the CLI is gone. Exits with the conventional status.
 fn stop_children_on_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        for (kind, code) in [
-            (SignalKind::interrupt(), 130),
-            (SignalKind::terminate(), 143),
-            (SignalKind::hangup(), 129),
-        ] {
-            match signal(kind) {
-                Ok(mut stream) => {
-                    tokio::spawn(async move {
-                        if stream.recv().await.is_some() {
-                            INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-                            let stopped = vaultly_core::engine::terminate_child_process_groups(
-                                std::time::Duration::from_secs(2),
-                            );
-                            if stopped > 0 {
-                                eprintln!(
-                                    "{} Interrupted; stopped {stopped} child process group(s).",
-                                    "✗".red()
-                                );
-                            }
-                            exit_now(code);
-                        }
-                    });
-                }
-                Err(e) => eprintln!(
-                    "{} Could not install a signal handler ({e}); an interrupted child may keep running.",
-                    "⚠".yellow()
-                ),
-            }
+    let mut signals = match platform::StopSignals::listen() {
+        Ok(signals) => signals,
+        Err(e) => {
+            eprintln!(
+                "{} Could not install a signal handler ({e}); an interrupted child may keep running.",
+                "⚠".yellow()
+            );
+            return;
         }
-    }
+    };
+    tokio::spawn(async move {
+        let code = signals.next().await;
+        INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let stopped =
+            vaultly_core::engine::terminate_child_process_groups(std::time::Duration::from_secs(2));
+        if stopped > 0 {
+            eprintln!(
+                "{} Interrupted; stopped {stopped} child process group(s).",
+                "✗".red()
+            );
+        }
+        exit_now(code);
+    });
 }
 
 fn engine() -> VaultEngine {
@@ -939,7 +916,6 @@ struct Cli {
     command: Option<Command>,
 }
 
-#[cfg(unix)]
 #[derive(Subcommand)]
 enum BrokerCommand {
     /// Serve MCP on a socket. Run it as the user that owns the store
@@ -965,7 +941,6 @@ enum BrokerCommand {
 #[derive(Subcommand)]
 enum Command {
     /// Browse local vault metadata and connected Platform status in a terminal
-    #[cfg(unix)]
     Tui,
     /// Initialize Vaultly with a master password
     Init,
@@ -1221,7 +1196,6 @@ enum Command {
         json: bool,
     },
     /// Experimental: serve agents that run as another OS user than the store's
-    #[cfg(unix)]
     Broker {
         #[command(subcommand)]
         sub: BrokerCommand,
@@ -2083,15 +2057,21 @@ fn quiet_broken_pipe() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         let message = panic.payload().downcast_ref::<String>();
-        if !message.is_some_and(|text| text.contains("Broken pipe")) {
+        if !message.is_some_and(|text| text.contains(platform::BROKEN_PIPE)) {
             report(panic);
         }
     }));
 }
 
+fn main() {
+    platform::run_main(run);
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     quiet_broken_pipe();
+    #[cfg(windows)] // Older consoles print color codes unless asked not to.
+    let _ = colored::control::set_virtual_terminal(true);
     // Before anything else: copy VAULTLY_MASTER_PASSWORD into a wiping buffer,
     // overwrite it in the environment block and unset it (so neither
     // /proc/<pid>/environ nor any child process can read it), and make the
@@ -2110,7 +2090,7 @@ async fn main() {
     let command = cli.command;
     #[cfg(unix)]
     let command = command.or_else(|| {
-        (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()).then_some(Command::Tui)
+        (platform::stdin_is_terminal() && platform::stdout_is_terminal()).then_some(Command::Tui)
     });
     match command {
         #[cfg(unix)]
@@ -2120,11 +2100,16 @@ async fn main() {
                 exit(1);
             }
         }
+        #[cfg(not(unix))]
+        Some(Command::Tui) => not_on_this_system(
+            "The full-screen interface",
+            "Use `vaultly status` and `vaultly approvals`.",
+        ),
         Some(Command::Init) => {
             // First run: no approval can exist before the store does, so an
             // owner at a terminal may initialize an empty store directly.
             let first_run = human_requested()
-                && std::io::stdin().is_terminal()
+                && platform::stdin_is_terminal()
                 && !VaultEngine::new(None).is_initialized();
             // An owner may reset a store whose password is forgotten, so no
             // password here: `cmd_init` asks for the typed store directory.
@@ -2157,7 +2142,7 @@ async fn main() {
                     value
                 }
                 None if value_stdin => read_value_stdin(),
-                None if std::io::stdin().is_terminal() => {
+                None if platform::stdin_is_terminal() => {
                     prompt::prompt_secret(&format!("Value for {vault_name}/{key}: "))
                 }
                 None => {
@@ -2471,6 +2456,11 @@ async fn main() {
         }) => reports::health(vault_name.as_deref(), all, json),
         #[cfg(unix)]
         Some(Command::Broker { sub }) => cmd_broker(sub).await,
+        #[cfg(not(unix))]
+        Some(Command::Broker { .. }) => not_on_this_system(
+            "The broker",
+            "It recognizes agents by a Unix socket and their user id.",
+        ),
         Some(Command::Demo { step }) => demo::demo(step).await,
         Some(Command::Project { sub }) => projects::project(sub),
         Some(Command::Scan { path, json }) => {
@@ -3467,25 +3457,11 @@ fn keep_deleted_vault_copy(
     source: &Path,
 ) -> std::io::Result<PathBuf> {
     let dir = store_dir.join("deleted-vaults");
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir)?;
+    platform::create_private_dir_all(&dir)?;
     let bytes = std::fs::read(source)?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
     let dest = dir.join(format!("{vault_name}.{stamp}.vault"));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&dest)?;
+    let mut file = platform::open_private(&dest, platform::Private::New)?;
     let written = file.write_all(&bytes).and_then(|()| file.sync_all());
     if let Err(e) = written {
         let _ = std::fs::remove_file(&dest);
@@ -3842,15 +3818,7 @@ fn load_import_entries(
 /// copy-on-write filesystems may keep earlier copies of the data.
 fn overwrite_and_remove(file: &str) -> std::result::Result<(), String> {
     use std::io::{Seek, SeekFrom};
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts
-        .open(file)
+    let mut f = platform::open_no_follow(std::fs::OpenOptions::new().write(true), Path::new(file))
         .map_err(|e| format!("cannot open it without following links: {e}"))?;
     let meta = f.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
@@ -4467,7 +4435,7 @@ fn cmd_target_add(
             exit(1);
         }
     };
-    let dir = match std::fs::canonicalize(project_dir) {
+    let dir = match platform::canonicalize(project_dir) {
         Ok(path) => path,
         Err(e) => {
             eprintln!("{} Invalid project directory: {}", "✗".red(), e);
@@ -5726,11 +5694,11 @@ fn cmd_keychain_store() {
 }
 
 /// Ask whether agents may unlock with a stored copy of the master password.
-/// Where any process of the same user can read that copy (Linux), the owner
+/// Where any process of the same user can read that copy, the owner
 /// sees a warning first: the answer is an explicit opt-in.
 fn confirm_auto_unlock() -> bool {
     if keychain::auto_unlock_requires_opt_in() {
-        eprintln!("{} {}", "⚠".yellow(), keychain::LINUX_SAME_USER_WARNING);
+        eprintln!("{} {}", "⚠".yellow(), keychain::SAME_USER_WARNING);
     }
     prompt::prompt_confirm(&format!(
         "Store the master password in {}, so that agents can unlock without it?",
@@ -5738,7 +5706,7 @@ fn confirm_auto_unlock() -> bool {
     ))
 }
 
-/// Persist the Linux opt-in after a successful store. Reports failure.
+/// Persist the opt-in after a successful store. Reports failure.
 fn record_auto_unlock_opt_in() -> bool {
     if !keychain::auto_unlock_requires_opt_in() {
         return true;
@@ -5834,7 +5802,7 @@ fn cmd_human_approve(minutes: u64) {
         );
         exit(1);
     }
-    if !std::io::stdin().is_terminal() && !test_hooks::non_tty_human_allowed() {
+    if !platform::stdin_is_terminal() && !test_hooks::non_tty_human_allowed() {
         eprintln!(
             "{} Owner approval requires an interactive terminal.",
             "✗".red()
@@ -6241,14 +6209,14 @@ fn cmd_status(json: bool) {
 
 // ─── export ─────────────────────────────────────────────────
 
-/// Write an export file that only its owner can read, and return the mode
-/// actually observed on the open file. The file is created with
-/// `O_CREAT|O_EXCL|O_NOFOLLOW` and mode 0600, and its owner and mode are
+/// Write an export file that only its owner can read, and return how the open
+/// file was found to be protected. It is created private and never through a
+/// link (see `platform::open_private`), and its owner and permissions are
 /// checked on the open handle before any byte is written. Without `force`
 /// an existing path (including a symlink) is refused; with `force` the data
 /// goes to a fresh temp file in the same directory that is then renamed over
 /// the target, so a failed write never destroys the existing file.
-fn write_export_file(path: &str, contents: &[u8], force: bool) -> std::io::Result<u32> {
+fn write_export_file(path: &str, contents: &[u8], force: bool) -> std::io::Result<&'static str> {
     let target = Path::new(path);
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -6270,45 +6238,15 @@ fn write_export_file(path: &str, contents: &[u8], force: bool) -> std::io::Resul
     } else {
         target.to_path_buf()
     };
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&create_path)?;
-    let result = (|| -> std::io::Result<u32> {
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let meta = file.metadata()?;
-            // SAFETY: geteuid has no preconditions.
-            let euid = unsafe { libc::geteuid() };
-            if meta.uid() != euid {
-                return Err(std::io::Error::other(
-                    "the new file is not owned by the current user",
-                ));
-            }
-            if meta.permissions().mode() & 0o777 != 0o600 {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            let mode = file.metadata()?.permissions().mode() & 0o777;
-            if mode != 0o600 {
-                return Err(std::io::Error::other(format!(
-                    "the new file has mode {mode:o}, not 600"
-                )));
-            }
-            mode
-        };
-        #[cfg(not(unix))]
-        let mode = 0o600;
+    let mut file = platform::open_private(&create_path, platform::Private::New)?;
+    let result = (|| -> std::io::Result<&'static str> {
+        let protection = platform::ensure_private(&file)?;
         file.write_all(contents)?;
         file.sync_all()?;
         if force {
             std::fs::rename(&create_path, target)?;
         }
-        Ok(mode)
+        Ok(protection)
     })();
     if result.is_err() {
         // Remove only the file this call created.
@@ -6317,9 +6255,9 @@ fn write_export_file(path: &str, contents: &[u8], force: bool) -> std::io::Resul
     result
 }
 
-fn export_write_or_exit(file: &str, contents: &[u8], force: bool) -> u32 {
+fn export_write_or_exit(file: &str, contents: &[u8], force: bool) -> &'static str {
     match write_export_file(file, contents, force) {
-        Ok(mode) => mode,
+        Ok(protection) => protection,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             eprintln!(
                 "{} '{}' already exists. Choose a new path, or pass --force to replace it.",
@@ -6390,14 +6328,14 @@ fn cmd_export(vault_name: &str, file: &str, force: bool) {
             ),
         }
     }
-    let mode = export_write_or_exit(file, out.as_bytes(), force);
+    let protection = export_write_or_exit(file, out.as_bytes(), force);
     println!(
-        "{} Exported {} secrets from '{}' to '{}' (mode {:04o})",
+        "{} Exported {} secrets from '{}' to '{}' ({})",
         "✓".green(),
         secrets.len(),
         vault_name,
         file,
-        mode
+        protection
     );
 }
 
@@ -6462,13 +6400,13 @@ fn cmd_export_encrypted(vault_name: &str, file: &str, force: bool) {
             exit(1);
         }
     };
-    let mode = export_write_or_exit(file, json.as_bytes(), force);
+    let protection = export_write_or_exit(file, json.as_bytes(), force);
     println!(
-        "{} Encrypted export of '{}' → '{}' (mode {:04o}, portable)",
+        "{} Encrypted export of '{}' → '{}' ({}, portable)",
         "✓".green(),
         vault_name,
         file,
-        mode
+        protection
     );
 }
 
@@ -6795,29 +6733,17 @@ fn write_platform_config(url: &str) -> Result<(), String> {
         .ok_or_else(|| "platform config has no parent directory".to_string())?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("failed to create platform config directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("failed to secure platform config directory: {e}"))?;
-    }
+    platform::restrict_dir(parent)
+        .map_err(|e| format!("failed to secure platform config directory: {e}"))?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let tmp = parent.join(format!(".platform.json.{}.{}", std::process::id(), nanos));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let body = serde_json::to_string_pretty(&serde_json::json!({ "url": url }))
         .map_err(|e| format!("failed to serialize platform config: {e}"))?;
     let result = (|| -> Result<(), String> {
-        let mut file = options
-            .open(&tmp)
+        let mut file = platform::open_private(&tmp, platform::Private::New)
             .map_err(|e| format!("failed to create platform config: {e}"))?;
         file.write_all(body.as_bytes())
             .map_err(|e| format!("failed to write platform config: {e}"))?;
@@ -7473,7 +7399,7 @@ fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        target = std::fs::canonicalize(&target)?;
+        target = platform::canonicalize(&target)?;
     }
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -7489,26 +7415,15 @@ fn write_private(path: &str, contents: &str) -> std::io::Result<()> {
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // `create_new` (O_CREAT|O_EXCL) never follows a symlink planted at
-        // the temp name: the open fails with EEXIST instead.
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
+    // A new file never follows a symlink planted at the temp name: opening it
+    // fails instead.
+    let mut f = platform::open_private(&tmp, platform::Private::New)?;
     let result = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
+        platform::restrict_file(&f)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, &target)?;
-        std::fs::File::open(&parent)?.sync_all()
+        platform::sync_dir(&parent)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -8737,6 +8652,13 @@ fn cmd_schedule_print(format: &str, vaults: &[String], at: &str, ttl: Option<u64
     }
 }
 
+/// Refuse a feature that only Unix has.
+#[cfg(not(unix))]
+fn not_on_this_system(what: &str, hint: &str) -> ! {
+    eprintln!("{} {what} does not run on Windows. {hint}", "✗".red());
+    exit(1);
+}
+
 #[cfg(unix)]
 async fn cmd_broker(command: BrokerCommand) -> ! {
     use vaultly_mcp::broker;
@@ -8944,52 +8866,49 @@ fn cmd_doctor(json: bool, fix: bool) {
         message: pw_source.into(),
     });
 
-    // 7. Isolation and permissions (unix): every private store path, not
-    // only vault files.
-    #[cfg(unix)]
-    {
+    // 7. Isolation and permissions: every private store path, not only vault
+    // files.
+    findings.push(DoctorFinding {
+        severity: "info".into(),
+        check: "isolation".into(),
+        message: match vaultly_mcp::broker::running(engine.store().dir()) {
+            Some(agents) => format!(
+                "separate users (experimental): a broker serves {agents}; other users cannot read this store"
+            ),
+            None => "same user: the policy limits what agents do through Vaultly, but programs that run as you can read every file you can, this store included".into(),
+        },
+    });
+    let mut bad: Vec<String> = Vec::new();
+    for path in private_store_paths(&engine) {
+        let how = match platform::exposure(&path) {
+            Ok(None) => continue,
+            Ok(Some(how)) => how,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => format!("cannot be checked: {e}"),
+        };
+        let name = path
+            .strip_prefix(engine.store().dir())
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(store directory)".into());
+        bad.push(format!("{name} ({how})"));
+    }
+    if bad.is_empty() {
         findings.push(DoctorFinding {
-            severity: "info".into(),
-            check: "isolation".into(),
-            message: match vaultly_mcp::broker::running(engine.store().dir()) {
-                Some(agents) => format!(
-                    "separate users (experimental): a broker serves {agents}; other users cannot read this store"
-                ),
-                None => "same user: the policy limits what agents do through Vaultly, but programs that run as you can read every file you can, this store included".into(),
-            },
+            severity: "ok".into(),
+            check: "permissions".into(),
+            message: "store directory and files are private (no group/other access)".into(),
         });
-        use std::os::unix::fs::PermissionsExt;
-        let mut bad: Vec<String> = Vec::new();
-        for (path, _) in private_store_paths(&engine) {
-            if let Ok(md) = std::fs::symlink_metadata(&path) {
-                let perms = md.permissions().mode() & 0o777;
-                if (perms & 0o077) != 0 {
-                    let name = path
-                        .strip_prefix(engine.store().dir())
-                        .ok()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "(store directory)".into());
-                    bad.push(format!("{name} ({perms:#o})"));
-                }
-            }
-        }
-        if bad.is_empty() {
-            findings.push(DoctorFinding {
-                severity: "ok".into(),
-                check: "permissions".into(),
-                message: "store directory and files are private (no group/other access)".into(),
-            });
-        } else {
-            findings.push(DoctorFinding {
-                severity: "error".into(),
-                check: "permissions".into(),
-                message: format!(
-                    "group/other access on: {}. Fix with: vaultly doctor --fix",
-                    bad.join(", ")
-                ),
-            });
-        }
+    } else {
+        findings.push(DoctorFinding {
+            severity: "error".into(),
+            check: "permissions".into(),
+            message: format!(
+                "group/other access on: {}. Fix with: vaultly doctor --fix",
+                bad.join(", ")
+            ),
+        });
     }
 
     // 8. Audit log
@@ -9035,10 +8954,8 @@ fn cmd_doctor(json: bool, fix: bool) {
     }
 }
 
-/// Every private path of the store that exists, with the mode it should
-/// have: directories 0700, files 0600.
-#[cfg(unix)]
-fn private_store_paths(engine: &VaultEngine) -> Vec<(PathBuf, u32)> {
+/// Every path of the store that exists and has to be private.
+fn private_store_paths(engine: &VaultEngine) -> Vec<PathBuf> {
     let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
     let is_file = |entry: &std::fs::DirEntry| entry.file_type().is_ok_and(|t| t.is_file());
     let dir = engine.store().dir().clone();
@@ -9048,51 +8965,32 @@ fn private_store_paths(engine: &VaultEngine) -> Vec<(PathBuf, u32)> {
             continue;
         }
         if is_file(&entry) {
-            paths.push((entry.path(), 0o600));
+            paths.push(entry.path());
         } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            paths.push((entry.path(), 0o700));
+            paths.push(entry.path());
             let files = entries(&entry.path()).filter(is_file);
-            paths.extend(files.map(|file| (file.path(), 0o600)));
+            paths.extend(files.map(|file| file.path()));
         }
     }
     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        paths.push((dir, 0o700));
+        paths.push(dir);
     }
     paths
 }
 
-/// Tighten the store's private files to 0600 (0700 for directories).
-/// Returns the number of paths changed and any failures. Unix-only; other
-/// platforms rely on the OS default ACLs and report zero.
+/// Tighten the store's files and directories, so that only the owner can use
+/// them. Returns the number of paths changed and any failures.
 fn fix_store_permissions(engine: &VaultEngine) -> (usize, Vec<String>) {
-    #[cfg(not(unix))]
-    {
-        let _ = engine;
-        (0, vec![])
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut fixed = 0;
-        let mut errors = Vec::new();
-        for (path, mode) in private_store_paths(engine) {
-            let current = match std::fs::symlink_metadata(&path) {
-                Ok(md) => md.permissions().mode() & 0o777,
-                Err(e) => {
-                    errors.push(format!("{}: {e}", path.display()));
-                    continue;
-                }
-            };
-            if current == mode {
-                continue;
-            }
-            match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)) {
-                Ok(()) => fixed += 1,
-                Err(e) => errors.push(format!("{}: {e}", path.display())),
-            }
+    let mut fixed = 0;
+    let mut errors = Vec::new();
+    for path in private_store_paths(engine) {
+        match platform::restrict(&path) {
+            Ok(true) => fixed += 1,
+            Ok(false) => {}
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
         }
-        (fixed, errors)
     }
+    (fixed, errors)
 }
 
 #[cfg(test)]

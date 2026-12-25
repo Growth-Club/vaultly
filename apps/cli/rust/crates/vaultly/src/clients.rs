@@ -3,11 +3,11 @@
 //!
 //! The formats follow each client's own documentation as read on 2026-12-22.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use colored::Colorize;
 use serde_json::{json, Map, Value};
+use vaultly_core::platform;
 
 use crate::{agent_mode, exit, quiet, run_as_owner, shell_quote, usage_error, write_private};
 
@@ -52,7 +52,7 @@ const CLIENTS: &[Client] = &[
         format: Format::Plain,
         root: &["mcpServers"],
         file: |home| {
-            dirs::config_dir()
+            platform::config_dir()
                 .unwrap_or_else(|| home.join(".config"))
                 .join("Claude/claude_desktop_config.json")
         },
@@ -107,7 +107,10 @@ const CLIENTS: &[Client] = &[
         title: "Zed",
         format: Format::Plain,
         root: &["context_servers"],
-        file: |home| home.join(".config/zed/settings.json"),
+        file: |home| match platform::config_dir() {
+            Some(config) if cfg!(windows) => config.join("Zed").join("settings.json"),
+            _ => home.join(".config/zed/settings.json"),
+        },
         add_command: None,
     },
 ];
@@ -191,7 +194,7 @@ pub fn install(name: &str, write: bool, path: Option<&str>, agent: Option<&str>)
     let Some(client) = CLIENTS.iter().find(|client| client.name == name) else {
         usage_error(&format!("unknown client '{name}'"));
     };
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let file = path.map_or_else(|| (client.file)(&home), PathBuf::from);
     // The format VS Code kept in a workspace before it moved to Copilot's
     // files. VS Code drops it in February 2027.
@@ -236,7 +239,7 @@ pub fn install(name: &str, write: bool, path: Option<&str>, agent: Option<&str>)
     }
     // A program gets the entry alone. Only Vaultly's own entry is ever
     // printed, for the same reason as above.
-    if agent_mode() && !std::io::stdout().is_terminal() {
+    if agent_mode() && !platform::stdout_is_terminal() {
         println!("{snippet}");
         return;
     }

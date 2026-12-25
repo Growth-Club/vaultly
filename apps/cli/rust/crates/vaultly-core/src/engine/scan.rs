@@ -216,7 +216,7 @@ fn search(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
     use super::*;
@@ -244,7 +244,9 @@ mod tests {
         site.write("node_modules/x/index.js", CF_TOKEN);
         let remote = format!("[remote]\n\turl = https://x:{CF_TOKEN}@example.test/a\n");
         site.write(".git/config", &remote);
-        std::os::unix::fs::symlink("/etc/passwd", root.join("link")).unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), CF_TOKEN).unwrap();
+        crate::platform::testing::symlink(outside.path(), &root.join("link"));
         std::fs::File::create(root.join("big.bin"))
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)

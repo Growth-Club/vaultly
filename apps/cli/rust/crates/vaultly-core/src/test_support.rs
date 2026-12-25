@@ -91,7 +91,10 @@ impl Site {
             vault: VAULT.into(),
             account_id: ACCOUNT.into(),
             project: "site".into(),
-            project_dir: std::fs::canonicalize(&*repo).unwrap().display().to_string(),
+            project_dir: crate::platform::canonicalize(&*repo)
+                .unwrap()
+                .display()
+                .to_string(),
             build_command: "true".into(),
             site_id: None,
             output_dir: "dist".into(),
@@ -137,7 +140,7 @@ impl Site {
     pub fn config(&mut self, toml: &str) {
         self.write("wrangler.toml", toml);
         self.target.config_path = Some(
-            std::fs::canonicalize(self.repo.join("wrangler.toml"))
+            crate::platform::canonicalize(self.repo.join("wrangler.toml"))
                 .unwrap()
                 .display()
                 .to_string(),
@@ -231,15 +234,12 @@ impl Site {
     }
 
     /// Put a program with this shell body first on the engine's trusted path.
-    #[cfg(unix)]
     pub fn fake_program(&mut self, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = self.store.join("bin");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        self.engine
-            .trust_only(vec![dir, "/usr/bin".into(), "/bin".into()]);
+        crate::platform::testing::write_script(&dir.join(name), body);
+        let mut dirs = crate::platform::shell_tool_dirs();
+        dirs.insert(0, dir);
+        self.engine.trust_only(dirs);
     }
 }

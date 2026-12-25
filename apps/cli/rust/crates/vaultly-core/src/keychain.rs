@@ -11,6 +11,41 @@ use std::path::{Path, PathBuf};
 #[path = "keychain_linux.rs"]
 mod linux;
 
+#[cfg(windows)]
+#[path = "keychain_windows.rs"]
+mod other;
+
+/// Systems without a credential store that Vaultly can use.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+mod other {
+    use super::{KeychainError, KeychainResult};
+
+    pub(super) fn available() -> bool {
+        false
+    }
+
+    macro_rules! unavailable {
+        ($($name:ident($($argument:ty)?) -> $result:ty;)*) => {
+            $(pub(super) fn $name($(_: $argument)?) -> KeychainResult<$result> {
+                Err(KeychainError::Unavailable)
+            })*
+        };
+    }
+
+    unavailable! {
+        store_result(&str) -> ();
+        get_result() -> String;
+        exists_result() -> bool;
+        delete_result() -> ();
+        platform_store_result(&str) -> ();
+        platform_get_result() -> String;
+        platform_delete_result() -> ();
+        human_approval_store_result(&str) -> ();
+        human_approval_get_result() -> String;
+        human_approval_delete_result() -> ();
+    }
+}
+
 const SERVICE_NAME: &str = "vaultly-master-key";
 const ACCOUNT_NAME: &str = "vaultly";
 
@@ -66,6 +101,8 @@ pub fn backend_name() -> &'static str {
         "Linux Secret Service"
     } else if cfg!(target_os = "macos") {
         "macOS Keychain"
+    } else if cfg!(windows) {
+        "Windows Credential Manager"
     } else {
         "OS credential store"
     }
@@ -77,6 +114,8 @@ pub fn unlock_setup_hint() -> &'static str {
         "Linux Secret Service auto-unlock is an explicit owner opt-in: run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in the desktop session and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     } else if cfg!(target_os = "macos") {
         "Configure macOS Keychain with `vaultly keychain store` as the owner, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
+    } else if cfg!(windows) {
+        "Unlocking from Windows Credential Manager is an explicit owner opt-in: run `vaultly keychain store` at a console with VAULTLY_HUMAN_MODE=1 set and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     } else {
         "Supply VAULTLY_MASTER_PASSWORD only to the Vaultly process; no OS credential-store backend is available on this platform."
     }
@@ -97,7 +136,7 @@ pub fn is_keychain_available() -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        false
+        other::available()
     }
 }
 
@@ -112,11 +151,11 @@ pub fn is_keychain_available() -> bool {
 fn store_dir() -> Option<PathBuf> {
     std::env::var_os("VAULTLY_DIR")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".vaultly")))
+        .or_else(|| crate::platform::home_dir().map(|home| home.join(".vaultly")))
 }
 
 fn scope_for(path: &Path) -> Option<String> {
-    let path = path.canonicalize().ok()?;
+    let path = crate::platform::canonicalize(path).ok()?;
     Some(
         blake3::hash(path.as_os_str().as_encoded_bytes())
             .to_hex()
@@ -128,8 +167,9 @@ fn scope() -> Option<String> {
     scope_for(&store_dir()?)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_store_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".vaultly"))
+    crate::platform::home_dir().map(|home| home.join(".vaultly"))
 }
 
 /// Whether the selected store is the user's default `~/.vaultly`.
@@ -149,7 +189,7 @@ fn is_default_store() -> bool {
     }
 }
 
-// ── Linux auto-unlock opt-in ───────────────────────────────────────────────
+// ── Auto-unlock opt-in on Linux and Windows ────────────────────────────────
 // Secret Service has no per-application access control: while the login
 // keyring is unlocked, every process of the same user on the session bus can
 // read the stored master password, including build scripts that a deploy runs.
@@ -159,13 +199,16 @@ fn is_default_store() -> bool {
 
 const AUTO_UNLOCK_MARKER: &str = "keychain-auto-unlock.json";
 
-/// Plain-language warning shown before a Linux owner opts in.
-pub const LINUX_SAME_USER_WARNING: &str = "Linux Secret Service has no per-application access control. While your login keyring is unlocked, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user or in a sandbox without access to your session bus.";
+/// Plain-language warning shown before an owner opts in.
+#[cfg(not(windows))]
+pub const SAME_USER_WARNING: &str = "Linux Secret Service has no per-application access control. While your login keyring is unlocked, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user or in a sandbox without access to your session bus.";
+#[cfg(windows)]
+pub const SAME_USER_WARNING: &str = "Windows Credential Manager has no per-application access control. While you are signed in, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user.";
 
 /// Whether this platform requires the owner's explicit opt-in before the
 /// stored master password is used for non-interactive unlock.
 pub fn auto_unlock_requires_opt_in() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", windows))
 }
 
 fn auto_unlock_marker_path() -> Option<PathBuf> {
@@ -191,12 +234,8 @@ fn marker_matches(path: &Path, scope: &str) -> bool {
     if !meta.file_type().is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o022 != 0 {
-            return false;
-        }
+    if !matches!(crate::platform::writable_by_others(path), Ok(None)) {
+        return false;
     }
     std::fs::read_to_string(path)
         .ok()
@@ -227,18 +266,11 @@ fn write_marker(path: &Path, scope: &str) -> KeychainResult<()> {
         "backend": backend_name(),
         "store": scope,
         "acknowledged": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "warning": LINUX_SAME_USER_WARNING,
+        "warning": SAME_USER_WARNING,
     });
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&tmp)?;
+        let mut file = crate::platform::open_private(&tmp, crate::platform::Private::New)?;
         file.write_all(body.to_string().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -322,8 +354,7 @@ pub fn store_in_keychain_result(password: &str) -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = password;
-        Err(KeychainError::Unavailable)
+        other::store_result(password)
     }
 }
 
@@ -349,7 +380,11 @@ pub fn get_from_keychain_result() -> KeychainResult<String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        // Never read the entry unless the owner opted this store in.
+        if !auto_unlock_opted_in() {
+            return Err(KeychainError::Unavailable);
+        }
+        other::get_result()
     }
 }
 
@@ -378,7 +413,10 @@ pub fn delete_from_keychain_result() -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        // Withdraw the opt-in together with the credential.
+        let marker = set_auto_unlock_opt_in(false);
+        let removed = other::delete_result();
+        marker.and(removed)
     }
 }
 
@@ -417,7 +455,7 @@ pub fn keychain_entry_exists_result() -> KeychainResult<bool> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::exists_result()
     }
 }
 
@@ -451,8 +489,7 @@ fn platform_store_result(token: &str) -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = token;
-        Err(KeychainError::Unavailable)
+        other::platform_store_result(token)
     }
 }
 
@@ -474,7 +511,7 @@ fn platform_get_result() -> KeychainResult<String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::platform_get_result()
     }
 }
 
@@ -504,7 +541,7 @@ pub fn platform_delete_result() -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::platform_delete_result()
     }
 }
 
@@ -536,7 +573,7 @@ fn human_approval_store_result(token: &str) -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::human_approval_store_result(token)
     }
 }
 
@@ -563,7 +600,7 @@ fn human_approval_get_result() -> KeychainResult<String> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::human_approval_get_result()
     }
 }
 
@@ -588,7 +625,7 @@ pub fn human_approval_delete_result() -> KeychainResult<()> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Err(KeychainError::Unavailable)
+        other::human_approval_delete_result()
     }
 }
 
@@ -951,6 +988,7 @@ mod macos {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::testing::{expose, is_private, symlink};
 
     #[test]
     fn inert_when_vaultly_dir_set() {
@@ -981,7 +1019,7 @@ mod tests {
         let actual = root.path().join("actual");
         std::fs::create_dir(&actual).unwrap();
         let alias = root.path().join("alias");
-        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        symlink(&actual, &alias);
         assert_eq!(scope_for(&actual), scope_for(&alias));
     }
 
@@ -1049,28 +1087,23 @@ mod tests {
         assert!(marker_matches(&path, &scope));
         // Another store's scope does not match.
         assert!(!marker_matches(&path, &"0".repeat(64)));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0, "marker must be private");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
-            assert!(
-                !marker_matches(&path, &scope),
-                "group/other-writable marker is ignored"
-            );
-            std::fs::remove_file(&path).unwrap();
-            // A symlink is never followed.
-            let real = dir.path().join("real.json");
-            write_marker(&real, &scope).unwrap();
-            std::os::unix::fs::symlink(&real, &path).unwrap();
-            assert!(!marker_matches(&path, &scope));
-        }
+        assert!(is_private(&path), "marker must be private");
+        expose(&path);
         assert!(
-            LINUX_SAME_USER_WARNING.contains("same")
-                || LINUX_SAME_USER_WARNING.contains("ANY process")
+            !marker_matches(&path, &scope),
+            "a marker that others can write is ignored"
         );
-        assert_eq!(auto_unlock_requires_opt_in(), cfg!(target_os = "linux"));
+        std::fs::remove_file(&path).unwrap();
+        // A symlink is never followed.
+        let real = dir.path().join("real.json");
+        write_marker(&real, &scope).unwrap();
+        symlink(&real, &path);
+        assert!(!marker_matches(&path, &scope));
+        assert!(SAME_USER_WARNING.contains("same") || SAME_USER_WARNING.contains("ANY process"));
+        assert_eq!(
+            auto_unlock_requires_opt_in(),
+            cfg!(any(target_os = "linux", windows))
+        );
     }
 
     #[test]

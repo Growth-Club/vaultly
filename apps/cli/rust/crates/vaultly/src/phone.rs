@@ -26,6 +26,7 @@ use vaultly_core::approval::{
 use vaultly_core::phone::{
     encode, new_phone, page_origin, random_bytes, Assertion, NewPasskey, Phone,
 };
+use vaultly_core::platform::listen_alone;
 use vaultly_core::{CallerContext, VaultEngine, VaultError};
 
 use crate::{engine, fail, print_json, quiet, run_as_owner, run_as_owner_unlocked};
@@ -197,7 +198,7 @@ async fn serve(port: u16) {
 }
 
 async fn listen(port: u16) -> tokio::net::TcpListener {
-    match tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
+    match listen_alone(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
         Ok(listener) => listener,
         Err(e) => {
             eprintln!(

@@ -5,8 +5,6 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +16,7 @@ use crate::crypto::{
 };
 use crate::deploy::DeploymentTarget;
 use crate::error::{Result, VaultError};
+use crate::platform::{self, Private};
 use zeroize::Zeroizing;
 
 /// A soft-deleted secret kept in the trash for recovery.
@@ -76,7 +75,7 @@ pub struct VaultStore {
 }
 
 // The `.write.lock` file is permanent: it is opened (never unlinked), and the
-// mutual exclusion is a kernel `flock(LOCK_EX)` on its open file description.
+// mutual exclusion is a kernel lock on its open handle (`flock`, `LockFileEx`).
 // A crash or `SIGKILL` therefore releases the lock automatically, and no
 // process can delete a lock another process still holds. An mtime-based
 // "stale lock" protocol is deliberately not used: killing a live holder and
@@ -115,10 +114,7 @@ struct WriteLock {
 
 impl Drop for WriteLock {
     fn drop(&mut self) {
-        // SAFETY: `_file` is open until this drop ends, so its descriptor is valid.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = platform::unlock(&self._file);
     }
 }
 
@@ -130,10 +126,7 @@ struct ReadLock {
 
 impl Drop for ReadLock {
     fn drop(&mut self) {
-        // SAFETY: `_file` is open until this drop ends, so its descriptor is valid.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = platform::unlock(&self._file);
     }
 }
 
@@ -206,7 +199,7 @@ pub fn resolve_store_dir() -> Result<PathBuf> {
 
 fn store_dir_from(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
     match value {
-        None => Ok(dirs::home_dir()
+        None => Ok(platform::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".vaultly")),
         Some(raw) => {
@@ -250,31 +243,31 @@ fn default_dir() -> PathBuf {
 /// How long to wait for other processes to finish with the store.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
-fn flock(file: &fs::File, mode: libc::c_int) -> std::io::Result<()> {
-    loop {
-        // SAFETY: a plain system call on a descriptor that `file` keeps open.
-        // SAFETY: the file is open, so its descriptor is valid.
-        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
+#[derive(Clone, Copy)]
+enum LockMode {
+    Exclusive,
+    Shared,
 }
 
-/// Lock `file` in `mode`, after lining up in `queue` if there is one.
+/// Lock `file` in `mode`, after lining up in `queue` if there is one. Without
+/// `wait`, a lock that is taken is an error.
 fn lock_in_turn(
     queue: Option<&fs::File>,
     file: &fs::File,
-    mode: libc::c_int,
+    mode: LockMode,
+    wait: bool,
 ) -> std::io::Result<()> {
+    let take = |file: &fs::File, mode| match (mode, wait) {
+        (LockMode::Exclusive, true) => platform::lock(file),
+        (LockMode::Exclusive, false) => platform::try_lock(file),
+        (LockMode::Shared, true) => platform::lock_shared(file),
+        (LockMode::Shared, false) => platform::try_lock_shared(file),
+    };
     if let Some(queue) = queue {
-        flock(queue, libc::LOCK_EX | (mode & libc::LOCK_NB))?;
+        take(queue, LockMode::Exclusive)?;
     }
-    flock(file, mode)?;
-    queue.map_or(Ok(()), |queue| flock(queue, libc::LOCK_UN))
+    take(file, mode)?;
+    queue.map_or(Ok(()), platform::unlock)
 }
 
 /// Lock `file` in `mode`, waiting while other processes hold it.
@@ -288,16 +281,16 @@ fn lock_in_turn(
 fn wait_for_lock(
     queue: Option<fs::File>,
     file: fs::File,
-    mode: libc::c_int,
+    mode: LockMode,
 ) -> std::io::Result<fs::File> {
-    match lock_in_turn(queue.as_ref(), &file, mode | libc::LOCK_NB) {
+    match lock_in_turn(queue.as_ref(), &file, mode, false) {
         Ok(()) => return Ok(file),
         Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e),
         Err(_) => {}
     }
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::Builder::new().spawn(move || {
-        let locked = lock_in_turn(queue.as_ref(), &file, mode).map(|()| file);
+        let locked = lock_in_turn(queue.as_ref(), &file, mode, true).map(|()| file);
         let _ = send.send(locked);
     })?;
     receive.recv_timeout(LOCK_WAIT).unwrap_or_else(|_| {
@@ -318,15 +311,6 @@ fn lock_error(e: std::io::Error) -> VaultError {
     }
 }
 
-/// Create `dir` (and missing parents) with mode 0700.
-fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
 /// fsync a directory so renames and unlinks inside it are durable. Some
 /// filesystems reject directory fsync (`EINVAL`/`ENOTSUP`/`ENOSYS`); that is
 /// reported once as a warning instead of failing a write that already landed.
@@ -339,13 +323,9 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     } else {
         dir
     };
-    match fs::File::open(dir).and_then(|f| f.sync_all()) {
+    match platform::sync_dir(dir) {
         Ok(()) => Ok(()),
-        Err(e)
-            if e.raw_os_error().is_some_and(|code| {
-                [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
-            }) =>
-        {
+        Err(e) if platform::cannot_sync_dirs(&e) => {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 eprintln!(
                     "⚠ Vaultly: this filesystem does not support directory fsync ({e}); writes are not crash-durable"
@@ -730,7 +710,7 @@ impl VaultStore {
     fn acquire_lock(&self) -> std::io::Result<WriteLock> {
         let queue = self.open_lock_file(QUEUE_LOCK)?;
         let store = self.open_lock_file(STORE_LOCK)?;
-        let file = wait_for_lock(Some(queue), store, libc::LOCK_EX)?;
+        let file = wait_for_lock(Some(queue), store, LockMode::Exclusive)?;
         Ok(WriteLock { _file: file })
     }
 
@@ -763,18 +743,10 @@ impl VaultStore {
     /// Open (or create) a persistent lock file without following a
     /// symlink, and repair a looser mode on an existing file.
     fn open_lock_file(&self, name: &str) -> std::io::Result<fs::File> {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.dir.join(name);
-        create_private_dir_all(parent_dir(&path))?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        platform::create_private_dir_all(parent_dir(&path))?;
+        let file = platform::open_private(&path, Private::Update)?;
+        platform::restrict_file(&file)?;
         Ok(file)
     }
 
@@ -787,7 +759,7 @@ impl VaultStore {
             true => None,
             false => Some(self.open_lock_file(QUEUE_LOCK)?),
         };
-        let file = wait_for_lock(queue, self.open_lock_file(STORE_LOCK)?, libc::LOCK_SH)?;
+        let file = wait_for_lock(queue, self.open_lock_file(STORE_LOCK)?, LockMode::Shared)?;
         Ok(ReadLock { _file: file })
     }
 
@@ -898,7 +870,6 @@ impl VaultStore {
     }
 
     fn ensure_dirs(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::AtomicBool;
         static WARNED: AtomicBool = AtomicBool::new(false);
         for dir in [
@@ -907,10 +878,10 @@ impl VaultStore {
             self.history_dir(),
             self.trash_dir(),
         ] {
-            create_private_dir_all(&dir)?;
+            platform::create_private_dir_all(&dir)?;
             // An existing directory keeps its mode on create: repair it. A
             // failure leaves the store readable by others, so say so.
-            if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+            if let Err(e) = platform::restrict_dir(&dir) {
                 if !WARNED.swap(true, Ordering::Relaxed) {
                     eprintln!(
                         "⚠ Vaultly: could not restrict '{}' to mode 0700: {e}",
@@ -956,7 +927,7 @@ impl VaultStore {
                 }
             })
             .collect();
-        if safe.is_empty() || safe == "-" {
+        if safe.is_empty() || safe == "-" || (cfg!(windows) && platform::is_device_name(&safe)) {
             return Err(VaultError::InvalidVaultName(name.to_string()));
         }
         Ok(safe)
@@ -1189,7 +1160,6 @@ impl VaultStore {
     }
 
     fn write_secure_bytes(path: &Path, contents: &[u8], no_replace: bool) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         // `Path::parent` of a bare file name is "", which cannot be opened
         // for the directory fsync: use "." instead.
@@ -1207,16 +1177,11 @@ impl VaultStore {
 
         let mut created = false;
         let mut write = || -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
+            let mut f = platform::open_private(&tmp, Private::New)?;
             created = true;
             f.write_all(contents)?;
             f.sync_all()?;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            platform::restrict_file(&f)?;
             drop(f);
             if no_replace {
                 fs::hard_link(&tmp, path)?;
@@ -1311,20 +1276,13 @@ impl VaultStore {
         anchor_key: Option<&[u8]>,
     ) -> Result<String> {
         use std::io::{Read, Seek, SeekFrom};
-        use std::os::unix::fs::PermissionsExt;
         let path = self.audit_path();
-        create_private_dir_all(parent_dir(&path))?;
+        platform::create_private_dir_all(parent_dir(&path))?;
         Self::rotate_if_needed(&path)?;
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)?;
-        // `mode(0o600)` only applies at creation: repair a log that already
+        let mut f = platform::open_private(&path, Private::Append)?;
+        // The mode only applies at creation: repair a log that already
         // exists with looser permissions before appending to it.
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        platform::restrict_file(&f)?;
 
         // A crash in the middle of an earlier append can leave a line
         // without its newline. Appending onto it would merge two entries;
@@ -1368,7 +1326,7 @@ impl VaultStore {
     /// any error the file is truncated back to its previous length, so a
     /// failed append (ENOSPC, EFBIG, EIO) never leaves a torn line behind.
     fn append_whole_line(f: &mut fs::File, line: &str) -> Result<()> {
-        let before = f.metadata()?.len();
+        let before = std::io::Seek::seek(f, std::io::SeekFrom::End(0))?;
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
@@ -1619,7 +1577,6 @@ impl VaultStore {
     /// [`AUDIT_GENERATIONS`]) and move the live log to `audit.log.1`. The
     /// next entry chains to the last line of `audit.log.1`.
     fn rotate_if_needed(path: &Path) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.len() > AUDIT_MAX_BYTES => {}
             _ => return Ok(()),
@@ -1636,7 +1593,7 @@ impl VaultStore {
         }
         let rotated = Self::audit_generation_path(path, 1);
         fs::rename(path, &rotated)?;
-        let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+        let _ = platform::restrict(&rotated);
         sync_dir(parent_dir(path))?;
         Ok(())
     }
@@ -2534,9 +2491,8 @@ impl VaultStore {
     /// with private modes, record the config generation, and write the
     /// `state` marker last.
     fn snapshot_to(&self, dir: &Path, config: &VaultConfig) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        create_private_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        platform::create_private_dir_all(dir)?;
+        platform::restrict_dir(dir)?;
         let config_raw = fs::read_to_string(self.config_path())?;
         Self::write_secure(&dir.join("config.json"), &config_raw)?;
 
@@ -2545,8 +2501,8 @@ impl VaultStore {
             (self.history_dir(), dir.join("history")),
             (self.trash_dir(), dir.join("trash")),
         ] {
-            create_private_dir_all(&target)?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+            platform::create_private_dir_all(&target)?;
+            platform::restrict_dir(&target)?;
             for path in Self::vault_files_in(&source)? {
                 let file_name = path
                     .file_name()
@@ -4214,11 +4170,10 @@ impl VaultStore {
         config: &VaultConfig,
         removed: &[String],
     ) -> Result<RestoreManifest> {
-        use std::os::unix::fs::PermissionsExt;
         let copies = dir.join("vaults");
-        create_private_dir_all(&copies)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        fs::set_permissions(&copies, fs::Permissions::from_mode(0o700))?;
+        platform::create_private_dir_all(&copies)?;
+        platform::restrict_dir(dir)?;
+        platform::restrict_dir(&copies)?;
         for path in Self::vault_files_in(&self.vaults_dir())? {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -4239,8 +4194,8 @@ impl VaultStore {
                     continue;
                 };
                 let target_dir = dir.join(kind.as_str());
-                create_private_dir_all(&target_dir)?;
-                fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700))?;
+                platform::create_private_dir_all(&target_dir)?;
+                platform::restrict_dir(&target_dir)?;
                 let file_name = format!("{name}.vault");
                 Self::write_secure(&target_dir.join(&file_name), &raw)?;
                 manifest.saved_sidecars.push((kind, file_name));
@@ -4586,8 +4541,7 @@ pub fn sanitize_vault_name(name: &str) -> Result<String> {
 mod tests {
     use super::*;
     use crate::crypto::{create_verifier, derive_key_with};
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::io::AsRawFd;
+    use crate::platform::testing::{expose, is_private, symlink};
     use std::sync::Arc;
 
     const PASSWORD: &str = "test-master-password";
@@ -4637,7 +4591,7 @@ mod tests {
         let root = dir.join("store");
         for sub in ["", "vaults", "history", "trash"] {
             fs::create_dir_all(root.join(sub)).unwrap();
-            fs::set_permissions(root.join(sub), fs::Permissions::from_mode(0o700)).unwrap();
+            platform::restrict_dir(&root.join(sub)).unwrap();
         }
         for file in [
             "config.json",
@@ -4647,7 +4601,7 @@ mod tests {
             "trash/personal.vault",
         ] {
             fs::copy(src.join(file), root.join(file)).unwrap();
-            fs::set_permissions(root.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+            platform::restrict(&root.join(file)).unwrap();
         }
         let store = VaultStore::with_dir(root.clone());
         assert!(store.unlock("wrong-password").is_err());
@@ -4751,26 +4705,15 @@ mod tests {
 
         // Vault dir 0700
         let vaults_dir = dir.join("vaults");
-        let mode = std::fs::metadata(&vaults_dir).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o700,
-            "vaults dir should be 0700, got {mode:o}"
-        );
+        assert!(is_private(&vaults_dir), "vaults dir should be private");
 
         // Vault file 0600
         let vf = store.get_vault_file_path("github").unwrap();
-        let mode = std::fs::metadata(&vf).unwrap().permissions().mode();
-        assert_eq!(
-            mode & 0o777,
-            0o600,
-            "vault file should be 0600, got {mode:o}"
-        );
+        assert!(is_private(&vf), "vault file should be private");
 
         // Config 0600
         let cfg = dir.join("config.json");
-        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "config should be 0600, got {mode:o}");
+        assert!(is_private(&cfg), "config should be private");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5278,8 +5221,7 @@ mod tests {
         assert!(!lock.exists());
         store.load_config().unwrap();
         assert!(lock.exists(), "read access must (re)create the lock file");
-        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "lock file must stay private");
+        assert!(is_private(&lock), "lock file must stay private");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5294,16 +5236,8 @@ mod tests {
         store
             .with_write_lock(|| {
                 let f = fs::OpenOptions::new().write(true).open(&lock).unwrap();
-                let fd = f.as_raw_fd();
-                // SAFETY: the file is open, so its descriptor is valid.
-                let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-                assert_eq!(rc, -1, "a second fd must not acquire the lock");
-                assert_eq!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-                // SAFETY: the file is open, so its descriptor is valid.
-                unsafe { libc::flock(fd, libc::LOCK_UN) };
+                let error = platform::try_lock(&f).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
                 Ok(())
             })
             .unwrap();
@@ -5312,13 +5246,7 @@ mod tests {
 
         // After the RAII guard drops, a fresh fd can take the lock.
         let f = fs::OpenOptions::new().write(true).open(&lock).unwrap();
-        assert_eq!(
-            // SAFETY: the file is open, so its descriptor is valid.
-            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        // SAFETY: the file is open, so its descriptor is valid.
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        platform::try_lock(&f).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5327,8 +5255,7 @@ mod tests {
         let dir = temp_dir();
         let target = dir.join("secret.json");
         VaultStore::write_secure(&target, "hello").unwrap();
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "temp file must be mode 0600");
+        assert!(is_private(&target), "temp file must be private");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello");
 
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -5339,10 +5266,9 @@ mod tests {
         assert!(leftovers.is_empty(), "no temp file may survive a write");
 
         // Replacing a world-readable file must still yield 0600.
-        std::fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        expose(&target);
         VaultStore::write_secure(&target, "second").unwrap();
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert!(is_private(&target));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5353,10 +5279,9 @@ mod tests {
         let store = store_with(dir.clone());
         let path = store.audit_log_path();
         std::fs::write(&path, "").unwrap();
-        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        expose(&path);
         store.audit("X", "detail");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "existing audit.log must be repaired");
+        assert!(is_private(&path), "existing audit.log must be repaired");
         assert!(store.verify_audit_chain().unwrap().is_empty());
 
         // Rotation must leave the rotated log private too.
@@ -5364,8 +5289,7 @@ mod tests {
         store.audit("Y", "rotate");
         let rotated = PathBuf::from(format!("{}.1", path.display()));
         assert!(rotated.exists());
-        let mode = std::fs::metadata(&rotated).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "rotated log must be mode 0600");
+        assert!(is_private(&rotated), "rotated log must be private");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5941,11 +5865,7 @@ mod tests {
             .write(true)
             .open(store.lock_path())
             .unwrap();
-        assert_eq!(
-            // SAFETY: the file is open, so its descriptor is valid.
-            unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        platform::try_lock(&holder).unwrap();
         // At the same time, because each of them waits for `LOCK_WAIT`.
         std::thread::scope(|scope| {
             let list = scope.spawn(|| store.try_list_vaults().map(|_| ()));
@@ -5961,8 +5881,7 @@ mod tests {
                 );
             }
         });
-        // SAFETY: the file is open, so its descriptor is valid.
-        unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) };
+        platform::unlock(&holder).unwrap();
         assert_eq!(store.try_list_vaults().unwrap(), vec!["app"]);
         let log = fs::read_to_string(dir.join("audit.log")).unwrap();
         assert!(!log.contains("INTEGRITY_ALERT"), "{log}");
@@ -5980,8 +5899,8 @@ mod tests {
                 .with_read_lock(|| {
                     let writer = scope.spawn(|| store.set_secret("app", "K", "new", &key));
                     // It waits for this read, first in the queue.
-                    while flock(&queue, libc::LOCK_EX | libc::LOCK_NB).is_ok() {
-                        flock(&queue, libc::LOCK_UN).unwrap();
+                    while platform::try_lock(&queue).is_ok() {
+                        platform::unlock(&queue).unwrap();
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     // A read inside this one must not wait for that writer.
@@ -5994,7 +5913,7 @@ mod tests {
             writer.join().unwrap().unwrap();
         });
         // Nobody waits any more, so the queue is free.
-        flock(&queue, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        platform::try_lock(&queue).unwrap();
     }
 
     #[test]
@@ -6856,7 +6775,7 @@ mod tests {
         store.set_secret("real", "K", "v", &key).unwrap();
         let outside = dir.join("outside.vault");
         std::fs::copy(store.get_vault_file_path("real").unwrap(), &outside).unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("vaults").join("linked.vault")).unwrap();
+        symlink(&outside, &dir.join("vaults").join("linked.vault"));
         assert_eq!(store.try_list_vaults().unwrap(), vec!["real"]);
         assert!(matches!(
             store.get_secret("linked", "K", &key),
@@ -6870,15 +6789,14 @@ mod tests {
         let dir = temp_dir();
         let store = store_with(dir.clone());
         let lock = store.lock_path();
-        std::fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        expose(&lock);
         store.load_config().unwrap();
-        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert!(is_private(&lock));
 
         std::fs::remove_file(&lock).unwrap();
         let target = dir.join("elsewhere");
         std::fs::write(&target, b"").unwrap();
-        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        symlink(&target, &lock);
         assert!(store.load_config().is_err());
     }
 
@@ -6975,13 +6893,23 @@ mod tests {
     #[test]
     fn store_dir_rejects_empty_relative_and_non_utf8_values() {
         // 5.27
-        use std::os::unix::ffi::OsStringExt;
         assert!(store_dir_from(Some("".into())).is_err());
         assert!(store_dir_from(Some("relative/dir".into())).is_err());
-        assert!(store_dir_from(Some(std::ffi::OsString::from_vec(vec![b'/', 0xff]))).is_err());
+        #[cfg(unix)]
+        let (absolute, bad) = {
+            use std::os::unix::ffi::OsStringExt;
+            ("/abs/store", std::ffi::OsString::from_vec(vec![b'/', 0xff]))
+        };
+        #[cfg(windows)]
+        let (absolute, bad) = {
+            use std::os::windows::ffi::OsStringExt;
+            let bad: Vec<u16> = r"C:\".encode_utf16().chain([0xd800]).collect();
+            (r"C:\abs\store", std::ffi::OsString::from_wide(&bad))
+        };
+        assert!(store_dir_from(Some(bad)).is_err());
         assert_eq!(
-            store_dir_from(Some("/abs/store".into())).unwrap(),
-            PathBuf::from("/abs/store")
+            store_dir_from(Some(absolute.into())).unwrap(),
+            PathBuf::from(absolute)
         );
         assert!(store_dir_from(None).unwrap().ends_with(".vaultly"));
         assert_eq!(parent_dir(Path::new("config.json")), Path::new("."));

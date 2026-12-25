@@ -6,12 +6,12 @@
 //! stand-ins for `npm` and `gh`. `agent` runs a command the way an agent
 //! does; `owner` uses the test hook in place of a terminal and a typed
 //! password. Both fail the test if any stored value shows up.
-#![cfg(unix)]
 
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 use tempfile::TempDir;
+use vaultly_core::platform::{self, testing};
 use vaultly_core::sandbox::{secret_values, Workspace, PASSWORD};
 
 struct Acme {
@@ -37,8 +37,11 @@ impl Acme {
     }
 
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Ran {
-        let out = Command::new(env!("CARGO_BIN_EXE_vaultly"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultly"));
+        testing::without_terminal(&mut command);
+        let out = command
             .env_clear()
+            .envs(platform::child_env())
             .env("VAULTLY_DIR", &self.ws.store)
             .env("VAULTLY_MASTER_PASSWORD", PASSWORD)
             .env("VAULTLY_TEST_PROVIDER", self.ws.cloud.base_url())
@@ -862,6 +865,7 @@ impl Page {
     fn open(acme: &Acme, args: &[&str]) -> Self {
         let mut process = Command::new(env!("CARGO_BIN_EXE_vaultly"))
             .env_clear()
+            .envs(platform::child_env())
             .env("VAULTLY_DIR", &acme.ws.store)
             .env("VAULTLY_MASTER_PASSWORD", PASSWORD)
             .env("VAULTLY_HUMAN_MODE", "1")

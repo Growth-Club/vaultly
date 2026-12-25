@@ -232,6 +232,26 @@ for every agent-mode CLI call. No environment variable changes them. Test builds
 non-default `test-hooks` Cargo feature; release builds ignore it.
 
 
+## Windows (experimental)
+
+The store is `%USERPROFILE%\.vaultly`, with the files described above. Only your
+user is on their access lists; `vaultly doctor` checks that, and `--fix` repairs
+it. In PowerShell, owner mode for one session is `$env:VAULTLY_HUMAN_MODE = "1"`.
+
+Vaultly looks for programs in `%ProgramFiles%\nodejs`,
+`%ProgramFiles%\GitHub CLI`, `%ProgramFiles%\Git\cmd` and the system directory,
+then in `VAULTLY_TRUSTED_PATH`, whose entries are separated by `;`. A vault cannot
+have the name of a device, such as `con` or `nul`.
+
+`vaultly keychain store` keeps the master password in Windows Credential Manager.
+It is an opt-in with the same warning as on Linux: every program of your user can
+read the entry. It can be at most 2,560 bytes long. `vaultly demo` needs Git for
+Windows, whose shell runs the demo's stand-ins for `npm` and `gh`.
+`vaultly schedule print` knows cron and systemd, not the Task Scheduler.
+
+What differs in protection, and what does not work, is in the
+[threat model](threat-model.md#on-windows-experimental).
+
 ## Linux desktop auto-unlock
 
 Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.

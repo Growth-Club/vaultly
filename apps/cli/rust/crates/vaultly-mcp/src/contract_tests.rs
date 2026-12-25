@@ -543,11 +543,20 @@ fn the_tool_list_stays_small() {
 /// An answer without the parts that differ between any two runs. A creation
 /// date with a small `z` (the mark of a trap) stays visible.
 fn comparable(answer: &Value, dir: &std::path::Path) -> String {
-    let text = answer
-        .to_string()
-        .replace(dir.to_str().unwrap(), "(dir)")
-        // Or the `n` of an escaped line break would belong to the next word.
-        .replace("\\n", " ");
+    let mut text = answer.to_string();
+    let canonical = vaultly_core::platform::canonicalize(dir).unwrap();
+    for dir in [&*canonical, dir] {
+        // A path is escaped once in an answer, and twice where the text of an
+        // answer is JSON as well. That changes the separators of Windows.
+        let plain = dir.to_str().unwrap().to_string();
+        let once = plain.replace('\\', "\\\\");
+        let twice = once.replace('\\', "\\\\");
+        for path in [twice, once, plain] {
+            text = text.replace(&path, "(dir)");
+        }
+    }
+    // Or the `n` of an escaped line break would belong to the next word.
+    let text = text.replace("\\n", " ");
     let part_of_word = |c: char| c.is_ascii_alphanumeric() || "-:.".contains(c);
     let mut out = String::new();
     let mut rest = text.as_str();
@@ -560,7 +569,10 @@ fn comparable(answer: &Value, dir: &std::path::Path) -> String {
         }
         let word = &rest[..end];
         let bare = word.trim_end_matches(['.', ':']);
-        let elapsed = out.trim_end_matches(['"', '\\']).ends_with("durationMs");
+        let before = out.trim_end_matches(['"', '\\', ' ']);
+        let elapsed = ["durationMs", "sessionExpiresInMinutes", "(expires in"]
+            .iter()
+            .any(|name| before.ends_with(name));
         if bare.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(bare).is_ok() {
             out.push_str("(time)");
         } else if bare.len() >= 16 && bare.chars().all(|c| c.is_ascii_hexdigit()) {

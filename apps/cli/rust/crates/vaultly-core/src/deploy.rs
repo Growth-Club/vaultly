@@ -170,7 +170,7 @@ fn pin_file(path: &Path) -> Result<PinnedFile, String> {
 /// the nearest lockfile (the project directory, then its ancestors up to the
 /// repository root) for a deployment target directory.
 pub fn pin_package_files(project_dir: &Path) -> Result<Vec<PinnedFile>, String> {
-    let dir = fs::canonicalize(project_dir).map_err(|e| {
+    let dir = crate::platform::canonicalize(project_dir).map_err(|e| {
         format!(
             "cannot resolve deployment target directory '{}': {e}",
             project_dir.display()
@@ -380,7 +380,8 @@ pub fn confirm_words_help() -> String {
 /// directory, checked by [`check_workspace_root`].
 pub fn current_workspace() -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot resolve workspace: {e}"))?;
-    let home = dirs::home_dir().and_then(|home| fs::canonicalize(home).ok());
+    let home =
+        crate::platform::home_dir().and_then(|home| crate::platform::canonicalize(home).ok());
     check_workspace_root(&cwd, home.as_deref())
 }
 
@@ -392,8 +393,8 @@ pub const WORKSPACE_MARKERS: &[&str] = &[".git", "package.json"];
 /// of its ancestors), and holding a repository marker (`.git` or
 /// `package.json`). Confining an agent to anything broader confines nothing.
 pub fn check_workspace_root(dir: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
-    let workspace =
-        fs::canonicalize(dir).map_err(|e| format!("cannot resolve current workspace: {e}"))?;
+    let workspace = crate::platform::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve current workspace: {e}"))?;
     if workspace.parent().is_none() || home.is_some_and(|home| home.starts_with(&workspace)) {
         return Err(format!(
             "workspace '{}' is the filesystem root or the home directory (or an ancestor of it); \
@@ -438,7 +439,7 @@ pub fn repository_revision(dir: &Path) -> Option<String> {
             .then(|| id.to_ascii_lowercase())
     };
 
-    let dir = fs::canonicalize(dir).ok()?;
+    let dir = crate::platform::canonicalize(dir).ok()?;
     let dot_git = dir
         .ancestors()
         .take(16)
@@ -484,9 +485,9 @@ pub(crate) fn target_script_workdir(
     project_dir: &Path,
     script_name: &str,
 ) -> Result<PathBuf, String> {
-    let root =
-        fs::canonicalize(workspace).map_err(|e| format!("cannot resolve repository root: {e}"))?;
-    let target_dir = fs::canonicalize(project_dir).map_err(|e| {
+    let root = crate::platform::canonicalize(workspace)
+        .map_err(|e| format!("cannot resolve repository root: {e}"))?;
+    let target_dir = crate::platform::canonicalize(project_dir).map_err(|e| {
         format!(
             "cannot resolve deployment target directory '{}': {e}",
             project_dir.display()
@@ -1118,7 +1119,7 @@ pub fn discover_deployment_spec(
     config_path: &Path,
     workspace: &Path,
 ) -> Result<DiscoveredDeploymentSpec, String> {
-    let config_path = fs::canonicalize(config_path)
+    let config_path = crate::platform::canonicalize(config_path)
         .map_err(|e| format!("invalid Wrangler config '{}': {e}", config_path.display()))?;
     let project_dir = config_path
         .parent()
@@ -2306,7 +2307,7 @@ mod tests {
         )
         .unwrap();
         let cwd = target_script_workdir(workspace.path(), &project, "migrate:apply").unwrap();
-        assert_eq!(cwd, fs::canonicalize(&project).unwrap());
+        assert_eq!(cwd, crate::platform::canonicalize(&project).unwrap());
     }
 
     #[test]
@@ -2329,7 +2330,7 @@ mod tests {
         assert!(err.contains("trace-platform"), "{err}");
         assert_eq!(
             target_script_workdir(workspace.path(), &project, "smoke").unwrap(),
-            fs::canonicalize(&project).unwrap()
+            crate::platform::canonicalize(&project).unwrap()
         );
     }
 
@@ -2342,16 +2343,13 @@ mod tests {
             err.contains("must be inside the current workspace"),
             "{err}"
         );
-        #[cfg(unix)]
-        {
-            let link = workspace.path().join("escaped-target");
-            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-            let err = target_script_workdir(workspace.path(), &link, "smoke").unwrap_err();
-            assert!(
-                err.contains("must be inside the current workspace"),
-                "{err}"
-            );
-        }
+        let link = workspace.path().join("escaped-target");
+        crate::platform::testing::symlink(outside.path(), &link);
+        let err = target_script_workdir(workspace.path(), &link, "smoke").unwrap_err();
+        assert!(
+            err.contains("must be inside the current workspace"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2361,7 +2359,7 @@ mod tests {
         fs::write(&package, r#"{"scripts":{"smoke":"node smoke.js"}}"#).unwrap();
         assert_eq!(
             target_script_workdir(workspace.path(), workspace.path(), "smoke").unwrap(),
-            fs::canonicalize(workspace.path()).unwrap()
+            crate::platform::canonicalize(workspace.path()).unwrap()
         );
         fs::write(&package, "invalid json").unwrap();
         assert!(
@@ -3297,7 +3295,7 @@ IGNORED = "value"
     #[test]
     fn workspace_root_refuses_filesystem_root_and_home() {
         let home = tempfile::tempdir().unwrap();
-        let home = fs::canonicalize(home.path()).unwrap();
+        let home = crate::platform::canonicalize(home.path()).unwrap();
         fs::write(home.join("package.json"), "{}").unwrap();
         let err = check_workspace_root(Path::new("/"), Some(&home)).unwrap_err();
         assert!(err.contains("filesystem root"), "{err}");
@@ -3317,7 +3315,7 @@ IGNORED = "value"
         fs::write(dir.path().join("package.json"), "{}").unwrap();
         assert_eq!(
             check_workspace_root(dir.path(), None).unwrap(),
-            fs::canonicalize(dir.path()).unwrap()
+            crate::platform::canonicalize(dir.path()).unwrap()
         );
 
         let git = tempfile::tempdir().unwrap();

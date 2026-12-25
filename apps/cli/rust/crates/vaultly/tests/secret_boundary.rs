@@ -38,6 +38,7 @@ fn store_with(entries: &[(&str, &str, &str)]) -> TempDir {
 
 fn cmd(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vaultly"));
+    vaultly_core::platform::testing::without_terminal(&mut command);
     for var in MODE_VARS {
         command.env_remove(var);
     }

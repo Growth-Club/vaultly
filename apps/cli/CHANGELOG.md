@@ -34,6 +34,12 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Windows, experimental.** The source builds on Windows x64 and passes its tests
+  there. Private files have an access list with only your user, children run in a
+  job object, owner commands need a real console, and Windows Credential Manager
+  can hold the master password after an opt-in. `vaultly broker` and `vaultly
+  tui` refuse to run there. There is no Windows release
+  ([what differs](docs/threat-model.md#on-windows-experimental)).
 - **A bill of materials with each release.** `vaultly-<target>-vX.Y.Z.cdx.json`
   lists the crates in the program for that platform with version, licence and
   checksum, in the CycloneDX format, and has the same signed build provenance as

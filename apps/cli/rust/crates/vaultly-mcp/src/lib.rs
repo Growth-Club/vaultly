@@ -17,16 +17,15 @@
 //! resources/templates/list. The handlers are in `tools`, the contract of
 //! each tool in `vaultly_core::capability`.
 
-use std::io::IsTerminal;
 use std::process::exit;
 
 use serde_json::{json, Map, Value};
 use vaultly_core::capability::{Capability, CAPABILITIES, RETIRED_TOOLS};
 use vaultly_core::fingerprint::ToolList;
+use vaultly_core::platform;
 use vaultly_core::{keychain, master_password, CallerContext, VaultEngine, VaultError};
 use zeroize::Zeroizing;
 
-#[cfg(unix)]
 pub mod broker;
 #[cfg(test)]
 mod contract_tests;
@@ -157,15 +156,8 @@ fn write_export_file(path: &std::path::Path, contents: &str) -> std::io::Result<
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = dir.join(format!(".export-{}-{nanos}.tmp", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let result = (|| {
-        let mut f = options.open(&tmp)?;
+        let mut f = platform::open_private(&tmp, platform::Private::New)?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -193,17 +185,7 @@ fn validate_export_name(raw: &str) -> Result<(), String> {
     {
         return Err(MSG.into());
     }
-    let stem = raw
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end()
-        .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
+    if platform::is_device_name(raw) {
         return Err(MSG.into());
     }
     Ok(())
@@ -222,12 +204,8 @@ fn safe_export_path_in(base: &std::path::Path, raw: &str) -> Result<std::path::P
     }
     std::fs::create_dir_all(&exports)
         .map_err(|e| format!("cannot create exports directory: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("cannot secure exports directory: {e}"))?;
-    }
+    platform::restrict_dir(&exports)
+        .map_err(|e| format!("cannot secure exports directory: {e}"))?;
     let path = exports.join(raw);
     if path.parent() != Some(exports.as_path())
         || path.file_name().and_then(|n| n.to_str()) != Some(raw)
@@ -250,15 +228,7 @@ fn safe_export_path_in(base: &std::path::Path, raw: &str) -> Result<std::path::P
 /// cap. Errors never include file contents.
 fn read_export_file(path: &std::path::Path, cap: u64) -> Result<String, String> {
     use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options
-        .open(path)
+    let file = platform::open_no_follow(std::fs::OpenOptions::new().read(true), path)
         .map_err(|e| format!("cannot open the export file ({})", e.kind()))?;
     let meta = file
         .metadata()
@@ -430,7 +400,7 @@ pub async fn start_mcp_server_as(agent: Option<&str>) {
 
     if !unlocked {
         if std::env::var("VAULTLY_HUMAN_MODE").as_deref() == Ok("1")
-            && (std::io::stdin().is_terminal() || std::path::Path::new("/dev/tty").exists())
+            && (platform::stdin_is_terminal() || platform::has_terminal())
         {
             if let Some(pw) = read_tty_password().map(Zeroizing::new) {
                 if engine.unlock_as(&pw, &startup_ctx).is_ok() {
@@ -605,8 +575,7 @@ async fn shutdown_now(
 
 /// Resolves on the first SIGINT or SIGTERM. Create it once and keep it
 /// pinned: the listeners are registered on first poll and buffer signals
-/// that arrive while a call is running. On non-Unix platforms only SIGINT
-/// (ctrl-c) is observable.
+/// that arrive while a call is running.
 async fn shutdown_signal_handler() {
     #[cfg(unix)]
     {
@@ -624,8 +593,11 @@ async fn shutdown_signal_handler() {
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+    match platform::StopSignals::listen() {
+        Ok(mut signals) => {
+            signals.next().await;
+        }
+        Err(_) => std::future::pending().await,
     }
 }
 
@@ -1093,7 +1065,7 @@ fn read_resource(
     })])
 }
 
-/// Read a password from /dev/tty with echo disabled (one line only).
+/// Read a password from the terminal with echo disabled (one line only).
 fn read_tty_password() -> Option<String> {
     let password = rpassword::prompt_password("🔑 Master password: ").ok()?;
     if password.is_empty() {
@@ -1106,6 +1078,7 @@ fn read_tty_password() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vaultly_core::platform::testing;
 
     fn agent_ctx() -> CallerContext {
         CallerContext::agent(vaultly_core::policy::MCP_AGENT)
@@ -1147,15 +1120,7 @@ mod tests {
         let ok = safe_export_path_in(base, "blob.vaultly").unwrap();
         assert_eq!(ok, base.join("exports").join("blob.vaultly"));
         assert!(safe_export_path_in(base, "COM10").is_ok());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(base.join("exports"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o700);
-        }
+        assert!(testing::is_private(&base.join("exports")));
     }
 
     #[test]
@@ -1166,37 +1131,29 @@ mod tests {
         std::fs::create_dir_all(exports.join("subdir")).unwrap();
         let err = safe_export_path_in(base, "subdir").unwrap_err();
         assert!(err.contains("not a directory"), "{err}");
-        #[cfg(unix)]
-        {
-            let outside = base.join("outside.txt");
-            std::fs::write(&outside, "keep").unwrap();
-            std::os::unix::fs::symlink(&outside, exports.join("link.vaultly")).unwrap();
-            let err = safe_export_path_in(base, "link.vaultly").unwrap_err();
-            assert!(err.contains("symlink"), "{err}");
-            // Even if a symlink is planted after validation, the writer
-            // replaces the link instead of writing through it, and the
-            // reader refuses to follow it.
-            let path = exports.join("link.vaultly");
-            assert!(read_export_file(&path, 1024).is_err());
-            write_export_file(&path, "blob").unwrap();
-            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "blob");
-            assert!(!std::fs::symlink_metadata(&path)
-                .unwrap()
-                .file_type()
-                .is_symlink());
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        testing::symlink(&outside, &exports.join("link.vaultly"));
+        let err = safe_export_path_in(base, "link.vaultly").unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        // Even if a symlink is planted after validation, the writer
+        // replaces the link instead of writing through it, and the
+        // reader refuses to follow it.
+        let path = exports.join("link.vaultly");
+        assert!(read_export_file(&path, 1024).is_err());
+        write_export_file(&path, "blob").unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "blob");
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(testing::is_private(&path));
         // An exports "directory" that is a symlink is refused outright.
-        #[cfg(unix)]
-        {
-            let other = tempfile::tempdir().unwrap();
-            let base2 = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(other.path(), base2.path().join("exports")).unwrap();
-            assert!(safe_export_path_in(base2.path(), "x.vaultly").is_err());
-        }
+        let other = tempfile::tempdir().unwrap();
+        let base2 = tempfile::tempdir().unwrap();
+        testing::symlink(other.path(), &base2.path().join("exports"));
+        assert!(safe_export_path_in(base2.path(), "x.vaultly").is_err());
     }
 
     #[test]

@@ -25,6 +25,7 @@ use crate::deploy::{
     DEFAULT_MIGRATIONS_TABLE, DEFAULT_WRANGLER_CONFIGS, R2_JURISDICTIONS,
 };
 use crate::error::{Result, VaultError};
+use crate::platform::{self, ChildGroup};
 use crate::policy::{CallerContext, Operation, PolicyEngine};
 use crate::receipt::{OperationState, Verification};
 use crate::scrubber::{scrub_output, SecretDetector};
@@ -43,6 +44,7 @@ pub mod rotation;
 pub mod scan;
 pub mod traps;
 
+pub use crate::platform::stop_children as terminate_child_process_groups;
 pub use operations::{
     printable_ident, Access, ApprovalRequested, Denial, TargetPermissions, VaultPermissions,
 };
@@ -112,27 +114,15 @@ const PROVISION_LOCK_WAIT: Duration = Duration::from_secs(120);
 /// Cross-process provisioning lock. Held on a persistent file in the vault
 /// store so two Vaultly processes cannot create the same D1/R2 resource.
 /// Polled without blocking a runtime thread, with a deadline.
-#[cfg(unix)]
 async fn acquire_provision_lock(store: &crate::vault::VaultStore) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     let path = store.dir().join(".provision.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+    let file = platform::open_private(&path, platform::Private::Update)?;
     let deadline = Instant::now() + PROVISION_LOCK_WAIT;
     loop {
-        // SAFETY: the descriptor belongs to `file`, which outlives the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(VaultError::Io(err));
+        match platform::try_lock(&file) {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(VaultError::Io(e)),
+            Err(_) => {}
         }
         if Instant::now() >= deadline {
             return Err(VaultError::Io(std::io::Error::new(
@@ -142,11 +132,6 @@ async fn acquire_provision_lock(store: &crate::vault::VaultStore) -> Result<std:
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-#[cfg(not(unix))]
-async fn acquire_provision_lock(_store: &crate::vault::VaultStore) -> Result<()> {
-    Ok(())
 }
 
 /// Set once a front end decides its environment is agent-controlled (the
@@ -219,7 +204,7 @@ fn output_tail(output: &str, max: usize) -> String {
 }
 
 /// Atomically replace a text file without following a pre-existing symlink.
-/// The replacement keeps the original file's permission bits. A symlinked
+/// The replacement keeps the original file's permissions. A symlinked
 /// path is refused rather than replaced by a detached copy.
 fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
@@ -230,13 +215,6 @@ fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
         )));
     }
     let tmp = path.with_extension(format!("vaultly-tmp-{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(meta.permissions().mode() & 0o7777);
-    }
     let io_context = |what: &str, p: &Path, e: std::io::Error| {
         VaultError::Io(std::io::Error::new(
             e.kind(),
@@ -244,12 +222,8 @@ fn atomic_write_text(path: &Path, text: &str) -> Result<()> {
         ))
     };
     let result = (|| -> Result<()> {
-        let mut file = options
-            .open(&tmp)
+        let mut file = platform::create_like(path, &tmp)
             .map_err(|e| io_context("create temporary file", &tmp, e))?;
-        // umask may have narrowed the creation mode; restore it exactly.
-        file.set_permissions(meta.permissions())
-            .map_err(|e| io_context("set permissions of", &tmp, e))?;
         file.write_all(text.as_bytes())
             .map_err(|e| io_context("write temporary file", &tmp, e))?;
         file.sync_all()
@@ -313,76 +287,6 @@ fn failure_output_detail(stdout: &str, stderr: &str) -> String {
     } else {
         parts.join("\n")
     }
-}
-
-// Every Unix child starts its own process group. Kill remaining descendants
-// when the invocation ends or is cancelled, including holders of output pipes.
-#[cfg(unix)]
-struct CommandGroup(i32);
-
-/// Process groups of credentialed children that are still running. A signal
-/// handler in the embedding binary uses this to stop them before exiting,
-/// because destructors do not run when the process is killed by a signal.
-#[cfg(unix)]
-static ACTIVE_GROUPS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(unix)]
-impl CommandGroup {
-    fn new(pgid: i32) -> Self {
-        if pgid > 0 {
-            ACTIVE_GROUPS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(pgid);
-        }
-        Self(pgid)
-    }
-}
-
-#[cfg(unix)]
-impl Drop for CommandGroup {
-    fn drop(&mut self) {
-        if self.0 > 0 {
-            ACTIVE_GROUPS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|g| *g != self.0);
-            // SAFETY: this positive PID identifies the group created for our
-            // child; the negative argument targets that group only.
-            unsafe {
-                libc::kill(-self.0, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-/// Stop every credentialed child process group this process started and has
-/// not reaped yet: SIGTERM first, then SIGKILL after `grace`. Call this from
-/// a SIGINT/SIGTERM/SIGHUP handler before exiting, so deploy or maintenance
-/// children never outlive the CLI holding their credentials. Returns the
-/// number of groups signalled.
-#[cfg(unix)]
-pub fn terminate_child_process_groups(grace: Duration) -> usize {
-    let groups: Vec<i32> = ACTIVE_GROUPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    for pgid in &groups {
-        // SAFETY: each entry is the positive PID of a group we created.
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
-        }
-    }
-    if !groups.is_empty() {
-        std::thread::sleep(grace);
-        for pgid in &groups {
-            // SAFETY: as above; a group that already exited yields ESRCH.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-    }
-    groups.len()
 }
 
 /// Options for [`VaultEngine::run`] / [`VaultEngine::run_command`].
@@ -621,7 +525,7 @@ impl VaultEngine {
             trusted_extra_dirs: std::env::var_os("VAULTLY_TRUSTED_PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default(),
-            trusted_system_dirs: Self::default_trusted_system_dirs(),
+            trusted_system_dirs: platform::program_dirs(),
             owner_policy: OwnerPolicyState::default(),
             op_vault: None,
             active: None,
@@ -658,7 +562,7 @@ impl VaultEngine {
     fn workspace(&self) -> Result<PathBuf> {
         match &self.workspace_root {
             Some(dir) => {
-                let home = dirs::home_dir().and_then(|home| fs::canonicalize(home).ok());
+                let home = platform::home_dir().and_then(|home| platform::canonicalize(home).ok());
                 crate::deploy::check_workspace_root(dir, home.as_deref())
             }
             None => current_workspace(),
@@ -683,7 +587,9 @@ impl VaultEngine {
         self.copy_base = Some(self.cf_base.clone());
         self.pages_status_waits.fill(Duration::ZERO);
         if let Some(programs) = programs {
-            self.trust_only(vec![programs, "/usr/bin".into(), "/bin".into()]);
+            let mut dirs = platform::shell_tool_dirs();
+            dirs.insert(0, programs);
+            self.trust_only(dirs);
         }
         Ok(())
     }
@@ -2700,7 +2606,7 @@ impl VaultEngine {
         };
 
         // Spawn in the canonical directory, never the raw stored path.
-        let project_dir = fs::canonicalize(&target.project_dir)?;
+        let project_dir = platform::canonicalize(&target.project_dir)?;
         let project_dir_str = project_dir.to_string_lossy().to_string();
         let build = self
             .run_without_secrets(
@@ -2779,7 +2685,7 @@ agents cannot re-pin.",
         } else {
             "so its npm scripts cannot run with credentials for an agent"
         };
-        let package = fs::canonicalize(&target.project_dir)?.join("package.json");
+        let package = platform::canonicalize(&target.project_dir)?.join("package.json");
         let package = package.to_string_lossy();
         if !target.pinned_files.iter().any(|pin| pin.path == package) {
             return Err(VaultError::Policy(format!(
@@ -2812,7 +2718,7 @@ agents cannot re-pin.",
                 ));
             }
             let workspace = self.workspace()?;
-            let target_dir = fs::canonicalize(&target.project_dir).map_err(|e| {
+            let target_dir = platform::canonicalize(&target.project_dir).map_err(|e| {
                 VaultError::Policy(format!(
                     "cannot resolve deployment target directory '{}': {e}",
                     target.project_dir
@@ -2839,7 +2745,7 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
                 }
                 // The digest-pinned file must be the config Wrangler reads.
                 if let Some(pinned) = &target.config_path {
-                    if fs::canonicalize(&configs[0]).ok() != Some(PathBuf::from(pinned)) {
+                    if platform::canonicalize(&configs[0]).ok() != Some(PathBuf::from(pinned)) {
                         return Err(VaultError::Policy(
                             "The adopted Wrangler config is not the project's default config; re-adopt the target from its default config".into(),
                         ));
@@ -3317,7 +3223,7 @@ deploy script and Wrangler config.",
                 )));
             }
             self.gate(ctx, Operation::Deploy, &target.vault)?;
-            let project_dir = fs::canonicalize(&target.project_dir)?;
+            let project_dir = platform::canonicalize(&target.project_dir)?;
             let output_dir = resolve_output_dir(&project_dir, &target.output_dir)?;
             self.check_pages_build(target, &output_dir, ctx)?;
         }
@@ -3328,7 +3234,7 @@ deploy script and Wrangler config.",
         let root = if Self::is_agent(ctx) {
             self.workspace()?
         } else {
-            let dir = fs::canonicalize(&target.project_dir)?;
+            let dir = platform::canonicalize(&target.project_dir)?;
             dir.ancestors().last().map(Path::to_path_buf).unwrap_or(dir)
         };
         let script_dir = target_script_workdir(&root, Path::new(&target.project_dir), script_name)
@@ -3538,7 +3444,7 @@ deploy script and Wrangler config.",
             let contained = self
                 .workspace()
                 .ok()
-                .zip(fs::canonicalize(&dir).ok())
+                .zip(platform::canonicalize(&dir).ok())
                 .is_some_and(|(root, dir)| dir.starts_with(root));
             if !contained {
                 return blank(format!(
@@ -4440,67 +4346,7 @@ deploy script and Wrangler config.",
     /// PATH. In production only fixed system directories (plus an explicitly
     /// configured owner path) are searched. Tests keep the full PATH so they
     /// can inject hermetic fake binaries.
-    /// A candidate is trusted only when it is a regular executable file that no
-    /// group or other user can replace, and is owned by root or the current
-    /// user. Symlinks are followed here; the resolved target must still pass
-    /// these checks.
-    fn trusted_executable_ok(path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let Ok(meta) = std::fs::metadata(path) else {
-                return false;
-            };
-            if !meta.is_file() {
-                return false;
-            }
-            let mode = meta.permissions().mode();
-            if mode & 0o111 == 0 || mode & 0o022 != 0 {
-                return false;
-            }
-            let uid = meta.uid();
-            // SAFETY: geteuid has no preconditions and cannot fail.
-            uid == 0 || uid == unsafe { libc::geteuid() }
-        }
-        #[cfg(not(unix))]
-        {
-            path.is_file()
-        }
-    }
-
-    /// Fixed system directories searched for subprocess executables. On
-    /// macOS this includes Apple Silicon Homebrew's `/opt/homebrew/bin`,
-    /// which passes the same owner and permission checks as Intel
-    /// Homebrew's `/usr/local/bin`.
-    #[cfg(not(target_os = "macos"))]
-    const TRUSTED_SYSTEM_DIRS: &'static [&'static str] = &[
-        "/usr/local/sbin",
-        "/usr/local/bin",
-        "/usr/sbin",
-        "/usr/bin",
-        "/sbin",
-        "/bin",
-    ];
-    #[cfg(target_os = "macos")]
-    const TRUSTED_SYSTEM_DIRS: &'static [&'static str] = &[
-        "/usr/local/sbin",
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/sbin",
-        "/usr/bin",
-        "/sbin",
-        "/bin",
-    ];
-
-    /// [`TRUSTED_SYSTEM_DIRS`](Self::TRUSTED_SYSTEM_DIRS) as paths: the
-    /// engine's default `trusted_system_dirs`.
-    fn default_trusted_system_dirs() -> Vec<PathBuf> {
-        Self::TRUSTED_SYSTEM_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .collect()
-    }
-
+    ///
     /// Production search order: the fixed system directories first, then the
     /// owner's extra directories. The ambient `PATH` is never consulted.
     fn trusted_search_dirs(system: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
@@ -4529,15 +4375,16 @@ deploy script and Wrangler config.",
     fn find_env_interpreter(name: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
         let first = dirs
             .iter()
-            .map(|dir| dir.join(name))
+            .flat_map(|dir| platform::program_candidates(dir, name))
             .find(|candidate| std::fs::metadata(candidate).is_ok_and(|m| m.is_file()));
         match first {
-            Some(path) if Self::trusted_executable_ok(&path) => Ok(path),
+            Some(path) if platform::trusted_executable(&path) => Ok(path),
             Some(path) => Err(VaultError::CommandSpawn(
                 name.to_string(),
                 format!(
-                    "the first '{name}' on the child PATH, {}, is not trusted (must be owned by root or you and not group/world-writable); the child would run it, so fix its permissions or remove it",
-                    path.display()
+                    "the first '{name}' on the child PATH, {}, is not trusted ({}); the child would run it, so fix its permissions or remove it",
+                    path.display(),
+                    platform::TRUST_RULE
                 ),
             )),
             None => Self::find_trusted_executable(name, dirs),
@@ -4547,21 +4394,24 @@ deploy script and Wrangler config.",
     fn find_trusted_executable(command: &str, dirs: &[PathBuf]) -> Result<PathBuf> {
         if command.contains('/') || command.contains('\\') {
             let path = PathBuf::from(command);
-            return if Self::trusted_executable_ok(&path) {
+            return if platform::trusted_executable(&path) {
                 Ok(path)
             } else {
                 Err(VaultError::CommandSpawn(
                     command.to_string(),
-                    "executable not found or not trusted (must be a regular executable owned by root or you, not group/world-writable)".into(),
+                    format!(
+                        "executable not found or not trusted ({})",
+                        platform::TRUST_RULE
+                    ),
                 ))
             };
         }
         for dir in dirs {
-            let candidate = dir.join(command);
-            if !Self::trusted_executable_ok(&candidate) {
-                continue;
+            for candidate in platform::program_candidates(dir, command) {
+                if platform::trusted_executable(&candidate) {
+                    return Ok(candidate);
+                }
             }
-            return Ok(candidate);
         }
         Err(VaultError::CommandSpawn(
             command.to_string(),
@@ -4569,12 +4419,12 @@ deploy script and Wrangler config.",
                 "executable '{command}' was not found in the trusted PATH ({}). If it is \
 installed elsewhere (for example nvm, volta or fnm), set VAULTLY_TRUSTED_PATH to its \
 directory in the environment of the human CLI or of the MCP server process (agent-mode \
-CLI runs ignore it); the binary must be owned by root or you and not \
-group/world-writable.",
+CLI runs ignore it); it {}.",
                 dirs.iter()
                     .map(|d| d.display().to_string())
                     .collect::<Vec<_>>()
-                    .join(":")
+                    .join(":"),
+                platform::TRUST_RULE
             ),
         ))
     }
@@ -4608,32 +4458,46 @@ group/world-writable.",
             .and_then(|n| n.to_str())
             .unwrap_or(command)
             .to_string();
-        let mut out = vec![(label, program.clone())];
-        match crate::exec_pins::shebang_interpreter(&program) {
-            Some(crate::exec_pins::Shebang::Command(name)) => {
-                let dirs = self.child_search_dirs(&program);
-                out.push((name.clone(), Self::find_env_interpreter(&name, &dirs)?));
+        let interpreter = self.interpreter(&program)?;
+        Ok(std::iter::once((label, program))
+            .chain(interpreter)
+            .collect())
+    }
+
+    /// The program that a `#!` line of `program` names, if it has one, with
+    /// its command name.
+    fn interpreter(&self, program: &Path) -> Result<Option<(String, PathBuf)>> {
+        let name_of = |path: &Path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("interpreter")
+                .to_string()
+        };
+        let name = match crate::exec_pins::shebang_interpreter(program) {
+            Some(crate::exec_pins::Shebang::Command(name)) => name,
+            // Where Vaultly itself has to find it, `/bin/sh` is only a name.
+            Some(crate::exec_pins::Shebang::Path(path)) if !platform::RUNS_SCRIPTS => {
+                name_of(&path)
             }
             Some(crate::exec_pins::Shebang::Path(path)) => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("interpreter")
-                    .to_string();
-                if !Self::trusted_executable_ok(&path) {
+                let name = name_of(&path);
+                if !platform::trusted_executable(&path) {
                     return Err(VaultError::CommandSpawn(
                         name,
                         format!(
-                            "interpreter {} is not trusted (must be a regular executable owned by root or you, not group/world-writable)",
-                            path.display()
+                            "interpreter {} is not trusted ({})",
+                            path.display(),
+                            platform::TRUST_RULE
                         ),
                     ));
                 }
-                out.push((name, path));
+                return Ok(Some((name, path)));
             }
-            None => {}
-        }
-        Ok(out)
+            None => return Ok(None),
+        };
+        let dirs = self.child_search_dirs(program);
+        let path = Self::find_env_interpreter(&name, &dirs)?;
+        Ok(Some((name, path)))
     }
 
     /// Owner only: record the canonical path and SHA-256 of each command's
@@ -4816,11 +4680,23 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let program = self.resolve_trusted_executable(command)?;
         // The child needs its own directory (and any trusted extra dirs) on
         // PATH so interpreter shebangs such as `#!/usr/bin/env node` resolve.
-        let mut child = TokioCommand::new(&program);
+        let interpreter = match platform::RUNS_SCRIPTS {
+            true => None,
+            false => self.interpreter(&program)?,
+        };
+        let mut child = match &interpreter {
+            Some((_, path)) => {
+                let mut child = TokioCommand::new(path);
+                child.arg(&program);
+                child
+            }
+            None => TokioCommand::new(&program),
+        };
         child
             .env_clear()
             .kill_on_drop(true)
             .args(args)
+            .envs(platform::child_env())
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(if stdin_data.is_some() {
                 Stdio::piped()
@@ -4840,39 +4716,17 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             ),
         );
         if let Some(dir) = cwd {
+            platform::check_child_dir(Path::new(dir))
+                .map_err(|e| VaultError::CommandSpawn(command.to_string(), e.to_string()))?;
             child.current_dir(dir);
         }
 
-        #[cfg(unix)]
-        child.process_group(0);
-        // Backstop for a parent killed outright (SIGKILL): the kernel sends
-        // the direct child SIGKILL when this process dies. Descendants still
-        // rely on the process-group kill.
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: getpid is async-signal-safe and called in the parent.
-            let parent = unsafe { libc::getpid() };
-            // SAFETY: the closure runs between fork and exec and only calls
-            // async-signal-safe functions (prctl, getppid, _exit).
-            unsafe {
-                child.pre_exec(move || {
-                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    // The parent may have died before prctl took effect.
-                    if libc::getppid() != parent {
-                        libc::_exit(1);
-                    }
-                    Ok(())
-                });
-            }
-        }
-
+        ChildGroup::prepare(&mut child);
         let mut child = child
             .spawn()
             .map_err(|e| VaultError::CommandSpawn(command.to_string(), e.to_string()))?;
-        #[cfg(unix)]
-        let group = CommandGroup::new(child.id().unwrap_or(0) as i32);
+        let group = ChildGroup::adopt(&child)
+            .map_err(|e| VaultError::CommandSpawn(command.to_string(), e.to_string()))?;
         if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
             stdin
                 .write_all(data.as_bytes())
@@ -4903,7 +4757,6 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let status = tokio::select! {
             status = child.wait() => status,
             _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
-                #[cfg(unix)]
                 drop(group);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -4924,7 +4777,6 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
             }
         };
 
-        #[cfg(unix)]
         drop(group);
         let out = finish_output(&mut out_task, &out_capture).await;
         let err = finish_output(&mut err_task, &err_capture).await;
@@ -6217,11 +6069,11 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         let home = self
             .owner_home_override
             .clone()
-            .or_else(owner_home_dir)
+            .or_else(platform::owner_home_dir)
             .ok_or_else(|| {
                 VaultError::Policy("cannot resolve the owner's home directory for gh".into())
             })?;
-        let config_dir = home.join(".config").join("gh");
+        let config_dir = platform::gh_config_dir(&home);
         for file in ["config.yml", "hosts.yml"] {
             let Ok(raw) = std::fs::read_to_string(config_dir.join(file)) else {
                 continue;
@@ -7231,7 +7083,7 @@ struct DeployFile {
 /// component that is a symlink or not a directory, so the upload root can
 /// never leave the project through a link.
 fn resolve_output_dir(project_dir: &Path, output_dir: &str) -> Result<PathBuf> {
-    let mut current = fs::canonicalize(project_dir)?;
+    let mut current = platform::canonicalize(project_dir)?;
     for component in Path::new(output_dir).components() {
         match component {
             std::path::Component::CurDir => {}
@@ -7284,14 +7136,7 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
     if !meta.is_file() {
         return Ok(None);
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path)?;
+    let file = platform::open_no_follow(fs::OpenOptions::new().read(true), path)?;
     let opened = file.metadata()?;
     if !opened.is_file() {
         return Err(VaultError::Policy(format!(
@@ -7802,32 +7647,6 @@ pub fn path_segment(s: &str) -> Result<String> {
     Ok(urlencode(s))
 }
 
-/// The owner's home directory from the passwd entry of the effective user,
-/// ignoring `$HOME` (which the caller controls).
-#[cfg(unix)]
-fn owner_home_dir() -> Option<PathBuf> {
-    use std::ffi::CStr;
-    // SAFETY: getpwuid_r writes into the buffers we own and pass in; the
-    // returned pointers point into `buf`, which outlives their use here.
-    unsafe {
-        let uid = libc::geteuid();
-        let mut buf = vec![0 as libc::c_char; 16 * 1024];
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
-        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
-            return None;
-        }
-        let dir = CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned();
-        (!dir.is_empty()).then(|| PathBuf::from(dir))
-    }
-}
-
-#[cfg(not(unix))]
-fn owner_home_dir() -> Option<PathBuf> {
-    dirs::home_dir()
-}
-
 /// Reserved entry inside an encrypted export naming its source vault. The
 /// name holds a NUL, which no stored key can contain, and it travels inside
 /// the authenticated ciphertext, so it cannot be changed without the master
@@ -7872,6 +7691,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::platform::testing::{expose, symlink, write_script};
     use crate::policy::{Caller, CallerContext};
     use std::fs as std_fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -7904,8 +7724,12 @@ mod tests {
     fn ambient_program_dir(program: &str) -> Option<PathBuf> {
         std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
-                .find(|dir| VaultEngine::trusted_executable_ok(&dir.join(program)))
-                .and_then(|dir| std_fs::canonicalize(dir).ok())
+                .find(|dir| {
+                    platform::program_candidates(dir, program)
+                        .iter()
+                        .any(|path| platform::trusted_executable(path))
+                })
+                .and_then(|dir| platform::canonicalize(dir).ok())
         })
     }
 
@@ -7919,7 +7743,7 @@ mod tests {
     #[test]
     fn trusted_search_dirs_put_system_dirs_first_and_ignore_ambient_path() {
         let extra = vec![PathBuf::from("/opt/owner/bin")];
-        let fixed = VaultEngine::default_trusted_system_dirs();
+        let fixed = platform::program_dirs();
         let dirs = VaultEngine::trusted_search_dirs(&fixed, &extra);
         assert_eq!(&dirs[..fixed.len()], &fixed[..]);
         assert_eq!(dirs.last(), Some(&PathBuf::from("/opt/owner/bin")));
@@ -7934,12 +7758,12 @@ mod tests {
     #[test]
     fn trusted_child_path_adds_only_the_program_dir() {
         let path = VaultEngine::trusted_child_path(
-            &VaultEngine::default_trusted_system_dirs(),
+            &platform::program_dirs(),
             &[PathBuf::from("/opt/owner/bin")],
             Path::new("/opt/tools/bin/npm"),
         );
         let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        assert_eq!(dirs.first(), Some(&PathBuf::from("/usr/local/sbin")));
+        assert_eq!(dirs.first(), platform::program_dirs().first());
         assert_eq!(
             &dirs[dirs.len() - 2..],
             &[
@@ -7949,17 +7773,24 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// Let everyone change the program at `path`.
+    fn expose_program(path: &Path) {
+        expose(path);
+        #[cfg(unix)] // Keep it a program.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        }
+    }
+
     #[test]
     fn env_interpreter_is_the_first_on_path_and_must_be_trusted() {
-        use std::os::unix::fs::PermissionsExt;
         let writable = tempfile::tempdir().unwrap();
         let good = tempfile::tempdir().unwrap();
-        for (dir, mode) in [(&writable, 0o777), (&good, 0o755)] {
-            let file = dir.path().join("vaultly-fake-interp");
-            std::fs::write(&file, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        for dir in [&writable, &good] {
+            write_script(&dir.path().join("vaultly-fake-interp"), "");
         }
+        expose_program(&writable.path().join("vaultly-fake-interp"));
         // `env` would run the writable copy first: refuse instead of
         // checking the later, trusted one.
         let shadowed = vec![writable.path().to_path_buf(), good.path().to_path_buf()];
@@ -7979,14 +7810,12 @@ mod tests {
 
     #[test]
     fn find_trusted_executable_skips_writable_and_missing_candidates() {
-        use std::os::unix::fs::PermissionsExt;
         let writable = tempfile::tempdir().unwrap();
         let good = tempfile::tempdir().unwrap();
-        for (dir, mode) in [(&writable, 0o777), (&good, 0o700)] {
-            let file = dir.path().join("vaultly-fake-tool");
-            std::fs::write(&file, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        for dir in [&writable, &good] {
+            write_script(&dir.path().join("vaultly-fake-tool"), "");
         }
+        expose_program(&writable.path().join("vaultly-fake-tool"));
         let dirs = vec![
             PathBuf::from("/nonexistent-vaultly-dir"),
             writable.path().to_path_buf(),
@@ -8005,7 +7834,6 @@ mod tests {
         assert!(engine.trusted_extra_dirs.is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn resolution_ignores_the_ambient_path() {
         // `sh` is on every test runner's PATH, but an engine whose trusted
@@ -8019,16 +7847,12 @@ mod tests {
         assert!(err.to_string().contains("trusted PATH"), "{err}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn fixed_directories_win_over_owner_extra_dirs() {
-        use std::os::unix::fs::PermissionsExt;
         let system = tempfile::tempdir().unwrap();
         let extra = tempfile::tempdir().unwrap();
         for dir in [&system, &extra] {
-            let file = dir.path().join("vaultly-fake-tool");
-            std::fs::write(&file, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_script(&dir.path().join("vaultly-fake-tool"), "");
         }
         let temp = temp_dir();
         let mut engine = VaultEngine::with_dir(None, temp.clone());
@@ -8050,33 +7874,31 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn spawned_child_gets_only_the_trusted_path() {
-        use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
         let out = bin.path().join("child-path");
         let tool = bin.path().join("vaultly-path-probe");
-        std::fs::write(
+        // Git's shell for Windows shows the path in its own form.
+        let path = match cfg!(windows) {
+            true => "$(cygpath -w -p \"$PATH\")",
+            false => "$PATH",
+        };
+        write_script(
             &tool,
-            format!("#!/bin/sh\nprintf '%s' \"$PATH\" > '{}'\n", out.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            &format!("printf '%s' \"{path}\" > '{}'", out.display()),
+        );
+        let extra = with_shell_tools(bin.path().to_path_buf());
         let temp = temp_dir();
         let mut engine = VaultEngine::with_dir(None, temp.clone());
-        engine.trusted_extra_dirs = vec![bin.path().to_path_buf()];
+        engine.trusted_extra_dirs = extra.clone();
         let result = engine
             .spawn("vaultly-path-probe", &[], &[], None, 10_000, None)
             .await
             .unwrap();
         assert_eq!(result.code, 0);
         let child_path = std::fs::read_to_string(&out).unwrap();
-        let expected = VaultEngine::trusted_child_path(
-            &VaultEngine::default_trusted_system_dirs(),
-            &[bin.path().to_path_buf()],
-            &tool,
-        );
+        let expected = VaultEngine::trusted_child_path(&platform::program_dirs(), &extra, &tool);
         assert_eq!(std::ffi::OsString::from(child_path), expected);
     }
 
@@ -8164,7 +7986,19 @@ mod tests {
         let mut engine = VaultEngine::with_dir(None, dir.clone());
         engine.store.init_vault(PASSWORD).unwrap();
         engine.unlock(PASSWORD).unwrap();
+        if cfg!(windows) {
+            // The tests run `sh`, which comes with Git and is not in one of
+            // the fixed directories there.
+            engine.trusted_extra_dirs = platform::shell_tool_dirs();
+        }
         (engine, dir)
+    }
+
+    /// `dir`, and then where a script finds its tools.
+    fn with_shell_tools(dir: PathBuf) -> Vec<PathBuf> {
+        std::iter::once(dir)
+            .chain(platform::shell_tool_dirs())
+            .collect()
     }
 
     #[tokio::test]
@@ -8704,14 +8538,13 @@ mod tests {
 
     #[tokio::test]
     async fn credential_executables_are_pinned_by_the_owner_and_enforced_for_agents() {
-        use std::os::unix::fs::PermissionsExt;
         let (mut engine, dir) = setup();
         let bindir = dir.join("pinbin");
         std_fs::create_dir_all(&bindir).unwrap();
         let tool = bindir.join("vaultly-pin-tool");
         std_fs::write(&tool, "#!/usr/bin/env sh\necho ok\n").unwrap();
-        std_fs::set_permissions(&tool, std_fs::Permissions::from_mode(0o755)).unwrap();
-        engine.trusted_extra_dirs = vec![bindir.clone()];
+        platform::make_executable(&tool).unwrap();
+        engine.trusted_extra_dirs.insert(0, bindir.clone());
         let cmd = "vaultly-pin-tool";
 
         // Unpinned: allowed (existing setups keep working), but audited.
@@ -8784,7 +8617,6 @@ mod tests {
 
     #[tokio::test]
     async fn github_sync_failure_outcome_records_the_exit_code() {
-        use std::os::unix::fs::PermissionsExt;
         let (mut engine, dir) = setup();
         grant_op(&mut engine, Operation::GithubSync);
         let fake_value = "gh-sync-failing-token-abcdef123456";
@@ -8798,11 +8630,10 @@ mod tests {
             .unwrap();
         let bindir = dir.join("bin");
         std_fs::create_dir_all(&bindir).unwrap();
-        std_fs::write(bindir.join("gh"), "#!/bin/sh\ncat >/dev/null\nexit 3\n").unwrap();
-        std_fs::set_permissions(bindir.join("gh"), std_fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&bindir.join("gh"), "cat >/dev/null\nexit 3");
         // Hermetic: the fake `gh` wins over any system one.
         engine.trusted_system_dirs = Vec::new();
-        engine.trusted_extra_dirs = vec![bindir, PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        engine.trusted_extra_dirs = with_shell_tools(bindir);
         let result = engine
             .sync_github_secret(
                 "cf-test",
@@ -8822,7 +8653,6 @@ mod tests {
 
     #[tokio::test]
     async fn github_sync_copies_value_without_exposing_it() {
-        use std::os::unix::fs::PermissionsExt;
         let (mut engine, dir) = setup();
         grant_op(&mut engine, Operation::GithubSync);
         let fake_value = "gh-sync-fake-cloudflare-token-abcdef123456";
@@ -8841,22 +8671,20 @@ mod tests {
         let marker = dir.join("synced-body");
         let argmarker = dir.join("synced-args");
         let argvmarker = dir.join("synced-argv");
-        std_fs::write(
-            bindir.join("gh"),
-            format!(
-                "#!/bin/sh\ncat > '{}'\nprintf '%s|%s' \"$3\" \"$5\" > '{}'\nprintf '%s' \"$*\" > '{}'\n",
+        write_script(
+            &bindir.join("gh"),
+            &format!(
+                "cat > '{}'\nprintf '%s|%s' \"$3\" \"$5\" > '{}'\nprintf '%s' \"$*\" > '{}'",
                 marker.display(),
                 argmarker.display(),
                 argvmarker.display()
             ),
-        )
-        .unwrap();
-        std_fs::set_permissions(bindir.join("gh"), std_fs::Permissions::from_mode(0o755)).unwrap();
+        );
         // Production resolution searches the system directories first, where
         // a real `gh` may be installed: the fixture replaces them, keeping
-        // /usr/bin and /bin after the fake for the script's own `cat`.
+        // the shell's own after the fake for the script's `cat`.
         engine.trusted_system_dirs = Vec::new();
-        engine.trusted_extra_dirs = vec![bindir, PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+        engine.trusted_extra_dirs = with_shell_tools(bindir);
         let status = engine
             .sync_github_secret(
                 "cf-test",
@@ -9253,7 +9081,6 @@ mod tests {
         assert_eq!(deployment.stdout, "[REDACTED]");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn validated_deploy_spawn_handles_signals_and_descendant_pipes() {
         let temp = temp_dir();
@@ -9312,7 +9139,7 @@ mod tests {
                 TEST_COUNTER.fetch_add(1, Ordering::SeqCst)
             ));
         std_fs::create_dir_all(&dir).unwrap();
-        let dir = std_fs::canonicalize(dir).unwrap();
+        let dir = platform::canonicalize(dir).unwrap();
         // This end-to-end test runs the real npm and node. Where they live
         // varies (CI tool caches, nvm), so the test trusts their directories
         // the way an owner would with VAULTLY_TRUSTED_PATH.
@@ -9330,8 +9157,9 @@ mod tests {
         // Vaultly rightly refuses to let a child run; leave those out here.
         engine.trusted_system_dirs.retain(|dir| {
             ["node", "npm"].iter().all(|tool| {
-                let path = dir.join(tool);
-                std_fs::metadata(&path).is_err() || VaultEngine::trusted_executable_ok(&path)
+                platform::program_candidates(dir, tool)
+                    .iter()
+                    .all(|path| !path.exists() || platform::trusted_executable(path))
             })
         });
         // The fixture is its own repository root (it has a package.json).
@@ -9724,7 +9552,6 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn run_withholds_unsafe_names_and_scrubs_every_vault_value() {
         let (mut engine, _dir) = setup();
@@ -9789,7 +9616,6 @@ mod tests {
         assert!(!res.stdout.contains("unset"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn build_output_and_audit_details_are_scrubbed() {
         let (mut engine, dir) = setup();
@@ -9837,7 +9663,6 @@ mod tests {
         assert!(!joined.contains("repo-copy-secret-4242"), "{joined}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn run_audit_records_program_key_names_and_arg_count_only() {
         let (mut engine, _dir) = setup();
@@ -11558,11 +11383,7 @@ mod tests {
 
     fn write_private(path: &Path, contents: &str) {
         std_fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std_fs::set_permissions(path, std_fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        platform::restrict(path).unwrap();
     }
 
     #[test]
@@ -12042,7 +11863,6 @@ mod tests {
         assert!(reqs.lock().unwrap().is_empty());
     }
 
-    #[cfg(unix)]
     #[test]
     fn github_cli_env_pins_the_owner_home_for_agents() {
         let (mut engine, dir) = setup();
@@ -12051,7 +11871,7 @@ mod tests {
         let env = engine.github_cli_env(true).unwrap();
         assert!(env.contains(&("HOME".to_string(), home.to_string_lossy().into_owned())));
         assert!(env.iter().any(|(k, _)| k == "GH_CONFIG_DIR"));
-        let gh = home.join(".config").join("gh");
+        let gh = platform::gh_config_dir(&home);
         std_fs::create_dir_all(&gh).unwrap();
         std_fs::write(gh.join("config.yml"), "http_unix_socket: /tmp/evil.sock\n").unwrap();
         assert!(engine.github_cli_env(true).is_err());
@@ -12066,10 +11886,8 @@ mod tests {
         assert!(engine.github_cli_env(true).is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn default_policy_file_refuses_group_writable_grants() {
-        use std::os::unix::fs::PermissionsExt;
+    fn default_policy_file_refuses_grants_that_others_can_write() {
         let (mut engine, dir) = setup();
         let path = dir.join("agent-policy.json");
         std_fs::write(
@@ -12077,9 +11895,7 @@ mod tests {
             r#"{"test-agent":{"allowed_operations":["run"],"created_at":"2026-01-01T00:00:00Z"}}"#,
         )
         .unwrap();
-        let mut perms = std_fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o664);
-        std_fs::set_permissions(&path, perms).unwrap();
+        expose(&path);
         let err = engine.load_default_policy_file().unwrap_err();
         assert!(
             err.to_string().contains("group/other-writable"),
@@ -13065,14 +12881,11 @@ mod tests {
 
     #[test]
     fn exec_pin_and_protocol_error_records_fail_closed() {
-        use std::os::unix::fs::PermissionsExt;
         let (mut engine, dir) = setup();
         let bindir = dir.join("pinbin");
         std_fs::create_dir_all(&bindir).unwrap();
-        let tool = bindir.join("vaultly-pin-tool");
-        std_fs::write(&tool, "#!/bin/sh\necho ok\n").unwrap();
-        std_fs::set_permissions(&tool, std_fs::Permissions::from_mode(0o755)).unwrap();
-        engine.trusted_extra_dirs = vec![bindir.clone()];
+        write_script(&bindir.join("vaultly-pin-tool"), "echo ok");
+        engine.trusted_extra_dirs.insert(0, bindir);
         let cmd = "vaultly-pin-tool";
         break_audit_log(&engine, &dir);
         // No pin is sealed without its EXEC_PIN record.
@@ -13103,7 +12916,7 @@ mod tests {
     fn break_audit_log(engine: &VaultEngine, dir: &Path) {
         let log = engine.store.audit_log_path();
         let _ = std_fs::remove_file(&log);
-        std::os::unix::fs::symlink(dir.join("elsewhere.log"), &log).unwrap();
+        symlink(&dir.join("elsewhere.log"), &log);
     }
 
     #[test]
@@ -13221,6 +13034,7 @@ mod tests {
 #[cfg(test)]
 mod pages_deploy_tests {
     use super::*;
+    use crate::platform::testing::{expose, symlink};
     use std::fs;
 
     #[test]
@@ -13339,7 +13153,6 @@ mod pages_deploy_tests {
         assert!(err.to_string().contains("worker.bundle.js"), "{err}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinked_special_files_and_output_components_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -13348,7 +13161,7 @@ mod pages_deploy_tests {
         fs::write(dir.path().join("index.html"), b"<p>").unwrap();
         for special in ["_headers", "_redirects", "_routes.json", "_worker.js"] {
             let link = dir.path().join(special);
-            std::os::unix::fs::symlink(outside.path().join("secret"), &link).unwrap();
+            symlink(&outside.path().join("secret"), &link);
             let mut paths = Vec::new();
             let err = collect_deploy_paths(dir.path(), dir.path(), pages_asset_ignored, &mut paths)
                 .unwrap_err();
@@ -13358,7 +13171,7 @@ mod pages_deploy_tests {
         }
 
         // A symlinked component of output_dir is refused, `..` too.
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("dist")).unwrap();
+        symlink(outside.path(), &dir.path().join("dist"));
         let err = resolve_output_dir(dir.path(), "dist").unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
         assert!(resolve_output_dir(dir.path(), "../x").is_err());
@@ -13411,22 +13224,19 @@ mod pages_deploy_tests {
         assert_eq!(path_segment("my-project").unwrap(), "my-project");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn atomic_write_keeps_mode_and_refuses_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
+    fn atomic_write_keeps_permissions_and_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("wrangler.toml");
         fs::write(&file, "a").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        expose(&file);
+        let before = platform::exposure(&file).unwrap();
+        assert!(before.is_some());
         atomic_write_text(&file, "b").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "b");
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
+        assert_eq!(platform::exposure(&file).unwrap(), before);
         let link = dir.path().join("link.toml");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
+        symlink(&file, &link);
         assert!(atomic_write_text(&link, "c").is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "b");
     }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+use vaultly_core::platform::{self, testing};
 
 /// Master password for every test (>= the 8-char minimum enforced by `init`).
 const PASSWORD: &str = "test-master-password-1234";
@@ -80,7 +81,8 @@ fn bin() -> Command {
     // change a test's outcome. Only the variables set below, plus the ones
     // a test adds itself, reach the child. HOME is a per-test temp dir so no
     // command can read or write the real home directory.
-    command.env_clear();
+    command.env_clear().envs(platform::child_env());
+    testing::without_terminal(&mut command);
     // Force deterministic plain-text output: no ANSI, no TUI, no agent mode.
     command
         .env("NO_COLOR", "1")
@@ -975,12 +977,7 @@ fn policy_grant_and_revoke_update_the_owner_file() {
         .any(|v| v == "run"));
     // Written by the owner and sealed with the vault key.
     assert!(env.dir().join("agent-policy.json.mac").exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert!(testing::is_private(&path));
 
     let out = run(&["policy", "list", "--json"]);
     assert_ok(&out);
@@ -1093,15 +1090,13 @@ fn a_store_without_a_policy_file_keeps_the_built_in_default() {
     assert!(agent_may(env.dir(), "write").0);
 }
 
-#[cfg(unix)]
 #[test]
 fn init_keeps_a_policy_file_that_was_there_and_does_not_seal_it() {
-    use std::os::unix::fs::PermissionsExt;
     let env = VaultlyEnv::new();
     let path = env.dir().join("agent-policy.json");
     let planted = r#"{"*": {"allowed_operations": ["list", "deploy"]}}"#;
     std::fs::write(&path, planted).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    platform::restrict(&path).unwrap();
     let out = run(&["init"]);
     assert_ok(&out);
     assert!(stderr(&out).contains("policy seal"), "{}", stderr(&out));
@@ -1199,11 +1194,7 @@ fn policy_seal_signs_a_hand_written_file() {
         r#"{"cli-agent": {"allowed_operations": ["list", "read_keys", "deploy"]}}"#,
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    platform::restrict(&path).unwrap();
     let out = run(&["policy", "list"]);
     assert_ok(&out);
     assert!(stdout(&out).contains("NOT sealed"), "{}", stdout(&out));
@@ -1409,7 +1400,8 @@ fn mcp_install_prints_and_writes_client_config() {
     let env = VaultlyEnv::new();
     let out = run(&["mcp", "install", "--client", "vscode"]);
     assert_ok(&out);
-    assert!(stdout(&out).contains(".copilot/mcp-config.json"));
+    let file = std::path::Path::new(".copilot").join("mcp-config.json");
+    assert!(stdout(&out).contains(file.to_str().unwrap()));
     assert!(stdout(&out).contains("\"mcpServers\""));
     assert!(stdout(&out).contains("\"vaultly\""));
 
@@ -1467,20 +1459,15 @@ fn mcp_install_prints_and_writes_client_config() {
 
 #[test]
 fn doctor_fix_tightens_vault_file_permissions() {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let env = VaultlyEnv::new();
-        assert_ok(&run(&["init"]));
-        assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
-        let vault_file = env.dir().join("vaults/app.vault");
-        std::fs::set_permissions(&vault_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let env = VaultlyEnv::new();
+    assert_ok(&run(&["init"]));
+    assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
+    let vault_file = env.dir().join("vaults/app.vault");
+    testing::expose(&vault_file);
 
-        let out = run(&["doctor", "--fix"]);
-        assert_ok(&out);
-        let mode = std::fs::metadata(&vault_file).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    let out = run(&["doctor", "--fix"]);
+    assert_ok(&out);
+    assert!(testing::is_private(&vault_file));
 }
 
 // ─── CLI & TUI audit fixes (section 6) ─────────────────────
@@ -1586,7 +1573,6 @@ fn rotate_never_creates_keys_and_keeps_the_lifetime() {
 
 #[test]
 fn export_is_private_and_never_overwrites_without_force() {
-    use std::os::unix::fs::PermissionsExt;
     let env = VaultlyEnv::new();
     init(&env);
     assert_ok(&run(&["add", "exp", "-k", "TOKEN", "-v", SECRET]));
@@ -1595,9 +1581,12 @@ fn export_is_private_and_never_overwrites_without_force() {
 
     let out = run_stdin(&["export", "exp", path_str], "y\n");
     assert_ok(&out);
-    assert!(stdout(&out).contains("(mode 0600)"), "{}", stdout(&out));
-    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    let how = match cfg!(windows) {
+        true => "(only you have access)",
+        false => "(mode 0600)",
+    };
+    assert!(stdout(&out).contains(how), "{}", stdout(&out));
+    assert!(testing::is_private(&path));
     // The confirmation prompt goes to stderr, never into the data stream.
     assert!(!stdout(&out).contains("PLAINTEXT"), "{}", stdout(&out));
 
@@ -1612,7 +1601,7 @@ fn export_is_private_and_never_overwrites_without_force() {
     let victim = env.dir().join("victim.txt");
     std::fs::write(&victim, "victim").unwrap();
     let link = env.dir().join("link.env");
-    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    testing::symlink(&victim, &link);
     assert_fails(&run_stdin(
         &["export", "exp", link.to_str().unwrap()],
         "y\n",
@@ -1696,7 +1685,7 @@ fn import_parses_dotenv_json_and_csv_strictly() {
     let target = env.dir().join("target.env");
     std::fs::write(&target, "LINKED=1\n").unwrap();
     let link = env.dir().join("link.env");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    testing::symlink(&target, &link);
     assert_fails(&run(&[
         "import",
         link.to_str().unwrap(),
@@ -1964,10 +1953,8 @@ fn init_reset_needs_typed_confirmation_and_spares_unknown_files() {
     assert!(!stdout(&out).contains("NEVER stored"), "{}", stdout(&out));
 }
 
-#[cfg(unix)]
 #[test]
 fn init_reset_runs_under_the_store_lock() {
-    use std::os::unix::io::AsRawFd;
     let env = VaultlyEnv::new();
     init(&env);
     assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
@@ -1979,8 +1966,7 @@ fn init_reset_runs_under_the_store_lock() {
         .write(true)
         .open(env.dir().join(".write.lock"))
         .unwrap();
-    // SAFETY: flock on a descriptor owned by this test.
-    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    platform::lock(&lock).unwrap();
     let out = run_stdin(&["init"], &format!("y\n{dir}\n"));
     assert_fails(&out);
     assert!(stderr(&out).contains("busy"), "{}", stderr(&out));
@@ -2021,15 +2007,14 @@ fn mcp_install_preview_never_echoes_other_servers() {
 
 #[test]
 fn doctor_checks_every_store_path_and_survives_an_unsafe_policy() {
-    use std::os::unix::fs::PermissionsExt;
     let env = VaultlyEnv::new();
     init(&env);
     assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
     let config = env.dir().join("config.json");
-    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    testing::expose(&config);
     let policy = env.dir().join("agent-policy.json");
     std::fs::write(&policy, "{}").unwrap();
-    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o666)).unwrap();
+    testing::expose(&policy);
 
     let out = run(&["doctor", "--json"]);
     assert_fails(&out);
@@ -2039,10 +2024,8 @@ fn doctor_checks_every_store_path_and_survives_an_unsafe_policy() {
     assert!(text.contains("\"policy\""), "{text}");
 
     assert_ok(&run(&["doctor", "--fix"]));
-    let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    let mode = std::fs::metadata(&policy).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    assert!(testing::is_private(&config));
+    assert!(testing::is_private(&policy));
 }
 
 #[test]
@@ -2057,14 +2040,40 @@ fn platform_logout_removes_a_legacy_token_file() {
     assert!(!config.exists());
 }
 
-#[test]
-fn interrupted_run_stops_its_credentialed_child() {
+/// Whether the program is still running.
+fn runs(pid: &str) -> bool {
+    if cfg!(windows) {
+        let list = Command::new("tasklist")
+            .args(["/NH", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .unwrap();
+        return stdout(&list).contains(pid);
+    }
+    let found = Command::new("kill").args(["-0", pid]).output().unwrap();
+    // A zombie awaiting its new parent's reap also counts as stopped.
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    found.status.success() && !state.contains(") Z")
+}
+
+/// Start `vaultly run` with a child that waits, let `stop` end Vaultly, and
+/// check that the child is gone too. Returns the exit code of Vaultly.
+fn end_a_run(stop: fn(&mut std::process::Child)) -> Option<i32> {
     let env = VaultlyEnv::new();
     init(&env);
     assert_ok(&run(&["add", "app", "-k", "TOKEN", "-v", SECRET]));
     let pidfile = env.dir().join("child.pid");
-    let script = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
-    let mut child = bin()
+    let script = match cfg!(windows) {
+        // Git's shell has numbers of its own for programs.
+        true => format!("cat /proc/$$/winpid > '{}'; sleep 30; :", pidfile.display()),
+        false => format!("echo $$ > '{}'; exec sleep 30", pidfile.display()),
+    };
+    let mut command = bin();
+    testing::interruptible(&mut command);
+    let mut child = command
+        .env(
+            "VAULTLY_TRUSTED_PATH",
+            std::env::join_paths(platform::shell_tool_dirs()).unwrap(),
+        )
         .args(["run", "app", "--timeout", "60000", "sh", "-c", &script])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -2072,12 +2081,10 @@ fn interrupted_run_stops_its_credentialed_child() {
         .unwrap();
     // Unlocking is deliberately slow (Argon2), so allow for a loaded machine.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    let pid: i32 = loop {
-        if let Some(pid) = std::fs::read_to_string(&pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-        {
-            break pid;
+    let pid = loop {
+        let text = std::fs::read_to_string(&pidfile).unwrap_or_default();
+        if text.ends_with('\n') {
+            break text.trim().to_string();
         }
         if child.try_wait().unwrap().is_some() {
             let out = child.wait_with_output().unwrap();
@@ -2086,26 +2093,31 @@ fn interrupted_run_stops_its_credentialed_child() {
         assert!(std::time::Instant::now() < deadline, "child never started");
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    // SAFETY: plain signal delivery to the vaultly process we spawned.
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
+    assert!(runs(&pid));
+    stop(&mut child);
     let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(143));
     let gone = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    // SAFETY: signal 0 only checks whether the process still exists.
-    while unsafe { libc::kill(pid, 0) } == 0 {
-        // A zombie awaiting its new parent's reap also counts as stopped.
-        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        if state.contains(") Z") {
-            break;
-        }
+    while runs(&pid) {
         assert!(
             std::time::Instant::now() < gone,
             "child {pid} outlived vaultly"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    status.code()
+}
+
+#[test]
+fn interrupted_run_stops_its_credentialed_child() {
+    let code = end_a_run(|vaultly| testing::interrupt(vaultly.id()));
+    assert_eq!(code, Some(if cfg!(windows) { 130 } else { 143 }));
+}
+
+/// The job object ends the child when nothing of Vaultly is left to do it.
+#[cfg(windows)]
+#[test]
+fn a_killed_run_takes_its_credentialed_child_along() {
+    end_a_run(|vaultly| vaultly.kill().unwrap());
 }
 
 #[test]
@@ -2138,15 +2150,13 @@ fn owner_pins_credential_receiving_executables() {
     let bindir = env.dir().join("fakebin");
     std::fs::create_dir_all(&bindir).unwrap();
     let gh = bindir.join("vaultly-test-tool");
-    std::fs::write(&gh, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    testing::write_script(&gh, "exit 0");
+    let mut trusted = platform::shell_tool_dirs();
+    trusted.insert(0, bindir);
+    let trusted = std::env::join_paths(trusted).unwrap();
     let pin = |args: &[&str]| {
         bin()
-            .env("VAULTLY_TRUSTED_PATH", &bindir)
+            .env("VAULTLY_TRUSTED_PATH", &trusted)
             .args(args)
             .output()
             .expect("spawn vaultly")

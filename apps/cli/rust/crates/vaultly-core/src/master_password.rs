@@ -5,7 +5,8 @@
 //! removed, so neither `/proc/<pid>/environ` nor any child process (builds,
 //! `gh`, `npm`, `wrangler`) can obtain it. [`harden_process`] additionally
 //! makes the process non-dumpable, which on Linux turns `/proc/<pid>/environ`
-//! and `/proc/<pid>/mem` root-only, and disables core dumps.
+//! and `/proc/<pid>/mem` root-only, and disables core dumps. On Windows it
+//! takes the right to read the process's memory away from its own user.
 //!
 //! Residual exposure: between `execve` and the first line of `main` (dynamic
 //! loader and runtime start-up, typically well under a millisecond) the
@@ -13,6 +14,7 @@
 //! it (a CI runner, an MCP client config) keeps its own copy. Prefer the OS
 //! credential store outside CI.
 
+use crate::platform;
 use std::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -37,23 +39,11 @@ fn lock() -> std::sync::MutexGuard<'static, EnvCapture> {
     ENV_CAPTURE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Make the process non-dumpable (Linux: `/proc/<pid>/{environ,mem}` become
-/// root-only, same-user ptrace is refused) and disable core dumps. Children
-/// are unaffected: `execve` resets the dumpable flag.
+/// Close the process to others of the same user where the system allows it,
+/// and keep its memory out of crash dumps (see `platform`).
 pub fn harden_process() {
-    #[cfg(target_os = "linux")]
-    // SAFETY: plain prctl/setrlimit calls with valid constant arguments.
-    unsafe {
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
-    }
-    #[cfg(unix)]
-    // SAFETY: `limit` is a valid, initialized rlimit structure.
-    unsafe {
-        let limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+    if let Err(e) = platform::harden_process() {
+        eprintln!("⚠ Vaultly: could not protect this process from others: {e}");
     }
 }
 
@@ -65,37 +55,7 @@ pub fn capture_env() {
         return;
     }
     state.captured = true;
-    state.value = take_env_var_scrubbed(ENV_VAR);
-}
-
-#[cfg(unix)]
-fn take_env_var_scrubbed(name: &str) -> Option<Zeroizing<String>> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStringExt;
-    let raw = Zeroizing::new(std::env::var_os(name)?.into_vec());
-    let c_name = CString::new(name).ok()?;
-    // SAFETY: getenv returns a pointer into the live environment entry (the
-    // initial environment block, or a setenv allocation). It is overwritten
-    // in place *before* unsetting, while the entry is still owned by the
-    // environment, so no freed memory is touched. Callers run this at
-    // start-up, before other threads read or modify the environment.
-    unsafe {
-        let ptr = libc::getenv(c_name.as_ptr());
-        if !ptr.is_null() {
-            let len = libc::strlen(ptr);
-            std::ptr::write_bytes(ptr, 0, len);
-        }
-    }
-    std::env::remove_var(name);
-    let value = String::from_utf8(raw.to_vec()).ok()?;
-    Some(Zeroizing::new(value))
-}
-
-#[cfg(not(unix))]
-fn take_env_var_scrubbed(name: &str) -> Option<Zeroizing<String>> {
-    let value = std::env::var(name).ok();
-    std::env::remove_var(name);
-    value.map(Zeroizing::new)
+    state.value = platform::take_env_var_scrubbed(ENV_VAR);
 }
 
 /// The captured CI password, if one was supplied (may be empty). Captures on
