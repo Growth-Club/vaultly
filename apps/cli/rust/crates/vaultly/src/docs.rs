@@ -78,7 +78,7 @@ fn documents(places: &[&str]) -> Vec<(String, String)> {
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap();
             let name = path.strip_prefix(&root).unwrap();
-            (name.display().to_string(), text)
+            (name.to_str().unwrap().replace('\\', "/"), text)
         })
         .collect()
 }
@@ -184,13 +184,11 @@ fn matrix_markdown() -> String {
     out
 }
 
-#[cfg(unix)]
 fn offered_by_broker(tool: &Capability) -> bool {
     !vaultly_mcp::NOT_OFFERED_BY_BROKER.contains(&tool.tool)
 }
 
 #[test]
-#[cfg(unix)] // The command list depends on the platform.
 fn generated_parts_are_current() {
     let tools = "apps/cli/docs/mcp-tools.md";
     check_generated(tools, "tools", &capabilities_markdown());
@@ -379,7 +377,6 @@ fn take_word(word: &mut String) -> Option<String> {
 }
 
 #[test]
-#[cfg(unix)] // `tui` and `broker` exist only there.
 fn documented_commands_exist() {
     use clap::error::ErrorKind;
     use clap::Parser;

@@ -38,6 +38,7 @@ fn store_with(entries: &[(&str, &str, &str)]) -> TempDir {
 
 fn cmd(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vaultly"));
+    vaultly_core::platform::testing::without_terminal(&mut command);
     for var in MODE_VARS {
         command.env_remove(var);
     }
@@ -149,7 +150,9 @@ fn run_never_passes_the_master_password_or_unsafe_names_to_the_child() {
         ("app", "API_TOKEN", "run-token-value-5555"),
         ("app", "BASH_ENV", "/tmp/evil.sh"),
     ]);
+    let shell = std::env::join_paths(vaultly_core::platform::shell_tool_dirs()).expect("paths");
     let out = human(dir.path())
+        .env("VAULTLY_TRUSTED_PATH", shell)
         .args([
             "run",
             "app",

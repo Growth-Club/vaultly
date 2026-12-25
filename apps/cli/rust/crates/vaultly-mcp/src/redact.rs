@@ -67,29 +67,17 @@ pub(crate) fn guess_resistant(value: &str) -> bool {
 /// Cheap change detector for everything that can hold a value or the key
 /// verifier: name, inode, size and mtime of config.json and every file in
 /// vaults/, history/ and trash/.
-type Fingerprint = Vec<(std::ffi::OsString, u64, u64, i64, i64)>;
+type Fingerprint = Vec<(std::ffi::OsString, u64, u64, std::time::SystemTime)>;
 
 fn fingerprint(dir: &Path) -> std::io::Result<Fingerprint> {
-    fn stat(path: &Path) -> std::io::Result<(u64, u64, i64, i64)> {
+    fn stat(path: &Path) -> std::io::Result<(u64, u64, std::time::SystemTime)> {
         let meta = std::fs::metadata(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Ok((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
-        }
-        #[cfg(not(unix))]
-        {
-            let nanos = meta
-                .modified()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            Ok((0, meta.len(), nanos, 0))
-        }
+        let id = vaultly_core::platform::file_id(path)?;
+        Ok((id, meta.len(), meta.modified()?))
     }
     let mut out = Fingerprint::new();
-    let (ino, len, sec, nsec) = stat(&dir.join("config.json"))?;
-    out.push(("config.json".into(), ino, len, sec, nsec));
+    let (id, len, time) = stat(&dir.join("config.json"))?;
+    out.push(("config.json".into(), id, len, time));
     for sub in ["vaults", "history", "trash"] {
         let entries = match std::fs::read_dir(dir.join(sub)) {
             Ok(entries) => entries,
@@ -98,11 +86,11 @@ fn fingerprint(dir: &Path) -> std::io::Result<Fingerprint> {
         };
         for entry in entries {
             let entry = entry?;
-            let (ino, len, sec, nsec) = stat(&entry.path())?;
+            let (id, len, time) = stat(&entry.path())?;
             let mut name = std::ffi::OsString::from(sub);
             name.push("/");
             name.push(entry.file_name());
-            out.push((name, ino, len, sec, nsec));
+            out.push((name, id, len, time));
         }
     }
     out.sort();

@@ -3,6 +3,7 @@
 
 use crate::error::{Result, VaultError};
 use crate::pause::Pause;
+use crate::platform::{self, Private};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -931,17 +932,12 @@ pub fn check_policy_file_safety(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        if mode & 0o022 != 0 {
-            return Err(VaultError::Policy(format!(
-                "refusing to use group/other-writable policy file '{}' (mode {:o}); fix with `chmod 600`",
-                path.display(),
-                mode & 0o777
-            )));
-        }
+    if let Some(how) = platform::writable_by_others(path)? {
+        return Err(VaultError::Policy(format!(
+            "refusing to use group/other-writable policy file '{}' ({how}); {}",
+            path.display(),
+            platform::FIX_WRITABLE
+        )));
     }
     Ok(())
 }
@@ -1020,22 +1016,13 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(&tmp)?;
+    let mut f = platform::open_private(&tmp, Private::New)?;
     let result = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        platform::sync_dir(parent)
     })();
     if let Err(e) = result {
         let _ = std::fs::remove_file(&tmp);
@@ -1063,30 +1050,10 @@ pub fn with_policy_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(&lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: flock on a file descriptor we own for the whole call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
+    let file = platform::open_private(&lock_path, Private::Update)?;
+    platform::lock(&file)?;
     let result = f();
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: unlocking the descriptor locked above.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    }
-    drop(file);
+    let _ = platform::unlock(&file);
     result
 }
 
@@ -2415,7 +2382,6 @@ impl PolicyEngine {
         if max_per_minute == 0 {
             return Err(Self::rate_limit_error(agent_name, 0, 0));
         }
-        #[cfg(unix)]
         if let Some(dir) = &self.rate_state_dir {
             return Self::check_rate_limit_persistent(dir, agent_name, max_per_minute);
         }
@@ -2446,33 +2412,19 @@ impl PolicyEngine {
     }
 
     /// Sliding-window counter shared by every process using the store, kept
-    /// in `<dir>/rate-limit.json` under an exclusive `flock`. Fails closed:
+    /// in `<dir>/rate-limit.json` under an exclusive lock. Fails closed:
     /// an unreadable or unwritable counter denies the operation.
-    #[cfg(unix)]
     fn check_rate_limit_persistent(
         dir: &Path,
         agent_name: &str,
         max_per_minute: u32,
     ) -> Result<()> {
         use std::io::{Read, Seek, Write};
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
         let path = dir.join("rate-limit.json");
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
+        let mut file = platform::open_private(&path, Private::Update)
             .map_err(|e| VaultError::RateLimit(format!("rate-limit state unavailable: {e}")))?;
-        // SAFETY: flock on a descriptor we own for the whole critical section.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(VaultError::RateLimit(
-                "rate-limit state could not be locked".into(),
-            ));
-        }
+        platform::lock(&file)
+            .map_err(|_| VaultError::RateLimit("rate-limit state could not be locked".into()))?;
         let result = (|| -> Result<()> {
             let mut raw = String::new();
             file.read_to_string(&mut raw)?;
@@ -2500,8 +2452,7 @@ impl PolicyEngine {
             file.sync_data()?;
             Ok(())
         })();
-        // SAFETY: unlocking the descriptor locked above.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        let _ = platform::unlock(&file);
         result
     }
 }
@@ -3283,15 +3234,10 @@ mod tests {
         let mut agents = serde_json::Map::new();
         grant_operation(&mut agents, CLI_AGENT, Operation::Run, Some("cf-a")).unwrap();
         with_policy_lock(&path, || save_policy_object(&path, &agents)).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-            let link = dir.path().join("linked.json");
-            std::os::unix::fs::symlink(&path, &link).unwrap();
-            assert!(load_policy_object(&link).is_err());
-        }
+        assert!(platform::testing::is_private(&path));
+        let link = dir.path().join("linked.json");
+        platform::testing::symlink(&path, &link);
+        assert!(load_policy_object(&link).is_err());
         let loaded = load_policy_object(&path).unwrap();
         assert_eq!(loaded, agents);
         // No temp files are left behind.

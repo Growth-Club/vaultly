@@ -177,7 +177,7 @@ impl SiteConfig {
                 config_dir.display()
             ));
         }
-        let project_dir = fs::canonicalize(config_dir.join(&base))
+        let project_dir = crate::platform::canonicalize(config_dir.join(&base))
             .map_err(|e| format!("cannot open the directory build.base of {CONFIG} names: {e}"))?;
         if !project_dir.starts_with(workspace) {
             return Err(format!(
@@ -563,7 +563,7 @@ impl VaultEngine {
             ));
         }
         let workspace = self.workspace()?;
-        let config_path = fs::canonicalize(workspace.join(config_path))
+        let config_path = crate::platform::canonicalize(workspace.join(config_path))
             .map_err(|e| VaultError::InvalidRequest(format!("cannot open {CONFIG}: {e}")))?;
         let config_dir = match config_path.parent() {
             Some(dir) if dir.starts_with(&workspace) && is_netlify_config(&config_path) => dir,
@@ -1249,7 +1249,8 @@ mod tests {
         assert_eq!(target.site_id.as_deref(), Some(SITE));
         assert_eq!(target.build_command, "npm run build");
         assert_eq!(target.output_dir, "dist");
-        let pinned = |file: &crate::deploy::PinnedFile| file.path.ends_with("/package.json");
+        let pinned =
+            |file: &crate::deploy::PinnedFile| Path::new(&file.path).ends_with("package.json");
         assert!(target.pinned_files.iter().any(pinned));
         assert!(changes(&site).is_empty());
         // The same again changes nothing.
@@ -1311,7 +1312,7 @@ mod tests {
     #[test]
     fn settings_vaultly_cannot_carry_out_are_refused_by_name() {
         let dir = crate::test_support::test_dir("netlify-config");
-        let root = fs::canonicalize(&*dir).unwrap();
+        let root = crate::platform::canonicalize(&*dir).unwrap();
         fs::write(root.join("package.json"), PACKAGE).unwrap();
         let parse = |toml: &str| SiteConfig::parse(toml, &root, &root);
         for (toml, expected) in [
@@ -1364,7 +1365,7 @@ mod tests {
     #[test]
     fn a_production_build_uses_the_settings_netlify_would_use() {
         let dir = crate::test_support::test_dir("netlify-config");
-        let root = fs::canonicalize(&*dir).unwrap();
+        let root = crate::platform::canonicalize(&*dir).unwrap();
         fs::create_dir(root.join("site")).unwrap();
         fs::write(
             root.join("site/package.json"),

@@ -34,6 +34,12 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Windows, experimental.** The source builds on Windows x64 and passes its tests
+  there. Private files have an access list with only your user, children run in a
+  job object, owner commands need a real console, and Windows Credential Manager
+  can hold the master password after an opt-in. `vaultly broker` and `vaultly
+  tui` refuse to run there. There is no Windows release
+  ([what differs](docs/threat-model.md#on-windows-experimental)).
 - **Deployments through the experimental broker** (Linux) for Pages projects and
   static Netlify sites. `vaultly broker connect` builds as the agent's user and
   sends the finished files. The broker opens nothing in the repository: it checks

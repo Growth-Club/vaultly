@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use vaultly_core::platform::{self, testing};
 
 const PASSWORD: &str = "mcp-test-password";
 const SECRET_VALUE: &str = "sk-e2e-super-secret-token-1234567890";
@@ -68,6 +69,7 @@ fn server_command(dir: &std::path::Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_vaultly-mcp"));
     command
         .env_clear()
+        .envs(platform::child_env())
         .env("VAULTLY_DIR", dir)
         .kill_on_drop(true);
     command
@@ -1550,44 +1552,38 @@ async fn mcp_export_paths_are_confined() {
             .join("x.vaultly")
             .exists());
         assert!(!std::path::Path::new("/tmp/abs.vaultly").exists());
-        #[cfg(unix)]
-        {
-            let outside = dir.path().join("outside.json");
-            std::fs::write(&outside, "{}").unwrap();
-            std::os::unix::fs::symlink(&outside, dir.path().join("exports").join("link.vaultly"))
-                .unwrap();
-            for tool in ["vault_export_encrypted", "vault_import_encrypted"] {
-                let res = mcp
-                    .call_tool(
-                        id,
-                        tool,
-                        json!({ "vaultName": "x", "file": "link.vaultly" }),
-                    )
-                    .await;
-                assert_eq!(res["result"]["isError"], true, "{tool}: {res}");
-                id += 1;
-            }
-            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        testing::symlink(&outside, &dir.path().join("exports").join("link.vaultly"));
+        for tool in ["vault_export_encrypted", "vault_import_encrypted"] {
+            let res = mcp
+                .call_tool(
+                    id,
+                    tool,
+                    json!({ "vaultName": "x", "file": "link.vaultly" }),
+                )
+                .await;
+            assert_eq!(res["result"]["isError"], true, "{tool}: {res}");
+            id += 1;
         }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
     })
     .await
     .expect("export confinement test timed out");
 }
 
-#[cfg(unix)]
 fn send_sigterm(child: &tokio::process::Child) {
-    let pid = child.id().expect("child still running") as i32;
-    // SAFETY: the pid is of a child that has not been waited for yet.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    testing::interrupt(child.id().expect("child still running"));
 }
 
-/// SIGTERM while idle (stdin still open) and during a slow call both end the
+/// SIGTERM (Ctrl+Break on Windows) while idle (stdin still open) and during a slow call both end the
 /// process promptly with the key wiped (7.8, 7.16).
-#[cfg(unix)]
 #[tokio::test]
 async fn mcp_sigterm_shuts_down_promptly() {
     async fn spawn(dir: &std::path::Path) -> (tokio::process::Child, McpIo) {
-        let mut child = server_command(dir)
+        let mut command = server_command(dir);
+        testing::interruptible(command.as_std_mut());
+        let mut child = command
             .env("VAULTLY_MASTER_PASSWORD", PASSWORD)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

@@ -890,7 +890,7 @@ echo "$*" >> "@SECRETS@"
 impl Workspace {
     /// Create the workspace inside `dir`, which should be empty.
     pub async fn create(dir: &Path) -> Result<Self> {
-        let dir = std::fs::canonicalize(dir)?;
+        let dir = crate::platform::canonicalize(dir)?;
         let (store, project) = (dir.join("store"), dir.join("project"));
         let write = |path: PathBuf, contents: &str| -> Result<()> {
             if let Some(parent) = path.parent() {
@@ -949,11 +949,7 @@ impl Workspace {
                 script = script.replace(placeholder, &file.to_string_lossy());
             }
             write(path.clone(), &script)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-            }
+            crate::platform::make_executable(&path)?;
         }
 
         let cloud = FakeCloud::start().await?;
@@ -1084,7 +1080,7 @@ pub fn example_arguments(tool: &str) -> Value {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::approval::{ApprovalMode, OperationScope};

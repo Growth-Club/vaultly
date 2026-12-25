@@ -32,16 +32,17 @@ flowchart LR
 | | `receipt` | What an operation did, in metadata only |
 | | `scrubber`, `output_guard` | Remove stored values from subprocess and CLI output |
 | | `pattern_index` | Finds any of many stored values in one pass over a text |
-| | `keychain`, `keychain_linux`, `master_password` | macOS Keychain, Linux Secret Service, the unlock password |
+| | `keychain`, `keychain_linux`, `keychain_windows`, `master_password` | macOS Keychain, Linux Secret Service, Windows Credential Manager, the unlock password |
+| | `platform` | What differs between Unix and Windows: private files, locks, children, trusted programs, the terminal |
 | | `sandbox`, `test_support` | A fictional project and a loopback provider for the demo, tests and benchmarks |
 | `vaultly` | `main` | The commands |
 | | `access`, `reports`, `projects`, `clients`, `demo` | Agents and approvals, read-only reports, manifests, client setup, `vaultly demo` |
-| | `tui` | The interactive terminal |
+| | `tui` | The interactive terminal, not on Windows |
 | | `docs` (tests only) | Compares the documentation with the code |
 | `vaultly-mcp` | `lib` | JSON-RPC, protocol versions, sessions |
 | | `tools` | One function for each tool |
 | | `redact` | The last check of every answer |
-| | `broker`, `handover` | Experimental: serves agents that run as other OS users, and takes their finished builds |
+| | `broker`, `handover` | Experimental, not on Windows: serves agents that run as other OS users, and takes their finished builds |
 | `vaultly-bench` | | Ten scenarios with made-up data. Never released |
 
 There is no HTTP server. The optional team service is a separate program in

@@ -76,7 +76,7 @@ pub fn project(command: ProjectCommand) {
 
 fn init(pairs: Vec<(String, String)>, name: Option<String>) {
     let here = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
+        .and_then(vaultly_core::platform::canonicalize)
         .unwrap_or_else(|e| usage_error(&format!("cannot read this directory: {e}")));
     let file = here.join(MANIFEST_FILE);
     if std::fs::symlink_metadata(&file).is_ok() {

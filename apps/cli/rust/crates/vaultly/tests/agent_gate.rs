@@ -53,6 +53,7 @@ fn stored_value(dir: &Path, key: &str) -> String {
 /// An agent-mode invocation: no terminal, password supplied only to Vaultly.
 fn agent_cmd(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vaultly"));
+    vaultly_core::platform::testing::without_terminal(&mut command);
     for var in MODE_VARS {
         command.env_remove(var);
     }
@@ -94,12 +95,7 @@ fn assert_blocked(out: &Output, command: &str) {
 
 fn write_policy(path: &Path, json: &str) {
     std::fs::write(path, json).expect("write policy");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .expect("chmod policy");
-    }
+    vaultly_core::platform::restrict(path).expect("make the policy private");
 }
 
 /// Owner policy limiting the CLI agent to names only.
@@ -539,7 +535,6 @@ fn agents_can_inspect_but_not_change_executable_pins() {
 }
 
 /// `vaultly … | head` ends quietly instead of printing a crash report.
-#[cfg(unix)]
 #[test]
 fn a_closed_pipe_is_not_a_crash() {
     let dir = tempfile::tempdir().unwrap();

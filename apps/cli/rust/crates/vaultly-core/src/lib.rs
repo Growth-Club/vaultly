@@ -17,6 +17,7 @@ pub mod output_guard;
 pub mod pattern_index;
 pub mod pause;
 pub mod phone;
+pub mod platform;
 pub mod policy;
 pub mod receipt;
 pub mod review;

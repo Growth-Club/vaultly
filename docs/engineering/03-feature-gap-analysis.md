@@ -53,7 +53,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | Team activity in the Platform | Infisical, Doppler | Medium for teams | Medium | P2 | Built, without a web page: [ADR 6](06-proposed-architecture.md#adr-6-the-platform-stays-optional-and-blind) |
 | Moving in from Doppler, Infisical or Bitwarden | Infisical, Doppler | Medium at the start | None | - | Done by documentation: all three write `.env`, which `vaultly import --dry-run` reads ([commands](../../apps/cli/docs/cli-reference.md#moving-from-another-tool)) |
 | A software bill of materials for releases | gh, uv | Low to medium | Low | P2 | Built: a CycloneDX file for each platform, made from the lock file. The next release is its first real run |
-| Windows | Almost everybody | Medium | High: locks, file permissions, the credential store and process handling are Unix code | P3 | Defer until people ask; WSL works with the Linux build but was not tested |
+| Windows | Almost everybody | Medium | High: locks, file permissions, the credential store and process handling differ | P3 | Experimental: builds from source and is tested in CI, without the broker and the terminal interface ([what differs](../../apps/cli/docs/threat-model.md#on-windows-experimental)). No release |
 | Any HTTP API through a proxy | Agent Vault, Varlock, KeyValet | High for them | High | P3 | Left out: [ADR 3](06-proposed-architecture.md#adr-3-operations-not-a-proxy) |
 | Libraries for programs | All companies | Low for this product | High | P3 | Left out: [ADR 7](06-proposed-architecture.md#adr-7-no-sdk-for-now) |
 | Extensions for VS Code or Cursor | 1Password | Low: both speak MCP | Medium | P3 | Defer |
@@ -85,4 +85,4 @@ scripts `vaultly deploy`.
 
 **P2, after talking to users.** Touch ID.
 
-**P3, only on request.** Windows, libraries, editor extensions, named HTTP requests.
+**P3, only on request.** A Windows release, libraries, editor extensions, named HTTP requests.

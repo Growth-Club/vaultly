@@ -6,11 +6,11 @@
 //! agent's name and is shared by every process that uses the store.
 
 use crate::error::{Result, VaultError};
+use crate::platform::{self, Private};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Refused calls within [`WINDOW_MINUTES`] that pause an agent.
@@ -112,15 +112,8 @@ pub fn resume(dir: &Path, agent: &str, now: DateTime<Utc>) -> Result<bool> {
 /// says that they changed. A file that cannot be parsed starts again empty,
 /// like the rate limit's.
 fn with_state<T>(dir: &Path, f: impl FnOnce(&mut State) -> (T, bool)) -> Result<T> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(FILE))?;
-    file.lock()?;
+    let mut file = platform::open_private(&dir.join(FILE), Private::Update)?;
+    platform::lock(&file)?;
     let mut raw = String::new();
     file.read_to_string(&mut raw)?;
     let mut state: State = serde_json::from_str(&raw).unwrap_or_default();

@@ -122,7 +122,7 @@ pub fn reseal(store_dir: &Path, old_key: &[u8], new_key: &[u8]) -> Result<bool> 
 /// Canonical path and SHA-256 of the program at `path` (symlinks followed).
 pub fn fingerprint(path: &Path) -> Result<(PathBuf, String)> {
     use std::io::Read as _;
-    let canonical = fs::canonicalize(path)?;
+    let canonical = crate::platform::canonicalize(path)?;
     let file = fs::File::open(&canonical)?;
     let mut hasher = Sha256::new();
     let mut reader = file.take(MAX_PINNED_BYTES + 1);
@@ -323,14 +323,9 @@ mod tests {
         let real = dir.path().join("real");
         fs::write(&real, b"#!/bin/sh\necho hi\n").unwrap();
         let link = dir.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        #[cfg(not(unix))]
-        fs::copy(&real, &link).unwrap();
+        crate::platform::testing::symlink(&real, &link);
         let (path, sha) = fingerprint(&link).unwrap();
-        #[cfg(unix)]
-        assert_eq!(path, fs::canonicalize(&real).unwrap());
+        assert_eq!(path, crate::platform::canonicalize(&real).unwrap());
         assert_eq!(sha, hex::encode(Sha256::digest(b"#!/bin/sh\necho hi\n")));
-        let _ = path;
     }
 }

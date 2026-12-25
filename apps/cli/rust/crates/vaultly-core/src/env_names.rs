@@ -64,6 +64,21 @@ const SENSITIVE_PREFIXES: &[&str] = &[
     "MALLOC_",
 ];
 
+/// The same for Windows, where also the case of a name does not matter.
+const SENSITIVE_WINDOWS: &[&str] = &[
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PSMODULEPATH",
+];
+
 /// `[A-Za-z_][A-Za-z0-9_]*`
 pub fn is_shell_identifier(name: &str) -> bool {
     let mut chars = name.chars();
@@ -79,6 +94,7 @@ pub fn is_shell_identifier(name: &str) -> bool {
 pub fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     SENSITIVE_EXACT.contains(&upper.as_str())
+        || (cfg!(windows) && SENSITIVE_WINDOWS.contains(&upper.as_str()))
         || SENSITIVE_PREFIXES
             .iter()
             .any(|prefix| upper.starts_with(prefix))

@@ -86,3 +86,18 @@ vaultly demo                                                 # try it on made-up
 `apps/cli/install.sh` does the same. The build opens stores of older releases
 and migrates them once; older releases cannot read a migrated store, so take a
 `vaultly backup` first.
+
+### Windows (experimental)
+
+There is no Windows release, but the source builds and passes its tests on
+Windows x64. It needs the C++ build tools of Visual Studio.
+
+```powershell
+cd vaultly\apps\cli\rust
+cargo build --release --locked -p vaultly
+.\target\release\vaultly.exe demo   # needs Git for Windows
+```
+
+`vaultly broker` and `vaultly tui` do not work there. Run owner commands in
+Windows Terminal or PowerShell, not in Git Bash
+([what else differs](docs/threat-model.md#on-windows-experimental)).

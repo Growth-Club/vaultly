@@ -440,7 +440,7 @@ fn shared_vaults(manifest: &ProjectManifest) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
     use super::*;
@@ -503,7 +503,7 @@ mod tests {
         let (_, found) = ProjectManifest::find(&package).unwrap().unwrap();
         assert_eq!(found.environments["staging"].vault, "root");
         // A link could make error messages describe some other file.
-        std::os::unix::fs::symlink(repo.join(MANIFEST_FILE), package.join(MANIFEST_FILE)).unwrap();
+        crate::platform::testing::symlink(&repo.join(MANIFEST_FILE), &package.join(MANIFEST_FILE));
         assert!(ProjectManifest::find(&package).is_err());
     }
 

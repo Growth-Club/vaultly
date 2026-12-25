@@ -7,24 +7,21 @@
 use std::io::{self, Write};
 use std::process::exit;
 
+use vaultly_core::platform;
+
 /// Read one answer line. When stdin is not a terminal (piped data, or a
 /// credential passed with `--value-stdin`), the answer comes from the
 /// controlling terminal, so piped input can never answer a confirmation.
 pub fn prompt_line(prompt: &str) -> String {
-    use std::io::{BufRead, IsTerminal};
     let mut err = io::stderr();
     let _ = write!(err, "{}", prompt);
     let _ = err.flush();
-    let mut line = String::new();
-    #[cfg(unix)]
-    if !io::stdin().is_terminal() {
-        if let Ok(tty) = std::fs::File::open("/dev/tty") {
-            if tty.is_terminal() {
-                let _ = io::BufReader::new(tty).read_line(&mut line);
-                return line.trim().to_string();
-            }
+    if !platform::stdin_is_terminal() {
+        if let Some(line) = platform::read_terminal_line() {
+            return line.trim().to_string();
         }
     }
+    let mut line = String::new();
     if io::stdin().read_line(&mut line).is_err() {
         return String::new();
     }

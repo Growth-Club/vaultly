@@ -170,6 +170,28 @@ socket. The broker opens no file of the repository and runs nothing from it.
   owner. No answer to an agent, and no plain file of the store, says that a
   credential is a trap.
 
+## On Windows (experimental)
+
+Vaultly builds from source on Windows, and CI runs its tests on one Windows
+machine. There is no Windows release. Each protection that uses the operating
+system has a counterpart, or the feature is refused:
+
+| Protection | On Windows |
+|---|---|
+| Files only you can use | An access list with only your user, set when a file is created and checked afterwards. Administrators and the system can still take over a file, as root can elsewhere. A drive without access lists (FAT, some network drives) is refused |
+| No links in the place of private files | Symbolic links and junctions are refused |
+| One writer at a time | File locks of the system |
+| Programs that receive credentials | Only an `.exe`, or a script with a `#!` line, that no other user can change, in a directory for which the same is true. `.cmd` and `.bat` files are never started: for `npm` and `npx`, Vaultly runs their JavaScript files with `node.exe`. npm itself still uses `cmd.exe` for the scripts of a package |
+| Children end with Vaultly | Each runs in a job object, which ends it and everything it started, also when Vaultly is killed. They get no chance to clean up |
+| A person at the terminal | A real console. A pipe does not count, also not one with the name of a Git Bash or Cygwin terminal. Use Windows Terminal, PowerShell or `cmd.exe` for owner commands |
+| Memory of the process | Other programs of your user cannot open it to read. Administrators can |
+| Stored master password | Windows Credential Manager, after the same opt-in as on Linux, because every program of your user can read it |
+
+These do not work on Windows and say so: `vaultly broker`, so there is no way to
+keep an agent of another Windows user apart, and `vaultly tui`. A project on a
+network path (`\\server\share`) cannot be built or deployed, because `cmd.exe`
+would run in another directory.
+
 ## What remains
 
 1. **Worker deploys and approved scripts hand credentials to repository code.**

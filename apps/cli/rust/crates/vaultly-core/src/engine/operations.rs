@@ -1349,7 +1349,7 @@ impl VaultEngine {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
     use super::*;
@@ -1370,31 +1370,33 @@ mod tests {
     }
 
     /// Run `act` while the target's build is running, then let it finish.
-    /// The build reads a FIFO, so the order never depends on timing.
     async fn deploy_while(
         site: &mut Site,
         act: impl FnOnce() + Send + 'static,
     ) -> Result<crate::DeploymentResult> {
-        let gate = site.repo.join("gate");
-        let writer = std::thread::spawn(move || {
-            // Opening for writing blocks until the build opens it to read.
-            let gate = std::fs::OpenOptions::new().write(true).open(gate).unwrap();
+        let (started, gate) = (site.repo.join("started"), site.repo.join("gate"));
+        let opener = std::thread::spawn(move || {
+            let begin = std::time::Instant::now();
+            while !started.exists() {
+                assert!(begin.elapsed().as_secs() < 120, "the build never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             act();
-            drop(gate);
+            std::fs::write(gate, "").unwrap();
         });
         let result = site.deploy(&agent("a")).await;
-        writer.join().unwrap();
+        opener.join().unwrap();
         result
     }
 
-    /// Make the target's build wait for [`deploy_while`].
+    /// Make the target's build say that it started, then wait for
+    /// [`deploy_while`].
     fn gated_build(site: &mut Site) {
-        let made = std::process::Command::new("mkfifo")
-            .arg(site.repo.join("gate"))
-            .status()
-            .unwrap();
-        assert!(made.success());
-        site.target.build_command = "cat gate".into();
+        site.fake_program(
+            "gated-build",
+            "touch started\nuntil test -e gate; do sleep 0.05; done\nrm started gate",
+        );
+        site.target.build_command = "gated-build".into();
         site.register();
     }
 

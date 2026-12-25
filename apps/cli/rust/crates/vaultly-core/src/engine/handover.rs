@@ -87,10 +87,10 @@ impl HandedFiles {
     /// An empty directory in the store at `store`.
     pub fn new(store: &Path) -> Result<Self> {
         let dir = store.join(HANDOVER_DIR);
-        create_private_dirs(&dir)?;
-        let dir = fs::canonicalize(dir)?.join(crate::approval::new_id("build"));
+        platform::create_private_dir_all(&dir)?;
+        let dir = platform::canonicalize(dir)?.join(crate::approval::new_id("build"));
         // Marks the root, so that nothing looks for a project above it.
-        create_private_dirs(&dir.join(".git"))?;
+        platform::create_private_dir_all(&dir.join(".git"))?;
         // The store and its log need the same disk.
         let space = free_space(&dir)? / 2;
         Ok(HandedFiles {
@@ -143,15 +143,8 @@ impl HandedFiles {
 
         let failed = |e: std::io::Error| format!("'{shown}' could not be stored: {}", e.kind());
         let file = self.dir.join(path);
-        create_private_dirs(file.parent().unwrap_or(&self.dir)).map_err(failed)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(file).map_err(failed)?;
+        platform::create_private_dir_all(file.parent().unwrap_or(&self.dir)).map_err(failed)?;
+        let mut file = platform::open_private(&file, platform::Private::New).map_err(failed)?;
         for number in [path.len() as u64, size] {
             self.digest.update(&number.to_le_bytes());
         }
@@ -184,7 +177,7 @@ impl HandedFiles {
                 })
         };
         let project_dir = here(&target.project_dir)?;
-        create_private_dirs(&project_dir)?;
+        platform::create_private_dir_all(&project_dir)?;
         let config_path = target.config_path.as_deref().map(here).transpose()?;
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         Ok(DeploymentTarget {
@@ -222,17 +215,6 @@ impl Drop for HandedFiles {
             eprintln!("⚠ Could not delete {}: {e}", self.dir.display());
         }
     }
-}
-
-fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
 }
 
 #[cfg(unix)]
