@@ -45,6 +45,7 @@ const TOOL_PREFIXES: &[&str] = &[
     "policy_info",
     "github_secret",
     "vercel_env",
+    "secret_copy",
 ];
 
 fn root() -> PathBuf {
@@ -321,6 +322,10 @@ fn stated_tool_counts_are_right() {
         .count();
     for (places, right) in [(SOURCE_DOCS, CAPABILITIES.len()), (WEBSITE, released)] {
         for (document, text) in documents(places) {
+            // The record of a benchmark run states what was there that day.
+            if document.starts_with("docs/engineering/benchmarks/") {
+                continue;
+            }
             for count in stated_counts(&text) {
                 assert_eq!(count, right, "{document} says there are {count} tools");
             }

@@ -751,6 +751,16 @@ impl VaultEngine {
                     optional("teamId")?,
                 )
             }
+            "secret_copy" => {
+                let key = required("sourceKey")?;
+                Self::secret_copy_scope(
+                    required("sourceVault")?,
+                    key,
+                    required("destination")?,
+                    optional("name")?.unwrap_or(key),
+                    optional("environment")?,
+                )
+            }
             "vault_export_encrypted" => {
                 Ok(OperationScope::export_encrypted(required("vaultName")?))
             }

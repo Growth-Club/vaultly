@@ -1,12 +1,13 @@
 # Vaultly MCP tools
 
-`vaultly mcp` serves 43 tools over stdio. They let an agent use credentials
+`vaultly mcp` serves 44 tools over stdio. They let an agent use credentials
 through approved operations. No tool returns a stored credential, the master
 password, or any part of either.
 
 The tables on this page are generated from the server's own registry
 (`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
-need at least that version; the latest release, 1.3.0, has them.
+need at least that version, and *(unreleased)* ones are in the source tree only;
+the latest release, 1.3.0, has the others.
 `vaultly capabilities` prints the same list for the binary you run, and
 `vaultly capabilities --json` prints it for programs.
 
@@ -125,6 +126,7 @@ only narrow them.
 |---|---|---|---|
 | `github_secret_sync` | Copy one credential into a GitHub Actions secret through the owner's gh login. The value goes from the vault to gh and is never returned. | `github_sync`; or one approval | the provider, can remove or replace |
 | `vercel_env_sync` | Copy one credential into a Vercel environment variable, using the VERCEL_TOKEN of the same vault. The value is never returned. | `secret_sync`; or one approval | the provider, can remove or replace |
+| `secret_copy` *(unreleased)* | Copy one credential into a GitLab CI/CD variable, a Render environment variable or a Supabase Edge Function secret, using that service's token from the same vault (GITLAB_TOKEN, RENDER_API_KEY, SUPABASE_ACCESS_TOKEN). The value is never returned. | `secret_sync`; or one approval | the provider, can remove or replace |
 
 <!-- end: tools -->
 
@@ -281,7 +283,7 @@ step.
 | `store_busy`, `backup_conflict`, `recovery_pending`, `invalid_store_dir` | Store lock, restore and directory state |
 | `integrity_violation` | A vault, history or trash file is older than the store's seal records, or a removed file reappeared. Stop and report it; only the owner can inspect it (`vaultly integrity`) |
 | `cloudflare_error`, `cf_credentials`, `cf_missing_account_id`, `unknown_secret_action` | Cloudflare request or credential problems |
-| `provider_error` | Vercel or another non-Cloudflare provider failed |
+| `provider_error` | Vercel, GitLab, Render, Supabase or another provider failed |
 | `command_spawn`, `command_failed` | A deploy or maintenance program could not start or exited non-zero (its output is scrubbed) |
 | `preflight_incomplete` | Preflight could not check everything. Do not read it as "nothing pending" |
 | `redaction_unavailable` | The response was withheld because a vault could not be read to check it for credentials |

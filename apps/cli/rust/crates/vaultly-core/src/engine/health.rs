@@ -4,6 +4,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use super::copies::Service;
 use super::{VaultEngine, CF_CREDENTIAL_KEYS};
 use crate::crypto::SecretMeta;
 use crate::deploy::DeploymentTarget;
@@ -53,7 +54,7 @@ impl ExpiryState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dependent {
-    /// `target`, `github` or `vercel`.
+    /// `target`, `github`, `vercel` or the id of a [`Service`].
     pub kind: &'static str,
     /// Target id, repository or project.
     pub name: String,
@@ -69,7 +70,7 @@ impl std::fmt::Display for Dependent {
         let kind = match self.kind {
             "target" => "deployment target",
             "github" => "GitHub",
-            _ => "Vercel",
+            other => Service::from_id(other).map_or("Vercel", Service::name),
         };
         write!(f, "{kind} {}", self.name)?;
         if let Some(name) = &self.copied_as {
@@ -152,14 +153,18 @@ struct KnownCopy {
 
 impl KnownCopy {
     fn from_rule(rule: SyncRule) -> Self {
+        let named = rule
+            .destination
+            .split_once(':')
+            .and_then(|(id, place)| Some((Service::from_id(id)?.id(), place.to_string())));
+        let (kind, name) = named.unwrap_or_else(|| {
+            let github = rule.destination.contains('/');
+            (if github { "github" } else { "vercel" }, rule.destination)
+        });
         KnownCopy {
             destination: Dependent {
-                kind: if rule.destination.contains('/') {
-                    "github"
-                } else {
-                    "vercel"
-                },
-                name: rule.destination,
+                kind,
+                name,
                 copied_as: Some(rule.name.unwrap_or_else(|| rule.key.clone())),
                 environment: rule.environment,
             },
@@ -180,7 +185,7 @@ impl KnownCopy {
                 kind: match kind {
                     "github" => "github",
                     "vercel" => "vercel",
-                    _ => return None,
+                    other => Service::from_id(other)?.id(),
                 },
                 name: name.to_string(),
                 copied_as: Some(details.remove("name")?),

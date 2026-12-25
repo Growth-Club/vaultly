@@ -23,9 +23,9 @@ shared D1 schema in `packages/db/`.
 
 ## What agents can do
 
-The MCP server has 43 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
+The MCP server has 44 tools. [apps/cli/docs/mcp-tools.md](apps/cli/docs/mcp-tools.md)
 has the generated table with the permission each one needs. The ones marked
-*new in 1.3.0* there need that version.
+*unreleased* there are in the source tree only.
 
 | Purpose | Tools |
 |---|---|
@@ -38,7 +38,7 @@ has the generated table with the permission each one needs. The ones marked
 | Read Cloudflare | `cf_health`, `cf_accounts`, `cf_zones`, `cf_pages_projects`, `cf_workers_list`, `cf_worker_versions`, `cf_d1_list`, `cf_r2_list`, `cf_kv_list`, `cf_dns_list`; `cf_account_label` names an account locally |
 | Worker secrets | `cf_secrets` (lists names; sets and deletes) |
 | Deploy | `deploy_target_adopt`, `deploy_target_preflight`, `deploy_target`, `deploy_target_exec` |
-| Copy one credential outward | `github_secret_sync`, `vercel_env_sync` |
+| Copy one credential outward | `github_secret_sync`, `vercel_env_sync`, `secret_copy` (GitLab, Render, Supabase) |
 
 There is no tool that reads a value, runs a command you supply, or sends an
 arbitrary provider request. The retired names `vault_run`, `cf_deploy` and

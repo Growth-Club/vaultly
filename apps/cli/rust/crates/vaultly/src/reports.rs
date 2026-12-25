@@ -13,8 +13,8 @@ use vaultly_core::engine::health::{CopyState, CredentialHealth, ExpiryState};
 use vaultly_core::receipt::{OperationState, Receipt, ReceiptEntry, ReceiptFilter, RetryAdvice};
 
 use crate::{
-    agent_mode, engine, exit, fail, hint_agent_view, print_json, quiet, reader, target_context,
-    unlock_for_report,
+    agent_mode, engine, exit, fail, hint_agent_view, print_json, quiet, reader, require_unlock,
+    target_context, unlock_for_report,
 };
 
 // ─── Receipts ─────────────────────────────────────────────
@@ -341,6 +341,62 @@ pub fn sync_status(json: bool) {
             "\n{}",
             "This compares dates in Vaultly's own log. Providers do not let anyone read a stored secret back, so a change made there is not visible here.".dimmed()
         );
+    }
+}
+
+/// Exits with 1 when something was found, so that a script can stop.
+pub fn scan(root: std::path::PathBuf, json: bool) {
+    let mut engine = require_unlock();
+    let report = match engine.scan_directory(&root, &target_context()) {
+        Ok(report) => report,
+        Err(e) => fail(&e, json),
+    };
+    if json {
+        print_json(&json!(report));
+    } else {
+        // A file name can hold control characters.
+        let shown = |name: &str| name.escape_debug().to_string();
+        for found in &report.found {
+            let line = found.line.map(|l| format!(":{l}")).unwrap_or_default();
+            let what = match &found.key {
+                Some(key) => format!("{}/{key}", found.vault),
+                None => format!("a replaced or deleted value of {}", found.vault),
+            };
+            println!(
+                "{} {}{line}  holds {what}",
+                "✗".red(),
+                shown(&found.file).bold()
+            );
+        }
+        for file in &report.not_searched {
+            println!("{} {}  could not be searched", "⚠".yellow(), shown(file));
+        }
+        if !report.skipped_directories.is_empty() {
+            println!(
+                "Left out: {}",
+                shown(&report.skipped_directories.join(", "))
+            );
+        }
+        if report.found.is_empty() {
+            println!(
+                "{} No stored value in the {} files searched.",
+                "✓".green(),
+                report.files_searched
+            );
+        } else {
+            println!(
+                "\nRemove the value from the file. If the file was ever committed or shared, get a new credential from the provider too."
+            );
+        }
+        if !quiet() {
+            println!(
+                "{}",
+                "This finds values that Vaultly holds and that have 8 characters or more, in the files as they are now. The Git history is not searched.".dimmed()
+            );
+        }
+    }
+    if !report.found.is_empty() {
+        exit(1);
     }
 }
 

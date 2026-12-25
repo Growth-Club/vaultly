@@ -58,6 +58,7 @@ runs as another OS user, offers the tool.
 | `deploy_target_exec` | Maintenance | `run`, `deploy`, `cf_api` | no | yes | uses internally | `EXEC_SCRIPTS`, `EXEC_RUN`, `EXEC`, `RECEIPT` | `command_failed`, `command_spawn`, `cloudflare_error`, `cf_credentials`, `credential_expired` | no |
 | `github_secret_sync` | Outbound sync | `github_sync` | no | yes | uses internally | `GITHUB_SYNC`, `GITHUB_SYNC_RESULT`, `RECEIPT` | `command_failed`, `command_spawn`, `secret_not_found`, `credential_expired` | yes |
 | `vercel_env_sync` | Outbound sync | `secret_sync` | no | yes | uses internally | `VERCEL_SYNC`, `VERCEL_SYNC_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
+| `secret_copy` | Outbound sync | `secret_sync` | no | yes | uses internally | `SECRET_COPY`, `SECRET_COPY_RESULT`, `RECEIPT` | `provider_error`, `secret_not_found`, `credential_expired` | yes |
 
 Every tool can also return: `policy_denied`, `rate_limit`, `locked`, `session_expired`, `stale_key`, `invalid_request`, `invalid_vault_name`, `store_busy`, `integrity_violation`, `audit`, `redaction_unavailable`.
 

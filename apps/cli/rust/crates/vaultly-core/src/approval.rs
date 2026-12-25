@@ -168,6 +168,22 @@ impl OperationScope {
             .with_opt("team", team)
     }
 
+    /// Copying one credential to a destination that names its service, such
+    /// as `gitlab:acme/web`.
+    pub fn secret_copy(
+        vault: &str,
+        key: &str,
+        destination: &str,
+        name: &str,
+        environment: Option<&str>,
+    ) -> Self {
+        Self::new(Operation::SecretSync, vault)
+            .with("key", key)
+            .with("destination", destination)
+            .with("name", name)
+            .with_opt("environment", environment)
+    }
+
     /// Setting or deleting one Worker secret.
     pub fn worker_secret(vault: &str, action: &str, worker: &str, name: &str) -> Self {
         Self::new(Operation::CfWrite, vault)
@@ -200,10 +216,17 @@ impl OperationScope {
             return None;
         }
         let param = |name: &str| self.params.get(name).map(String::as_str);
+        // Rules for the first two services name only the project. Every other
+        // destination keeps its service, so no rule can fit two of them.
+        let destination = param("destination")?;
+        let destination = destination
+            .strip_prefix("github:")
+            .or_else(|| destination.strip_prefix("vercel:"))
+            .unwrap_or(destination);
         Some(SyncRequest {
             vault: &self.vault,
             key: param("key")?,
-            destination: param("destination")?.split_once(':')?.1,
+            destination,
             name: param("name")?,
             environment: param("environment"),
             team: param("team"),

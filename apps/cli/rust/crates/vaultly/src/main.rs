@@ -388,9 +388,26 @@ fn approvable_call(command: &[String]) -> Result<(&'static str, Value), String> 
                 "env": env, "target": vercel_target(target), "teamId": team,
             }),
         ),
+        Some(Command::Sync {
+            sub:
+                SyncCommand::Copy {
+                    from_vault,
+                    from_key,
+                    to,
+                    name,
+                    env,
+                    ..
+                },
+        }) => (
+            "secret_copy",
+            serde_json::json!({
+                "sourceVault": from_vault, "sourceKey": from_key, "destination": to,
+                "name": name, "environment": env,
+            }),
+        ),
         _ => {
             return Err(
-                "an owner can approve these commands one by one: deploy, exec, cf sync-github-secret, cf sync-vercel-env"
+                "an owner can approve these commands one by one: deploy, exec, sync copy, cf sync-github-secret, cf sync-vercel-env"
                     .into(),
             )
         }
@@ -1180,7 +1197,14 @@ enum Command {
         #[command(subcommand)]
         sub: projects::ProjectCommand,
     },
-    /// Follow credentials that were copied to other services
+    /// Find stored values that lie in plain text in a project's files
+    Scan {
+        #[arg(help = "Directory to search (default: this one)")]
+        path: Option<PathBuf>,
+        #[arg(long, help = "Output as JSON")]
+        json: bool,
+    },
+    /// Copy a credential to another service, and follow the copies
     Sync {
         #[command(subcommand)]
         sub: SyncCommand,
@@ -1640,6 +1664,30 @@ enum KeychainCommand {
 
 #[derive(Subcommand)]
 enum SyncCommand {
+    /// Copy one credential to GitLab, Render or Supabase. The value is never shown.
+    Copy {
+        #[arg(
+            long,
+            help = "Vault holding the credential and the service's token (GITLAB_TOKEN, RENDER_API_KEY or SUPABASE_ACCESS_TOKEN)"
+        )]
+        from_vault: String,
+        #[arg(long, help = "Name of the credential")]
+        from_key: String,
+        #[arg(
+            long,
+            help = "gitlab:<group>/<project>, render:srv-<id> or supabase:<project ref>"
+        )]
+        to: String,
+        #[arg(long, help = "Variable name there (default: the credential's name)")]
+        name: Option<String>,
+        #[arg(
+            long,
+            help = "GitLab only, and required there: environment, or * for every one"
+        )]
+        env: Option<String>,
+        #[arg(long, help = "Output one JSON object for automation")]
+        json: bool,
+    },
     /// Show which copies are older than the credential in the vault
     Status {
         #[arg(long, help = "Output as JSON")]
@@ -1671,7 +1719,10 @@ enum PolicyCommand {
             help = "Sync rule: source key the agent may copy outward (github_sync/secret_sync)"
         )]
         sync_key: Option<String>,
-        #[arg(long, help = "Sync rule: destination (owner/repo or Vercel project)")]
+        #[arg(
+            long,
+            help = "Sync rule: destination (owner/repo, a Vercel project, or gitlab:…, render:…, supabase:…)"
+        )]
         sync_dest: Option<String>,
         #[arg(
             long,
@@ -1680,7 +1731,7 @@ enum PolicyCommand {
         sync_name: Option<String>,
         #[arg(
             long,
-            help = "Sync rule: GitHub environment or Vercel target (production, preview, development)"
+            help = "Sync rule: GitHub or GitLab environment, or Vercel target (production, preview, development)"
         )]
         sync_env: Option<String>,
         #[arg(long, help = "Sync rule: Vercel team id")]
@@ -2337,9 +2388,31 @@ async fn main() {
         Some(Command::Broker { sub }) => cmd_broker(sub).await,
         Some(Command::Demo { step }) => demo::demo(step).await,
         Some(Command::Project { sub }) => projects::project(sub),
-        Some(Command::Sync {
-            sub: SyncCommand::Status { json },
-        }) => reports::sync_status(json),
+        Some(Command::Scan { path, json }) => {
+            block_in_agent_mode("scan");
+            reports::scan(path.unwrap_or_else(|| ".".into()), json);
+        }
+        Some(Command::Sync { sub }) => match sub {
+            SyncCommand::Status { json } => reports::sync_status(json),
+            SyncCommand::Copy {
+                from_vault,
+                from_key,
+                to,
+                name,
+                env,
+                json,
+            } => {
+                cmd_sync_copy(
+                    &from_vault,
+                    &from_key,
+                    &to,
+                    name.as_deref(),
+                    env.as_deref(),
+                    json,
+                )
+                .await
+            }
+        },
         Some(Command::Capabilities { json, markdown }) => reports::capabilities(json, markdown),
         Some(Command::Expire { days, json }) => cmd_expire(days, json),
         Some(Command::Schedule { sub }) => match sub {
@@ -5273,6 +5346,44 @@ async fn cmd_cf_sync_vercel_env(
             }
             exit(1);
         }
+    }
+}
+
+async fn cmd_sync_copy(
+    vault: &str,
+    key: &str,
+    to: &str,
+    name: Option<&str>,
+    env: Option<&str>,
+    json_output: bool,
+) {
+    let mut engine = require_unlock();
+    let result = engine
+        .copy_secret(vault, key, to, name, env, &target_context())
+        .await;
+    if json_output || agent_mode() {
+        let mut answer = serde_json::json!({
+            "destination": to, "name": name.unwrap_or(key), "environment": env,
+        });
+        match &result {
+            Ok(detail) => {
+                answer["status"] = "copied".into();
+                answer["detail"] = detail.as_str().into();
+            }
+            Err(e) => {
+                answer["status"] = "failed".into();
+                answer["error"] = e.to_string().into();
+            }
+        }
+        println!("{answer}");
+    } else {
+        match &result {
+            Ok(detail) => println!("{} {detail}", "✓".green()),
+            Err(e) => eprintln!("{} {e}", "✗".red()),
+        }
+    }
+    if result.is_err() {
+        exit(1);
     }
 }
 

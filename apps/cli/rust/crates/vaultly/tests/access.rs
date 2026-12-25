@@ -489,6 +489,77 @@ async fn reports_name_what_needs_attention() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_credential_is_copied_to_a_named_service_and_followed() {
+    let acme = Acme::new().await;
+    let copy = [
+        "sync",
+        "copy",
+        "--from-vault",
+        "acme-production",
+        "--from-key",
+        "STRIPE_SECRET_KEY",
+        "--to",
+        "gitlab:acme/web",
+        "--env",
+        "production",
+        "--json",
+    ];
+    let refused = acme.agent(&copy).exits(1).json();
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert!(acme.ws.cloud.account().copies.is_empty());
+
+    // The rule that the refusal suggests is enough, and only for this place.
+    acme.owner(&[
+        "policy",
+        "grant",
+        "cli-agent",
+        "--op",
+        "secret_sync",
+        "--vault",
+        "acme-production",
+        "--sync-key",
+        "STRIPE_SECRET_KEY",
+        "--sync-dest",
+        "gitlab:acme/web",
+        "--sync-env",
+        "production",
+    ])
+    .ok();
+    let copied = acme.agent(&copy).ok().json();
+    assert_eq!(copied["status"], "copied", "{copied}");
+    let mut elsewhere = copy;
+    elsewhere[7] = "gitlab:acme/api";
+    acme.agent(&elsewhere).exits(1);
+    acme.owner(&["sync", "status"])
+        .ok()
+        .says("GitLab acme/web as STRIPE_SECRET_KEY (production)")
+        .says("up to date");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_names_the_place_of_a_stored_value_for_the_owner_only() {
+    let acme = Acme::new().await;
+    let project = acme.ws.project.to_str().unwrap();
+    acme.owner(&["scan", project]).ok().says("No stored value");
+    let (_, key, value, _) = vaultly_core::sandbox::CREDENTIALS
+        .iter()
+        .find(|(_, key, _, _)| *key == "STRIPE_SECRET_KEY")
+        .unwrap();
+    std::fs::write(
+        acme.ws.project.join(".env"),
+        format!("A=1\n{key}={value}\n"),
+    )
+    .unwrap();
+    acme.owner(&["scan", project])
+        .exits(1)
+        .says(".env:2")
+        .says("acme-production/STRIPE_SECRET_KEY");
+    let report = acme.owner(&["scan", project, "--json"]).exits(1).json();
+    assert_eq!(report["found"][0]["line"], 2, "{report}");
+    acme.agent(&["scan", project]).exits(1).says("agent mode");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_project_manifest_names_what_each_environment_lacks() {
     let acme = Acme::new().await;
     acme.owner(&["project", "check"])
