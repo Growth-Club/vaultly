@@ -33,8 +33,15 @@ telemetry. Your vaults are encrypted files on your disk.
 macOS (Intel and Apple silicon), or Linux on x86-64 with glibc 2.34 or newer:
 
 ```bash
-curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.3.0/install-release.sh -o install-release.sh && bash install-release.sh v1.3.0
+curl -fsSL https://usevaultly.dev/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+This runs the installer of the newest release. To choose the version and read the
+installer before you run it:
+
+```bash
+curl -fsSL https://github.com/Growth-Club/vaultly/releases/download/v1.3.0/install-release.sh -o install-release.sh && bash install-release.sh v1.3.0
 ```
 
 The installer checks the archive's SHA-256. With the GitHub CLI logged in, it
