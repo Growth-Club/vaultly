@@ -161,6 +161,10 @@ behind the experimental `vaultly broker`. See the
 
 - Use `cargo +stable` (the Linux dependencies need Rust 1.89 or newer) and leave
   the user's global toolchain unchanged.
+- Turn on the Git hooks once per clone: `git config core.hooksPath .githooks`.
+  Do not skip them with `--no-verify`.
+- No AI attribution in commits or pull requests: no `Co-Authored-By` line for an
+  assistant and no "Generated with" line. A hook and CI refuse them.
 - Default tests must not touch a real credential store. The ignored Linux
   round-trip test uses one synthetic key in a temporary directory; run it only
   when the owner asks. A custom store needs `VAULTLY_ALLOW_KEYCHAIN=1` to use

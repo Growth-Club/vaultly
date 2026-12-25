@@ -85,7 +85,7 @@ impl Program {
     }
 
     /// The way the owner runs it: at a terminal, answering each prompt.
-    fn person(&self, args: &[&str], answers: Answers) -> Output {
+    fn person(&self, args: &[&str], answers: Answers<'_>) -> Output {
         let line = std::iter::once(self.path.to_str().expect("a plain path"))
             .chain(args.iter().copied())
             .collect::<Vec<_>>()
@@ -309,7 +309,7 @@ pub async fn first_operation(setup: &Setup) -> Scenario {
     s.check("Files the demo leaves behind", 0, left);
 
     let start = Instant::now();
-    let steps: [(&[&str], Answers); 2] = [
+    let steps: [(&[&str], Answers<'_>); 2] = [
         (
             &["init"],
             &[

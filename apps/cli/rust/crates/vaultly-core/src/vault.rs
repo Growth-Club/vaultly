@@ -115,6 +115,7 @@ struct WriteLock {
 
 impl Drop for WriteLock {
     fn drop(&mut self) {
+        // SAFETY: `_file` is open until this drop ends, so its descriptor is valid.
         unsafe {
             libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
         }
@@ -129,6 +130,7 @@ struct ReadLock {
 
 impl Drop for ReadLock {
     fn drop(&mut self) {
+        // SAFETY: `_file` is open until this drop ends, so its descriptor is valid.
         unsafe {
             libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
         }
@@ -251,6 +253,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 fn flock(file: &fs::File, mode: libc::c_int) -> std::io::Result<()> {
     loop {
         // SAFETY: a plain system call on a descriptor that `file` keeps open.
+        // SAFETY: the file is open, so its descriptor is valid.
         if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
             return Ok(());
         }
@@ -1299,7 +1302,7 @@ impl VaultStore {
         })
     }
 
-    /// Unlocked implementation of [`VaultStore::append_audit_line`].
+    /// Unlocked implementation of `append_audit_line`.
     fn append_audit_line_unlocked(
         &self,
         entry: &serde_json::Value,
@@ -1782,7 +1785,7 @@ impl VaultStore {
     /// Unlock: derive key from password, verify, return key (Zeroizing).
     ///
     /// Before reading config, settle any restore or rekey that was
-    /// interrupted by a crash (see [`VaultStore::recover_pending_unlocked`]).
+    /// interrupted by a crash (see `recover_pending_unlocked`).
     /// This is the startup-recovery point: it is reached by every normal
     /// unlock and requires no API change. The decision is made under the
     /// store lock, never from state read before it.
@@ -2227,7 +2230,7 @@ impl VaultStore {
                     .unwrap_or(0)
             };
             let names = self.try_list_vaults()?;
-            #[allow(clippy::type_complexity)]
+            #[allow(clippy::type_complexity, reason = "used once, right here")]
             let mut decoded: Vec<(String, BTreeMap<String, SecretEntry>, Option<String>, u64)> =
                 Vec::with_capacity(names.len());
             for name in &names {
@@ -2246,7 +2249,7 @@ impl VaultStore {
             }
             // history/ and trash/ are encrypted under the same master key.
             // Leaving them behind would make history/rollback unusable.
-            #[allow(clippy::type_complexity)]
+            #[allow(clippy::type_complexity, reason = "used once, right here")]
             let mut sidecars: Vec<(
                 PathBuf,
                 FileKind,
@@ -3241,7 +3244,7 @@ impl VaultStore {
     /// Vault names, or an error when the store lock cannot be acquired or the
     /// vaults directory cannot be read. A missing directory is an empty
     /// store. Only regular `*.vault` files count (see
-    /// [`VaultStore::vault_files_in`]).
+    /// `vault_files_in`).
     pub fn try_list_vaults(&self) -> Result<Vec<String>> {
         self.with_read_lock(|| {
             let mut names: Vec<String> = Self::vault_files_in(&self.vaults_dir())?
@@ -5047,12 +5050,14 @@ mod tests {
             .with_write_lock(|| {
                 let f = fs::OpenOptions::new().write(true).open(&lock).unwrap();
                 let fd = f.as_raw_fd();
+                // SAFETY: the file is open, so its descriptor is valid.
                 let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
                 assert_eq!(rc, -1, "a second fd must not acquire the lock");
                 assert_eq!(
                     std::io::Error::last_os_error().kind(),
                     std::io::ErrorKind::WouldBlock
                 );
+                // SAFETY: the file is open, so its descriptor is valid.
                 unsafe { libc::flock(fd, libc::LOCK_UN) };
                 Ok(())
             })
@@ -5063,9 +5068,11 @@ mod tests {
         // After the RAII guard drops, a fresh fd can take the lock.
         let f = fs::OpenOptions::new().write(true).open(&lock).unwrap();
         assert_eq!(
+            // SAFETY: the file is open, so its descriptor is valid.
             unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+        // SAFETY: the file is open, so its descriptor is valid.
         unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5652,6 +5659,7 @@ mod tests {
             .open(store.lock_path())
             .unwrap();
         assert_eq!(
+            // SAFETY: the file is open, so its descriptor is valid.
             unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
@@ -5670,6 +5678,7 @@ mod tests {
                 );
             }
         });
+        // SAFETY: the file is open, so its descriptor is valid.
         unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_UN) };
         assert_eq!(store.try_list_vaults().unwrap(), vec!["app"]);
         let log = fs::read_to_string(dir.join("audit.log")).unwrap();

@@ -3358,15 +3358,6 @@ deploy script and Wrangler config.",
         Ok(out)
     }
 
-    /// First existing default Wrangler config in a target directory.
-    #[allow(dead_code)]
-    fn target_wrangler_config(target_dir: &Path) -> Option<PathBuf> {
-        DEFAULT_WRANGLER_CONFIGS
-            .iter()
-            .map(|name| target_dir.join(name))
-            .find(|path| path.is_file())
-    }
-
     async fn d1_binding_verdict(
         &mut self,
         target: &DeploymentTarget,
@@ -4289,6 +4280,7 @@ deploy script and Wrangler config.",
                 return false;
             }
             let uid = meta.uid();
+            // SAFETY: geteuid has no preconditions and cannot fail.
             uid == 0 || uid == unsafe { libc::geteuid() }
         }
         #[cfg(not(unix))]
@@ -4897,7 +4889,10 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
 
     /// [`Self::cloudflare_api`] with extra request headers (for example
     /// `cf-r2-jurisdiction`) and an explicit [`CfUse`].
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate, named input"
+    )]
     async fn cloudflare_api_with_headers(
         &mut self,
         vault_name: &str,
@@ -5246,7 +5241,10 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     /// updated with PATCH carrying only the fields supplied, so an unset
     /// `proxied`/`ttl` keeps the record's current value (and its comment,
     /// tags and settings); otherwise a new record is POSTed.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate, named input"
+    )]
     pub async fn dns_upsert(
         &mut self,
         vault_name: &str,
@@ -6327,7 +6325,10 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     /// Copy one vault credential into a Vercel project environment variable.
     /// The value travels vault -> Vercel only; it is never returned, logged,
     /// or placed on a command line. The same vault must hold `VERCEL_TOKEN`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate, named input"
+    )]
     pub async fn sync_vercel_env(
         &mut self,
         source_vault: &str,
@@ -6359,7 +6360,10 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate, named input"
+    )]
     async fn vercel_sync_authorized(
         &mut self,
         source_vault: &str,

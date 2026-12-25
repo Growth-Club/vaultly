@@ -2,6 +2,7 @@
 //! Spawns the real `vaultly-mcp` binary over stdio and drives it with JSON-RPC.
 //! Verifies the core guarantee: NO tool returns a raw secret value.
 //! Ported from test/mcp.test.ts.
+#![allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 
 use std::time::Duration;
 
@@ -1533,6 +1534,7 @@ async fn mcp_export_paths_are_confined() {
 #[cfg(unix)]
 fn send_sigterm(child: &tokio::process::Child) {
     let pid = child.id().expect("child still running") as i32;
+    // SAFETY: the pid is of a child that has not been waited for yet.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
 }
 

@@ -280,11 +280,24 @@ pub fn health(vault: Option<&str>, all: bool, json: bool) {
 }
 
 pub fn expiry_text(credential: &CredentialHealth) -> String {
-    match (credential.state, credential.days_left) {
-        (ExpiryState::Expired, Some(days)) => format!("expired {} day(s) ago", days.abs()),
-        (ExpiryState::Expired, None) => "expired (its date cannot be read)".into(),
-        (_, Some(days)) => format!("expires in {days} day(s)"),
-        (_, None) => "no expiry date".into(),
+    expiry_text_at(credential, chrono::Utc::now())
+}
+
+fn expiry_text_at(credential: &CredentialHealth, now: chrono::DateTime<chrono::Utc>) -> String {
+    if credential.state == ExpiryState::Expired {
+        // `days_left` rounds down, which would count a started day as a whole one.
+        let expired = credential.expires_at.as_deref();
+        return match expired.map(chrono::DateTime::parse_from_rfc3339) {
+            Some(Ok(at)) => match now.signed_duration_since(at).num_days() {
+                0 => "expired less than a day ago".into(),
+                days => format!("expired {days} day(s) ago"),
+            },
+            _ => "expired (its date cannot be read)".into(),
+        };
+    }
+    match credential.days_left {
+        Some(days) => format!("expires in {days} day(s)"),
+        None => "no expiry date".into(),
     }
 }
 
@@ -419,4 +432,32 @@ pub fn error_codes_markdown() -> String {
         let _ = writeln!(out, "| {} | {meaning} |", codes.join(", "));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_credential_counts_only_whole_days() {
+        let now = chrono::Utc::now();
+        let text = |expired_for: chrono::Duration| {
+            let credential = CredentialHealth {
+                vault: "app".into(),
+                key: "TOKEN".into(),
+                state: ExpiryState::Expired,
+                expires_at: Some((now - expired_for).to_rfc3339()),
+                days_left: None,
+                age_days: None,
+                used_by: Vec::new(),
+            };
+            expiry_text_at(&credential, now)
+        };
+        let three_days = chrono::Duration::days(3);
+        let second = chrono::Duration::seconds(1);
+        assert_eq!(text(three_days), "expired 3 day(s) ago");
+        assert_eq!(text(three_days + second), "expired 3 day(s) ago");
+        assert_eq!(text(three_days - second), "expired 2 day(s) ago");
+        assert_eq!(text(second), "expired less than a day ago");
+    }
 }

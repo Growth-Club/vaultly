@@ -1,0 +1,36 @@
+#!/bin/sh
+# Fast checks of what is about to be committed. Turn the hooks on with
+#   git config core.hooksPath .githooks
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+
+# Whitespace errors and conflict markers.
+git diff --cached --check
+
+staged() {
+  git diff --cached --name-only --diff-filter=ACMR -- "$@"
+}
+
+for workspace in apps/cli/rust apps/platform; do
+  if [ -n "$(staged "$workspace/*.rs")" ]; then
+    (cd "$workspace" && cargo +stable fmt --all --check) || {
+      echo "pre-commit: run 'cargo +stable fmt --all' in $workspace" >&2
+      exit 1
+    }
+  fi
+done
+
+if [ -n "$(staged 'apps/web/*.ts' 'apps/web/*.tsx' 'apps/web/*.mjs')" ]; then
+  (cd apps/web && npm run --silent lint -- --max-warnings 0)
+fi
+
+scripts=$(staged '*.sh' '.githooks/*')
+if [ -n "$scripts" ]; then
+  if command -v shellcheck >/dev/null; then
+    # The names of the repository's scripts have no spaces.
+    # shellcheck disable=SC2086
+    shellcheck $scripts
+  else
+    echo "pre-commit: shellcheck is not installed; CI will run it" >&2
+  fi
+fi

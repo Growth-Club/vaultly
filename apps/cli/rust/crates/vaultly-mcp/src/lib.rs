@@ -3,7 +3,7 @@
 //! Hand-rolled JSON-RPC 2.0 over stdio (newline-delimited, one message per
 //! line, no batches). Every operation routes through PolicyEngine →
 //! VaultEngine, and every tool and resource response passes the final
-//! redaction boundary in [`redact`]. NO tool returns raw secret values.
+//! redaction boundary in `redact`. NO tool returns raw secret values.
 //!
 //! Implements the subset of MCP a tool server needs, in two forms a client
 //! can mix on one connection:
@@ -14,7 +14,7 @@
 //!
 //! Methods: tools/list, tools/call, resources/list, resources/read
 //! (`vaultly://policy`, `vaultly://status`; metadata only) and an empty
-//! resources/templates/list. The handlers are in [`tools`], the contract of
+//! resources/templates/list. The handlers are in `tools`, the contract of
 //! each tool in `vaultly_core::capability`.
 
 use std::io::IsTerminal;

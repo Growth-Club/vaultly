@@ -438,6 +438,7 @@ fn shared_vaults(manifest: &ProjectManifest) -> Vec<String> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "a failed step fails the test")]
 mod tests {
     use super::*;
     use crate::sandbox::{Workspace, PRODUCTION, STAGING};

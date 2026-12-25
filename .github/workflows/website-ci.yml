@@ -8,10 +8,8 @@ on:
     paths:
       - "apps/web/**"
       - ".github/workflows/website-ci.yml"
+  # Every pull request, so that the check can be a required one.
   pull_request:
-    paths:
-      - "apps/web/**"
-      - ".github/workflows/website-ci.yml"
 
 permissions:
   contents: read
@@ -36,5 +34,5 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: "22" }
       - run: npm ci
-      - run: npm run lint
+      - run: npm run lint -- --max-warnings 0
       - run: npm run build

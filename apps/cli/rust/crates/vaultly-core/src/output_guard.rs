@@ -32,6 +32,8 @@ mod imp {
             // SAFETY: we own read_fd (pipe read end); write_fd is a dup we keep
             // open until this thread has finished (see `finish`).
             let mut input = unsafe { std::fs::File::from_raw_fd(read_fd) };
+            // SAFETY: write_fd stays open as said above, and ManuallyDrop leaves
+            // closing it to its owner.
             let mut output =
                 std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(write_fd) });
             let mut pending: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());

@@ -1849,7 +1849,7 @@ fn flatten_d1_batches(payload: &Value) -> Vec<&Value> {
 
 /// Extract applied migration names from a D1 `SELECT name FROM d1_migrations`
 /// response. Accepts the response shapes Wrangler/REST have emitted across
-/// versions (see [`flatten_d1_batches`]).
+/// versions (see `flatten_d1_batches`).
 pub fn extract_applied_migration_names(payload: &Value) -> Vec<String> {
     let mut names = Vec::new();
     for batch in flatten_d1_batches(payload) {

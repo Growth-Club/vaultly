@@ -67,6 +67,11 @@ jobs:
           done
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Documentation builds without warnings
+        if: runner.os == 'Linux'
+        run: cargo doc --locked --workspace --no-deps --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings
 
   # The workspace declares rust-version = "1.89" (forced by secret-service and
   # zbus). Check that it still builds there, tests included; clippy stays on

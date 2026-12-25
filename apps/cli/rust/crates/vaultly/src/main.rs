@@ -5,9 +5,21 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+/// Set once a signal is ending the process (see `stop_children_on_signal`).
+static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Every exit path flushes the agent-mode output scrubber first (see
 /// `install_agent_output_scrub`), so no buffered line is lost or skipped.
 fn exit(code: i32) -> ! {
+    // The command sees its child die before the signal handler is done. Its own
+    // status would hide the interruption, so the handler ends the process.
+    while INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::park();
+    }
+    exit_now(code)
+}
+
+fn exit_now(code: i32) -> ! {
     vaultly_core::output_guard::finish();
     std::process::exit(code)
 }
@@ -597,6 +609,7 @@ fn stop_children_on_signal() {
                 Ok(mut stream) => {
                     tokio::spawn(async move {
                         if stream.recv().await.is_some() {
+                            INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
                             let stopped = vaultly_core::engine::terminate_child_process_groups(
                                 std::time::Duration::from_secs(2),
                             );
@@ -606,7 +619,7 @@ fn stop_children_on_signal() {
                                     "✗".red()
                                 );
                             }
-                            exit(code);
+                            exit_now(code);
                         }
                     });
                 }
@@ -3101,17 +3114,13 @@ fn cmd_inspect(vault_name: &str, json: bool) {
         .ok()
         .map(|m| chrono::DateTime::<chrono::Utc>::from(m).to_rfc3339());
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "vault": vault_name,
-                "path": path.display().to_string(),
-                "bytes": meta.len(),
-                "modified": modified,
-                "keys": keys,
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "vault": vault_name,
+            "path": path.display().to_string(),
+            "bytes": meta.len(),
+            "modified": modified,
+            "keys": keys,
+        }));
         return;
     }
     println!("{} {}", "Vault:".bold(), vault_name.cyan());
@@ -3351,7 +3360,7 @@ impl<'de> serde::Deserialize<'de> for JsonEntries {
         struct EntriesVisitor;
         impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
             type Value = JsonEntries;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a key/value object")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -4083,10 +4092,7 @@ fn cmd_cf_list(json: bool) {
             .iter()
             .map(|v| serde_json::json!({ "name": v.trim_start_matches("cf-"), "vault": v }))
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "accounts": accounts })).unwrap()
-        );
+        print_json(&serde_json::json!({ "accounts": accounts }));
         return;
     }
     if vaults.is_empty() {
@@ -4169,7 +4175,10 @@ fn cmd_target_list(json_output: bool) {
 }
 
 // One parameter per CLI flag; the shape is the command line, not a data model.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per command-line option"
+)]
 fn cmd_target_add(
     id: &str,
     provider: &str,
@@ -4689,14 +4698,10 @@ async fn cmd_cf_zones(name: &str, json: bool) {
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "zones": zones,
-                        "truncated": listed.truncated,
-                    }))
-                    .unwrap()
-                );
+                print_json(&serde_json::json!({
+                    "zones": zones,
+                    "truncated": listed.truncated,
+                }));
                 return;
             }
             if !quiet() {
@@ -4768,14 +4773,10 @@ async fn cmd_cf_pages(name: &str, json: bool) {
                 .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(str::to_string))
                 .collect();
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "projects": names,
-                        "truncated": listed.truncated,
-                    }))
-                    .unwrap()
-                );
+                print_json(&serde_json::json!({
+                    "projects": names,
+                    "truncated": listed.truncated,
+                }));
                 return;
             }
             if !quiet() {
@@ -4870,10 +4871,7 @@ async fn cmd_cf_storage(name: &str, listing: StorageListing, json: bool) {
                     .iter()
                     .map(|item| serde_json::json!({ "name": item.name, "id": item.id }))
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "items": items })).unwrap()
-                );
+                print_json(&serde_json::json!({ "items": items }));
                 return;
             }
             if !quiet() {
@@ -4955,7 +4953,7 @@ async fn cmd_cf_versions(name: &str, script_name: &str, json_output: bool) {
     {
         Ok(versions) => {
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&versions).unwrap());
+                print_json(&versions);
                 return;
             }
             println!(
@@ -4994,14 +4992,10 @@ async fn cmd_cf_dns_list(account: &str, zone: &str, json_output: bool) {
     {
         Ok(listed) => {
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "result": listed.items,
-                        "truncated": listed.truncated,
-                    }))
-                    .unwrap()
-                );
+                print_json(&serde_json::json!({
+                    "result": listed.items,
+                    "truncated": listed.truncated,
+                }));
                 return;
             }
             let records = listed.items;
@@ -5032,7 +5026,10 @@ async fn cmd_cf_dns_list(account: &str, zone: &str, json_output: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per command-line option"
+)]
 async fn cmd_cf_dns_upsert(
     account: &str,
     zone: &str,
@@ -5060,7 +5057,7 @@ async fn cmd_cf_dns_upsert(
     {
         Ok(result) => {
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&result.data).unwrap());
+                print_json(&result.data);
                 if !(200..300).contains(&result.status) {
                     exit(1);
                 }
@@ -5124,7 +5121,10 @@ async fn cmd_cf_dns_delete(account: &str, zone: &str, record_id: &str, yes: bool
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per command-line option"
+)]
 async fn cmd_cf_sync_vercel_env(
     from_vault: &str,
     from_key: &str,
@@ -5209,6 +5209,7 @@ async fn cmd_cf_secrets(
         "delete"
     };
 
+    let secret_name = set.as_deref().or(delete.as_deref());
     let mut value = value;
     if action == "set" {
         if value_stdin {
@@ -5216,7 +5217,7 @@ async fn cmd_cf_secrets(
         } else if value.is_none() {
             value = Some(prompt::prompt_secret(&format!(
                 "Secret value for '{}': ",
-                set.clone().unwrap()
+                secret_name.unwrap_or_default()
             )));
         }
         if value.as_deref() == Some("") {
@@ -5233,7 +5234,7 @@ async fn cmd_cf_secrets(
             &vault_name,
             script_name,
             action,
-            set.as_deref().or(delete.as_deref()),
+            secret_name,
             value.as_deref(),
             &target_context(),
         )
@@ -5280,7 +5281,11 @@ async fn cmd_cf_secrets(
             "set" => {
                 print_cf_result(
                     &r,
-                    &format!("Set secret '{}' on '{}'", set.clone().unwrap(), script_name),
+                    &format!(
+                        "Set secret '{}' on '{}'",
+                        secret_name.unwrap_or_default(),
+                        script_name
+                    ),
                 );
             }
             _ => {
@@ -5288,7 +5293,7 @@ async fn cmd_cf_secrets(
                     &r,
                     &format!(
                         "Deleted secret '{}' from '{}'",
-                        delete.clone().unwrap(),
+                        secret_name.unwrap_or_default(),
                         script_name
                     ),
                 );
@@ -5767,28 +5772,24 @@ fn cmd_status(json: bool) {
     let kc_available = keychain::is_keychain_available();
     let kc_stored = kc_available && keychain::keychain_entry_exists();
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "initialized": initialized,
-                "unlocked": unlocked,
-                "killswitch": killed,
-                "directory": engine.store().dir().display().to_string(),
-                "vaults": vaults,
-                "credentialStore": {
-                    "backend": keychain::backend_name(),
-                    "available": kc_available,
-                    "stored": kc_stored,
-                },
-                "platform": std::env::consts::OS,
-                "agentMode": agent_mode(),
-                "expiredSecrets": unlocked.then_some(expired),
-                "hiddenVaults": scan.hidden,
-                "errors": scan.errors_json(),
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "initialized": initialized,
+            "unlocked": unlocked,
+            "killswitch": killed,
+            "directory": engine.store().dir().display().to_string(),
+            "vaults": vaults,
+            "credentialStore": {
+                "backend": keychain::backend_name(),
+                "available": kc_available,
+                "stored": kc_stored,
+            },
+            "platform": std::env::consts::OS,
+            "agentMode": agent_mode(),
+            "expiredSecrets": unlocked.then_some(expired),
+            "hiddenVaults": scan.hidden,
+            "errors": scan.errors_json(),
+        }));
         if !scan.errors.is_empty() {
             exit(1);
         }
@@ -6215,7 +6216,7 @@ fn cmd_diff(vault_a: &str, vault_b: &str, json: bool) {
             "expiredInA": expired_a,
             "expiredInB": expired_b,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        print_json(&out);
         return;
     }
 
@@ -6274,7 +6275,7 @@ fn cmd_history(vault_name: &str, secret_key: &str, json: bool) {
     match engine.secret_history(vault_name, secret_key, &target_context()) {
         Ok(list) => {
             if json {
-                println!("{}", serde_json::to_string_pretty(&list).unwrap());
+                print_json(&list);
                 return;
             }
             if list.is_empty() {
@@ -6878,17 +6879,13 @@ fn cmd_stats(json: bool) {
             .iter()
             .map(|(vault, keys)| serde_json::json!({ "vault": vault, "keys": keys.len() }))
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "vaults": per_vault,
-                "vaultCount": vaults.len(),
-                "keyCount": total,
-                "hiddenVaults": scan.hidden,
-                "errors": scan.errors_json(),
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "vaults": per_vault,
+            "vaultCount": vaults.len(),
+            "keyCount": total,
+            "hiddenVaults": scan.hidden,
+            "errors": scan.errors_json(),
+        }));
         if !scan.errors.is_empty() {
             exit(1);
         }
@@ -7039,15 +7036,11 @@ fn cmd_audit(
     };
 
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": ok,
-                "entries": entries,
-                "violations": problems,
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "ok": ok,
+            "entries": entries,
+            "violations": problems,
+        }));
     } else if verify && entries.is_empty() {
         // --verify alone: report only integrity.
     } else if entries.is_empty() {
@@ -7172,24 +7165,20 @@ fn cmd_backup(file: &str, json: bool) {
         "config": config_value,
         "vaults": vaults,
     });
-    let pretty = serde_json::to_string_pretty(&payload).unwrap();
+    let pretty = serde_json::to_string_pretty(&payload).expect("a JSON value serializes");
     if let Err(e) = write_private(file, &pretty) {
         eprintln!("{} Could not write '{}': {}", "✗".red(), file, e);
         exit(1);
     }
     let count = payload["vaults"].as_object().map(|m| m.len()).unwrap_or(0);
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "file": file,
-                "vaults": count,
-                "bytes": pretty.len(),
-                "checksum": checksum,
-                "encrypted": true
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "file": file,
+            "vaults": count,
+            "bytes": pretty.len(),
+            "checksum": checksum,
+            "encrypted": true
+        }));
     } else {
         println!(
             "{} Encrypted backup of {} vault(s) written to {}",
@@ -7445,16 +7434,12 @@ fn cmd_restore(file: &str, password: &str, flags: RestoreFlags<'_>, json: bool) 
     match engine.restore_backup(restore_cfg.as_ref(), &vaults, password, &options) {
         Ok(outcome) => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "file": file,
-                        "restored": outcome.restored,
-                        "removed": outcome.removed,
-                        "reencrypted": outcome.reencrypted,
-                    }))
-                    .unwrap()
-                );
+                print_json(&serde_json::json!({
+                    "file": file,
+                    "restored": outcome.restored,
+                    "removed": outcome.removed,
+                    "reencrypted": outcome.reencrypted,
+                }));
             } else {
                 println!(
                     "{} Restored {} vault(s) from {}{}",
@@ -7488,14 +7473,10 @@ fn cmd_restore(file: &str, password: &str, flags: RestoreFlags<'_>, json: bool) 
 
 fn print_integrity(issues: &[String], json: bool) {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": issues.is_empty(),
-                "issues": issues,
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "ok": issues.is_empty(),
+            "issues": issues,
+        }));
     } else if issues.is_empty() {
         println!(
             "{} Every vault, history and trash file matches the store's authenticated record.",
@@ -7590,15 +7571,11 @@ fn cmd_integrity_accept(confirm: Option<&str>, json: bool) {
     match engine.accept_current_files(&password, &target_context()) {
         Ok(count) => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "accepted": true,
-                        "vaults": count,
-                        "issuesBefore": issues,
-                    }))
-                    .unwrap()
-                );
+                print_json(&serde_json::json!({
+                    "accepted": true,
+                    "vaults": count,
+                    "issuesBefore": issues,
+                }));
             } else {
                 println!(
                     "{} Accepted the current files: {count} vault(s) re-sealed under a fresh salt (master password unchanged).",
@@ -7749,7 +7726,7 @@ fn cmd_policy_list(json: bool) {
         }
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&info).unwrap());
+        print_json(&info);
         return;
     }
     println!("{}", "\nAgent policy\n".bold());
@@ -8223,15 +8200,11 @@ fn cmd_expire(days: i64, json: bool) {
         ));
     }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "credentials": rows,
-                "hiddenVaults": scan.hidden,
-                "errors": scan.errors_json(),
-            }))
-            .unwrap()
-        );
+        print_json(&serde_json::json!({
+            "credentials": rows,
+            "hiddenVaults": scan.hidden,
+            "errors": scan.errors_json(),
+        }));
         if !scan.errors.is_empty() {
             exit(1);
         }
@@ -8627,7 +8600,7 @@ fn cmd_doctor(json: bool, fix: bool) {
     let has_errors = findings.iter().any(|f| f.severity == "error");
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&findings).unwrap());
+        print_json(&findings);
     } else {
         if !quiet() {
             println!("{}", "\n🩺 Vaultly Diagnostics\n".bold());
