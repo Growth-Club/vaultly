@@ -7,7 +7,8 @@
 //! from the vault key over the request's id, agent, scope, mode and expiry
 //! (the same construction that seals `agent-policy.json`), so a process that
 //! cannot unlock the vault cannot forge one, and changing any bound field
-//! invalidates it.
+//! invalidates it. On a paired phone the owner signs the same bytes with a
+//! passkey instead (see [`crate::phone`]).
 //!
 //! When the agent later performs the operation, the engine rebuilds the
 //! scope from the real request and the current target metadata. Only an
@@ -28,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::deploy::{approved_target_script, repository_revision, DeploymentTarget};
 use crate::error::{Result, VaultError};
+use crate::phone::{Assertion, Phone, PhoneSignature, PhoneStore};
 use crate::policy::{
     owner_mac, verify_owner_mac, with_policy_lock, write_private_atomic, Operation, SyncRequest,
 };
@@ -514,6 +516,34 @@ pub struct ApprovalRecord {
     pub used_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
+    /// In place of `mac`: the owner approved on a paired phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<PhoneSignature>,
+}
+
+/// An approval that waits for a phone to sign it.
+#[derive(Debug, Clone)]
+pub struct UnsignedApproval {
+    record: ApprovalRecord,
+}
+
+impl UnsignedApproval {
+    pub fn record(&self) -> &ApprovalRecord {
+        &self.record
+    }
+
+    /// How long the approval lasts.
+    pub(crate) fn minutes(&self) -> i64 {
+        let at = |text: Option<&str>| text.and_then(parse_ts);
+        at(Some(&self.record.expires_at))
+            .zip(at(self.record.decided_at.as_deref()))
+            .map_or(0, |(end, start)| (end - start).num_minutes())
+    }
+
+    /// What the phone signs.
+    pub fn challenge(&self) -> Result<[u8; 32]> {
+        self.record.phone_challenge()
+    }
 }
 
 impl ApprovalRecord {
@@ -552,6 +582,10 @@ impl ApprovalRecord {
             ("decidedAt", &self.decided_at),
             ("ownerNote", &self.note),
             ("usedBy", &self.used_by),
+            (
+                "approvedOnPhone",
+                &self.signature.as_ref().map(|by| by.phone.clone()),
+            ),
         ] {
             if let Some(value) = value {
                 out[name] = value.as_str().into();
@@ -590,6 +624,39 @@ impl ApprovalRecord {
         })?)
     }
 
+    /// Identifies what is asked and by whom, to notice that a request is not
+    /// the one that was shown.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let asked = serde_json::json!([self.id, self.agent, self.scope]);
+        hex::encode(Sha256::digest(asked.to_string()))
+    }
+
+    /// The digest a phone signs. It covers the bytes the owner's MAC covers.
+    fn phone_challenge(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"vaultly/approval-on-a-phone/v1/");
+        hash.update(self.signed_data()?);
+        Ok(hash.finalize().into())
+    }
+
+    /// Whether one of `phones` signed this record.
+    fn signed_by_phone(&self, phones: &[Phone]) -> bool {
+        let Some(by) = &self.signature else {
+            return false;
+        };
+        let phone = phones.iter().find(|phone| phone.id == by.phone);
+        phone
+            .zip(self.phone_challenge().ok())
+            .is_some_and(|(phone, challenge)| phone.verify(&challenge, &by.assertion).is_ok())
+    }
+
+    /// The paired phone that approved this, if one did.
+    pub fn approved_on(&self) -> Option<&str> {
+        self.signature.as_ref().map(|by| by.phone.as_str())
+    }
+
     /// Why this record does not authorize `scope` for `agent` at `now`, or
     /// `None` when it does. The MAC is checked first: nothing else in the
     /// file can be trusted without it.
@@ -598,6 +665,7 @@ impl ApprovalRecord {
         agent: &str,
         scope: &OperationScope,
         key: &[u8],
+        phones: &[Phone],
         now: DateTime<Utc>,
     ) -> Option<String> {
         match self.status_at(now) {
@@ -610,7 +678,7 @@ impl ApprovalRecord {
             .as_deref()
             .zip(self.signed_data().ok())
             .is_some_and(|(mac, data)| verify_owner_mac(key, APPROVAL_MAC_PURPOSE, &data, mac));
-        if !sealed {
+        if !sealed && !self.signed_by_phone(phones) {
             return Some("was not signed by this vault's owner".into());
         }
         if self.agent != agent {
@@ -749,6 +817,7 @@ impl ApprovalStore {
                 used_by: None,
                 used_at: None,
                 mac: None,
+                signature: None,
             };
             records.push(record.clone());
             Ok((record, true))
@@ -787,6 +856,69 @@ impl ApprovalStore {
         })
     }
 
+    /// The approval of the pending request the owner was `shown`, for a phone
+    /// to sign. Nothing is stored.
+    pub fn unsigned(
+        &self,
+        shown: &ApprovalRecord,
+        mode: ApprovalMode,
+        minutes: i64,
+        now: DateTime<Utc>,
+    ) -> Result<UnsignedApproval> {
+        let mut record = self.get(&shown.id)?;
+        if record.status_at(now) != ApprovalStatus::Pending {
+            return Err(not_pending(&record, now));
+        }
+        if (&record.agent, &record.scope) != (&shown.agent, &shown.scope) {
+            return Err(VaultError::InvalidRequest(format!(
+                "request '{}' changed after it was shown; look at it again",
+                shown.id
+            )));
+        }
+        record.status = ApprovalStatus::Approved;
+        record.mode = Some(mode);
+        record.decided_at = Some(ts(now));
+        record.expires_at = ts(now + Duration::minutes(minutes));
+        Ok(UnsignedApproval { record })
+    }
+
+    /// Store an approval with the phone's signature. The caller has checked
+    /// it; it is checked again, against the sealed list of phones, each time
+    /// an agent uses the approval.
+    pub fn approve_signed(
+        &self,
+        approval: &UnsignedApproval,
+        phone: &Phone,
+        assertion: &Assertion,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalRecord> {
+        let approved = &approval.record;
+        self.decide(&approved.id, now, |record| {
+            if (&record.agent, &record.scope) != (&approved.agent, &approved.scope) {
+                return Err(VaultError::InvalidRequest(format!(
+                    "request '{}' changed after it was shown; look at it again",
+                    approved.id
+                )));
+            }
+            *record = approved.clone();
+            record.signature = Some(PhoneSignature {
+                phone: phone.id.clone(),
+                assertion: assertion.clone(),
+            });
+            Ok(())
+        })
+    }
+
+    /// The owner's phones, when one of `records` needs them.
+    fn phones_for(&self, records: &[ApprovalRecord], key: &[u8]) -> Vec<Phone> {
+        if records.iter().all(|record| record.signature.is_none()) {
+            return Vec::new();
+        }
+        // A list that cannot be read contains nobody the owner paired.
+        let dir = self.path.parent().unwrap_or(Path::new(""));
+        PhoneStore::new(dir).sealed(key).unwrap_or_default()
+    }
+
     /// Owner decision: refuse a pending request.
     pub fn deny(&self, id: &str, note: Option<&str>, now: DateTime<Utc>) -> Result<ApprovalRecord> {
         self.decide(id, now, |record| {
@@ -807,12 +939,7 @@ impl ApprovalStore {
             let record = find_mut(records, id)?;
             match record.status_at(now) {
                 ApprovalStatus::Pending => {}
-                other => {
-                    return Err(VaultError::InvalidRequest(format!(
-                        "approval request '{id}' is {}, not pending; the agent must file a new one",
-                        other.as_str()
-                    )))
-                }
+                _ => return Err(not_pending(record, now)),
             }
             f(record)?;
             Ok(record.clone())
@@ -855,6 +982,7 @@ impl ApprovalStore {
                 ApprovalStatus::Approved | ApprovalStatus::Used => {
                     record.status = ApprovalStatus::Revoked;
                     record.mac = None;
+                    record.signature = None;
                     Ok(record.clone())
                 }
                 other => Err(VaultError::InvalidRequest(format!(
@@ -888,6 +1016,7 @@ impl ApprovalStore {
                 };
                 record.status = next;
                 record.mac = None;
+                record.signature = None;
                 changed += 1;
             }
             Ok(changed)
@@ -903,13 +1032,14 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<ApprovalMatch> {
         let records = self.load()?;
+        let phones = self.phones_for(&records, key);
         let mut refused = None;
         for record in records
             .iter()
             .rev()
             .filter(|r| r.agent == agent && r.scope.same_subject(scope))
         {
-            match record.refusal(agent, scope, key, now) {
+            match record.refusal(agent, scope, key, &phones, now) {
                 None => return Ok(ApprovalMatch::Usable(Box::new(record.clone()))),
                 Some(why) => {
                     refused.get_or_insert(ApprovalMatch::Refused {
@@ -935,8 +1065,9 @@ impl ApprovalStore {
         now: DateTime<Utc>,
     ) -> Result<ApprovalRecord> {
         self.update(|records| {
+            let phones = self.phones_for(records, key);
             let record = find_mut(records, id)?;
-            if let Some(why) = record.refusal(agent, scope, key, now) {
+            if let Some(why) = record.refusal(agent, scope, key, &phones, now) {
                 return Err(VaultError::Policy(format!("approval '{id}' {why}")));
             }
             if record.mode == Some(ApprovalMode::Once) {
@@ -962,6 +1093,14 @@ impl ApprovalStore {
                 _ => false,
             })
     }
+}
+
+fn not_pending(record: &ApprovalRecord, now: DateTime<Utc>) -> VaultError {
+    VaultError::InvalidRequest(format!(
+        "approval request '{}' is {}, not pending; the agent must file a new one",
+        record.id,
+        record.status_at(now).as_str()
+    ))
 }
 
 fn unknown_id(id: &str) -> VaultError {
@@ -1183,14 +1322,14 @@ mod tests {
         for edit in edits {
             let mut forged = signed.clone();
             edit(&mut forged);
-            let refusal = forged.refusal(&forged.agent, &forged.scope, KEY, t0);
+            let refusal = forged.refusal(&forged.agent, &forged.scope, KEY, &[], t0);
             assert!(refusal.is_some_and(|why| why.contains("not signed")));
         }
         // Another store's key does not validate it either.
         assert!(signed
-            .refusal("a", &scope("main"), b"another-key", t0)
+            .refusal("a", &scope("main"), b"another-key", &[], t0)
             .is_some());
-        assert!(signed.refusal("a", &scope("main"), KEY, t0).is_none());
+        assert!(signed.refusal("a", &scope("main"), KEY, &[], t0).is_none());
     }
 
     #[test]

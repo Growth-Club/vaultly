@@ -316,6 +316,9 @@ pub fn print_request(engine: &VaultEngine, record: &ApprovalRecord) {
             },
         ));
     }
+    if let Some(phone) = record.approved_on() {
+        rows.push(("approved on", format!("phone {phone}")));
+    }
     if let Some(note) = &record.note {
         rows.push(("owner's note", note.clone()));
     }
@@ -402,7 +405,7 @@ fn request(command: &[String], reason: Option<&str>) {
         Ok(ApprovalRequested::Pending { record, .. }) => {
             let mut out = record.view(engine.now());
             out["next"] = json!(format!(
-                "The owner decides at a terminal: VAULTLY_HUMAN_MODE=1 vaultly approvals approve {}",
+                "The owner decides on a paired phone or at a terminal: VAULTLY_HUMAN_MODE=1 vaultly approvals approve {}",
                 record.id
             ));
             print_json(&out);

@@ -116,6 +116,11 @@ description next to it.
   `github_sync`, `secret_sync`, `provider_rotate` and `export_encrypted`. Never reading a value, deleting a
   vault or administration.
 
+- **Who can give it**: the owner at a terminal, with the typed password, or on a paired
+  phone. The phone signs the digest of the same record with its passkey, and the engine
+  checks the signature against the sealed list of phones at each use
+  ([ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device)).
+
 Two decisions behind this:
 
 - **The request in the agent's client does not count.** MCP lets a server ask the
@@ -134,7 +139,7 @@ Two decisions behind this:
 | Least privilege (same) | Grants for one vault, one target, a limited time. A new store starts [without `delete`](#what-a-new-store-allows). **Weak spot:** agents may still store and replace credentials in every vault. The history undoes a replacement |
 | Separation of privilege (same) | Agent proposes, owner approves; the owner needs the terminal and the password |
 | Structured authorization ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396.html)) | Same idea as `authorization_details`: the approval describes a transaction, not a scope. Not the same format, since there is no authorization server |
-| Approval on another device ([CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0-ID1.html)) | Not built. The short request id would play the part of its `binding_message` |
+| Approval on another device ([CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0-ID1.html)) | A paired phone signs the digest of the request with a passkey. No token is issued, and no server is trusted |
 | No token passthrough ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)) | The client sends no token. Vaultly uses its own stored credential |
 | Descriptions that change after they were approved ("rug pull": [ETDI](https://arxiv.org/abs/2506.01333), [Securing MCP](https://arxiv.org/abs/2512.06556)) | [Fingerprints](../../apps/cli/docs/mcp-tools.md#check-the-tool-list) of every tool, and an attested list with each release. **Only for whoever compares:** clients do not, and a malicious server can state any fingerprint |
 | Tool misuse, identity and privilege abuse (ASI02 and ASI03 of the [OWASP list for agentic applications](https://genai.owasp.org/2025-12-09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/)) | No tool for a command, URL or body of the agent's choice; no tool that returns a credential |

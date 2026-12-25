@@ -34,6 +34,14 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- **Approve on a phone.** `vaultly phone pair` pairs a phone with a one-time link,
+  and `vaultly phone serve` serves a page that lists what agents ask for. You
+  approve with a fingerprint, a face or the phone's code. The phone signs the
+  exact operation, and the engine checks that signature when an agent uses the
+  approval. The page answers on this computer only and needs an HTTPS address in
+  front of it, for example from Tailscale
+  ([how to](docs/cli-reference.md#approving-on-a-phone)). An older version cannot
+  read `approvals.json` while it holds an approval from a phone.
 - **Static sites on Netlify.** `vaultly target adopt --config netlify.toml`, or
   `deploy_target_adopt`, registers the site a project is linked to. `preflight`
   and `deploy` then work as they do for Pages: a build without credentials, a

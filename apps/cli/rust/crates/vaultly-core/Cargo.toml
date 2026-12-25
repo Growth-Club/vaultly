@@ -18,6 +18,8 @@ sha2 = "0.11"
 # Netlify names the contents of a file by SHA-1. Vaultly decides nothing by it.
 sha1 = "0.11"
 hmac = "0.13"
+# Checks the signature of a paired phone (already in Cargo.lock via rustls).
+ring = "0.17"
 rand = "0.8"
 serde.workspace = true
 serde_json.workspace = true
@@ -52,6 +54,8 @@ brotli-decompressor = "5"
 # `[dev-dependencies]` of the vaultly and vaultly-mcp crates, which Cargo never
 # applies to `cargo build`/`cargo install`. Never enable it for a shipped binary.
 insecure-test-kdf = []
+# TEST ONLY. A phone with a passkey in memory, for the tests of other crates.
+fake-phone = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

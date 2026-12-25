@@ -109,7 +109,8 @@ vaultly keychain store
 ```
 
 This encrypts every vault, the history and the trash again. Running servers
-stop with `stale_key`; restart them. Backups and copies of deleted vaults keep
+stop with `stale_key`; restart them. Phones that may approve requests are
+forgotten; pair them again. Backups and copies of deleted vaults keep
 the old password, so delete them if that password has leaked. If a value may
 have leaked, change it at its provider: a new master password does not help.
 

@@ -67,7 +67,7 @@ says what applies to you. The owner grants the rest:
 A `policy_denied` error names the operation, the reason and what would help.
 Then either report it, or, when it says an approval can help, file one:
 `approval_request` with the exact tool call and a short, honest `reason`. A
-request grants nothing. The owner decides at a terminal. Tell the user that a
+request grants nothing. The owner decides at a terminal or on a paired phone. Tell the user that a
 request is waiting and give its id, check `approval_list` later, and withdraw a
 request you no longer need with `approval_cancel`. An approval covers exactly
 the call it shows, so file it when target and commit are final.
@@ -147,6 +147,7 @@ work without the password.
 VAULTLY_HUMAN_MODE=1 vaultly init                 # once
 VAULTLY_HUMAN_MODE=1 vaultly keychain store       # lets agents unlock without a password
 VAULTLY_HUMAN_MODE=1 vaultly approvals            # requests waiting for a decision
+VAULTLY_HUMAN_MODE=1 vaultly phone pair --url ...  # approve on a phone, then `phone serve`
 VAULTLY_HUMAN_MODE=1 vaultly policy grant mcp-agent --op deploy --vault cf-example
 VAULTLY_HUMAN_MODE=1 vaultly target adopt ...     # also accepts changed package files
 VAULTLY_HUMAN_MODE=1 vaultly target pin           # accepts a new npm or gh

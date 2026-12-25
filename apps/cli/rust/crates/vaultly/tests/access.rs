@@ -851,3 +851,198 @@ async fn a_database_password_is_rotated_at_neon_for_one_named_role() {
     acme.agent(&[&rotate[..], &["--length", "40"]].concat())
         .exits(2);
 }
+
+/// A `vaultly phone` command that serves the page while a test uses it.
+struct Page {
+    process: std::process::Child,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+impl Page {
+    fn open(acme: &Acme, args: &[&str]) -> Self {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_vaultly"))
+            .env_clear()
+            .env("VAULTLY_DIR", &acme.ws.store)
+            .env("VAULTLY_MASTER_PASSWORD", PASSWORD)
+            .env("VAULTLY_HUMAN_MODE", "1")
+            .env("VAULTLY_ALLOW_NON_TTY_HUMAN", "1")
+            .env("HOME", acme.home.path())
+            .env("NO_COLOR", "1")
+            .current_dir(&acme.ws.project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .args(args)
+            .spawn()
+            .expect("spawn vaultly phone");
+        let stdout = process.stdout.take().expect("stdout");
+        let lines = std::io::BufRead::lines(std::io::BufReader::new(stdout));
+        Page { process, lines }
+    }
+
+    /// The rest of the first line that has `text`, from there on.
+    fn after(&mut self, text: &str) -> String {
+        self.lines
+            .by_ref()
+            .map(|line| line.expect("read stdout"))
+            .find_map(|line| Some(line.split_once(text)?.1.to_string()))
+            .unwrap_or_else(|| panic!("the page ended before it said '{text}'"))
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Send `body` as the page does.
+async fn post(port: &str, call: &str, token: &str, body: Value) -> (u16, Value) {
+    let url = format!("http://127.0.0.1:{port}/api/{call}");
+    let request = reqwest::Client::new().post(url).bearer_auth(token);
+    let answer = request.json(&body).send().await.expect("an answer");
+    let status = answer.status().as_u16();
+    (status, answer.json().await.expect("JSON"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_approved_on_a_paired_phone() {
+    use serde_json::json;
+    use vaultly_core::phone::fake::FakePhone;
+
+    let acme = Acme::new().await;
+    let deploy = ["deploy", "acme-web-staging"];
+    let origin = "https://desk.example.ts.net";
+    let phone = FakePhone::new(origin);
+    acme.agent(&["phone", "serve"]).exits(1);
+    acme.owner(&["phone", "serve"])
+        .exits(1)
+        .says("No phone is paired");
+    acme.owner(&["phone", "pair", "--url", "http://desk.example.ts.net"])
+        .exits(1)
+        .says("https://");
+
+    let mut pairing = Page::open(&acme, &["phone", "pair", "--url", origin, "--port", "0"]);
+    let link = pairing.after("/#pair=");
+    let port = pairing.after("tailscale serve --bg ");
+    let wrong = post(&port, "pair", "", json!({ "link": "guess" })).await;
+    assert_eq!(wrong.0, 400, "{}", wrong.1);
+    // The vault is open in this process, so it answers nothing else.
+    assert_eq!(post(&port, "start", "", json!({})).await.0, 400);
+    let (_, asked) = post(&port, "pair", "", json!({ "link": link })).await;
+    let passkey = phone.create(asked["challenge"].as_str().expect("challenge"));
+    let made = json!({ "link": link, "name": "Test phone", "passkey": {
+        "credentialId": passkey.credential_id, "clientData": passkey.client_data,
+        "authenticatorData": passkey.authenticator_data, "publicKey": passkey.public_key,
+    }});
+    assert_eq!(post(&port, "paired", "", made).await.0, 200);
+    pairing.after("Paired 'Test phone'");
+    assert!(pairing.process.wait().expect("pairing ends").success());
+
+    let id = acme.request(&deploy);
+    let mut page = Page::open(&acme, &["phone", "serve", "--port", "0"]);
+    let port = page.after("http://127.0.0.1:");
+    let port = port.split(',').next().expect("port").to_string();
+    // Nothing is shown or done before a paired phone unlocks the page.
+    for call in ["requests", "prepare", "approve", "deny", "revoke"] {
+        let answer = post(&port, call, "guess", json!({ "id": id })).await;
+        assert_eq!(answer.0, 401, "{call}: {}", answer.1);
+    }
+    let stranger = FakePhone::new(origin);
+    let (_, start) = post(&port, "start", "", json!({})).await;
+    let challenge = start["challenge"].as_str().expect("challenge");
+    let refused = json!({ "assertion": stranger.sign(challenge) });
+    assert_eq!(post(&port, "open", "", refused).await.0, 400);
+    let unlock = json!({ "assertion": phone.sign(challenge) });
+    let (_, open) = post(&port, "open", "", unlock.clone()).await;
+    let token = open["token"].as_str().expect("token");
+    assert_eq!(post(&port, "open", "", unlock).await.0, 400, "replayed");
+
+    let (_, list) = post(&port, "requests", token, json!({})).await;
+    let shown = &list["requests"][0];
+    assert_eq!(shown["request"]["id"], id.as_str(), "{list}");
+    let other = json!({ "id": id, "seen": "something else", "minutes": null });
+    assert_eq!(post(&port, "prepare", token, other).await.0, 400);
+    let ask = json!({ "id": id, "seen": shown["seen"], "minutes": null });
+    let (_, asked) = post(&port, "prepare", token, ask.clone()).await;
+    let challenge = asked["challenge"].as_str().expect("challenge");
+    let forged = json!({ "id": id, "assertion": stranger.sign(challenge) });
+    assert_eq!(post(&port, "approve", token, forged).await.0, 409);
+    acme.agent(&deploy).exits(1);
+    let (_, asked) = post(&port, "prepare", token, ask).await;
+    let challenge = asked["challenge"].as_str().expect("challenge");
+    let signed = json!({ "id": id, "assertion": phone.sign(challenge) });
+    let (status, answer) = post(&port, "approve", token, signed).await;
+    assert_eq!(status, 200, "{answer}");
+
+    let deployed = acme.agent(&deploy).ok().json();
+    assert_eq!(deployed["receipt"]["approvalId"], id.as_str(), "{deployed}");
+    acme.owner(&["approvals", "show", &id])
+        .ok()
+        .says("approved on");
+
+    let phones = acme.owner(&["phone", "list", "--json"]).ok().json();
+    assert_eq!(phones["phones"][0]["trusted"], true, "{phones}");
+    let phone_id = phones["phones"][0]["id"].as_str().expect("id");
+    acme.agent(&["phone", "remove", phone_id]).exits(1);
+    acme.owner(&["phone", "remove", phone_id]).ok();
+    let after = post(&port, "requests", token, json!({})).await;
+    assert_eq!(after.0, 401, "a removed phone sees nothing");
+}
+
+/// The page's own code. Set `VAULTLY_TEST_BROWSER` to Chrome or Chromium;
+/// without it there is nothing to run it in. Needs Node 22.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_page_works_in_a_real_browser() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let browser = std::env::var_os("VAULTLY_TEST_BROWSER").filter(|b| !b.is_empty());
+    let Some(browser) = browser else {
+        eprintln!("skipped: VAULTLY_TEST_BROWSER is not set");
+        return;
+    };
+    let acme = Acme::new().await;
+    let deploy = ["deploy", "acme-web-staging"];
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port()
+        .to_string();
+    let origin = format!("http://localhost:{port}");
+    let mut pairing = Page::open(&acme, &["phone", "pair", "--url", &origin, "--port", &port]);
+    let link = format!("{origin}/#pair={}", pairing.after("/#pair="));
+    let profile = tempfile::tempdir().expect("make profile");
+    let mut driver = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/phone_page.mjs"))
+        .arg(browser)
+        .arg(profile.path())
+        .arg(link)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    let mut said = BufReader::new(driver.stdout.take().expect("stdout")).lines();
+    let mut answer = driver.stdin.take().expect("stdin");
+    let mut expect = |step: &str| {
+        let line = said.next().expect("the browser script failed");
+        assert_eq!(line.expect("read"), step);
+    };
+
+    expect("paired");
+    assert!(pairing.process.wait().expect("pairing ends").success());
+    acme.request(&deploy);
+    let mut page = Page::open(&acme, &["phone", "serve", "--port", &port]);
+    page.after("Approvals are at ");
+    writeln!(answer).expect("continue");
+    expect("approved");
+    acme.agent(&deploy).ok();
+    writeln!(answer).expect("continue");
+    expect("used");
+    let id = acme.request(&deploy);
+    writeln!(answer).expect("continue");
+    expect("denied");
+    let denied = acme.agent(&["approvals", "show", &id, "--json"]).json();
+    assert_eq!(denied["status"], "denied", "{denied}");
+    writeln!(answer).expect("continue");
+    assert!(driver.wait().expect("the browser ends").success());
+}
