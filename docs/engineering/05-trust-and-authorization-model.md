@@ -90,8 +90,8 @@ policy file, still has `delete` as well.
   for something the history already undoes.
 - **What it does not do.** Removing the policy file brings the built-in default
   back, `delete` included. Who can do that as the owner's OS user can also remove
-  the vault files. `restore` into an empty directory makes a store without a
-  policy file, because a backup holds no permissions; it says so.
+  the vault files. `restore` into an empty directory writes the same policy as
+  `init`, because a backup holds no permissions.
 
 ## Approvals
 

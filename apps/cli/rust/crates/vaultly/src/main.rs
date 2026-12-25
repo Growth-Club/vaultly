@@ -7836,9 +7836,14 @@ fn cmd_restore(file: &str, password: &str, flags: RestoreFlags<'_>, json: bool) 
                     println!(
                         "  This store has the backup's master password. A backup does not hold agent permissions, deployment targets, earlier versions or the audit log:\n    VAULTLY_HUMAN_MODE=1 vaultly keychain store     let agents unlock on this machine\n    VAULTLY_HUMAN_MODE=1 vaultly policy grant ...   allow what they may do\n    VAULTLY_HUMAN_MODE=1 vaultly target adopt ...   register deployment targets"
                     );
-                    if !policy_path(&engine).exists() {
+                    if outcome.policy_written {
                         println!(
-                            "  Until you change it, agents may see names, store, replace and delete credentials, and read Cloudflare. To take delete away, as in a store made by `vaultly init`:\n    VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete"
+                            "  Until you change it, agents may see names, store and replace credentials, and read Cloudflare. They may not delete."
+                        );
+                    } else {
+                        println!(
+                            "  '{}' was already there and was kept. See what it allows: VAULTLY_HUMAN_MODE=1 vaultly policy list",
+                            policy_path(&engine).display()
                         );
                     }
                 }

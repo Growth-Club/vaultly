@@ -9,8 +9,8 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Upgrading from 1.3.0
 
-1. **Existing stores keep their permissions.** Only `vaultly init` starts
-   narrower (see below). To make an older store the same:
+1. **Existing stores keep their permissions.** Only a store made by `vaultly
+   init`, or by `restore` in an empty directory, starts narrower (see below). To make an older store the same:
    `VAULTLY_HUMAN_MODE=1 vaultly policy revoke '*' --op delete`.
 2. **`vaultly init` now writes `agent-policy.json`.** If you replace that file
    with your own afterwards, agents are refused until you run `vaultly policy
@@ -22,8 +22,7 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   policy that lets every agent see names, store and replace credentials, and
   read Cloudflare, but not delete. `init` says so, and `vaultly policy grant '*'
   --op delete` gives the earlier default back. `restore` into an empty directory
-  makes a store without a policy file, as before, and now says what agents may
-  do in it.
+  does the same, because a backup holds no permissions.
 - A refusal says when no approval can allow the operation.
 - Each call in which an agent names one credential to use or change it leaves a
   `CREDENTIAL_CALL` audit entry with the tool and the name, also when the call

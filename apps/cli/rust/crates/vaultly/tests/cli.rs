@@ -1123,8 +1123,7 @@ fn moving_to_another_directory_keeps_or_names_the_agent_permissions() {
     assert_ok(&run(&["restore", backup, "--yes"]));
     assert!(!agent_may(env.dir(), "delete").0);
 
-    // Restoring on a new machine makes a store without a policy file, as
-    // before, and says what that means.
+    // Restoring on a new machine starts like `init`, and says so.
     let machine = tempfile::tempdir().unwrap();
     let out = bin()
         .env("VAULTLY_DIR", machine.path())
@@ -1133,21 +1132,38 @@ fn moving_to_another_directory_keeps_or_names_the_agent_permissions() {
         .unwrap();
     assert_ok(&out);
     assert!(
-        stdout(&out).contains("vaultly policy revoke '*' --op delete"),
+        stdout(&out).contains("They may not delete"),
         "{}",
         stdout(&out)
     );
-    let default = (true, "built_in_default".to_string());
-    assert_eq!(agent_may(machine.path(), "delete"), default);
+    let granted = (true, "agent_grant".to_string());
+    assert!(!agent_may(machine.path(), "delete").0);
+    assert_eq!(agent_may(machine.path(), "write"), granted);
     // The policy and its seal can move by hand: a backup keeps the key.
-    for file in ["agent-policy.json", "agent-policy.json.mac"] {
+    assert_ok(&run(&["policy", "grant", "*", "--op", "deploy"]));
+    let files = ["agent-policy.json", "agent-policy.json.mac"];
+    for file in files {
         std::fs::copy(env.dir().join(file), machine.path().join(file)).unwrap();
     }
-    assert!(!agent_may(machine.path(), "delete").0);
-    assert_eq!(
-        agent_may(machine.path(), "write"),
-        (true, "agent_grant".into())
+    assert_eq!(agent_may(machine.path(), "deploy"), granted);
+
+    // A policy file that was there first stays, and never gets a seal.
+    let machine = tempfile::tempdir().unwrap();
+    let path = machine.path().join(files[0]);
+    std::fs::copy(env.dir().join(files[0]), &path).unwrap();
+    let out = bin()
+        .env("VAULTLY_DIR", machine.path())
+        .args(["restore", backup, "--yes"])
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    assert!(
+        stdout(&out).contains("was already there and was kept"),
+        "{}",
+        stdout(&out)
     );
+    assert!(!machine.path().join(files[1]).exists());
+    assert!(!agent_may(machine.path(), "deploy").0);
 
     // `init` first, then a restore with --reencrypt, keeps the new policy.
     let machine = tempfile::tempdir().unwrap();
