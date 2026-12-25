@@ -195,6 +195,35 @@ impl Capability {
         )
     }
 
+    /// The tool as `tools/list` describes it.
+    pub fn definition(&self) -> Value {
+        let mut input = (self.input)();
+        // Unknown arguments are refused, so the schema says so.
+        input["additionalProperties"] = json!(false);
+        json!({
+            "name": self.tool,
+            "title": self.title,
+            "description": self.agent_description(),
+            "inputSchema": input,
+            "outputSchema": self.output_schema(),
+            "annotations": {
+                "readOnlyHint": self.read_only(),
+                "destructiveHint": self.destructive,
+                "idempotentHint": self.idempotent,
+                "openWorldHint": self.contacts_provider,
+            },
+        })
+    }
+
+    /// The output schema. Tools that leave a receipt return it too.
+    pub fn output_schema(&self) -> Value {
+        let mut schema = (self.output)();
+        if self.audit.contains(&"RECEIPT") {
+            schema["properties"]["receipt"] = json!({ "type": "object" });
+        }
+        schema
+    }
+
     /// The contract as JSON, without the schemas.
     pub fn summary(&self) -> Value {
         json!({

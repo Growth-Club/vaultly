@@ -22,6 +22,7 @@ use std::process::exit;
 
 use serde_json::{json, Map, Value};
 use vaultly_core::capability::{Capability, CAPABILITIES, RETIRED_TOOLS};
+use vaultly_core::fingerprint::ToolList;
 use vaultly_core::{keychain, master_password, CallerContext, VaultEngine, VaultError};
 use zeroize::Zeroizing;
 
@@ -49,6 +50,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[PROTOCOL_VERSION, "2025-06-18
 pub const STATELESS_VERSION: &str = "2026-07-28";
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+const META_TOOLS_FINGERPRINT: &str = "dev.usevaultly/toolsFingerprint";
 /// How long a client may keep the tool and resource lists: they only change
 /// with the binary.
 const LIST_TTL_MS: u64 = 3_600_000;
@@ -282,34 +284,17 @@ fn tool_definitions(session: &Session) -> Vec<Value> {
     CAPABILITIES
         .iter()
         .filter(|tool| session.offers(tool.tool))
-        .map(|tool| {
-            let mut input = (tool.input)();
-            // Unknown arguments are refused, so the schema says so.
-            input["additionalProperties"] = json!(false);
-            json!({
-                "name": tool.tool,
-                "title": tool.title,
-                "description": tool.agent_description(),
-                "inputSchema": input,
-                "outputSchema": output_schema(tool),
-                "annotations": {
-                    "readOnlyHint": tool.read_only(),
-                    "destructiveHint": tool.destructive,
-                    "idempotentHint": tool.idempotent,
-                    "openWorldHint": tool.contacts_provider,
-                },
-            })
-        })
+        .map(Capability::definition)
         .collect()
 }
 
-/// The tool's output schema. Tools that leave a receipt return it too.
-fn output_schema(tool: &Capability) -> Value {
-    let mut schema = (tool.output)();
-    if tool.audit.contains(&"RECEIPT") {
-        schema["properties"]["receipt"] = json!({ "type": "object" });
-    }
-    schema
+/// The answer to `tools/list`. The fingerprint is of the tools in this answer
+/// and stands once in the result's `_meta`, which every supported revision
+/// has; `_meta` on a tool came with 2025-06-18.
+fn tool_list(session: &Session) -> Value {
+    let tools = tool_definitions(session);
+    let fingerprint = ToolList::of(tools.clone()).fingerprint();
+    json!({ "tools": tools, "_meta": { META_TOOLS_FINGERPRINT: fingerprint } })
 }
 
 // ─── Server loop ──────────────────────────────────────────
@@ -950,14 +935,7 @@ async fn handle_message(
                 Some(LIST_TTL_MS),
             ),
         ),
-        "tools/list" => rpc_result(
-            id,
-            complete(
-                era,
-                json!({ "tools": tool_definitions(session) }),
-                Some(LIST_TTL_MS),
-            ),
-        ),
+        "tools/list" => rpc_result(id, complete(era, tool_list(session), Some(LIST_TTL_MS))),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(rpc_error(

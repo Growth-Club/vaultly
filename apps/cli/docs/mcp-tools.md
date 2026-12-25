@@ -257,6 +257,52 @@ Resources: `vaultly://policy` is the caller's own permissions, and
 Retired names (`vault_run`, `cf_deploy`, `cf_pages_deploy`) are not listed.
 Calling one returns an error that names the replacement.
 
+## Check the tool list
+
+An agent believes what a server says about its tools. A changed or fake server
+can use that: the same names, with descriptions that tell the agent to do
+something else. To notice it, compare the list with one you trust. Every tool has
+a fingerprint, and so has the whole list:
+
+```bash
+vaultly capabilities                                 # the last line is the list's fingerprint
+vaultly capabilities --json                          # every tool with its own; save this in a file
+vaultly capabilities --verify tools.json             # later: what changed since then?
+vaultly capabilities --verify <FINGERPRINT>          # only whether it changed
+```
+
+`--verify` exits with 0 when the lists are the same, with 1 when they differ and
+names the tools, and with 2 when the file cannot be used. It also takes a file
+with a server's own answer to `tools/list`. It then computes the fingerprints from
+the definitions in that answer and names the fields that differ. This is how to
+check a server that is running. New versions change descriptions, so compare lists
+of the same version.
+
+From the release after 1.3.0 on, each release has the file
+`vaultly-tools-vX.Y.Z.json` with the same signed build provenance as the archives
+([how to verify it](../../../SECURITY.md#verifying-a-release)).
+
+The answer to `tools/list` has the fingerprint of its own list in the result's
+`_meta`, as `dev.usevaultly/toolsFingerprint`. Through the experimental broker the
+list is shorter, so its fingerprint differs.
+
+What this protects against, and what not:
+
+- **It helps** when a server with other tools, descriptions, schemas or
+  annotations takes Vaultly's place, and somebody compares.
+- **No client that we know compares by itself.** Without that comparison nothing
+  is noticed.
+- **A fingerprint proves nothing about who states it.** A malicious program can
+  print any fingerprint, also in `_meta` and in its own `capabilities --verify`.
+  Compute it from the definitions the server sent, with a `vaultly` you trust.
+- **It covers descriptions, not behaviour.** A program with the same list can
+  still do something else; the signed archive is the check for that. The server's
+  general `instructions` text is not part of the list.
+
+A tool's fingerprint is the SHA-256 of its definition in `tools/list` without
+`_meta`, as JSON with sorted keys and no spaces. The list's is the SHA-256 of
+`{"<tool>":"sha256:<digest>",…}`, written the same way.
+
 ## Redaction
 
 Every tool and resource answer passes a final check that replaces long,

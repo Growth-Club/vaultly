@@ -44,6 +44,7 @@ Ordered by what it would bring to somebody who uses agents today.
 | Linux ARM64 | gh, uv, age and others | High: cloud machines, Raspberry Pi, ARM laptops | Low | P1 | Built; the first release with it is the real test. It changed the release workflow, so it needs the owner's review |
 | Real rotation at a provider | Infisical (paid), Vault, OpenBao | High | Medium | P1 | Neon first |
 | Narrower default permissions for a new store | Varlock and Agent Vault start with nothing allowed | Medium | Low | P1 | Built for stores made by `vaultly init`: a sealed policy without `delete`. Existing stores are unchanged. Agents may still write in every vault ([05](05-trust-and-authorization-model.md#what-a-new-store-allows)) |
+| Tool descriptions that a client can check | Not compared. Proposed in research, for example [ETDI](https://arxiv.org/abs/2506.01333) | Low until clients compare by themselves | Low | P2 | Built: `vaultly capabilities --verify <FILE>`, and an attested list with each release ([what it proves](../../apps/cli/docs/mcp-tools.md#check-the-tool-list)) |
 | A signed and notarized macOS program | 1Password, gh | Medium: no Gatekeeper warning, and a requirement for Touch ID | Low, costs money | P1 | Owner decides |
 | Approval on a phone or another computer | Planned by Varlock | Medium | High | P2 | Validate with users: [ADR 5](06-proposed-architecture.md#adr-5-approving-from-another-device) |
 | Touch ID or polkit when a stored password is used | 1Password, KeyValet | Medium | Medium | P2 | After signing |

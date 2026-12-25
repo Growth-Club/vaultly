@@ -1215,6 +1215,13 @@ enum Command {
         json: bool,
         #[arg(long, conflicts_with = "json", help = "Output as documentation tables")]
         markdown: bool,
+        #[arg(
+            long,
+            value_name = "FILE|FINGERPRINT",
+            conflicts_with = "markdown",
+            help = "Compare this program's tools with a saved list, or with its fingerprint"
+        )]
+        verify: Option<String>,
     },
     /// List expired credentials and those expiring soon
     Expire {
@@ -2413,7 +2420,11 @@ async fn main() {
                 .await
             }
         },
-        Some(Command::Capabilities { json, markdown }) => reports::capabilities(json, markdown),
+        Some(Command::Capabilities {
+            json,
+            markdown,
+            verify,
+        }) => reports::capabilities(json, markdown, verify.as_deref()),
         Some(Command::Expire { days, json }) => cmd_expire(days, json),
         Some(Command::Schedule { sub }) => match sub {
             ScheduleCommand::Print {

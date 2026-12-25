@@ -111,6 +111,10 @@ also needs an exact rule (`--sync-key`, `--sync-dest`, and `--sync-name`,
 `--sync-env` or `--sync-team`). The policy file and its seal are described in
 [config.md](config.md#agent-policy-grants).
 
+`vaultly capabilities` lists the tools agents get and the fingerprint of that
+list. `vaultly capabilities --verify <FILE>` names what differs from a list you
+saved; see [Check the tool list](mcp-tools.md#check-the-tool-list).
+
 ### Approvals
 
 An agent without a grant can ask for one operation. Over MCP it calls

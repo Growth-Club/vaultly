@@ -40,6 +40,13 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
   file, the line and the credential, never the value, and exits with 1 when it
   finds one. For the owner only.
 - **Linux on ARM64.** Releases have a build for it, and the installer picks it.
+- **Fingerprints of the agent tools.** `vaultly capabilities` ends with the
+  fingerprint of the tool list, `--json` has one for each tool, and `--verify`
+  compares the program with a saved list or with a server's answer to
+  `tools/list` and names what changed. The server states the fingerprint in the
+  `_meta` of `tools/list`, and releases carry the list as an attested file. It
+  shows changed descriptions to whoever compares; no client does so by itself
+  ([details](docs/mcp-tools.md#check-the-tool-list)).
 
 ## [1.3.0] - 2026-12-25
 

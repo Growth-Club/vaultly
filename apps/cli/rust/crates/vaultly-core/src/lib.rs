@@ -9,6 +9,7 @@ pub mod engine;
 pub mod env_names;
 pub mod error;
 pub mod exec_pins;
+pub mod fingerprint;
 pub mod generate;
 pub mod keychain;
 pub mod master_password;
