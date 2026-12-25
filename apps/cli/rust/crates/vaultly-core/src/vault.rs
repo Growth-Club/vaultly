@@ -596,6 +596,8 @@ pub struct RestoreOutcome {
     pub removed: Vec<String>,
     /// Whether the blobs were re-encrypted from the backup's key.
     pub reencrypted: bool,
+    /// The restore made a new store, with the agent policy of `vaultly init`.
+    pub policy_written: bool,
 }
 
 /// What a restore would do (see [`VaultStore::restore_preview`]).
@@ -1799,19 +1801,7 @@ impl VaultStore {
                     self.config_path().display().to_string(),
                 ));
             }
-            // The policy comes first: a crash in between leaves no store
-            // that is open wider than its owner was told.
-            let sealed = match &policy {
-                Some(policy) => self.create_owner_policy_unlocked(policy, &key)?,
-                None => false,
-            };
-            if let Err(e) = self.create_config_unlocked(&config) {
-                if sealed {
-                    let _ = fs::remove_file(self.owner_policy_path());
-                    let _ = fs::remove_file(self.owner_policy_mac_path());
-                }
-                return Err(e);
-            }
+            let sealed = self.install_config_unlocked(&config, policy.as_ref(), &key)?;
             self.audit_unlocked(
                 "INIT",
                 if sealed {
@@ -1822,6 +1812,30 @@ impl VaultStore {
             )?;
             Ok(sealed)
         })
+    }
+
+    /// Install the config of a new store and, when given, its first owner
+    /// policy. Returns whether that policy was written.
+    fn install_config_unlocked(
+        &self,
+        config: &VaultConfig,
+        policy: Option<&serde_json::Map<String, serde_json::Value>>,
+        key: &[u8],
+    ) -> Result<bool> {
+        // The policy comes first: a crash in between leaves no store that is
+        // open wider than its owner was told.
+        let sealed = match policy {
+            Some(policy) => self.create_owner_policy_unlocked(policy, key)?,
+            None => false,
+        };
+        if let Err(e) = self.create_config_unlocked(config) {
+            if sealed {
+                let _ = fs::remove_file(self.owner_policy_path());
+                let _ = fs::remove_file(self.owner_policy_mac_path());
+            }
+            return Err(e);
+        }
+        Ok(sealed)
     }
 
     /// Write and seal the first owner policy, unless a file is already there.
@@ -4000,7 +4014,8 @@ impl VaultStore {
     ///    before anything is decrypted);
     /// 4. every blob must decrypt, and must not be older than the backup's
     ///    own vault-set seal (an altered backup is refused);
-    /// 5. only then is a fresh store's config installed, and the vaults are
+    /// 5. only then is a fresh store's config installed, with the agent
+    ///    policy that `vaultly init` writes, and the vaults are
     ///    re-sealed at new generations through the snapshot protocol. With
     ///    `options.replace`, live vaults that are not in the backup are
     ///    removed (with their history and trash) in the same transaction, so
@@ -4069,6 +4084,7 @@ impl VaultStore {
             } else {
                 Vec::new()
             };
+            let mut policy_written = false;
             if fresh {
                 let mut config = target_config.clone();
                 if let Some(source) = verified_seal_entries(&config, &target_key)? {
@@ -4090,13 +4106,16 @@ impl VaultStore {
                     config.vault_set =
                         Some(make_seal(&target_key, tombstones, config.auto_lock_minutes));
                 }
-                self.create_config_unlocked(&config)?;
+                let policy = crate::policy::new_store_policy();
+                policy_written =
+                    self.install_config_unlocked(&config, Some(&policy), &target_key)?;
             }
             let count = self.restore_files_unlocked(&restored, &removed, &target_key)?;
             Ok(RestoreOutcome {
                 restored: count,
                 removed,
                 reencrypted: !same_generation,
+                policy_written,
             })
         })
     }
@@ -5906,7 +5925,7 @@ mod tests {
         );
         assert!(!sealed(&store));
 
-        // Tests, the demo and `restore` create stores without a policy.
+        // Tests and the demo create stores without a policy.
         let dir = temp_dir();
         assert!(!store_with(dir.clone()).owner_policy_path().exists());
     }
