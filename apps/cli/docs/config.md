@@ -29,7 +29,8 @@ Vaultly stores its local state under `~/.vaultly` by default. Set
 ├── .write.lock, .queue.lock    # empty: one process writes, one is next, the rest line up
 ├── .provision.lock             # empty: one process at a time creates cloud resources
 ├── agent-policy.lock, approvals.lock, agent-identities.lock, phones.lock   # empty: one change at a time
-└── broker.lock                 # the running broker, if there is one (experimental)
+├── broker.lock                 # the running broker, if there is one (experimental)
+└── broker-builds/              # builds that agents sent to the broker, deleted after the deploy
 ```
 
 `config.json` holds `version` (store format, currently 4), `salt`,

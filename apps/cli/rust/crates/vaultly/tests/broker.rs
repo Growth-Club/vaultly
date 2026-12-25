@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use vaultly_core::{CallerContext, VaultEngine};
-use vaultly_mcp::broker::NOT_OFFERED;
+use vaultly_mcp::NOT_OFFERED_BY_BROKER;
 
 const PASSWORD: &str = "broker-test-password";
 const MARKER: &str = "broker-marker-value-7f3a9c";
@@ -86,8 +86,13 @@ impl Host {
 
     /// Start a broker and wait until it accepts connections.
     fn start(&self, agent: &str) -> Broker {
+        self.start_with(agent, &[])
+    }
+
+    fn start_with(&self, agent: &str, env: &[(&str, &str)]) -> Broker {
         let mut child = self
             .serve(agent)
+            .envs(env.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .expect("start broker");
@@ -137,7 +142,13 @@ struct Agent {
 
 impl Agent {
     fn connect(socket: &Path) -> Self {
+        Self::connect_in(socket, Path::new("/"))
+    }
+
+    /// An agent that works in `dir`.
+    fn connect_in(socket: &Path, dir: &Path) -> Self {
         let mut child = vaultly()
+            .current_dir(dir)
             .args(["broker", "connect", "--socket"])
             .arg(socket)
             .stdin(Stdio::piped())
@@ -165,6 +176,19 @@ impl Agent {
         self.ask(
             "tools/call",
             json!({ "name": tool, "arguments": arguments }),
+        )
+        .expect("an answer")
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn call_stateless(&mut self, tool: &str, arguments: Value) -> Value {
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        self.ask(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments, "_meta": meta }),
         )
         .expect("an answer")
     }
@@ -200,7 +224,7 @@ fn an_agent_works_through_the_socket_under_the_identity_of_its_user() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert!(names.contains(&"vault_keys") && names.contains(&"cf_secrets"));
-    for tool in NOT_OFFERED {
+    for tool in NOT_OFFERED_BY_BROKER {
         assert!(!names.contains(tool), "{tool} is offered");
         let refused = agent.call(tool, json!({}));
         assert_eq!(refused["error"]["code"], -32602, "{tool}: {refused}");
@@ -317,4 +341,352 @@ async fn a_broker_ends_with_its_session() {
         .expect("the broker keeps running");
     assert!(ended.unwrap_err().to_string().contains("session ended"));
     assert!(!host.socket().exists());
+}
+
+/// Deployments through the broker, against a provider on this machine.
+#[cfg(feature = "test-hooks")]
+mod deployment {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    use vaultly_core::policy::grant_operation;
+    use vaultly_core::sandbox::FakeCloud;
+    use vaultly_core::{DeploymentProvider, DeploymentTarget, Operation};
+
+    const ACCOUNT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMMIT: &str = "1111111111111111111111111111111111111111";
+    const AGENT: &str = "claude-code";
+
+    struct Project {
+        host: Host,
+        cloud: FakeCloud,
+        /// Serves `cloud` while the test waits for other processes.
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    impl Project {
+        /// A Pages target and a Worker. The build writes down which process
+        /// started it.
+        fn new(granted: bool) -> Self {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let cloud = runtime.block_on(FakeCloud::start()).unwrap();
+            cloud.account().add_project("site");
+            let host = Host::new();
+            let project = Project {
+                host,
+                cloud,
+                _runtime: runtime,
+            };
+            project.write("build.sh", "mkdir -p dist\necho $PPID > dist/index.html\n");
+            project.write(".git/HEAD", COMMIT);
+            let mut engine = VaultEngine::with_dir(None, project.host.store());
+            engine.unlock(PASSWORD).unwrap();
+            for (key, value) in [
+                ("CLOUDFLARE_API_TOKEN", "broker-cloudflare-token-1"),
+                ("CLOUDFLARE_ACCOUNT_ID", ACCOUNT),
+            ] {
+                let owner = CallerContext::owner();
+                engine.add_secret("app", key, value, owner).unwrap();
+            }
+            let target = |id: &str, provider| DeploymentTarget {
+                id: id.into(),
+                provider,
+                vault: "app".into(),
+                account_id: ACCOUNT.into(),
+                project: "site".into(),
+                site_id: None,
+                project_dir: project.repo().display().to_string(),
+                build_command: "sh build.sh".into(),
+                output_dir: "dist".into(),
+                branch: None,
+                worker_package_deploy: false,
+                compatibility_date: None,
+                compatibility_flags: Vec::new(),
+                config_path: None,
+                config_digest: None,
+                allow_create: false,
+                pinned_files: Vec::new(),
+                publish_source_maps: Some(false),
+                accepted_migrations: Vec::new(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            };
+            engine
+                .store()
+                .save_deployment_targets(&[
+                    target("site", DeploymentProvider::Pages),
+                    target("api", DeploymentProvider::Worker),
+                ])
+                .unwrap();
+            if granted {
+                engine
+                    .update_owner_policy(|agents| {
+                        grant_operation(agents, AGENT, Operation::Deploy, Some("app"))
+                    })
+                    .unwrap();
+            }
+            project
+        }
+
+        fn repo(&self) -> PathBuf {
+            let dir = std::fs::canonicalize(self.host.dir.path()).unwrap();
+            dir.join("repo")
+        }
+
+        fn write(&self, path: &str, contents: &str) {
+            let path = self.host.dir.path().join("repo").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+
+        fn broker(&self) -> Broker {
+            let agent = format!("{AGENT}={}", own_uid());
+            self.host
+                .start_with(&agent, &[("VAULTLY_TEST_PROVIDER", self.cloud.base_url())])
+        }
+
+        fn agent(&self) -> Agent {
+            Agent::connect_in(&self.host.socket(), &self.repo())
+        }
+
+        fn changes(&self) -> Vec<String> {
+            let mut log = self.cloud.request_log();
+            log.retain(|line| !line.starts_with("GET "));
+            log
+        }
+
+        fn leftovers(&self) -> usize {
+            let dir = std::fs::read_dir(self.host.store().join("broker-builds"));
+            dir.map_or(0, |dir| dir.count())
+        }
+    }
+
+    fn site() -> Value {
+        json!({ "targetId": "site" })
+    }
+
+    fn text(answer: &Value) -> &str {
+        answer["result"]["content"][0]["text"].as_str().unwrap()
+    }
+
+    #[test]
+    fn the_agents_side_builds_and_the_broker_publishes() {
+        let project = Project::new(true);
+        let broker = project.broker();
+        let mut agent = project.agent();
+        let checked = agent.call("deploy_target_preflight", site());
+        let preflight = &checked["result"]["structuredContent"]["preflight"];
+        assert_eq!(preflight["readiness"], "ready", "{checked}");
+        assert!(!project.repo().join("dist").exists());
+
+        let deployed = agent.call("deploy_target", site());
+        let result = &deployed["result"]["structuredContent"];
+        assert_eq!(result["deployment"]["status"], "success", "{deployed}");
+        assert_eq!(result["receipt"]["details"]["builtBy"], "agent");
+        assert_eq!(result["receipt"]["details"]["claimedRevision"], COMMIT);
+        // The bridge started the build, not the broker.
+        let parent = std::fs::read_to_string(project.repo().join("dist/index.html")).unwrap();
+        assert_eq!(parent.trim(), agent.child.id().to_string());
+        assert_ne!(parent.trim(), broker.0.id().to_string());
+        assert_eq!(project.cloud.account().deployment_count(), 1);
+        assert_eq!(project.leftovers(), 0);
+
+        // A failed build is answered here, and the connection goes on.
+        project.write("build.sh", "echo broken >&2\nexit 3\n");
+        let failed = agent.call("deploy_target", site());
+        assert_eq!(failed["result"]["code"], "command_failed", "{failed}");
+        assert!(text(&failed).contains("broken"));
+        assert!(agent.ask("ping", json!({})).is_some());
+        assert_eq!(project.cloud.account().deployment_count(), 1);
+        assert_eq!(project.leftovers(), 0);
+
+        // The same in the revision without a handshake.
+        let failed = agent.call_stateless("deploy_target", site());
+        assert_eq!(failed["result"]["resultType"], "complete", "{failed}");
+        broker.stop();
+    }
+
+    #[test]
+    fn nothing_is_built_without_permission_or_an_approval() {
+        let project = Project::new(false);
+        let _broker = project.broker();
+        let mut agent = project.agent();
+        let refused = agent.call("deploy_target", site());
+        assert_eq!(refused["result"]["code"], "policy_denied", "{refused}");
+        assert_eq!(refused["result"]["denial"]["approvalCanHelp"], true);
+        assert!(!project.repo().join("dist").exists(), "it was built");
+
+        let call = json!({ "tool": "deploy_target", "arguments": site() });
+        let asked = agent.call("approval_request", call);
+        let request = &asked["result"]["structuredContent"]["request"];
+        assert_eq!(request["details"]["claimedRevision"], COMMIT, "{asked}");
+        let mut owner = VaultEngine::with_dir(None, project.host.store());
+        owner.unlock(PASSWORD).unwrap();
+        let id = request["id"].as_str().unwrap();
+        let shown = owner.approval(CallerContext::owner(), id).unwrap();
+        let once = vaultly_core::approval::ApprovalMode::Once;
+        owner
+            .approve_request(CallerContext::owner(), &shown, once, 30)
+            .unwrap();
+        let deployed = agent.call("deploy_target", site());
+        let receipt = &deployed["result"]["structuredContent"]["receipt"];
+        assert_eq!(receipt["state"], "succeeded", "{deployed}");
+        assert_eq!(receipt["approvalId"], id);
+        let again = agent.call("deploy_target", site());
+        assert_eq!(again["result"]["code"], "policy_denied", "{again}");
+    }
+
+    #[test]
+    fn workers_scripts_and_unknown_targets_are_refused() {
+        let project = Project::new(true);
+        let _broker = project.broker();
+        let mut agent = project.agent();
+        for tool in ["deploy_target", "deploy_target_preflight"] {
+            let worker = agent.call(tool, json!({ "targetId": "api" }));
+            assert_eq!(worker["result"]["code"], "policy_denied", "{worker}");
+            assert!(text(&worker).contains("repository code"), "{worker}");
+        }
+        let unknown = agent.call("deploy_target", json!({ "targetId": "nope" }));
+        assert!(text(&unknown).contains("was not found"), "{unknown}");
+        let exec = json!({ "targetId": "site", "script": "smoke" });
+        let script = agent.call("deploy_target_exec", exec.clone());
+        let why = script["error"]["message"].as_str().unwrap();
+        assert!(why.contains("repository code"), "{why}");
+        let call = json!({ "tool": "deploy_target_exec", "arguments": exec });
+        let asked = agent.call("approval_request", call);
+        assert!(text(&asked).contains("does not offer"), "{asked}");
+        assert!(!project.repo().join("dist").exists());
+        assert!(project.changes().is_empty());
+    }
+
+    /// An agent that writes to the socket itself.
+    struct Direct {
+        to: UnixStream,
+        from: BufReader<UnixStream>,
+    }
+
+    impl Direct {
+        /// Open the dialogue about a deploy, up to the point where the files
+        /// are sent.
+        fn open(project: &Project) -> (Self, Value) {
+            let to = UnixStream::connect(project.host.socket()).unwrap();
+            to.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let from = BufReader::new(to.try_clone().unwrap());
+            let mut direct = Direct { to, from };
+            let message = json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "deploy_target", "arguments": site() },
+            });
+            direct.say(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "vaultly/handover",
+                "params": { "message": message },
+            }));
+            assert_eq!(direct.hear()["result"]["target"]["id"], "site");
+            direct.say(&json!({ "revision": "not a commit" }));
+            let send = direct.hear()["result"]["send"].take();
+            (direct, send)
+        }
+
+        fn say(&mut self, line: &Value) {
+            writeln!(self.to, "{line}").unwrap();
+        }
+
+        fn send(&mut self, path: &str, contents: &[u8]) {
+            self.say(&json!({ "file": { "path": path, "size": contents.len() } }));
+            self.to.write_all(contents).unwrap();
+        }
+
+        fn hear(&mut self) -> Value {
+            let mut line = String::new();
+            self.from.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        fn done(&mut self) -> Value {
+            self.say(&json!("done"));
+            let answer = self.hear();
+            assert_eq!(answer["id"], 7, "{answer}");
+            answer
+        }
+    }
+
+    #[test]
+    fn a_client_of_its_own_gets_no_further() {
+        let project = Project::new(true);
+        let _broker = project.broker();
+        // Without the dialogue there is no build, and the broker makes none.
+        let mut plain = Direct {
+            to: UnixStream::connect(project.host.socket()).unwrap(),
+            from: BufReader::new(UnixStream::pair().unwrap().0),
+        };
+        plain.from = BufReader::new(plain.to.try_clone().unwrap());
+        plain.say(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "deploy_target", "arguments": site() },
+        }));
+        let answer = plain.hear();
+        assert!(text(&answer).contains("does not run repository code"));
+        assert!(!project.repo().join("dist").exists());
+
+        let big = vec![b'x'; 25 * 1024 * 1024 + 1];
+        let cases: [(&str, &[u8], &str); 4] = [
+            ("dist/../../../audit.log", b"x", "not a path"),
+            ("/etc/passwd", b"x", "not a path"),
+            ("dist/big", &big, "25 MiB"),
+            ("dist/leak.js", MARKER.as_bytes(), "a value stored"),
+        ];
+        for (path, contents, why) in cases {
+            let (mut direct, send) = Direct::open(&project);
+            assert_eq!(send, true);
+            direct.send(path, contents);
+            direct.send("dist/index.html", b"fine");
+            let answer = direct.done();
+            assert_eq!(answer["result"]["isError"], true, "{path}: {answer}");
+            assert!(text(&answer).contains(why), "{path}: {answer}");
+            // The connection is still in step.
+            direct.say(&json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" }));
+            assert_eq!(direct.hear()["id"], 8);
+        }
+        assert!(project.changes().is_empty(), "{:?}", project.changes());
+
+        // One build at a time, and a client that leaves gives the place back.
+        let (mut first, send) = Direct::open(&project);
+        assert_eq!(send, true);
+        first.send("dist/index.html", b"half");
+        let (mut second, send) = Direct::open(&project);
+        assert_eq!(send, false);
+        assert!(text(&second.hear()).contains("try again"));
+        first.to.shutdown(std::net::Shutdown::Both).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last = loop {
+            let (direct, send) = Direct::open(&project);
+            if send == true {
+                break direct;
+            }
+            assert!(Instant::now() < deadline, "the place stays taken");
+        };
+        // The unfinished build is gone, and the new one gets its directory.
+        while project.leftovers() != 1 {
+            assert!(Instant::now() < deadline, "{} builds", project.leftovers());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // What a client claims about the commit has to look like one.
+        last.send("dist/index.html", b"sent");
+        let answer = last.done();
+        let receipt = &answer["result"]["structuredContent"]["receipt"];
+        assert_eq!(receipt["state"], "succeeded", "{answer}");
+        assert_eq!(receipt["details"].get("claimedRevision"), None);
+        assert_eq!(project.cloud.account().deployment_count(), 1);
+        drop(last);
+
+        // A line that is no frame ends the connection.
+        let (mut odd, _) = Direct::open(&project);
+        odd.say(&json!({ "file": { "path": "dist/a", "size": -1 } }));
+        assert_eq!(odd.from.read_to_end(&mut Vec::new()).unwrap(), 0);
+    }
 }

@@ -33,6 +33,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub mod activity;
 pub mod copies;
+pub mod handover;
 pub mod health;
 mod ledger;
 pub mod netlify;
@@ -2656,7 +2657,11 @@ impl VaultEngine {
         Self::verify_target_config_digest(target)?;
         let guard = self.begin_operation(ctx, OperationScope::deploy(target), Purpose::Perform)?;
         let result = self.deploy_authorized(target, options, ctx).await;
-        self.finish_operation(ctx, guard, result, |deployed| Outcome {
+        self.finish_operation(ctx, guard, result, Self::deploy_outcome)
+    }
+
+    fn deploy_outcome(deployed: &DeploymentResult) -> Outcome {
+        Outcome {
             state: match deployed.verification {
                 Some(Verification::Confirmed) => OperationState::Succeeded,
                 Some(Verification::Pending) => OperationState::Submitted,
@@ -2667,7 +2672,7 @@ impl VaultEngine {
             provider_reference: deployed.deployment_id.clone(),
             url: deployed.url.clone(),
             error_code: None,
-        })
+        }
     }
 
     async fn deploy_authorized(
@@ -2801,32 +2806,13 @@ agents cannot re-pin.",
 
     fn validate_agent_target(&self, target: &DeploymentTarget, ctx: &CallerContext) -> Result<()> {
         if Self::is_agent(ctx) {
-            let targets = self.store.load_deployment_targets()?;
-            if !targets.iter().any(|registered| registered == target) {
-                return Err(VaultError::Policy(
-                    "Deployment target is not registered with this exact metadata".into(),
-                ));
-            }
+            self.check_registered(target)?;
             if target.provider == DeploymentProvider::Worker && !target.worker_package_deploy {
                 return Err(VaultError::Policy(
                     "Agent deployments require a dynamically adopted Worker target".into(),
                 ));
             }
-            let workspace = self.workspace()?;
-            let target_dir = fs::canonicalize(&target.project_dir).map_err(|e| {
-                VaultError::Policy(format!(
-                    "cannot resolve deployment target directory '{}': {e}",
-                    target.project_dir
-                ))
-            })?;
-            if !target_dir.starts_with(&workspace) {
-                return Err(VaultError::Policy(format!(
-                    "Agent deployment target directory must be inside the current workspace: {}. \
-Run this command from the repository that owns '{}' (its root or a subdirectory).",
-                    target_dir.display(),
-                    target.project_dir
-                )));
-            }
+            let (workspace, target_dir) = self.workspace_of(target)?;
             if target.worker_package_deploy {
                 let configs: Vec<_> = DEFAULT_WRANGLER_CONFIGS
                     .iter()
@@ -2861,6 +2847,36 @@ Run this command from the repository that owns '{}' (its root or a subdirectory)
             }
         }
         Ok(())
+    }
+
+    fn check_registered(&self, target: &DeploymentTarget) -> Result<()> {
+        let targets = self.store.load_deployment_targets()?;
+        if targets.contains(target) {
+            return Ok(());
+        }
+        Err(VaultError::Policy(
+            "Deployment target is not registered with this exact metadata".into(),
+        ))
+    }
+
+    /// The current workspace and the target's directory, which must be in it.
+    fn workspace_of(&self, target: &DeploymentTarget) -> Result<(PathBuf, PathBuf)> {
+        let workspace = self.workspace()?;
+        let target_dir = fs::canonicalize(&target.project_dir).map_err(|e| {
+            VaultError::Policy(format!(
+                "cannot resolve deployment target directory '{}': {e}",
+                target.project_dir
+            ))
+        })?;
+        if !target_dir.starts_with(&workspace) {
+            return Err(VaultError::Policy(format!(
+                "Agent deployment target directory must be inside the current workspace: {}. \
+Run this command from the repository that owns '{}' (its root or a subdirectory).",
+                target_dir.display(),
+                target.project_dir
+            )));
+        }
+        Ok((workspace, target_dir))
     }
 
     /// Exactly one Cloudflare authentication method for a subprocess: the
@@ -3339,12 +3355,15 @@ deploy script and Wrangler config.",
         // it can see pending destructive-but-unguarded migrations, or when it
         // cannot verify migration safety at all (fail closed).
         if approved.mutating {
-            let verdicts = self.target_d1_verdicts(target, ctx).await.map_err(|e| {
-                VaultError::Policy(format!(
-                    "Cannot verify migration safety for '{}': {e}. Refusing.",
-                    target.id
-                ))
-            })?;
+            let verdicts = self
+                .target_d1_verdicts(target, None, ctx)
+                .await
+                .map_err(|e| {
+                    VaultError::Policy(format!(
+                        "Cannot verify migration safety for '{}': {e}. Refusing.",
+                        target.id
+                    ))
+                })?;
             if script_name == "migrate:apply" && verdicts.is_empty() {
                 return Err(VaultError::Policy(format!(
                     "Refusing 'migrate:apply' on '{}': the Wrangler config declares no D1 binding Vaultly can verify.",
@@ -3462,9 +3481,12 @@ deploy script and Wrangler config.",
     /// (including bindings without a database id) are captured in
     /// `D1Preflight.error`; an unreadable config fails the whole check
     /// (fail closed).
+    ///
+    /// For agents, the migrations must be below `root`, or else the workspace.
     async fn target_d1_verdicts(
         &mut self,
         target: &DeploymentTarget,
+        root: Option<&Path>,
         ctx: &CallerContext,
     ) -> Result<Vec<D1Preflight>> {
         let target_dir = PathBuf::from(&target.project_dir);
@@ -3492,7 +3514,7 @@ deploy script and Wrangler config.",
                 continue;
             }
             out.push(
-                self.d1_binding_verdict(target, &binding, &config_dir, ctx)
+                self.d1_binding_verdict(target, &binding, &config_dir, root, ctx)
                     .await,
             );
         }
@@ -3504,6 +3526,7 @@ deploy script and Wrangler config.",
         target: &DeploymentTarget,
         binding: &crate::deploy::D1Binding,
         config_dir: &Path,
+        root: Option<&Path>,
         ctx: &CallerContext,
     ) -> D1Preflight {
         let table = binding
@@ -3532,13 +3555,13 @@ deploy script and Wrangler config.",
         if Self::is_placeholder_d1_id(&binding.database_id) {
             return blank("the database does not exist yet (its id is a placeholder)".into());
         }
-        // 1. Local migration files, confined to the workspace for agents.
+        // 1. Local migration files, confined to `root` for agents.
         let migrations_dir = binding.migrations_dir.as_deref().unwrap_or("migrations");
         let dir = config_dir.join(migrations_dir);
         if Self::is_agent(ctx) {
-            let contained = self
-                .workspace()
-                .ok()
+            let contained = root
+                .map(Path::to_path_buf)
+                .or_else(|| self.workspace().ok())
                 .zip(fs::canonicalize(&dir).ok())
                 .is_some_and(|(root, dir)| dir.starts_with(root));
             if !contained {
@@ -4805,7 +4828,7 @@ VAULTLY_HUMAN_MODE=1 vaultly target pin",
     }
 
     async fn spawn(
-        &mut self,
+        &self,
         command: &str,
         args: &[String],
         env: &[(String, String)],
@@ -9258,7 +9281,7 @@ mod tests {
     #[tokio::test]
     async fn validated_deploy_spawn_handles_signals_and_descendant_pipes() {
         let temp = temp_dir();
-        let mut engine = VaultEngine::with_dir(None, temp.clone());
+        let engine = VaultEngine::with_dir(None, temp.clone());
         let signaled = engine
             .spawn(
                 "sh",

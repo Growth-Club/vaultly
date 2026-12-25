@@ -22,6 +22,7 @@ use std::process::exit;
 
 use serde_json::{json, Map, Value};
 use vaultly_core::capability::{Capability, CAPABILITIES, RETIRED_TOOLS};
+use vaultly_core::engine::handover::Handover;
 use vaultly_core::fingerprint::ToolList;
 use vaultly_core::{keychain, master_password, CallerContext, VaultEngine, VaultError};
 use zeroize::Zeroizing;
@@ -30,10 +31,12 @@ use zeroize::Zeroizing;
 pub mod broker;
 #[cfg(test)]
 mod contract_tests;
+#[cfg(unix)]
+mod handover;
 mod redact;
 mod tools;
 use redact::{request_echoes, Redactor};
-use tools::call_tool;
+use tools::{call_tool, Repository};
 
 pub const SERVER_NAME: &str = "vaultly";
 /// Always report the crate version so agents see the version they are
@@ -85,9 +88,22 @@ pub const SESSION_TTL_MINUTES: u64 = 120;
 pub struct Session {
     ctx: CallerContext,
     redactor: Redactor,
-    /// Tools this connection does not offer.
-    withheld: &'static [&'static str],
+    repository: Repository,
 }
+
+/// Tools a broker does not offer. It sees the file system as another user,
+/// code from a repository must not run as the user that owns the store, and
+/// one agent must not lock the store for the others.
+pub const NOT_OFFERED_BY_BROKER: &[&str] = &[
+    "vault_lock",
+    "vault_unlock",
+    "vault_import",
+    "vault_export_encrypted",
+    "vault_import_encrypted",
+    "project_check",
+    "deploy_target_adopt",
+    "deploy_target_exec",
+];
 
 impl Session {
     pub fn new(agent: &str) -> Result<Self, String> {
@@ -95,17 +111,21 @@ impl Session {
         Ok(Session {
             ctx: CallerContext::agent(agent),
             redactor: Redactor::new(),
-            withheld: &[],
+            repository: Repository::Here,
         })
     }
 
-    /// The same connection without these tools.
-    pub fn without(self, withheld: &'static [&'static str]) -> Self {
-        Session { withheld, ..self }
+    /// The same connection for an agent whose files belong to another user:
+    /// no call reads them, and [`NOT_OFFERED_BY_BROKER`] is left out.
+    pub fn behind_broker(self) -> Self {
+        Session {
+            repository: Repository::Elsewhere(Handover::default()),
+            ..self
+        }
     }
 
     fn offers(&self, tool: &str) -> bool {
-        !self.withheld.contains(&tool)
+        matches!(self.repository, Repository::Here) || !NOT_OFFERED_BY_BROKER.contains(&tool)
     }
 
     /// Answer one JSON-RPC message, or `None` if it needs no answer.
@@ -119,6 +139,20 @@ impl Session {
             }
             None => Some(response),
         }
+    }
+
+    /// [`answer`](Self::answer) a message that `handover` came with.
+    #[cfg(unix)]
+    async fn answer_with(
+        &mut self,
+        engine: &mut VaultEngine,
+        message: &Value,
+        handover: Handover,
+    ) -> Option<Value> {
+        self.repository = Repository::Elsewhere(handover);
+        let answer = self.answer(engine, message.to_string().as_bytes()).await;
+        self.repository = Repository::Elsewhere(Handover::default());
+        answer
     }
 
     /// The answer to a message over [`MAX_MESSAGE_BYTES`].
@@ -707,6 +741,16 @@ fn complete(era: Era, mut result: Value, cache: Option<u64>) -> Value {
     result
 }
 
+/// The answer to the call `message` when it failed before the broker saw it.
+#[cfg(unix)]
+fn tool_failure(message: &Value, error: &VaultError) -> Value {
+    let id = message["id"].clone();
+    match request_era(&id, "tools/call", &message["params"]) {
+        Ok(era) => rpc_result(id, complete(era, tools::failure(error), None)),
+        Err(response) => response,
+    }
+}
+
 /// Tool response withheld because the redaction set could not be built.
 fn withheld_result() -> Value {
     json!({
@@ -952,6 +996,13 @@ async fn handle_message(
             let tool = match known_tool(name).filter(|tool| session.offers(tool)) {
                 Some(tool) => tool,
                 None if retired => "retired",
+                None if known_tool(name).is_some() => {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "Unknown tool here: a broker does not offer it, because it would open files or run repository code as the user that owns the store, or lock the store for others. Ask the owner to do it.",
+                    ))
+                }
                 None => {
                     return Some(rpc_error(
                         id,
@@ -972,11 +1023,15 @@ async fn handle_message(
                 }
             };
             let echoes = request_echoes(params);
-            let Session { ctx, redactor, .. } = session;
+            let Session {
+                ctx,
+                redactor,
+                repository,
+            } = session;
             // Snapshot at call start (covers a TTL expiry mid-call), then
             // pick up values written by the call itself.
             redactor.refresh(engine);
-            let mut result = call_tool(engine, ctx, name, &args).await;
+            let mut result = call_tool(engine, ctx, name, &args, repository).await;
             if engine.is_unlocked() {
                 redactor.refresh(engine);
             }
@@ -1694,9 +1749,15 @@ mod tests {
             ) {
                 continue;
             }
-            let result = call_tool(&mut engine, &agent_ctx(), tool.tool, &args_for(tool.tool))
-                .await
-                .to_string();
+            let result = call_tool(
+                &mut engine,
+                &agent_ctx(),
+                tool.tool,
+                &args_for(tool.tool),
+                &Repository::Here,
+            )
+            .await
+            .to_string();
             assert!(!result.contains(MARKER), "{} leaked: {result}", tool.tool);
         }
         for name in [
@@ -1705,9 +1766,15 @@ mod tests {
             "vault_delete",
             "vault_lock",
         ] {
-            let result = call_tool(&mut engine, &agent_ctx(), name, &args_for(name))
-                .await
-                .to_string();
+            let result = call_tool(
+                &mut engine,
+                &agent_ctx(),
+                name,
+                &args_for(name),
+                &Repository::Here,
+            )
+            .await
+            .to_string();
             assert!(!result.contains(MARKER), "{name} leaked: {result}");
         }
         // Locked: audit details are withheld (no redaction set exists).
@@ -1716,6 +1783,7 @@ mod tests {
             &agent_ctx(),
             "vault_audit",
             &json!({ "lines": 50 }),
+            &Repository::Here,
         )
         .await
         .to_string();

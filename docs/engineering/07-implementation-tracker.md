@@ -70,12 +70,15 @@ is not something a grant can name; a target or vault is.
 **Done.** Five designs compared in [ADR 1](06-proposed-architecture.md#adr-1-isolation).
 The same-user limit is stated in the README, on the website, in the agent contract and in
 the threat model. `vaultly doctor` says which mode is active. `vaultly broker` serves agents
-that run as another OS user, whose store files they cannot open.
+that run as another OS user, whose store files they cannot open. Pages projects and static
+Netlify sites deploy through it: the agent's user builds, and the broker publishes a
+private copy of the files.
 
-**Tested.** `tests/broker.rs`; `apps/cli/scripts/isolation-check.sh` runs owner and agent as
-two users in a container and tries to read the store.
+**Tested.** `tests/broker.rs`, `engine/handover.rs`; `apps/cli/scripts/isolation-check.sh`
+runs owner and agent as two users in a container, tries to read the store and deploys to a
+simulated provider.
 
-**Left.** Deployments through the broker, a packaged service, macOS. Until then the default
+**Left.** Workers through the broker, a packaged service, macOS. Until then the default
 protects against mistakes and against an agent that stays inside Vaultly, not against
 hostile code with the owner's rights.
 

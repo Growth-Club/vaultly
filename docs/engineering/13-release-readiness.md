@@ -13,7 +13,7 @@ owner. State: 23 December 2026. Nothing was published, tagged, pushed or deploye
 | CLI and terminal interface | Ready for release | Twelve differences for existing users, listed in the changelog under *Upgrading from 1.2.4*; the most visible is exit code 3 |
 | Cloudflare deployments | **Requires live integration verification** | Only ever run against a simulated Cloudflare |
 | GitHub Actions and Vercel copies | **Requires live integration verification** | The same |
-| `vaultly broker` | Ready for controlled beta | Linux only, no deployments, started by hand. Labelled experimental |
+| `vaultly broker` | Ready for controlled beta | Linux only, started by hand. Deploys Pages and Netlify, tried only against a simulated provider. Labelled experimental |
 | macOS build | Requires owner verification | Compiled and tested only by the project's CI; the changes in this tree have not been through it |
 | Platform (Docker) | Ready for release | The shared contract test passes on the binary and the image |
 | Platform (Cloudflare) | Requires live integration verification | The same contract passes on the Worker with a local D1. Not deployed |
