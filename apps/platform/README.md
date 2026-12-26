@@ -70,6 +70,15 @@ through the local D1 binding and Miniflare service bundled with Wrangler.
 It covers overlapping names in two teams and concurrent receipt batches. `check:worker`
 type-checks and creates a local Wrangler dry run bundle.
 
+To run the same tests against the exact output of a trusted local Wrangler
+build, use a new output directory. The Worker runs with disposable storage.
+
+```sh
+output=$(mktemp -d)
+npm run check:worker -- --outdir "$output"
+npm run test:worker -- --bundle "$output/worker.js"
+```
+
 For a local Worker, create `.dev.vars` with a random `PLATFORM_TOKEN` and
 optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
 the loopback URL printed by Wrangler.

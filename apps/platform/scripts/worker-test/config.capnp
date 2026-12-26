@@ -29,8 +29,8 @@ const test :Workerd.Config = (
         (name = "test.mjs", esModule = embed "test.mjs"),
         (name = "migrations.sql", text = embed "migrations.sql"),
         (name = "cloudflare/worker.js", esModule = embed "cloudflare/worker.js"),
-        (name = "cloudflare/registry.js", esModule = embed "cloudflare/registry.js"),
-        (name = "package.json", json = embed "package.json")
+        (name = "cloudflare/registry.js", esModule = embed "cloudflare/registry.js"), # unbundled
+        (name = "package.json", json = embed "package.json") # unbundled
       ],
       bindings = [
         (name = "AUDIT", durableObjectNamespace = (className = "AuditLog")),

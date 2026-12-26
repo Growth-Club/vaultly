@@ -2,9 +2,19 @@
 set -eu
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
-# Compile the same TypeScript modules Wrangler bundles. Keep test storage
-# separate, with the same API compatibility date as production.
-tsc --outDir "$test_dir"
+# Load a local Wrangler output byte for byte when supplied. Only the
+# unbundled TypeScript build needs the registry and package modules.
+filter=''
+if [ "$#" -eq 0 ]; then
+  tsc --outDir "$test_dir"
+elif [ "$#" -eq 2 ] && [ "$1" = "--bundle" ] && [ -s "$2" ] && [ -f "$2" ]; then
+  mkdir "$test_dir/cloudflare"
+  cp -- "$2" "$test_dir/cloudflare/worker.js"
+  filter='/# unbundled/d'
+else
+  echo 'Usage: npm run test:worker -- [--bundle path/to/worker.js]' >&2
+  exit 2
+fi
 cp scripts/worker-test/test.mjs package.json "$test_dir/"
 # Miniflare ships the D1 service and its shared modules with Wrangler.
 workers=node_modules/miniflare/dist/src/workers
@@ -15,6 +25,6 @@ for migration in ../../packages/db/migrations/*.sql; do
   printf '\n%s\n' '--> statement-breakpoint'
 done > "$test_dir/migrations.sql"
 compat_date=$(node -p 'JSON.parse(require("node:fs").readFileSync("wrangler.jsonc", "utf8")).compatibility_date')
-sed "s/COMPAT_DATE/$compat_date/" scripts/worker-test/config.capnp > "$test_dir/config.capnp"
+sed -e "s/COMPAT_DATE/$compat_date/" -e "$filter" scripts/worker-test/config.capnp > "$test_dir/config.capnp"
 mkdir "$test_dir/data"
 workerd test --experimental -d "test-data=$test_dir/data" "$test_dir/config.capnp"
