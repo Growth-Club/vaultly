@@ -1,0 +1,105 @@
+// Validate the artifact that the Pages release job uploads. A successful Next
+// compilation alone does not guarantee that every public asset made the export.
+import { strict as assert } from "node:assert";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
+import { ROUTES, SITE_URL } from "../src/lib/site.ts";
+import { THEME_KEY, THEME_SCRIPT } from "../src/lib/theme.ts";
+
+const root = fileURLToPath(new URL("../out/", import.meta.url));
+function requireFile(relative) {
+  const path = join(root, relative);
+  const info = statSync(path);
+  assert(info.isFile() && info.size > 0, `Missing or empty Pages asset: ${relative}`);
+  return path;
+}
+
+// Keep the expected files explicit so deleting a source asset and its copy
+// cannot make a broken release pass.
+const publicFiles = [
+  "_headers", "_redirects", "install.sh", "security.txt",
+  "llms.txt", "logo.svg", "og.png", "vault-assembly.webp",
+];
+for (const name of publicFiles) {
+  const original = readFileSync(new URL(`../public/${name}`, import.meta.url));
+  assert(original.equals(readFileSync(requireFile(name))), `Pages asset changed: ${name}`);
+}
+requireFile("404.html");
+const robots = readFileSync(requireFile("robots.txt"), "utf8");
+assert(robots.split(/\r?\n/).includes(`Sitemap: ${SITE_URL}/sitemap.xml`), "Missing canonical sitemap in robots.txt");
+const guideKeys = new Set();
+const sitemap = readFileSync(requireFile("sitemap.xml"), "utf8");
+const pages = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => new URL(url));
+assert.deepEqual(
+  pages.map((page) => page.href).sort(),
+  ROUTES.map((path) => new URL(path, SITE_URL).href).sort(),
+  "The sitemap must contain each public route once, on the canonical host",
+);
+const redirects = readFileSync(requireFile("_redirects"), "utf8");
+assert.match(redirects, /^\/\.well-known\/security\.txt\s+\/security\.txt\s+200\s*$/m);
+const documents = new Map();
+const links = [];
+const checked = new Set();
+// The inline initializer runs before hydration on every static route.
+// Verify storage failures and unusable values leave the system theme intact.
+for (const saved of ["dark", "light", null, "unknown", new Error("Storage denied")]) {
+  const dataset = {};
+  const localStorage = {
+    getItem(key) {
+      if (saved instanceof Error) throw saved;
+      return key === THEME_KEY ? saved : null;
+    },
+  };
+  runInNewContext(THEME_SCRIPT, { document: { documentElement: { dataset } }, localStorage });
+  assert.equal(dataset.theme, saved === "light" || saved === "dark" ? saved : undefined);
+}
+for (const page of pages) {
+  assert(page.pathname.endsWith("/"), `Expected a static directory route: ${page.pathname}`);
+  const html = readFileSync(requireFile(join(page.pathname, "index.html")), "utf8");
+  if (["/docs/", "/self-hosted/", "/self-hosted/cloudflare/"].includes(page.pathname)) {
+    const progress = html.match(/<div class="guide-progress">([\s\S]*?)<\/ol>/)?.[1];
+    assert(progress, `Missing guide checklist on ${page.pathname}`);
+    const steps = [...html.matchAll(/<li id="([^"]+)">/g)].map(match => match[1]);
+    assert(steps.length > 0);
+    assert.equal(new Set(steps).size, steps.length, `Duplicate step on ${page.pathname}`);
+    assert(steps.every(id => /^[a-z0-9-]+$/.test(id)), `Invalid checklist step ID on ${page.pathname}`);
+    const key = steps.join("/");
+    assert(!guideKeys.has(key), `Shared checklist storage key on ${page.pathname}`);
+    guideKeys.add(key);
+    assert.deepEqual([...progress.matchAll(/href="#([^"]+)"/g)].map(match => match[1]), steps);
+    assert.equal(progress.match(/type="checkbox"/g)?.length, steps.length);
+    assert(html.includes('aria-label="Guide progress"'));
+  }
+  const head = html.split("</head>")[0];
+  assert(head.includes(`<script>${THEME_SCRIPT}</script>`), `Missing theme initialization in ${page.pathname}`);
+  assert(head.includes(`<meta property="og:url" content="${page.href}"`), `Wrong share URL on ${page.pathname}`);
+  assert(head.includes(`<meta property="og:image" content="${SITE_URL}/og.png"`), `Missing Open Graph image on ${page.pathname}`);
+  assert(head.includes(`<meta name="twitter:image" content="${SITE_URL}/og.png"`), `Missing card image on ${page.pathname}`);
+  assert(head.includes('<link rel="icon" href="/logo.svg"'), `Missing icon on ${page.pathname}`);
+  const canonical = [...html.matchAll(/<link\s+rel="canonical"\s+href="([^"]+)"/g)];
+  assert.deepEqual(canonical.map((match) => match[1]), [page.href], `Canonical URL for ${page.pathname}`);
+  documents.set(page.pathname, new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1])));
+  for (const [, href] of html.matchAll(/<a\s[^>]*?\bhref="([^"]*)"/g)) {
+    const target = new URL(href, page);
+    if (target.origin === page.origin) links.push({ page, target });
+  }
+  for (const [, asset] of html.matchAll(/(?:href|src)="(\/_next\/static\/[^"]+)"/g)) {
+    const path = new URL(asset, page).pathname;
+    if (!checked.has(path)) requireFile(path);
+    checked.add(path);
+  }
+}
+for (const { page, target } of links) {
+  const ids = documents.get(target.pathname);
+  if (!ids) {
+    // Pages serves security.txt at the well-known path via the rewrite checked above.
+    requireFile(target.pathname === "/.well-known/security.txt" ? "security.txt" : target.pathname);
+  } else if (target.hash) {
+    assert(ids.has(decodeURIComponent(target.hash.slice(1))), `Broken link from ${page.pathname} to ${target.href}`);
+  }
+}
+assert.equal(guideKeys.size, 3, "Expected three independent setup guides");
+assert(checked.size > 0, "No Next static assets found");
+console.log(`Verified ${pages.length} Pages routes, ${checked.size} referenced assets and ${links.length} local links`);

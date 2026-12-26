@@ -18,7 +18,8 @@ use crate::approval::{
 use crate::phone::{Assertion, Phone, PhoneStore, MAX_PHONE_MINUTES};
 use crate::policy::{DecisionBasis, PolicyDecision};
 use crate::receipt::{
-    OperationState, Receipt, ReceiptEntry, ReceiptFilter, ReceiptLog, RetryAdvice, Verification,
+    OperationState, Receipt, ReceiptEntry, ReceiptFilter, ReceiptLog, ReceiptSummary, RetryAdvice,
+    Verification,
 };
 
 /// Audit action of a receipt entry.
@@ -1237,12 +1238,40 @@ impl VaultEngine {
         filter: &ReceiptFilter,
         limit: usize,
     ) -> Result<ReceiptLog> {
+        if limit == 0 {
+            return Err(VaultError::InvalidRequest(
+                "limit must be at least 1".into(),
+            ));
+        }
+        if let (Some(start), Some(end)) = (filter.since, filter.before) {
+            if start >= end {
+                return Err(VaultError::InvalidRequest(
+                    "the start of the receipt range must precede its end".into(),
+                ));
+            }
+        }
         let visible = if Self::is_agent(ctx) {
             Some(self.list_vaults(ctx)?)
         } else {
             None
         };
         Ok(self.receipt_log(visible.as_deref(), filter, limit))
+    }
+
+    /// Summarize all visible matches from a single authorized read. Reuse the
+    /// normal grouping, scope and time-window checks, including for denials.
+    pub fn receipt_summary(
+        &mut self,
+        ctx: &CallerContext,
+        filter: &ReceiptFilter,
+    ) -> Result<ReceiptSummary> {
+        if filter.offset != 0 {
+            return Err(VaultError::InvalidRequest(
+                "receipt summaries do not accept pagination".into(),
+            ));
+        }
+        self.receipts(ctx, filter, usize::MAX)
+            .map(ReceiptSummary::from_complete_log)
     }
 
     /// [`receipts`](Self::receipts) limited to `visible` vaults (`None`:
@@ -1263,11 +1292,11 @@ impl VaultEngine {
             let Ok(entry) = serde_json::from_str::<AuditEntry>(line) else {
                 continue;
             };
-            history_starts_at.get_or_insert_with(|| entry.ts.clone());
             if visible.is_some_and(|names| !entry.vault.as_ref().is_some_and(|v| names.contains(v)))
             {
                 continue;
             }
+            history_starts_at.get_or_insert_with(|| entry.ts.clone());
             let caller = entry.agent.clone().unwrap_or_else(|| "owner".into());
             // A denial inside an operation belongs to that operation.
             if entry.action == "DENY" && entry.op.is_none() {
@@ -1329,20 +1358,31 @@ impl VaultEngine {
                 && same(&filter.operation, operation.as_deref())
                 && same(&filter.caller, Some(&entry.caller))
                 && filter.state.is_none_or(|state| state == entry.state)
-                && filter.since.is_none_or(|since| {
-                    chrono::DateTime::parse_from_rfc3339(&entry.at).is_ok_and(|at| at >= since)
-                })
+                && filter
+                    .retry
+                    .is_none_or(|retry| retry == entry.retry_category())
+                && ((filter.since.is_none() && filter.before.is_none())
+                    || chrono::DateTime::parse_from_rfc3339(&entry.at).is_ok_and(|at| {
+                        filter.since.is_none_or(|start| at >= start)
+                            && filter.before.is_none_or(|end| at < end)
+                    }))
         };
-        let entries = entries
+        // Filter complete operations before paging. A denial may have no id,
+        // and multiple events can have the same timestamp.
+        let mut matches = entries
             .into_iter()
             .zip(meta)
             .rev()
             .filter(|(entry, meta)| wanted(entry, meta))
-            .take(limit)
-            .map(|(entry, _)| entry)
-            .collect();
+            .map(|(entry, _)| entry);
+        let skipped = matches.by_ref().take(filter.offset).count();
+        let entries: Vec<_> = matches.by_ref().take(limit).collect();
+        let through = skipped + entries.len();
+        let total_matches = through + matches.count();
         ReceiptLog {
             entries,
+            total_matches,
+            next_offset: (through < total_matches).then_some(through),
             history_starts_at,
             chain_intact: self.verify_audit_chain().is_ok_and(|bad| bad.is_empty()),
         }
@@ -2156,6 +2196,240 @@ mod tests {
             ..any()
         };
         assert_eq!(find(elsewhere), 0);
+    }
+
+    #[test]
+    fn receipt_retry_filter_applies_before_paging_within_visible_vaults() {
+        use crate::receipt::RetryFilter;
+        let dir = crate::test_support::test_dir("receipt-retry");
+        let mut engine = VaultEngine::with_dir(None, dir.clone());
+        engine.store().init_vault(PASSWORD).unwrap();
+        engine.unlock(PASSWORD).unwrap();
+        let owner = CallerContext::owner();
+        for vault in [VAULT, "other"] {
+            engine.add_secret(vault, "TOKEN", CF_TOKEN, owner).unwrap();
+        }
+
+        // Exercise real receipt recording without contacting a provider.
+        for (vault, attempted, unknown) in [
+            (VAULT, true, false),
+            (VAULT, false, false),
+            (VAULT, true, true),
+            ("other", true, false),
+        ] {
+            let scope = OperationScope {
+                operation: Operation::Deploy,
+                vault: vault.into(),
+                target: Some("demo".into()),
+                params: Default::default(),
+            };
+            let guard = engine
+                .begin_operation(owner, scope, Purpose::Perform)
+                .unwrap();
+            if attempted {
+                engine.note_provider_change();
+            }
+            if unknown {
+                engine.note_outcome_unknown();
+            }
+            let result: Result<()> = engine.finish_operation(
+                owner,
+                guard,
+                Err(VaultError::InvalidRequest("simulated failure".into())),
+                |_| unreachable!(),
+            );
+            assert!(result.is_err());
+        }
+        denied(engine.export_encrypted(VAULT, &agent("limited")));
+        engine.set_agent_policies([crate::AgentPolicy {
+            name: "limited".into(),
+            allowed_vaults: crate::AllowedVaults::List(vec![VAULT.into()]),
+            ..Default::default()
+        }]);
+        let reader = agent("limited");
+        let mut filter = ReceiptFilter {
+            retry: Some(RetryFilter::CheckFirst),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .receipt_summary(owner, &filter)
+                .unwrap()
+                .total_matches,
+            3
+        );
+        let summary = engine.receipt_summary(&reader, &filter).unwrap();
+        assert_eq!(summary.total_matches, 2);
+        assert_eq!(summary.retry.check_first, 2);
+        let first = engine.receipts(&reader, &filter, 1).unwrap();
+        assert_eq!(first.total_matches, 2);
+        assert_eq!(first.next_offset, Some(1));
+        assert_eq!(first.entries[0].state, OperationState::Unknown);
+        filter.offset = 1;
+        let second = engine.receipts(&reader, &filter, 1).unwrap();
+        assert_eq!(second.next_offset, None);
+        assert_eq!(second.entries[0].state, OperationState::Failed);
+        assert_eq!(second.entries[0].receipt.as_ref().unwrap().vault, VAULT);
+        filter.offset = 0;
+        filter.state = Some(OperationState::Failed);
+        assert_eq!(
+            engine
+                .receipt_summary(&reader, &filter)
+                .unwrap()
+                .total_matches,
+            1
+        );
+        filter.retry = Some(RetryFilter::Safe);
+        let safe = engine.receipts(&reader, &filter, 10).unwrap();
+        assert_eq!(safe.total_matches, 1);
+        assert!(
+            !safe.entries[0]
+                .receipt
+                .as_ref()
+                .unwrap()
+                .provider_change_attempted
+        );
+        filter.retry = Some(RetryFilter::NoAdvice);
+        assert_eq!(
+            engine
+                .receipt_summary(&reader, &filter)
+                .unwrap()
+                .total_matches,
+            0
+        );
+        filter.state = None;
+        let denied = engine.receipt_summary(&reader, &filter).unwrap();
+        assert_eq!(denied.total_matches, 1);
+        assert_eq!(denied.by_state["denied"], 1);
+    }
+
+    #[test]
+    fn receipt_summary_separates_retry_advice_and_omits_identifiers() {
+        let dir = crate::test_support::test_dir("receipt-summary");
+        let mut engine = VaultEngine::with_dir(None, dir.clone());
+        engine.store().init_vault(PASSWORD).unwrap();
+        engine.unlock(PASSWORD).unwrap();
+        let owner = CallerContext::owner();
+        engine.add_secret(VAULT, "TOKEN", CF_TOKEN, owner).unwrap();
+        engine.export_encrypted(VAULT, owner).unwrap();
+        engine.export_encrypted(VAULT, owner).unwrap();
+        denied(engine.export_encrypted(VAULT, &agent("limited")));
+        let mut log = engine
+            .receipts(owner, &ReceiptFilter::default(), 3)
+            .unwrap();
+        // Simulate two provider outcomes without making provider requests.
+        for (entry, advice) in log.entries[1..]
+            .iter_mut()
+            .zip([RetryAdvice::Safe, RetryAdvice::CheckFirst])
+        {
+            let receipt = entry.receipt.as_mut().unwrap();
+            receipt.state = OperationState::Failed;
+            entry.state = OperationState::Failed;
+            receipt.retry = Some(advice);
+            receipt.provider_reference = Some("test-reference".into());
+        }
+        let mut interrupted = log.entries[1].clone();
+        interrupted.receipt = None;
+        interrupted.state = OperationState::Unknown;
+        assert_eq!(
+            interrupted.retry_category(),
+            crate::receipt::RetryFilter::NoAdvice
+        );
+        log.entries.push(interrupted);
+        log.total_matches += 1;
+        log.chain_intact = false;
+        let report = ReceiptSummary::from_complete_log(log);
+        let data = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "totalMatches": 4, "chainIntact": false,
+                "byState": {"succeeded":0, "submitted":0, "unverified":0, "failed":2, "denied":1, "unknown":1},
+                "retry": {"safe":1, "checkFirst":1, "noAdvice":2}
+            })
+        );
+        let text = report.to_string();
+        assert!(text.contains("integrity check failed"));
+        assert!(text.contains("unknown outcome"));
+        for hidden in [VAULT, CF_TOKEN, "limited", "test-reference"] {
+            assert!(!text.contains(hidden));
+        }
+    }
+
+    #[test]
+    fn receipt_pages_count_only_visible_matches_and_keep_time_boundaries() {
+        let dir = crate::test_support::test_dir("receipt-pages");
+        let mut engine = VaultEngine::with_dir(None, dir.clone());
+        engine.store().init_vault(PASSWORD).unwrap();
+        engine.unlock(PASSWORD).unwrap();
+        let owner = CallerContext::owner();
+        engine.add_secret(VAULT, "TOKEN", CF_TOKEN, owner).unwrap();
+        let start = at("2026-12-22T10:00:00Z");
+        let end = at("2026-12-22T11:00:00Z");
+        engine.set_clock(Some(start));
+        engine.export_encrypted(VAULT, owner).unwrap();
+        let earlier = engine.take_last_receipt().unwrap().operation_id;
+        denied(engine.export_encrypted(VAULT, &agent("a")));
+        engine.export_encrypted(VAULT, owner).unwrap();
+        let later = engine.take_last_receipt().unwrap().operation_id;
+        engine.set_clock(Some(end));
+        engine.export_encrypted(VAULT, owner).unwrap();
+
+        // The credential health report asks for the entire retained history.
+        // A narrower TUI page must return the same prefix and total.
+        let all = engine
+            .receipts(owner, &ReceiptFilter::default(), usize::MAX)
+            .unwrap();
+        assert_eq!(all.entries.len(), 4);
+        assert_eq!(all.total_matches, 4);
+        assert_eq!(all.next_offset, None);
+        let recent = engine
+            .receipts(owner, &ReceiptFilter::default(), 2)
+            .unwrap();
+        assert_eq!(recent.entries, all.entries[..2]);
+        assert_eq!(recent.total_matches, 4);
+        assert_eq!(recent.next_offset, Some(2));
+
+        let mut filter = ReceiptFilter {
+            caller: Some("owner".into()),
+            since: Some(start),
+            before: Some(end),
+            ..Default::default()
+        };
+        let first = engine.receipts(owner, &filter, 1).unwrap();
+        let summary = engine.receipt_summary(owner, &filter).unwrap();
+        assert_eq!(summary.total_matches, 2);
+        assert_eq!(summary.by_state["succeeded"], 2);
+        assert_eq!(summary.by_state["denied"], 0);
+        assert_eq!(first.entries[0].operation_id.as_ref(), Some(&later));
+        assert_eq!(first.total_matches, 2);
+        assert_eq!(first.next_offset, Some(1));
+        filter.offset = 1;
+        assert!(engine.receipt_summary(owner, &filter).is_err());
+        let second = engine.receipts(owner, &filter, 1).unwrap();
+        assert_eq!(second.entries[0].operation_id.as_ref(), Some(&earlier));
+        assert_eq!(second.total_matches, 2);
+        assert_eq!(second.next_offset, None);
+        filter.offset = usize::MAX;
+        let past = engine.receipts(owner, &filter, 1).unwrap();
+        assert!(past.entries.is_empty());
+        assert_eq!(past.total_matches, 2);
+        assert_eq!(past.next_offset, None);
+        assert!(engine.receipts(owner, &filter, 0).is_err());
+        filter.before = Some(start);
+        assert!(engine.receipts(owner, &filter, 1).is_err());
+
+        engine.set_agent_policies([crate::AgentPolicy {
+            name: "limited".into(),
+            allowed_vaults: crate::AllowedVaults::List(vec!["elsewhere".into()]),
+            ..Default::default()
+        }]);
+        let hidden = engine
+            .receipts(&agent("limited"), &ReceiptFilter::default(), 1)
+            .unwrap();
+        assert_eq!(hidden.total_matches, 0);
+        assert_eq!(hidden.next_offset, None);
+        assert_eq!(hidden.history_starts_at, None);
     }
 
     #[tokio::test]

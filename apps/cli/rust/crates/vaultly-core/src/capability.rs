@@ -768,6 +768,16 @@ pub static CAPABILITIES: &[Capability] = &[
                 &[],
                 &[
                     ("operationId", string()),
+                    ("agent", text("Exact agent identity, or owner")),
+                    ("operation", text("Exact operation name, e.g. deploy or github_sync")),
+                    ("retry", one_of(&crate::receipt::RetryFilter::ALL.map(crate::receipt::RetryFilter::as_str))),
+                    ("from", text("RFC 3339 start time, inclusive")),
+                    ("before", text("RFC 3339 end time, exclusive")),
+                    ("summaryOnly", json!({
+                        "type": "boolean",
+                        "description": "Return outcome and retry counts for all matches without identifiers. Omit limit and offset."
+                    })),
+                    ("offset", count()),
                     ("vault", text("Exact vault name")),
                     target_id(),
                     (
@@ -804,8 +814,20 @@ pub static CAPABILITIES: &[Capability] = &[
                         )),
                     ),
                     ("chainIntact", flag()),
+                    ("totalMatches", count()),
                 ],
-                &[("historyStartsAt", string())],
+                &[
+                    ("historyStartsAt", string()),
+                    ("nextOffset", count()),
+                    ("byState", object(
+                        &crate::receipt::OperationState::ALL.map(|state| (state.as_str(), count())),
+                        &[],
+                    )),
+                    ("retry", object(
+                        &[("safe", count()), ("checkFirst", count()), ("noAdvice", count())],
+                        &[],
+                    )),
+                ],
             )
         },
         ..READS_NAMES

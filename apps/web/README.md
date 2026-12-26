@@ -5,16 +5,36 @@ Platform quickstarts, and the security, compare, pricing and changelog pages.
 It is a Next.js App Router site built as a static export (`output: "export"`)
 and served by Cloudflare Pages.
 
+## Guide progress
+
+The docs, self-hosted and Cloudflare setup guides each have a checklist.
+Check off steps manually. Reset clears only the current guide. The browser
+stores step IDs locally and other tabs on the same origin receive updates.
+If storage is blocked, progress lasts until the page closes or reloads.
+Changing the ordered step IDs starts a new checklist. Checking a step does
+not run a command or verify a deployment.
+
 ## Develop
 
-Use Node.js 22.12 or newer and the committed lockfile:
+Use Node.js 22.19 or newer and the committed lockfile.
 
 ```bash
 npm ci
 npm run dev      # http://localhost:3000
 npm run lint
-npm run build    # writes the static site to out/
+npm run typecheck
+npm run build    # writes and verifies the static site in out/
 ```
+
+For a local Pages preview, install the pinned Wrangler once with
+`npm ci --prefix ../platform`. Run `npm start` here after building. The
+preview loads the same export and routing files that Cloudflare serves.
+The postbuild check matches the sitemap and canonical URLs against the public
+routes, verifies local links, fragment targets and Next assets, and checks the
+Pages rewrite for `/.well-known/security.txt`. It also compares the security
+files and installer with their sources and exercises the inline theme script
+with saved, absent, invalid and inaccessible preferences. Run
+`npm run postbuild` to check an existing export.
 
 `docs/page.tsx` shows the release installer when `VAULTLY_RELEASE_TAG` is set
 to a `vX.Y.Z` tag at build time, and the build-from-source steps otherwise.

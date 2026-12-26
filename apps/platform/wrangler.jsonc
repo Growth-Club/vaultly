@@ -1,8 +1,8 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "vaultly-platform",
-  "main": "cloudflare/worker.mjs",
-  "compatibility_date": "2026-11-01",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-12-17",
   "d1_databases": [
     {
       "binding": "DB",

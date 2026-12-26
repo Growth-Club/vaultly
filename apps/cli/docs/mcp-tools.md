@@ -166,6 +166,40 @@ provider), `accepted` (the provider acknowledged a write it never shows again,
 such as a secret), `partial`, `pending`, `exit_code_only` (a script ended with
 0) or `not_checked`.
 
+### Searching receipts (unreleased)
+
+Use `receipt_list` with exact filters for `agent` and `operation` alongside
+`operationId`, `vault`, `targetId` and `state`. Use `owner` for operations by
+the owner. The optional RFC 3339 range includes `from` and excludes `before`,
+using the first recorded event for each operation.
+
+For lists and summaries, the optional `retry` filter accepts `safe`,
+`check_first` or `no_advice`. It matches the recorded recommendation.
+Use `no_advice` for operations with none, including incomplete records.
+This read-only filter never repeats an operation or grants permission.
+
+```json
+{"agent":"mcp-agent","operation":"deploy","from":"2026-12-01T00:00:00Z","before":"2026-12-02T00:00:00Z","limit":10}
+```
+
+`totalMatches` counts only the visible matches in the retained audit log.
+Results are newest first, with a default `limit` of 10 and a maximum of 100.
+If the result has `nextOffset`, repeat the same query with `offset` set to
+that number. Each page reads the current log. Keep a fixed end time to
+exclude new operations. A refusal before an operation starts has no
+`operationId`. Report a false `chainIntact` to the owner.
+
+For an incident report without identifiers, set `summaryOnly` to `true` and
+omit `limit` and `offset`. The result keeps `entries` empty. `totalMatches`,
+`byState` and `retry` count all matching operations the caller may see.
+Only explicit retry recommendations contribute to `safe` or `checkFirst`.
+`noAdvice` gives no assurance about retrying. Check the provider before
+repeating any operation with an unknown outcome.
+
+```json
+{"operation":"deploy","retry":"check_first","summaryOnly":true,"from":"2026-12-01T00:00:00Z","before":"2026-12-02T00:00:00Z"}
+```
+
 ## Credentials
 
 - Values go in, never out. `vault_generate` and `vault_rotate` create values

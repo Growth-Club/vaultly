@@ -1,19 +1,51 @@
 using Workerd = import "/workerd/workerd.capnp";
 const test :Workerd.Config = (
-  services = [(name = "platform", worker = (
-    compatibilityDate = "2026-11-01",
-    modules = [
-      (name = "test.mjs", esModule = embed "test.mjs"),
-      (name = "cloudflare/worker.mjs", esModule = embed "../../cloudflare/worker.mjs"),
-      (name = "cloudflare/registry.mjs", esModule = embed "../../cloudflare/registry.mjs"),
-      (name = "package.json", json = embed "../../package.json")
-    ],
-    bindings = [
-      (name = "AUDIT", durableObjectNamespace = (className = "AuditLog")),
-      (name = "PLATFORM_TOKEN", text = "test-viewer"),
-      (name = "PLATFORM_ADMIN_TOKEN", text = "test-admin")
-    ],
-    durableObjectNamespaces = [(className = "AuditLog", uniqueKey = "test-events", enableSql = true)],
-    durableObjectStorage = (localDisk = "test-data")
-  )), (name = "test-data", disk = (writable = true))]
+  # Use the D1 binding and service modules from Wrangler’s pinned Miniflare.
+  # The database service uses Miniflare’s own compatibility flags and date.
+  extensions = [(modules = [
+    (name = "miniflare:shared", esModule = embed "index.worker.js"),
+    (name = "miniflare:zod", esModule = embed "zod.worker.js")
+  ])],
+  services = [
+    (name = "d1-entry", worker = (
+      compatibilityDate = "COMPAT_DATE",
+      modules = [(name = "entry.worker.js", esModule = embed "entry.worker.js")],
+      bindings = [
+        (name = "MINIFLARE_NAMESPACE", text = "synthetic"),
+        (name = "MINIFLARE_OBJECT", durableObjectNamespace = (serviceName = "d1-database", className = "D1DatabaseObject"))
+      ]
+    )),
+    (name = "d1-database", worker = (
+      compatibilityDate = "2023-07-24",
+      compatibilityFlags = ["nodejs_compat", "experimental"],
+      modules = [(name = "database.worker.js", esModule = embed "database.worker.js")],
+      bindings = [(name = "MINIFLARE_BLOBS", service = "test-data")],
+      durableObjectNamespaces = [(className = "D1DatabaseObject", uniqueKey = "test-d1")],
+      durableObjectStorage = (localDisk = "test-data")
+    )),
+    (name = "platform", worker = (
+      compatibilityDate = "COMPAT_DATE",
+      modules = [
+        (name = "test.mjs", esModule = embed "test.mjs"),
+        (name = "migrations.sql", text = embed "migrations.sql"),
+        (name = "cloudflare/worker.js", esModule = embed "cloudflare/worker.js"),
+        (name = "cloudflare/registry.js", esModule = embed "cloudflare/registry.js"),
+        (name = "package.json", json = embed "package.json")
+      ],
+      bindings = [
+        (name = "AUDIT", durableObjectNamespace = (className = "AuditLog")),
+        (name = "TEST_DB", wrapped = (
+          moduleName = "cloudflare-internal:d1-api",
+          innerBindings = [(name = "fetcher", service = "d1-entry")]
+        )),
+        (name = "PLATFORM_TOKEN", text = "test-viewer"),
+        (name = "PLATFORM_ADMIN_TOKEN", text = "test-admin")
+      ],
+      durableObjectNamespaces = [
+        (className = "AuditLog", uniqueKey = "test-events", enableSql = true)
+      ],
+      durableObjectStorage = (localDisk = "test-data")
+    )),
+    (name = "test-data", disk = (writable = true))
+  ]
 );

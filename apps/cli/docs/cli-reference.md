@@ -229,6 +229,9 @@ target's environment.
 vaultly health                                           # expired and expiring, and what uses each one
 vaultly sync status                                      # copies that are older than the vault
 vaultly receipts --since 7d --state failed
+vaultly receipts --since 7d --operation deploy --retry check_first
+vaultly receipts --since 7d --summary --json
+vaultly receipts --agent mcp-agent --operation deploy --from 2026-12-01T00:00:00Z --before 2026-12-02T00:00:00Z --limit 20 --json
 vaultly receipts show <OPERATION_ID>
 vaultly audit --verify
 ```
@@ -255,6 +258,36 @@ whether it is safe to run again. Its states are in
 [mcp-tools.md](mcp-tools.md#results). Receipts are part of the audit log on
 this machine and reach as far back as that log. They stay here unless you send
 them to a [Platform](#team-activity).
+
+**Review an incident** (unreleased). `--from` includes the first instant and
+`--before` excludes the last. Both take RFC 3339 timestamps with a time zone.
+The time is the first recorded event for the operation. Use `--since 7d` for
+a rolling window or `--from` for a fixed start. Exact filters for the agent,
+operation, vault, target, state and retry advice combine with the time range.
+
+Use `--retry check_first` to find operations that need a provider check.
+`--retry safe` selects only explicit recommendations to retry safely.
+`--retry no_advice` finds operations without a recommendation, including
+refusals and incomplete records. All three filters work with `--summary`.
+Filtering never reruns an operation or grants permission to do so.
+
+The newest 20 matches appear by default. With `--json`, `totalMatches`
+counts all matching operations visible to you in the retained audit log.
+If `nextOffset` appears, pass its value to `--offset` with the same filters.
+Keep a fixed end time while paging through a busy log. Each page reads the
+current log, so rotation or a change in permissions can change the results.
+If `chainIntact` is false, the results may be incomplete or altered.
+
+**Prepare a report without names** (unreleased). Add `--summary` to count
+outcomes across every visible match. Omit `--limit` and `--offset`. The
+report contains no vault names, caller names, operation IDs or individual
+receipt details. Use `--json` for the same counts in a script.
+
+`byState` counts operations by outcome. The separate `retry` counts reflect
+recorded advice. `safe` counts operations marked safe to repeat, `checkFirst`
+counts operations that require checking the provider before repeating them,
+and `noAdvice` includes successes, refusals and interrupted operations with
+no recorded recommendation. Check any unknown outcome before retrying.
 
 ## Team activity
 

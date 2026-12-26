@@ -1,66 +1,9 @@
-import api from "./cloudflare/worker.mjs";
-export { AuditLog } from "./cloudflare/worker.mjs";
+import migrations from "./migrations.sql";
+import api from "./cloudflare/worker.js";
+export { AuditLog } from "./cloudflare/worker.js";
 
 function check(condition, message) {
   if (!condition) throw new Error(message);
-}
-
-// Minimal D1 stand-in for the metadata plane. It implements only the queries
-// in cloudflare/registry.mjs; the Drizzle migration test covers real SQLite.
-function fakeD1() {
-  const teams = new Map();
-  const vaults = new Map();
-  const audit = [];
-  const now = () => Math.floor(Date.now() / 1000);
-  return {
-    _vaults: vaults,
-    _audit: audit,
-    prepare(sql) {
-      let args = [];
-      const statement = {
-        bind(...values) {
-          args = values;
-          return statement;
-        },
-        async run() {
-          if (sql.startsWith("INSERT INTO teams")) {
-            if (!teams.has(args[0])) teams.set(args[0], { id: args[0], name: args[1] });
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.startsWith("INSERT INTO vaults")) {
-            const [id, teamId, name] = args;
-            const existing = [...vaults.values()].find((vault) => vault.teamId === teamId && vault.name === name);
-            if (existing) {
-              existing.updatedAt = now();
-            } else {
-              vaults.set(id, { id, teamId, name, createdAt: now(), updatedAt: now() });
-            }
-            return { success: true, meta: { changes: 1 } };
-          }
-          if (sql.startsWith("INSERT INTO audit_events")) {
-            for (const { id: eventId, ts, label } of JSON.parse(args[0])) {
-              if (!audit.some((event) => event.eventId === eventId)) audit.push({ eventId, ts, label });
-            }
-            return { success: true, meta: { changes: 1 } };
-          }
-          throw new Error("unexpected D1 run: " + sql);
-        },
-        async all() {
-          if (sql.includes("FROM vaults")) {
-            return { results: [...vaults.values()].sort((a, b) => a.name.localeCompare(b.name)) };
-          }
-          throw new Error("unexpected D1 all: " + sql);
-        },
-        async first() {
-          if (sql.includes("FROM vaults")) {
-            return [...vaults.values()].find((vault) => vault.teamId === args[0] && vault.name === args[1]) ?? null;
-          }
-          throw new Error("unexpected D1 first: " + sql);
-        },
-      };
-      return statement;
-    },
-  };
 }
 
 const securityHeaders = {
@@ -89,7 +32,8 @@ export default {
     check(unauthorized.status === 401 && unauthorized.headers.get("WWW-Authenticate") === "Bearer", "unauthorized");
     check(unauthorized.headers.get("Cache-Control") === "no-store", "cache headers");
     for (const [token, role] of [[viewer, "viewer"], [admin, "admin"]]) {
-      check((await (await call("/v1/me", token)).json()).role === role, role);
+      const identity = await (await call("/v1/me", token)).json();
+      check(identity.role === role && identity.user === "self-hosted", role);
     }
     check((await call("/v1/admin/events", viewer)).status === 403, "admin only");
     check((await call("/v1/admin/events", admin, {}, { ...env, PLATFORM_ADMIN_TOKEN: undefined })).status === 401, "disabled admin");
@@ -177,13 +121,33 @@ export default {
     for (let index = 0; index < 1000; index++) await audit.append("bulk-" + index);
     check((await page("limit=5000")).body.length === 1000, "limit clamps down to 1000");
 
-    // D1 metadata plane. The fake records the exact statements used by
-    // cloudflare/registry.mjs; packages/db tests the generated SQL itself.
-    const db = fakeD1();
+    // Exercise the same D1 API and SQL as the deployed Worker, without a listener.
+    const db = env.TEST_DB;
+    const queries = migrations.split("--> statement-breakpoint").map(t => t.trim()).filter(Boolean);
+    await db.batch(queries.map(sql => db.prepare(sql)));
+    const indexed = async () => {
+      const { results } = await db.prepare("SELECT event_id AS eventId, ts, label FROM audit_events ORDER BY event_id").all();
+      return results;
+    };
     const withDb = { ...env, DB: db };
     check((await call("/v1/vaults", viewer)).status === 503, "vault registry requires D1");
+    const offline = { ...env, DB: { prepare() { throw new Error("database offline"); } } };
+    const failedHead = await call("/v1/vaults", viewer, { method: "HEAD" }, offline);
+    check(failedHead.status === 503 && (await failedHead.text()) === "", "HEAD has no body on backend error");
+    const failedRead = await call("/v1/vaults", viewer, {}, offline);
+    check(failedRead.status === 503 && (await failedRead.text()) === "Platform temporarily unavailable",
+      "database errors are not returned to the client");
     const empty = await call("/v1/vaults", viewer, {}, withDb);
     check(empty.status === 200 && (await empty.json()).length === 0, "empty vault registry");
+    // The instance tokens represent only the self-hosted team. Even a name
+    // collision with a different team's vault must not expose or modify it.
+    await db.prepare("INSERT INTO teams (id, name) VALUES (?, ?)").bind("other", "Other").run();
+    await db.prepare("INSERT INTO vaults (id, team_id, name) VALUES (?, ?, ?)")
+      .bind("other-vault", "other", "cf-production").run();
+    for (const token of [viewer, admin]) {
+      const response = await call("/v1/vaults", token, {}, withDb);
+      check(response.status === 200 && (await response.json()).length === 0, "list scoped to self-hosted team");
+    }
     const register = (name, token = admin, config = withDb) =>
       call("/v1/admin/vaults", token, { method: "PUT", body: JSON.stringify({ name }) }, config);
     check((await register("cf-production", viewer)).status === 403, "viewer cannot register a vault");
@@ -197,9 +161,18 @@ export default {
       "register vault",
     );
     const listed = await (await call("/v1/vaults", viewer, {}, withDb)).json();
-    check(listed.length === 1 && listed[0].name === "cf-production", "list vaults");
+    check(listed.length === 1 && listed[0].name === "cf-production" && listed[0].teamId === "self-hosted", "list vaults");
     const repeated = await (await register("cf-production")).json();
     check(repeated.vault.id === createdVault.vault.id, "vault registration is idempotent");
+    const other = await db.prepare("SELECT id, name FROM vaults WHERE team_id = ?").bind("other").first();
+    check(other.id === "other-vault" && other.name === "cf-production", "the other team's row is unchanged");
+    const attemptedTeamSwitch = await call("/v1/vaults?teamId=other", admin, {}, withDb);
+    const own = await attemptedTeamSwitch.json();
+    check(own.length === 1 && own[0].id === createdVault.vault.id, "request parameters do not change team scope");
+    const parallel = await Promise.all(Array.from({ length: 4 }, () => register("aa-example").then(r => r.json())));
+    check(parallel.every(({ vault }) => vault.id === parallel[0].vault.id), "concurrent registrations reuse one row");
+    const sorted = await (await call("/v1/vaults", admin, {}, withDb)).json();
+    check(sorted.map(vault => vault.name).join(",") === "aa-example,cf-production", "ordered scoped listing");
     for (const name of ["", "has space", "../escape", "a".repeat(65), " vault"]) {
       check((await register(name)).status === 400, "rejected vault name " + JSON.stringify(name));
     }
@@ -209,16 +182,36 @@ export default {
     check((await call("/v1/admin/vaults", admin, {}, withDb)).status === 405, "vault registration requires PUT");
 
     check((await record("indexed", admin, withDb)).status === 201, "record with D1 index");
+    const mirror = await indexed();
     check(
-      db._audit.length === 1 &&
-        db._audit[0].label === "indexed" &&
-        Number.isInteger(db._audit[0].eventId) &&
-        Number.isInteger(db._audit[0].ts),
+      mirror.length === 1 &&
+        mirror[0].label === "indexed" &&
+        Number.isInteger(mirror[0].eventId) &&
+        Number.isInteger(mirror[0].ts),
       "audit event mirrored to D1",
     );
 
     // Receipts that a CLI sends: each id counts once, and D1 gets the new ones.
     const receipt = (id) => ({ id, ts: 1_700_000_000, label: "owner: deploy" });
+    const valid = receipt("op_00000001");
+    check((await call("/v1/admin/receipts", viewer, {
+      method: "POST", body: JSON.stringify({ events: [valid] }),
+    }, withDb)).status === 403, "viewer cannot ingest receipts");
+    for (const events of [
+      [],
+      [null],
+      [valid, { ...receipt("op_00000002"), ts: "123" }],
+      [{ ...valid, extra: "unexpected" }],
+      [{ ...valid, ts: -1 }],
+      [Array.from(Object.values(valid))],
+      Array.from({ length: 101 }, (_, i) => receipt("bulk_test_" + i)),
+    ]) {
+      const rejected = await call("/v1/admin/receipts", admin, {
+        method: "POST", body: JSON.stringify({ events }),
+      }, withDb);
+      check(rejected.status === 400, "reject the entire malformed batch");
+    }
+    check((await indexed()).length === 1, "invalid batches leave the D1 mirror unchanged");
     const send = async (...ids) => {
       const body = JSON.stringify({ events: ids.map(receipt) });
       const response = await call("/v1/admin/receipts", admin, { method: "POST", body }, withDb);
@@ -227,6 +220,16 @@ export default {
     };
     check((await send("op_00000001", "op_00000002")) === '{"recorded":2,"known":0}', "new receipts");
     check((await send("op_00000002", "op_00000003", "op_00000003")) === '{"recorded":1,"known":2}', "repeated receipts");
-    check(db._audit.length === 4 && db._audit[3].ts === 1_700_000_000, "only new receipts mirrored to D1");
+    const rows = await indexed();
+    check(rows.length === 4 && rows[3].ts === 1_700_000_000, "only new receipts mirrored to D1");
+    const batch = Array.from({ length: 100 }, (_, i) => "bulk_test_" + i);
+    const concurrent = await Promise.all([send(...batch), send(...batch)]);
+    check(concurrent.includes('{"recorded":100,"known":0}') && concurrent.includes('{"recorded":0,"known":100}'),
+      "concurrent receipt replay is idempotent");
+    const persisted = await indexed();
+    const log = (await page("after=" + (mirror[0].eventId - 1) + "&limit=200")).body;
+    check(persisted.length === 104 && log.length === persisted.length &&
+      log.every(({ id, ts, label }, i) => id === persisted[i].eventId && ts === persisted[i].ts && label === persisted[i].label),
+      "the Durable Object and SQLite index agree after concurrent replay");
   },
 };

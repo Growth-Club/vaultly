@@ -435,6 +435,173 @@ async fn failures_say_what_happened_and_whether_a_retry_is_safe() {
     );
 }
 
+#[tokio::test]
+async fn receipt_search_validates_filters_and_paginates_denials() {
+    use vaultly_core::VaultEngine;
+
+    async fn search(engine: &mut VaultEngine, args: &Value) -> Value {
+        call_tool(
+            engine,
+            &agent_ctx(),
+            "receipt_list",
+            args,
+            &Repository::Here,
+        )
+        .await
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = VaultEngine::with_dir(None, dir.path().to_path_buf());
+    let password = "test-master-password";
+    engine.store().init_vault(password).unwrap();
+    engine.unlock(password).unwrap();
+    // Repeated refusals for one agent, operation and vault are coalesced.
+    for vault in [PRODUCTION, "staging"] {
+        engine
+            .add_secret(vault, "TOKEN", "example", CallerContext::owner())
+            .unwrap();
+        let denial = engine.export_encrypted(vault, &agent_ctx()).unwrap_err();
+        assert_eq!(denial.code(), "policy_denied");
+    }
+    let mut query = json!({
+        "agent": MCP_AGENT, "operation": "export_encrypted", "state": "denied", "retry": "no_advice",
+        "from": "2000-01-01T00:00:00Z", "before": "2100-01-01T00:00:00Z", "limit": 1
+    });
+    let page = search(&mut engine, &query).await;
+    let data = &page["structuredContent"];
+    check(
+        &find("receipt_list").unwrap().output_schema(),
+        data,
+        "receipt_list",
+    );
+    assert_eq!(data["totalMatches"], 2, "{page}");
+    assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(data["nextOffset"], 1);
+    assert!(page["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("offset=1"));
+    query["offset"] = data["nextOffset"].clone();
+    let last = search(&mut engine, &query).await;
+    let data = &last["structuredContent"];
+    assert_eq!(data["totalMatches"], 2);
+    assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+    assert!(data.get("nextOffset").is_none());
+
+    // Use synthetic owner operations to exercise pagination without triggering
+    // the agent's repeated-refusal limit.
+    for _ in 0..9 {
+        engine
+            .export_encrypted(PRODUCTION, CallerContext::owner())
+            .unwrap();
+    }
+    let first = search(&mut engine, &json!({})).await;
+    let data = &first["structuredContent"];
+    assert_eq!(data["totalMatches"], 11, "{first}");
+    assert_eq!(data["entries"].as_array().unwrap().len(), 10);
+    assert_eq!(data["nextOffset"], 10);
+    assert!(data.get("byState").is_none());
+    let report = search(&mut engine, &json!({"summaryOnly": true})).await;
+    let summary = &report["structuredContent"];
+    check(
+        &find("receipt_list").unwrap().output_schema(),
+        summary,
+        "receipt_list",
+    );
+    assert_eq!(summary["entries"], json!([]));
+    assert_eq!(summary["totalMatches"], 11, "{report}");
+    assert_eq!(summary["byState"]["succeeded"], 9);
+    assert_eq!(summary["byState"]["denied"], 2);
+    assert_eq!(summary["retry"]["noAdvice"], 11);
+    for key in ["nextOffset", "historyStartsAt"] {
+        assert!(summary.get(key).is_none());
+    }
+    for name in [PRODUCTION, "staging", MCP_AGENT] {
+        assert!(!report.to_string().contains(name));
+    }
+    let rest = search(&mut engine, &json!({"offset": 10})).await;
+    let data = &rest["structuredContent"];
+    assert_eq!(data["entries"].as_array().unwrap().len(), 1);
+    assert!(data.get("nextOffset").is_none());
+
+    // Permission changes between requests apply before offset and count. A
+    // newer hidden receipt must neither displace a visible one nor leak its id.
+    engine
+        .export_encrypted("staging", CallerContext::owner())
+        .unwrap();
+    let hidden_id = engine.take_last_receipt().unwrap().operation_id;
+    engine.set_agent_policies([AgentPolicy {
+        name: MCP_AGENT.into(),
+        allowed_vaults: vaultly_core::AllowedVaults::List(vec![PRODUCTION.into()]),
+        ..Default::default()
+    }]);
+    let scoped = search(&mut engine, &json!({})).await;
+    let data = &scoped["structuredContent"];
+    assert_eq!(data["totalMatches"], 10, "{scoped}");
+    assert_eq!(data["entries"].as_array().unwrap().len(), 10);
+    assert!(data.get("nextOffset").is_none());
+    assert!(!scoped.to_string().contains("staging"));
+    assert!(!scoped.to_string().contains(&hidden_id));
+    for args in [
+        json!({"vault": "staging"}),
+        json!({"operationId": hidden_id}),
+    ] {
+        let hidden = search(&mut engine, &args).await;
+        assert_eq!(hidden["structuredContent"]["totalMatches"], 0);
+        assert_eq!(hidden["structuredContent"]["entries"], json!([]));
+    }
+    let past = search(&mut engine, &json!({"offset": 10})).await;
+    assert_eq!(past["structuredContent"]["entries"], json!([]));
+    assert_eq!(past["structuredContent"]["totalMatches"], 10);
+    assert!(past["structuredContent"].get("nextOffset").is_none());
+    let denied = search(&mut engine, &json!({
+        "summaryOnly": true, "agent": MCP_AGENT, "operation": "export_encrypted", "state": "denied",
+        "retry": "no_advice"
+    })).await;
+    assert_eq!(denied["structuredContent"]["totalMatches"], 1);
+    assert_eq!(denied["structuredContent"]["byState"]["denied"], 1);
+    assert_eq!(denied["structuredContent"]["byState"]["succeeded"], 0);
+    for retry in ["safe", "check_first"] {
+        for summary in [true, false] {
+            let none = search(
+                &mut engine,
+                &json!({"retry": retry, "summaryOnly": summary}),
+            )
+            .await;
+            assert_eq!(none["structuredContent"]["totalMatches"], 0, "{none}");
+            assert_eq!(none["structuredContent"]["entries"], json!([]));
+        }
+    }
+    let empty = search(
+        &mut engine,
+        &json!({"summaryOnly": true, "vault": "staging"}),
+    )
+    .await;
+    assert_eq!(empty["structuredContent"]["totalMatches"], 0);
+    assert_eq!(empty["structuredContent"]["retry"]["safe"], 0);
+
+    for input in [
+        json!({"summaryOnly": true, "limit": 10}),
+        json!({"summaryOnly": true, "offset": 0}),
+        json!({"summaryOnly": "yes"}),
+        json!({"retry": "checkFirst"}),
+        json!({"retry": ""}),
+        json!({"retry": false}),
+        json!({"retry": null}),
+        json!({"offset": -1}),
+        json!({"offset": 0.25}),
+        json!({"limit": 0}),
+        json!({"limit": 101}),
+        json!({"agent": ""}),
+        json!({"operation": null}),
+        json!({"before": "yesterday"}),
+        json!({"from": "2026-01-01T00:00:00Z", "before": "2025-12-31T19:00:00-05:00"}),
+    ] {
+        let result = search(&mut engine, &input).await;
+        assert_eq!(result["code"], "invalid_request", "{input}: {result}");
+    }
+}
+
 /// Names of vaults and targets outside an agent's reach stay hidden, also in
 /// refusals and in the policy resource.
 /// A random value never replaces a credential that only its provider can

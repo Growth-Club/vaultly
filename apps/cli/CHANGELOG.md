@@ -18,6 +18,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Changed
 
+- `vaultly receipts` and `receipt_list` support fixed time ranges, paging
+  and a count of visible matches. Agents can filter by caller and operation
+  and see the earliest visible audit entry. A denial with no operation ID
+  now omits that field in JSON. Invalid page sizes return an error.
 - **Agents start with less in a new store.** `vaultly init` writes and seals a
   policy that lets every agent see names, store and replace credentials, and
   read Cloudflare, but not delete. `init` says so, and `vaultly policy grant '*'
@@ -34,6 +38,11 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Added
 
+- `vaultly receipts --summary` and `receipt_list` with `summaryOnly: true`
+  count outcomes and retry recommendations across all visible matches.
+  Reports omit names, IDs and individual receipts.
+- Filter visible receipts and reports by recorded retry advice with
+  `--retry` or MCP `retry`. Choose `safe`, `check_first` or `no_advice`.
 - **Windows, experimental.** The source builds on Windows x64 and passes its tests
   there. Private files have an access list with only your user, children run in a
   job object, owner commands need a real console, and Windows Credential Manager
