@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import CommandBlock from "./CommandBlock";
+import GuideIndex from "./GuideIndex";
 import PageHead from "./PageHead";
 
 type Step = {
@@ -28,8 +29,8 @@ export default function Quickstart({ product, title, summary, prerequisites, ste
       <div className="guide-grid frame">
         <aside>
           <div className="guide-index">
-            <p className="index-title">On this page</p>
-            <ol>{steps.map(step => <li key={step.id}><a href={'#' + step.id}>{step.title}</a></li>)}</ol>
+            <GuideIndex key={steps.map(step => step.id).join("/")}
+              items={steps.map(({ id, title }) => ({ id, title }))} />
             <Link href={product === "CLI" ? "/self-hosted/" : "/docs/"} className="text-link">
               {product === "CLI" ? "Platform quickstart" : "CLI quickstart"}
             </Link>

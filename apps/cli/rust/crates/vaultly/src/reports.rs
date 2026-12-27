@@ -12,7 +12,9 @@ use vaultly_core::capability::{
 use vaultly_core::engine::health::{CopyState, CredentialHealth, ExpiryState};
 use vaultly_core::engine::printable_ident;
 use vaultly_core::fingerprint::{parse_fingerprint, Difference, ToolList};
-use vaultly_core::receipt::{OperationState, Receipt, ReceiptEntry, ReceiptFilter, RetryAdvice};
+use vaultly_core::receipt::{
+    OperationState, Receipt, ReceiptEntry, ReceiptFilter, RetryAdvice, RetryFilter,
+};
 
 use crate::{
     agent_mode, engine, exit, fail, hint_agent_view, print_json, quiet, reader, require_unlock,
@@ -32,6 +34,10 @@ pub struct ReceiptsArgs {
         help = "How many, newest first"
     )]
     limit: usize,
+    #[arg(long, default_value_t = 0, help = "Skip this many matching operations")]
+    offset: usize,
+    #[arg(long, conflicts_with_all = ["limit", "offset"], help = "Count outcomes and retry advice across all matches, without identifiers")]
+    summary: bool,
     #[arg(long, help = "Only this agent identity, or `owner`")]
     agent: Option<String>,
     #[arg(long, help = "Only this vault")]
@@ -46,10 +52,25 @@ pub struct ReceiptsArgs {
         help = "Only this outcome"
     )]
     state: Option<String>,
+    #[arg(
+        long,
+        help = "Only this recorded retry advice: safe, check_first or no_advice"
+    )]
+    retry: Option<RetryFilter>,
     #[arg(long, value_name = "DURATION", value_parser = crate::access::parse_minutes, help = "Only the last e.g. 30m, 8h or 7d")]
     since: Option<i64>,
+    #[arg(long, conflicts_with = "since", value_name = "TIME", value_parser = receipt_time, help = "Include operations starting at or after this RFC 3339 timestamp")]
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    #[arg(long, value_name = "TIME", value_parser = receipt_time, help = "Only operations starting before this RFC 3339 timestamp")]
+    before: Option<chrono::DateTime<chrono::Utc>>,
     #[arg(long, help = "Output as JSON")]
     json: bool,
+}
+
+fn receipt_time(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|time| time.with_timezone(&chrono::Utc))
+        .map_err(|_| "use an RFC 3339 timestamp such as 2026-12-31T00:00:00Z".into())
 }
 
 #[derive(Subcommand)]
@@ -63,6 +84,9 @@ enum ReceiptsCommand {
 }
 
 pub fn receipts(args: ReceiptsArgs) {
+    if args.command.is_some() && (args.summary || args.retry.is_some()) {
+        usage_error("--summary and --retry cannot be used with receipts show");
+    }
     let mut engine = engine();
     if !engine.is_initialized() {
         eprintln!(
@@ -71,7 +95,9 @@ pub fn receipts(args: ReceiptsArgs) {
         );
         exit(1);
     }
-    hint_agent_view("receipts");
+    if !args.summary {
+        hint_agent_view("receipts");
+    }
     let ctx = reader();
     if let Some(ReceiptsCommand::Show { operation_id, json }) = args.command {
         let filter = ReceiptFilter {
@@ -104,10 +130,25 @@ pub fn receipts(args: ReceiptsArgs) {
         operation: args.operation,
         caller: args.agent,
         state: args.state.as_deref().and_then(OperationState::parse),
-        since: args
-            .since
-            .map(|minutes| engine.now() - chrono::Duration::minutes(minutes)),
+        retry: args.retry,
+        since: args.from.or_else(|| {
+            args.since
+                .map(|minutes| engine.now() - chrono::Duration::minutes(minutes))
+        }),
+        before: args.before,
+        offset: args.offset,
     };
+    if args.summary {
+        let summary = match engine.receipt_summary(&ctx, &filter) {
+            Ok(summary) => summary,
+            Err(e) => fail(&e, args.json),
+        };
+        if args.json {
+            return print_json(&summary);
+        }
+        println!("{summary}");
+        return;
+    }
     let log = match engine.receipts(&ctx, &filter, args.limit) {
         Ok(log) => log,
         Err(e) => fail(&e, args.json),
@@ -115,18 +156,32 @@ pub fn receipts(args: ReceiptsArgs) {
     if args.json {
         return print_json(&log);
     }
-    if log.entries.is_empty() {
+    if log.total_matches == 0 {
         println!("No matching operations.");
+    } else if log.entries.is_empty() {
+        println!("No more operations. {} matched.", log.total_matches);
     }
     for entry in &log.entries {
         println!(
             "  {}  {:<11}  {:<20}  {}",
-            entry.at[..entry.at.len().min(16)].replace('T', " "),
+            entry
+                .at
+                .chars()
+                .take(16)
+                .collect::<String>()
+                .replace('T', " "),
             colored_state(entry.state),
             entry.operation_id.as_deref().unwrap_or("-"),
             entry.summary
         );
         println!("  {:<18}{}", "", format!("by {}", entry.caller).dimmed());
+    }
+    if let Some(next) = log.next_offset {
+        println!(
+            "Showing {}–{next} of {}. For the next page, use the same filters with --offset {next}.",
+            args.offset + 1,
+            log.total_matches
+        );
     }
     if !log.chain_intact {
         eprintln!(
@@ -138,7 +193,7 @@ pub fn receipts(args: ReceiptsArgs) {
         if let Some(at) = &log.history_starts_at {
             println!(
                 "\n{}",
-                format!("The audit log on this machine starts on {at}.").dimmed()
+                format!("The oldest visible audit entry is from {at}.").dimmed()
             );
         }
     }
@@ -611,6 +666,88 @@ pub fn error_codes_markdown() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_summary_uses_filters_without_paging() {
+        use clap::Parser;
+        let parsed = crate::Cli::try_parse_from([
+            "vaultly",
+            "receipts",
+            "--summary",
+            "--since",
+            "2h",
+            "--state",
+            "failed",
+            "--retry",
+            "check_first",
+            "--json",
+        ])
+        .unwrap();
+        let Some(crate::Command::Receipts(args)) = parsed.command else {
+            panic!("expected receipts");
+        };
+        assert!(args.summary && args.json);
+        assert_eq!(args.since, Some(120));
+        assert_eq!(args.state.as_deref(), Some("failed"));
+        assert_eq!(args.retry, Some(RetryFilter::CheckFirst));
+        assert!(crate::Cli::try_parse_from(["vaultly", "receipts", "--retry", "invalid"]).is_err());
+        for paging in ["--limit", "--offset"] {
+            assert!(
+                crate::Cli::try_parse_from(["vaultly", "receipts", "--summary", paging, "1"])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_list_defaults_to_twenty_without_a_time_window() {
+        use clap::Parser;
+        let parsed = crate::Cli::try_parse_from(["vaultly", "receipts"]).unwrap();
+        let Some(crate::Command::Receipts(args)) = parsed.command else {
+            panic!("expected receipts");
+        };
+        assert_eq!((args.offset, args.limit), (0, 20));
+        assert!(!args.summary);
+        assert_eq!(args.retry, None);
+        assert!(args.since.is_none() && args.from.is_none() && args.before.is_none());
+        assert!(crate::Cli::try_parse_from(["vaultly", "receipts", "--offset", "-1"]).is_err());
+        assert!(crate::Cli::try_parse_from(["vaultly", "receipts", "--state", "typo"]).is_err());
+    }
+
+    #[test]
+    fn receipts_accept_an_absolute_interval_or_relative_duration() {
+        use clap::Parser;
+        let parsed = crate::Cli::try_parse_from([
+            "vaultly",
+            "receipts",
+            "--from",
+            "2026-01-01T05:30:00+05:30",
+            "--before",
+            "2026-01-02T00:00:00Z",
+            "--offset",
+            "10",
+        ])
+        .unwrap();
+        let Some(crate::Command::Receipts(args)) = parsed.command else {
+            panic!("expected receipts");
+        };
+        assert_eq!(args.from, receipt_time("2026-01-01T00:00:00Z").ok());
+        assert_eq!(args.before, receipt_time("2026-01-02T00:00:00Z").ok());
+        assert_eq!(args.offset, 10);
+        assert!(crate::Cli::try_parse_from([
+            "vaultly",
+            "receipts",
+            "--since",
+            "7d",
+            "--from",
+            "2026-01-01T00:00:00Z",
+        ])
+        .is_err());
+        assert!(
+            crate::Cli::try_parse_from(["vaultly", "receipts", "--before", "2026-12-31",]).is_err()
+        );
+        assert!(crate::Cli::try_parse_from(["vaultly", "receipts", "--since", "7d"]).is_ok());
+    }
 
     #[test]
     fn an_expired_credential_counts_only_whole_days() {

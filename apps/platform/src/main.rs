@@ -1437,6 +1437,24 @@ mod tests {
         let dir = test_dir("routes");
         let app = test_app(&dir);
         assert_eq!(get(&app, "/nope", None).await.0, StatusCode::NOT_FOUND);
+        // The D1 registry exists only on the Worker. The native backend
+        // must not expose vault names or accept registration requests.
+        for token in ["test-viewer", "test-admin"] {
+            assert_eq!(
+                get(&app, "/v1/vaults", Some(token)).await.0,
+                StatusCode::NOT_FOUND
+            );
+            let authorization = format!("Bearer {token}");
+            let (status, _, _) = send(
+                &app,
+                Method::PUT,
+                "/v1/admin/vaults",
+                Some(&authorization),
+                Some(br#"{"name":"example"}"#.to_vec()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
         let (status, headers, _) = send(&app, Method::POST, "/health", None, None).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
         assert!(headers["allow"].to_str().unwrap().contains("GET"));

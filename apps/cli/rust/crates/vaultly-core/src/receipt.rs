@@ -106,6 +106,43 @@ pub enum RetryAdvice {
     CheckFirst,
 }
 
+/// Match the advice actually stored in a receipt. No recorded advice is a
+/// separate filter, including when there was never a completed receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryFilter {
+    Safe,
+    CheckFirst,
+    NoAdvice,
+}
+
+impl RetryFilter {
+    pub const ALL: [Self; 3] = [Self::Safe, Self::CheckFirst, Self::NoAdvice];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::CheckFirst => "check_first",
+            Self::NoAdvice => "no_advice",
+        }
+    }
+}
+
+impl std::str::FromStr for RetryFilter {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.as_str() == raw)
+            .ok_or_else(|| {
+                format!(
+                    "retry must be one of {}.",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
+    }
+}
+
 /// One operation's record. See the module documentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +208,7 @@ impl Receipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     pub at: String,
     /// Agent identity, or `owner`.
@@ -182,18 +220,109 @@ pub struct ReceiptEntry {
     pub receipt: Option<Receipt>,
 }
 
+impl ReceiptEntry {
+    pub(crate) fn retry_category(&self) -> RetryFilter {
+        match self.receipt.as_ref().and_then(|receipt| receipt.retry) {
+            Some(RetryAdvice::Safe) => RetryFilter::Safe,
+            Some(RetryAdvice::CheckFirst) => RetryFilter::CheckFirst,
+            None => RetryFilter::NoAdvice,
+        }
+    }
+}
+
 /// Receipts plus how far they can be trusted to be complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptLog {
     /// Newest first.
     pub entries: Vec<ReceiptEntry>,
-    /// Time of the oldest audit entry still on disk. Older history was
-    /// rotated out, so an operation from before it is not listed.
+    /// Visible matches in the retained log, before pagination.
+    pub total_matches: usize,
+    /// Omitted on the last page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    /// Time of the oldest retained audit entry visible to the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_starts_at: Option<String>,
     /// Whether the audit log's hash chain verified when it was read.
     pub chain_intact: bool,
+}
+
+/// An incident report contains only fixed outcome names, counts and the
+/// integrity result. Never serialize a receipt, a filter or a caller into it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptSummary {
+    pub total_matches: usize,
+    pub by_state: BTreeMap<&'static str, usize>,
+    pub retry: RetryCounts,
+    pub chain_intact: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryCounts {
+    pub safe: usize,
+    pub check_first: usize,
+    /// Includes successes, denials and interrupted operations. A missing
+    /// recommendation is never evidence that retrying is safe.
+    pub no_advice: usize,
+}
+
+impl ReceiptSummary {
+    pub(crate) fn from_complete_log(log: ReceiptLog) -> Self {
+        debug_assert_eq!(log.total_matches, log.entries.len());
+        let mut by_state: BTreeMap<_, _> = OperationState::ALL
+            .iter()
+            .map(|state| (state.as_str(), 0))
+            .collect();
+        let mut retry = RetryCounts::default();
+        for entry in log.entries {
+            *by_state.entry(entry.state.as_str()).or_default() += 1;
+            match entry.retry_category() {
+                RetryFilter::Safe => retry.safe += 1,
+                RetryFilter::CheckFirst => retry.check_first += 1,
+                RetryFilter::NoAdvice => retry.no_advice += 1,
+            }
+        }
+        Self {
+            total_matches: log.total_matches,
+            by_state,
+            retry,
+            chain_intact: log.chain_intact,
+        }
+    }
+}
+
+impl std::fmt::Display for ReceiptSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "Matching operations in the retained audit log  {}",
+            self.total_matches
+        )?;
+        for (name, count) in &self.by_state {
+            writeln!(f, "  {name:<14} {count}")?;
+        }
+        write!(
+            f,
+            "Retry advice  {} safe, {} check first, {} without advice",
+            self.retry.safe, self.retry.check_first, self.retry.no_advice
+        )?;
+        if self.by_state.get("unknown").copied().unwrap_or_default() > 0 {
+            write!(
+                f,
+                "\nCheck the provider before repeating any operation with an unknown outcome."
+            )?;
+        }
+        if !self.chain_intact {
+            write!(
+                f,
+                "\nWarning! The audit integrity check failed. Counts may be incomplete or altered."
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Which receipts to return. Every set field must match.
@@ -205,5 +334,10 @@ pub struct ReceiptFilter {
     pub operation: Option<String>,
     pub caller: Option<String>,
     pub state: Option<OperationState>,
+    pub retry: Option<RetryFilter>,
+    /// Half-open time range on the first recorded event for each operation.
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub before: Option<chrono::DateTime<chrono::Utc>>,
+    /// Number of visible matches to skip, newest first.
+    pub offset: usize,
 }

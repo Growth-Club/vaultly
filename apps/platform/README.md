@@ -40,7 +40,8 @@ environment stores the audit log; a new deployment starts with an empty
 log. CLI vaults stay local.
 
 The D1 database (`vaultly-platform`, binding `DB`) holds team/account metadata,
-registered vault names, and an index of audit events. It never holds vault
+registered vault names, and an index of audit events. The instance tokens
+only list and register vaults in the `self-hosted` team. D1 never holds vault
 contents, secret values, master passwords, or provider tokens. Wrangler
 provisions the database from the binding name on first deploy, then the release
 script applies the Drizzle migrations in `packages/db/migrations`.
@@ -50,12 +51,32 @@ npm run db:migrate:local     # local Wrangler D1
 npm run db:migrate:remote    # deployed D1 (needs CLOUDFLARE_* credentials)
 ```
 
-From `apps/platform/`, install Node.js 22.12 or newer and run the preflight checks.
+Use Node.js 22.19 or newer for Wrangler 4.177.0. From `apps/platform/`, run the
+following checks before a release.
 
 ```sh
 npm ci
 npm run test:worker
 npm run check:worker
+```
+
+The Worker in `cloudflare/worker.ts` and D1 queries in `cloudflare/registry.ts`
+use strict TypeScript. Both checks generate the D1 and Durable Object binding
+types from `wrangler.jsonc`. The runtime type package and workerd use the same
+release date as the compatibility date. Keep those dates together on upgrades.
+`test:worker` compiles the modules into a temporary directory and runs them in
+workerd with isolated SQLite storage. The test runs the Drizzle migrations
+through the local D1 binding and Miniflare service bundled with Wrangler.
+It covers overlapping names in two teams and concurrent receipt batches. `check:worker`
+type-checks and creates a local Wrangler dry run bundle.
+
+To run the same tests against the exact output of a trusted local Wrangler
+build, use a new output directory. The Worker runs with disposable storage.
+
+```sh
+output=$(mktemp -d)
+npm run check:worker -- --outdir "$output"
+npm run test:worker -- --bundle "$output/worker.js"
 ```
 
 For a local Worker, create `.dev.vars` with a random `PLATFORM_TOKEN` and

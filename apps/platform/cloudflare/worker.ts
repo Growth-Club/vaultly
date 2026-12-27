@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import pkg from "../package.json";
-import { indexAuditEvents, listVaults, upsertVault } from "./registry.mjs";
+import { indexAuditEvents, listVaults, upsertVault, type AuditEvent } from "./registry.js";
+
+// Wrangler generates the database and Durable Object bindings from wrangler.jsonc.
+// Secrets are provisioned at release time and may be absent on a fresh instance.
+type Bindings = Env & { PLATFORM_TOKEN?: string; PLATFORM_ADMIN_TOKEN?: string };
+type Page = { limit: number; offset: number; after?: number };
+type SentEvent = { id: string; ts: number; label: string };
 
 const encoder = new TextEncoder();
 const maxBody = 64 * 1024;
@@ -19,8 +25,11 @@ const routes = new Map([
   ["/v1/admin/receipts", "POST"],
 ]);
 
-export class AuditLog extends DurableObject {
-  constructor(ctx, env) {
+export class AuditLog extends DurableObject<Bindings> {
+  private readonly sql: SqlStorage;
+  private present = false;
+
+  constructor(ctx: DurableObjectState, env: Bindings) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)");
@@ -35,14 +44,14 @@ export class AuditLog extends DurableObject {
   }
 
   // Keyset pagination: `after` is the id of the last event already seen.
-  list(limit, { offset, after }) {
+  list(limit: number, { offset, after }: Page) {
     if (after !== undefined) {
-      return this.sql.exec("SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ?", after, limit).toArray();
+      return this.sql.exec<AuditEvent>("SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ?", after, limit).toArray();
     }
-    return this.sql.exec("SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?", limit, offset).toArray();
+    return this.sql.exec<AuditEvent>("SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?", limit, offset).toArray();
   }
 
-  append(label, ts = Math.floor(Date.now() / 1000)) {
+  append(label: string, ts = Math.floor(Date.now() / 1000)): AuditEvent {
     this.sql.exec("INSERT INTO events (ts, label) VALUES (?, ?)", ts, label);
     const { id } = this.sql.exec("SELECT last_insert_rowid() AS id").one();
     this.present = true;
@@ -50,15 +59,15 @@ export class AuditLog extends DurableObject {
   }
 
   // Adds the events whose id is new, all or none, and returns them.
-  appendSent(events) {
+  appendSent(events: SentEvent[]) {
     return this.ctx.storage.transactionSync(() => {
-      const isNew = ({ id }) => this.sql.exec("INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id", id).toArray().length === 1;
+      const isNew = ({ id }: SentEvent) => this.sql.exec("INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id", id).toArray().length === 1;
       return events.filter(isNew).map(({ label, ts }) => this.append(label, ts));
     });
   }
 }
 
-function reply(body, status = 200, extraHeaders = {}) {
+function reply(body: unknown, status = 200, extraHeaders: Record<string, string> = {}) {
   const headers = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -72,11 +81,11 @@ function reply(body, status = 200, extraHeaders = {}) {
 }
 
 // Published example values (.env.example) and similar well-known placeholders.
-function tokenIsUsable(token) {
+function tokenIsUsable(token: string) {
   return /^[\x21-\x7e]+$/.test(token) && !/^replace-with-|^change[-_]?me$/i.test(token);
 }
 
-function configurationIsValid(viewer, admin) {
+function configurationIsValid(viewer: unknown, admin: unknown): viewer is string {
   if (typeof viewer !== "string" || !tokenIsUsable(viewer)) return false;
   if (admin === undefined) return true;
   return typeof admin === "string" && tokenIsUsable(admin) && admin !== viewer;
@@ -84,16 +93,16 @@ function configurationIsValid(viewer, admin) {
 
 // Same rules as the Rust service: non-negative safe integers, each at most
 // once; `offset` capped and exclusive with `after`; `limit` clamped to 1-1000.
-function parsePage(searchParams) {
-  const values = {};
-  for (const name of ["limit", "offset", "after"]) {
+function parsePage(searchParams: URLSearchParams): Page | null {
+  const values: Partial<Page> = {};
+  for (const name of ["limit", "offset", "after"] as const) {
     const all = searchParams.getAll(name);
     if (all.length > 1) return null;
-    if (all.length === 0) continue;
+    if (all[0] === undefined) continue;
     if (!/^\d+$/.test(all[0]) || !Number.isSafeInteger(Number(all[0]))) return null;
     values[name] = Number(all[0]);
   }
-  if ((values.offset !== undefined && values.after !== undefined) || values.offset > maxOffset) return null;
+  if ((values.offset !== undefined && values.after !== undefined) || (values.offset ?? 0) > maxOffset) return null;
   return {
     limit: Math.max(1, Math.min(1000, values.limit ?? 100)),
     offset: values.offset ?? 0,
@@ -101,13 +110,13 @@ function parsePage(searchParams) {
   };
 }
 
-function tokenMatches(provided, expected) {
+function tokenMatches(provided: string, expected: string) {
   const a = encoder.encode(provided);
   const b = encoder.encode(expected);
   return a.length === b.length && crypto.subtle.timingSafeEqual(a, b);
 }
 
-async function readJson(request) {
+async function readJson(request: Request): Promise<unknown> {
   const reader = request.body?.getReader();
   if (!reader) return reply("invalid JSON body", 400);
   const chunks = [];
@@ -129,7 +138,7 @@ async function readJson(request) {
       bytes.set(chunk, position);
       position += chunk.byteLength;
     }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes));
   } catch {
     return reply("invalid JSON body", 400);
   } finally {
@@ -137,68 +146,72 @@ async function readJson(request) {
   }
 }
 
-function labelIsValid(label) {
+function labelIsValid(label: unknown): label is string {
   return typeof label === "string" && label !== "" && encoder.encode(label).length <= 256 && !/\p{Cc}|\p{Cs}/u.test(label);
 }
 
-async function readLabel(request) {
+async function readLabel(request: Request) {
   const body = await readJson(request);
   if (body instanceof Response) return body;
-  return labelIsValid(body?.label) ? body.label : reply("invalid label", 400);
+  const label = body && typeof body === "object" && "label" in body ? body.label : undefined;
+  return labelIsValid(label) ? label : reply("invalid label", 400);
 }
 
 // Whether `value` is an object with exactly these fields. Another field is
 // refused, not ignored, so that nothing else can be sent by mistake.
-function hasExactly(value, fields) {
+function hasExactly<K extends string>(value: unknown, fields: K[]): value is Record<K, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  return Object.keys(value).sort().join() === fields.toSorted().join();
+  return Object.keys(value).length === fields.length && fields.every((key) => Object.hasOwn(value, key));
 }
 
 // Finished operations, as `vaultly platform send` reports them.
-async function readSentEvents(request) {
+function isSentEvent(event: unknown): event is SentEvent {
+  return hasExactly(event, ["id", "ts", "label"]) &&
+    typeof event.id === "string" &&
+    /^[A-Za-z0-9_-]{8,64}$/.test(event.id) &&
+    typeof event.ts === "number" &&
+    Number.isSafeInteger(event.ts) &&
+    event.ts >= 0 &&
+    labelIsValid(event.label);
+}
+
+async function readSentEvents(request: Request): Promise<SentEvent[] | Response> {
   const body = await readJson(request);
   if (body instanceof Response) return body;
-  const valid =
-    hasExactly(body, ["events"]) &&
-    Array.isArray(body.events) &&
-    body.events.length >= 1 &&
-    body.events.length <= maxSentEvents &&
-    body.events.every(
-      (event) =>
-        hasExactly(event, ["id", "ts", "label"]) &&
-        typeof event.id === "string" &&
-        /^[A-Za-z0-9_-]{8,64}$/.test(event.id) &&
-        Number.isSafeInteger(event.ts) &&
-        event.ts >= 0 &&
-        labelIsValid(event.label),
-    );
-  return valid ? body.events : reply("invalid events", 400);
+  if (hasExactly(body, ["events"]) &&
+      Array.isArray(body.events) &&
+      body.events.length >= 1 &&
+      body.events.length <= maxSentEvents &&
+      body.events.every(isSentEvent)) {
+    return body.events;
+  }
+  return reply("invalid events", 400);
 }
 
 // D1 is a queryable mirror, not the source of truth. A failed index write
 // must not turn a recorded audit event into a client error.
-async function mirror(env, events) {
+async function mirror(env: Bindings, events: AuditEvent[]) {
   if (!env.DB || events.length === 0) return;
   try {
     await indexAuditEvents(env.DB, events);
-  } catch (error) {
-    console.error("audit index write failed", error?.name, error?.message);
+  } catch {
+    console.error("audit index write failed");
   }
 }
 
 // Vault names are metadata keys, not paths. Keep them predictable so they can
 // be used in URLs and CLI arguments without escaping surprises.
-async function readVaultName(request) {
+async function readVaultName(request: Request) {
   const body = await readJson(request);
   if (body instanceof Response) return body;
-  const name = body?.name;
+  const name = body && typeof body === "object" && "name" in body ? body.name : undefined;
   if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
     return reply("invalid vault name", 400);
   }
   return name;
 }
 
-async function route(request, env) {
+async function route(request: Request, env: Bindings) {
   const { pathname, searchParams } = new URL(request.url);
   const method = routes.get(pathname);
   if (!method) return reply("Not found", 404);
@@ -252,13 +265,14 @@ async function route(request, env) {
 
 export default {
   async fetch(request, env) {
+    let response: Response;
     try {
-      const response = await route(request, env);
-      return request.method === "HEAD" ? new Response(null, response) : response;
-    } catch (error) {
+      response = await route(request, env);
+    } catch {
       // Never log request headers or bodies: they carry bearer tokens and labels.
-      console.error("platform request failed", error?.name, error?.message, error?.stack);
-      return reply("Platform temporarily unavailable", 503);
+      console.error("platform request failed");
+      response = reply("Platform temporarily unavailable", 503);
     }
+    return request.method === "HEAD" ? new Response(null, response) : response;
   },
-};
+} satisfies ExportedHandler<Bindings>;

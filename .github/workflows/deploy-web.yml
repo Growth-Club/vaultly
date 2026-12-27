@@ -85,14 +85,14 @@ jobs:
       - name: Ensure the Pages project exists
         uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
-          wranglerVersion: "3.90.0" # the action's default, made explicit
+          wranglerVersion: "4.177.0"
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages project create vaultly-web --production-branch=main
         continue-on-error: true # already exists on subsequent runs
       - uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3.15.0
         with:
-          wranglerVersion: "3.90.0" # the action's default, made explicit
+          wranglerVersion: "4.177.0"
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy out --project-name=vaultly-web --branch=main --commit-hash=${{ needs.build.outputs.commit }} --commit-dirty=true

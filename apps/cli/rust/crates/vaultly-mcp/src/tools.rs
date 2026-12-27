@@ -12,7 +12,7 @@ use vaultly_core::engine::{
     printable_ident, Access, ApprovalRequested, OwnerPolicyStatus, StorageResource,
 };
 use vaultly_core::policy::Operation;
-use vaultly_core::receipt::{OperationState, Receipt, ReceiptFilter, RetryAdvice};
+use vaultly_core::receipt::{OperationState, Receipt, ReceiptFilter, RetryAdvice, RetryFilter};
 use vaultly_core::vault::RotationExpiry;
 use vaultly_core::{generate, keychain, CallerContext, DeploymentTarget, VaultEngine, VaultError};
 use zeroize::Zeroizing;
@@ -779,6 +779,14 @@ fn project_check(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext)
 }
 
 fn receipt_list(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext) -> ToolResult {
+    // A malformed filter must not silently turn into an unrestricted list.
+    for (name, value) in args.0.as_object().into_iter().flatten() {
+        if value.is_null() || value.as_str() == Some("") {
+            return Err(Failure::invalid(format!(
+                "Argument '{name}' cannot be empty."
+            )));
+        }
+    }
     let owned = |text: Option<&str>| text.map(str::to_string);
     let state = args
         .text("state")?
@@ -793,13 +801,40 @@ fn receipt_list(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext) 
         operation_id: owned(args.text("operationId")?),
         vault: owned(args.text("vault")?),
         target: owned(args.text("targetId")?),
+        caller: owned(args.text("agent")?),
+        operation: owned(args.text("operation")?),
+        retry: args
+            .text("retry")?
+            .map(str::parse::<RetryFilter>)
+            .transpose()
+            .map_err(Failure::invalid)?,
+        since: args.time("from")?,
+        before: args.time("before")?,
+        offset: usize::try_from(args.number("offset")?.unwrap_or(0))
+            .map_err(|_| Failure::invalid("offset is too large."))?,
         state,
-        ..Default::default()
     };
-    let limit = args.number("limit")?.unwrap_or(10).clamp(1, 100) as usize;
-    let log = engine.receipts(ctx, &filter, limit)?;
-    let mut text = if log.entries.is_empty() {
+    if args.flag("summaryOnly")? {
+        if args.0.get("limit").is_some() || args.0.get("offset").is_some() {
+            return Err(Failure::invalid(
+                "Omit limit and offset when summaryOnly is true.",
+            ));
+        }
+        let summary = engine.receipt_summary(ctx, &filter)?;
+        let mut data = json!(summary);
+        // Preserve the existing array contract for clients of receipt_list.
+        data["entries"] = json!([]);
+        return Ok(Reply::new(summary.to_string(), data));
+    }
+    let limit = args.number("limit")?.unwrap_or(10);
+    if !(1..=100).contains(&limit) {
+        return Err(Failure::invalid("limit must be between 1 and 100."));
+    }
+    let log = engine.receipts(ctx, &filter, limit as usize)?;
+    let mut text = if log.total_matches == 0 {
         "No matching operation in the audit log.".to_string()
+    } else if log.entries.is_empty() {
+        format!("No more operations. {} matched.", log.total_matches)
     } else {
         log.entries
             .iter()
@@ -819,6 +854,12 @@ fn receipt_list(engine: &mut VaultEngine, args: &Args<'_>, ctx: &CallerContext) 
             .collect::<Vec<_>>()
             .join("\n")
     };
+    if let Some(next) = log.next_offset {
+        text.push_str(&format!(
+            "\nShowing {}–{next} of {}. Repeat the same filters with offset={next} for the next page.",
+            filter.offset + 1, log.total_matches
+        ));
+    }
     if !log.chain_intact {
         text.push_str("\n⚠ The audit log failed its integrity check; report this to the owner.");
     }

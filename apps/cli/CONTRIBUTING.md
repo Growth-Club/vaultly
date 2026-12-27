@@ -79,6 +79,40 @@ cargo +stable build --locked            # debug
 cargo +stable build --locked --release  # optimized (LTO + strip, see workspace profile)
 ```
 
+### Preparing a clean offline build
+
+Use the same host platform, stable toolchain and Cargo cache for both steps.
+From the repository root, while connected, populate Cargo's source cache for
+the CLI, MCP server and optional self-hosted service. Each workspace has a
+separate lockfile. Repeat this step when either lockfile changes.
+
+```bash
+host=$(rustc +stable --print host-tuple)
+cargo +stable fetch --locked --target "$host" --manifest-path apps/cli/rust/Cargo.toml
+cargo +stable fetch --locked --target "$host" --manifest-path apps/platform/Cargo.toml
+```
+
+Once offline, use `--frozen` to check for missing sources before compiling.
+An empty target directory keeps this check separate from any previous build.
+Cached binaries alone cannot supply missing crate sources. Building both
+workspaces requires Rust 1.99 or newer for the self-hosted service.
+
+```bash
+(
+  set -eu
+  host=$(rustc +stable --print host-tuple)
+  for manifest in apps/cli/rust/Cargo.toml apps/platform/Cargo.toml; do
+    cargo +stable fetch --frozen --target "$host" --manifest-path "$manifest"
+  done
+  output=$(mktemp -d)
+  echo "Native builds in $output"
+  cargo +stable build --frozen --target-dir "$output/cli" \
+    --manifest-path apps/cli/rust/Cargo.toml -p vaultly -p vaultly-mcp
+  cargo +stable build --frozen --target-dir "$output/platform" \
+    --manifest-path apps/platform/Cargo.toml
+)
+```
+
 ## Test
 
 ```bash
