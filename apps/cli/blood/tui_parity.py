@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 
 from cli_parity import assert_private, compare, fresh_store, invoke, isolated, seed_values, verify_audit
@@ -35,6 +36,20 @@ def size(fd, columns, rows):
 def parser_output(exe, home, args, terminal, settings):
     """Attach just one stream to a terminal. Keep stdin closed for public grammar checks."""
     master, slave = pty.openpty()
+    data = bytearray()
+    finished = threading.Event()
+
+    def drain():
+        while True:
+            last = finished.is_set()
+            if select.select([master], [], [], .05)[0]:
+                data.extend(os.read(master, 65536))
+            elif last:
+                return
+
+    # macOS buffers little terminal output, so read while the program writes.
+    reader = threading.Thread(target=drain)
+    reader.start()
     try:
         env = isolated(home)
         del env["NO_COLOR"]
@@ -42,14 +57,15 @@ def parser_output(exe, home, args, terminal, settings):
         run = subprocess.run([*invocation(exe), *args.split()], cwd=home, env=env, input=b"", timeout=30,
                              stdout=slave if terminal == 1 else subprocess.PIPE,
                              stderr=slave if terminal == 2 else subprocess.PIPE)
-        data = bytearray()
-        while select.select([master], [], [], 0)[0]:
-            data.extend(os.read(master, 65536))
+        finished.set()
+        reader.join()
         stdout = bytes(data) if terminal == 1 else run.stdout
         stderr = bytes(data) if terminal == 2 else run.stderr
         assert not list(home.iterdir())
         return run.returncode, stdout, stderr
     finally:
+        finished.set()
+        reader.join()
         os.close(master)
         os.close(slave)
 

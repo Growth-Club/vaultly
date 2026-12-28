@@ -51,11 +51,16 @@ def exercise(args, cli, embedded, env):
     ref = args.reference / "vaultly"
     server = args.reference / "vaultly-mcp"
     tests = args.source / "tests"
+    failed = []
 
     def compare(test, rust, blood, *extra):
         print("Checking", test, flush=True)
-        subprocess.run([sys.executable, "-u", ROOT / f"{test}.py", rust, blood, *extra], cwd=ROOT,
-                       env=env, check=True, timeout=900)
+        try:
+            subprocess.run([sys.executable, "-u", ROOT / f"{test}.py", rust, blood, *extra], cwd=ROOT,
+                           env=env, check=True, timeout=900)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            print("Failed:", error, flush=True)
+            failed.append(f"{test} ({blood.name})")
 
     compare("parity", ref, cli, tests / "snapshot-demo")
     compare("cli_parity", ref, cli)
@@ -72,6 +77,8 @@ def exercise(args, cli, embedded, env):
     if args.phone:
         subprocess.run(["node", REPO / "apps/web/scripts/browser/phone.mjs", tests / "phone-sim"],
                        cwd=ROOT, env=env, check=True, timeout=120)
+    if failed:
+        raise SystemExit("Failed comparisons: " + ", ".join(failed))
 
 
 def main():
@@ -97,7 +104,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vl-test-") as tmp, tempfile.TemporaryDirectory(dir=dest.parent) as stage:
         home = Path(tmp).resolve()
         env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CONFIG_HOME": str(home),
-               "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C", "PYTHONUTF8": "1"}
+               "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C", "PYTHONUTF8": "1",
+               # /tmp is a link on macOS, and the project tests compare resolved paths.
+               "TMPDIR": str(Path(tempfile.gettempdir()).resolve())}
         if "CHROME_BIN" in os.environ:
             env["CHROME_BIN"] = os.environ["CHROME_BIN"]
         dist = Path(stage) / "archive"
