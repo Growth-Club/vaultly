@@ -1,0 +1,40 @@
+namespace vaultly
+
+priv fn identifier(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { continue }
+        if i == 0 || c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn sensitive_name(name: str, windows: bool) -> bool {
+    let n = std.text.ascii_upper_str(name)
+    for exact in ["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "BASHOPTS",
+                  "PROMPT_COMMAND", "PS0", "PS1", "PS2", "PS4", "CDPATH", "GLOBIGNORE", "ZDOTDIR",
+                  "TERMINFO", "NODE_OPTIONS", "NODE_PATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+                  "JDK_JAVA_OPTIONS", "CLASSPATH", "EDITOR", "VISUAL", "PAGER", "MANPAGER", "LESSOPEN",
+                  "LESSCLOSE", "BROWSER", "SSH_ASKPASS", "SUDO_ASKPASS", "TMPDIR"] {
+        if n == exact { return true }
+    }
+    for prefix in ["LD_", "DYLD_", "PYTHON", "PERL5", "PERLLIB", "RUBY", "GIT_", "NPM_CONFIG_",
+                   "YARN_", "BASH_FUNC_", "GCONV_", "MALLOC_"] {
+        if n.starts_with(prefix) { return true }
+    }
+    if windows {
+        for exact in ["COMSPEC", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP",
+                      "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PSMODULEPATH"] {
+            if n == exact { return true }
+        }
+    }
+    false
+}
+
+priv fn check_write_name(name: str, agent: bool) needs { std.sys.Env } fails { Fault } {
+    validate_name(name)?
+    if agent && sensitive_name(name, std.sys.host_is_windows()) {
+        fail denied("'$name' is a security-sensitive environment variable name; agents cannot store it. The owner can add it in human mode.")
+    }
+}

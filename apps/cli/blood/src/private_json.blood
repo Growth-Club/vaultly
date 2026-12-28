@@ -1,0 +1,53 @@
+namespace vaultly
+
+// Format an already validated document in two passes. Reserve the exact
+// result size before filling it, so no copies of protected fields are left
+// behind by buffer growth. JSON string escapes and numbers stay untouched.
+priv fn json_layout(src: [u8], mut out: std.bytes.Bytes, write: bool) -> u64 fails { Invalid } {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    let prior: u8 = 0
+    let n: u64 = 0
+    for b in src {
+        if quoted {
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { quoted = false }
+        } else {
+            if b == 32 || b == 9 || b == 13 || b == 10 { continue }
+            let closing = b == ']' || b == '}'
+            let opened = prior == '[' || prior == '{'
+            if closing { if depth == 0 { fail Invalid {} }; depth -= 1 }
+            if (closing && !opened) || (!closing && opened) || prior == ',' {
+                if write {
+                    out.push_byte(10)
+                    for i in 0..depth { out.push_str("  ") }
+                }
+                n += 1 + 2 * depth
+            } else if prior == ':' { if write { out.push_byte(32) }; n += 1 }
+            if b == '[' || b == '{' { depth += 1; if depth > 128 { fail Invalid {} } }
+            if b == '"' { quoted = true }
+        }
+        if write { out.push_byte(b) }
+        n += 1
+        if n > 1073741824 { fail Invalid {} }
+        prior = b
+    }
+    if depth != 0 || quoted { fail Invalid {} }
+    n
+}
+
+priv fn private_pretty(src: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Invalid } {
+    let scratch = std.bytes.Bytes.new()
+    let cap = json_layout(src, mut scratch, false)?
+    let out = std.bytes.Bytes.with_capacity(cap)
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    if json_layout(src, mut out, true)? != cap { fail Invalid {} }
+    std.crypto.Secret.new(out.into_vec())
+}
+
+test "private pretty printer preserves escaped delimiters and nested empty containers" {
+    let text = "{\"x\":[[],{},1, \"{\\\"\\\\:}\",true, null],\"y\": {\"z\": \"\"}}"
+    let formatted = private_pretty(text)?
+    defer std.crypto.Secret.wipe(move formatted)
+    assert std.bytes.eq(formatted.expose_bytes(), std.json.format_pretty(text)?)
+}

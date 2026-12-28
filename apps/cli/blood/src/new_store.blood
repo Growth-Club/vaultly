@@ -1,0 +1,71 @@
+namespace vaultly
+
+priv fn fresh_config(password: [u8], created: str, minutes: Option<u64>) -> StoreConfig
+    needs { std.sys.Random, Crypto } fails { Fault } {
+    if password.len == 0 { fail fault("wrong_password", "A nonempty master password is required.") }
+    let random = std.sys.Random.bytes(32) catch { _ => fail fault("crypto", "Cannot generate a random salt.") }
+    let salt = hex(random)
+    let kdf = standard_kdf()
+    let key = derive_key(password, salt, kdf.algorithm, kdf.iterations) catch { _ => fail fault("crypto", "Key derivation failed.") }
+    defer std.crypto.Secret.wipe(move key)
+    new_config(salt, key.expose_bytes(), created, minutes) catch { _ => fail fault("crypto", "Cannot authenticate the new vault configuration.") }
+}
+
+priv fn initialize_files(root: str, password: [u8], now: Now)
+    needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let path = config_path(root)
+    if std.sys.Fs.exists(path)? { fail bad_request("Vaultly is already initialized.") }
+    let config = fresh_config(password, iso(now.time), .None)?
+    prepare_store(root)?
+    save_config(root, config, true)?
+}
+
+priv fn idle_setting() -> Option<u64> needs { std.sys.Env } fails { Fault } {
+    let raw = std.sys.Env.var("VAULTLY_AUTO_LOCK_MINUTES") ?? ""
+    if raw.trim().is_empty() { return .None }
+    let amount = std.num.parse_u64(raw.trim()) ?? std.u64.MAX
+    if amount > MAX_AUTO_LOCK {
+        fail denied("VAULTLY_AUTO_LOCK_MINUTES must be a whole number of minutes from 0 (disabled) to $MAX_AUTO_LOCK")
+    }
+    if amount == 0 { .None } else { .Some(amount) }
+}
+
+priv fn starting_policy(now: std.time.Timestamp) -> str {
+    let entry = jobject([("name", jstr("*")), ("allowed_vaults", jstr("*")),
+                         ("allowed_operations", strings(defaults(true))), ("created_at", jstr(iso(now)))])
+    "${format_doc(jobject([("*", entry)]))}\n"
+}
+
+// Share the store lock with Rust and use the separate policy lock as well.
+// This path only creates new stores, never replacing an existing policy.
+priv fn install_new_store(root: str, cfg: StoreConfig, key: [u8], now: std.time.Timestamp)
+    -> bool needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if std.sys.Fs.exists(config_path(root))? { fail bad_request("Vaultly is already initialized.") }
+    prepare_store(root)?
+    let guard = locked_state(fs_join(root, "agent-policy.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let path = fs_join(root, "agent-policy.json")
+    let seal = fs_join(root, POLICY_SEAL_FILE)
+    if std.sys.Fs.exists(path)? {
+        save_config(root, cfg, true)?
+        return false
+    }
+    let raw = starting_policy(now)
+    let mac = owner_mac(key, "agent-policy", raw) catch { _ => fail fault("crypto", "Cannot seal the initial policy.") }
+    publish(path, raw, true)?
+    errdefer remove_durable(path) ?? ()
+    publish(seal, mac, true)?
+    errdefer remove_durable(seal) ?? ()
+    save_config(root, cfg, true)?
+    true
+}
+
+priv fn create_store(root: str, password: [u8], now: std.time.Timestamp)
+    -> bool needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let cfg = fresh_config(password, iso(now), idle_setting()?)?
+    let key = config_key(cfg, password) catch { _ => fail wrong_password() }
+    defer std.crypto.Secret.wipe(move key)
+    let sealed = install_new_store(root, cfg, key.expose_bytes(), now)?
+    audit_simple(root, "INIT", if sealed { "Vault initialized with the agent policy for new stores" } else { "Vault initialized" }, now)?
+    sealed
+}

@@ -1,0 +1,140 @@
+namespace vaultly
+
+// poll(2) accepts pipes and regular files as well as sockets. The connector
+// has to drain earlier responses even while stdin contains a large batch.
+priv fn relay_poll(fd: std.os.Fd, input: bool, output: bool) -> (bool, bool, bool)
+    needs { std.os.Libc } fails { Fault } {
+    let events = std.os.POLLIN
+    if output { events = events | std.os.POLLOUT }
+    let batch = std.os.poll_batch_fd(fd.borrow(), events)
+    if input { batch.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }
+    let n = std.ffi.CNfds.from_u64(if input { 2 } else { 1 })
+    let _ = std.os.Libc.poll(mut batch, n, 500) catch {
+        std.os.Errno { code, .. } => {
+            if code == std.os.EINTR { return (false, false, false) }
+            fail fault("io", "Could not wait for broker traffic.")
+        },
+    }
+    let revents = batch.items[0].revents
+    let readable = (revents & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP)) != 0
+    (input && batch.items[1].revents != 0, readable, (revents & std.os.POLLOUT) != 0)
+}
+
+priv struct Relay {
+    call: Forward
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    request: std.bytes.Bytes
+    response: std.bytes.Bytes
+    oversize: bool = false
+    reading: std.bytes.Bytes
+    consumed: u64 = 0
+    eof: bool = false
+    ended: bool = false
+}
+
+priv fn close_relay(mut relay: Relay) {
+    clear_forward(mut relay.call)
+    std.bytes.Bytes.zeroize(mut relay.tx)
+    std.bytes.Bytes.zeroize(mut relay.request)
+    std.bytes.Bytes.zeroize(mut relay.response)
+    std.bytes.Bytes.zeroize(mut relay.reading)
+}
+
+priv fn next_request(mut relay: Relay) {
+    let data = relay.reading.view_of()
+    let pos = relay.consumed
+    let end = std.bytes.find_byte(data, pos, data.len, 10)
+    let whole = end < data.len || relay.eof
+    if relay.oversize || relay.request.len() + end - pos > MCP_MAX {
+        // Forward oversized messages as bounded pieces. The server meters
+        // and refuses the entire line through its normal protocol path.
+        reserve_private(mut relay.tx, relay.request.len() + end - pos + 1)
+        relay.tx.push_bytes(relay.request.view_of())
+        relay.tx.push_bytes(data[pos..end])
+        if whole { relay.tx.push_byte(10) }
+        relay.oversize = !whole
+        std.bytes.Bytes.zeroize(mut relay.request)
+    } else {
+        reserve_private(mut relay.request, end - pos)
+        relay.request.push_bytes(data[pos..end])
+        if whole {
+            forward_request(mut relay.call, mut relay.tx, relay.request.view_of())
+            std.bytes.Bytes.zeroize(mut relay.request)
+        }
+    }
+    if end < data.len { relay.consumed = end + 1 } else { relay.consumed = end }
+    if relay.consumed >= data.len {
+        std.bytes.Bytes.zeroize(mut relay.reading)
+        relay.consumed = 0
+    }
+}
+
+priv fn relay_receive(fd: std.os.Fd, mut relay: Relay, remote: Providers) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut chunk)
+    let n = std.sys.Net.recv_upto(fd, mut chunk, 65536) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        err => fail err,
+    }
+    if n == 0 {
+        if relay.response.len() != 0 { std.sys.Stdio.write_out(relay.response.view_of())? }
+        return false
+    }
+    let pos: u64 = 0
+    while pos < n {
+        let end = std.bytes.find_byte(chunk.view_of(), pos, n, 10)
+        relay.response.push_bytes(chunk.view_of()[pos..end])
+        if end < n {
+            relay_response(fd, mut relay.call, mut relay.tx, relay.response.view_of(), remote)?
+            std.bytes.Bytes.zeroize(mut relay.response)
+        }
+        pos = end + 1
+    }
+    true
+}
+
+priv fn broker_connect(path: str, remote: Providers) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let fd = broker_dial(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let relay = Relay {
+        call: Forward { original: std.bytes.Bytes.new() }, tx: std.bytes.Bytes.new(),
+        request: std.bytes.Bytes.new(), response: std.bytes.Bytes.new(), reading: std.bytes.Bytes.new()
+    }
+    defer close_relay(mut relay)
+    if Desktop.signals() != 1 { fail fault("io", "Could not install shutdown handlers.") }
+    while Desktop.stopping() == 0 {
+        let free = relay.tx.len() == 0 && relay.call.phase == .None
+        if free && (relay.reading.len() > 0 || (relay.eof && (relay.request.len() > 0 || relay.oversize))) {
+            next_request(mut relay)
+            continue
+        }
+        if free && relay.eof && !relay.ended {
+            std.sys.Net.shutdown_write(fd)?
+            relay.ended = true
+        }
+        let (input, reply, output) = relay_poll(fd, free && !relay.eof, relay.tx.len() != 0)?
+        if reply && !relay_receive(fd, mut relay, remote)? { return 0 }
+        if output && relay.tx.len() > 0 {
+            let n = std.sys.Net.send_from(fd, relay.tx, relay.sent) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                e => fail e,
+            }
+            relay.sent += n
+            if relay.sent >= relay.tx.len() {
+                std.bytes.Bytes.zeroize(mut relay.tx)
+                relay.sent = 0
+            }
+        }
+        if input {
+            let n = std.sys.Stdio.read_in_max(mut relay.reading, 65536)?
+            relay.eof = n == 0
+        }
+    }
+    0
+}

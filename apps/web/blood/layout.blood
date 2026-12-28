@@ -1,0 +1,69 @@
+namespace website
+
+priv const ORIGIN: str = "https://usevaultly.dev"
+priv const THEME: str = r#"try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}"#
+
+priv struct Page {
+    name: str
+    path: str
+    title: str
+    description: str
+}
+
+priv fn head(page: Page, home: Page) -> str {
+    let missing = page.name == "missing"
+    let title = escape(page.title)
+    let desc = escape(page.description)
+    let social_title = if missing { escape(home.title) } else { title.clone() }
+    let social_desc = if missing { escape(home.description) } else { desc.clone() }
+    let out = r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">"#
+    out.push("<script>$THEME</script>")
+    out.push(r#"<link rel="preload" href="/assets/albert-sans.woff2" as="font" crossorigin="" type="font/woff2"><link rel="stylesheet" href="/assets/site.css">"#)
+    out.push("<title>$title</title><meta name=\"description\" content=\"$desc\">")
+    out.push(r#"<meta name="application-name" content="Vaultly"><meta name="category" content="developer tools">"#)
+    if missing { out.push(r#"<meta name="robots" content="noindex">"#) }
+    else {
+        let url = "$ORIGIN${page.path}"
+        out.push("<link rel=\"canonical\" href=\"$url\"><meta property=\"og:url\" content=\"$url\">")
+    }
+    out.push("<meta property=\"og:title\" content=\"$social_title\"><meta property=\"og:description\" content=\"$social_desc\">")
+    out.push(r#"<meta property="og:site_name" content="Vaultly"><meta property="og:locale" content="en_US">"#)
+    out.push("<meta property=\"og:image\" content=\"$ORIGIN/og.png\">")
+    out.push(r#"<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Vaultly: the credential boundary for AI agents"><meta property="og:type" content="website"><meta name="twitter:card" content="summary_large_image">"#)
+    out.push("<meta name=\"twitter:title\" content=\"$social_title\"><meta name=\"twitter:description\" content=\"$social_desc\">")
+    out.push("<meta name=\"twitter:image\" content=\"$ORIGIN/og.png\">")
+    out.push(r#"<link rel="icon" href="/logo.svg"><script type="module" src="/assets/browser.mjs"></script></head>"#)
+    out
+}
+
+priv fn component(name: str, logo: str) -> str fails { Invalid } {
+    if name.starts_with("icon:") { return icon(name[5..])? }
+    if name.starts_with("command:") { return command_named(name)? }
+    match name {
+        "logo" => logo.clone(),
+        "strip" => strip(),
+        "hero" => hero()?,
+        "tools" => tools(),
+        "switch-on" => permission("on"),
+        "switch-off" => permission("off"),
+        "switch-none" => permission("none"),
+        "tile:curve" => tile('1', 2, 0),
+        "tile:lock" => tile('h', 3, 0),
+        "tile:key" => tile('k', 0, 1),
+        "tile:ring" => tile('o', 1, 0),
+        _ => fail Invalid {},
+    }
+}
+
+priv fn render(template: str, logo: str) -> str fails { Invalid } {
+    let parts = template.split("{{")
+    if parts.is_empty() { fail Invalid {} }
+    let text = parts[0].clone()
+    for i in 1..parts.len() {
+        let split: Option<std.text.Pair> = try std.text.split_once(parts[i], "}}")
+        let .Some(slot) = split else { fail Invalid {} }
+        text.push(component(slot.before, logo)?)
+        text.push(slot.after)
+    }
+    text
+}

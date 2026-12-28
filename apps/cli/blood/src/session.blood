@@ -1,0 +1,267 @@
+namespace vaultly
+
+priv const NS_SECOND: u64 = 1000000000
+priv const NS_MINUTE: u64 = 60000000000
+
+priv fn locked() -> Fault { fault("locked", "Vault is locked. Unlock first.") }
+priv fn session_expired() -> Fault { fault("session_expired", "Vault is locked. Session expired. Unlock again.") }
+
+priv fn killed_error() -> Fault {
+    denied("🚨 Killswitch active — the owner has stopped all vault operations. Agents: stop and report this; do not try to re-open the vault. Owner recovery, at a terminal with the master password typed: VAULTLY_HUMAN_MODE=1 vaultly unlock")
+}
+
+priv fn killed(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(fs_join(root, "killswitch"))?
+}
+
+priv fn minute_ns(minutes: u64) -> u64 {
+    if minutes > std.u64.MAX / NS_MINUTE { return std.u64.MAX }
+    minutes * NS_MINUTE
+}
+
+// The hard deadline starts at the first agent unlock. A lock or another
+// keychain unlock never resets that deadline. Activity affects only idle time.
+priv linear struct Session {
+    key: std.crypto.Secret<[u8; 32]>
+    unlocked: bool = false
+    password: std.crypto.Secret<Vec<u8>>
+    started: Option<u64> = .None
+    idle: u64 = 0
+    ttl: u64
+    last: u64 = 0
+}
+
+priv fn empty_secret() -> std.crypto.Secret<Vec<u8>> { std.crypto.Secret.new(Vec.new<u8>()) }
+
+priv fn cleared_key() -> std.crypto.Secret<[u8; 32]> {
+    let empty: [u8; 32] = [0; 32]
+    std.crypto.Secret.from_mut(mut empty)
+}
+
+priv fn new_session(minutes: u64) -> Session {
+    Session { key: cleared_key(), password: empty_secret(), ttl: minute_ns(minutes) }
+}
+
+priv fn close_session(move s: Session) {
+    let Session { key, password, .. } = s
+    std.crypto.Secret.wipe(move key)
+    std.crypto.Secret.wipe(move password)
+}
+
+priv fn clear_session(mut s: Session) {
+    s.unlocked = false
+    std.crypto.Secret.wipe(std.mem.replace(mut s.key, cleared_key()))
+    std.crypto.Secret.wipe(std.mem.replace(mut s.password, empty_secret()))
+    s.idle = 0
+}
+
+priv fn session_key(s: Session) -> [u8] from {s} {
+    if s.unlocked { return s.key.expose_bytes() }
+    ""
+}
+
+priv fn elapsed(tick: u64, start: u64) -> u64 {
+    if tick < start { return 0 }
+    tick - start
+}
+
+priv fn lifetime_over(s: Session, tick: u64) -> bool {
+    if s.started is .Some(start) { return elapsed(tick, start) > s.ttl }
+    false
+}
+
+priv fn remaining(s: Session, tick: u64) -> u64 {
+    if !s.unlocked { return 0 }
+    let .Some(start) = s.started else { return 0 }
+    let age = elapsed(tick, start)
+    if age >= s.ttl { return 0 }
+    let left = s.ttl - age
+    if s.idle > 0 {
+        let quiet = elapsed(tick, s.last)
+        if quiet >= s.idle { return 0 }
+        if s.idle - quiet < left { left = s.idle - quiet }
+    }
+    left / NS_SECOND
+}
+
+priv fn expire(mut s: Session, tick: u64) -> bool {
+    if !s.unlocked { return false }
+    if lifetime_over(s, tick) || (s.idle > 0 && elapsed(tick, s.last) >= s.idle) {
+        clear_session(mut s)
+        return true
+    }
+    false
+}
+
+priv fn install_key(mut s: Session, move key: std.crypto.Secret<[u8; 32]>, password: [u8],
+                    idle: Option<u64>, agent: bool, tick: u64) -> bool {
+    if agent && s.unlocked && s.started.is_some() {
+        std.crypto.Secret.wipe(move key)
+        return false
+    }
+    clear_session(mut s)
+    if !agent || s.started.is_none() { s.started = .Some(tick) }
+    s.last = tick
+    s.idle = minute_ns(idle ?? 0)
+    std.crypto.Secret.wipe(std.mem.replace(mut s.key, move key))
+    s.unlocked = true
+    let copy = std.crypto.Secret.new(password.to_vec())
+    std.crypto.Secret.wipe(std.mem.replace(mut s.password, move copy))
+    true
+}
+
+priv struct DeniedAt {
+    operation: str
+    vault: str
+    tick: u64
+}
+
+priv linear struct Engine {
+    lease: Lease = .None
+    released: bool = false
+    warnings: Vec<str> = []
+    remote: Providers = Providers {}
+    root: str
+    caller: Caller
+    session: Session
+    policy: Policies
+    rate_scope: RateScope = .Store
+    rates: Vec<RateWindow> = []
+    denials: Vec<DeniedAt> = []
+    refused: Vec<DeniedAt> = []
+    suppressed: u64 = 0
+    protocol_suppressed: u64 = 0
+    failure_fields: Vec<(str, std.json.Value)> = []
+    last_receipt: Option<Receipt> = .None
+    receipt_issue: bool = false
+    last_denial: Option<Denial> = .None
+    vault: Option<str> = .None
+    operation: Option<str> = .None
+}
+
+priv fn new_engine(root: str, caller: Caller, minutes: u64, now: std.time.Timestamp) -> Engine {
+    Engine {
+        root: root.clone(), caller: caller.clone(), session: new_session(minutes),
+        policy: Policies { base: baseline(false, 60, now) }
+    }
+}
+
+priv fn close_engine(move e: Engine) needs { std.sys.Fs } {
+    let Engine { session, lease, .. } = e
+    close_lease(move lease)
+    close_session(move session)
+}
+
+priv fn check_kill(mut e: Engine) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if killed(e.root)? {
+        clear_session(mut e.session)
+        e.vault = .None
+        fail killed_error()
+    }
+}
+
+priv fn audit_engine(e: Engine, action: str, detail: str, receipt: Option<std.json.Value>, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.released { fail file_error(e.root) }
+    let entry = AuditEntry {
+        ts: iso(now), action: action.clone(), detail: detail.clone(),
+        caller: if e.caller.agent.is_some() { "agent" } else { "human" },
+        agent: e.caller.agent.clone(), vault: e.vault.clone(), op: e.operation.clone(), receipt: receipt.clone()
+    }
+    let key = session_key(e.session)
+    if key.len > 0 {
+        let cfg: Option<StoreConfig> = try load_config(e.root)
+        if cfg is .Some(config) {
+            if current_key(config, key) { return append_audit(e.root, entry, key, now)? }
+        }
+    }
+    append_audit(e.root, entry, "", now)?
+}
+
+priv fn audit(e: Engine, action: str, detail: str, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    audit_engine(e, action, detail, .None, now)?
+}
+
+// Requests which must be recorded before any side effect use audit()?.
+// Once a provider has acted, keep the real outcome and surface an audit
+// failure separately. Retrying the operation could duplicate the change.
+priv const AUDIT_WARNING: str = "⚠ Vaultly: failed to write audit entry."
+
+priv fn audit_result(mut e: Engine, action: str, detail: str, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } {
+    let wrote: Option<()> = try audit(e, action, detail, now)
+    if wrote.is_none() { e.warnings.push(AUDIT_WARNING.clone()) }
+}
+
+priv fn refresh_policy(mut e: Engine, now: std.time.Timestamp)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.remote.demo is .Some(site) {
+        if fs_join(site.root, "store") != e.root { fail denied("Temporary project scope mismatch.") }
+        e.policy = demo_policy(site, now)
+        return
+    }
+    let p = load_policies(e.root, session_key(e.session), now)?
+    refresh_pauses(mut p, e.root, e.caller, now)
+    e.policy = move p
+}
+
+// Both preparation and activation require the store lock. Charge an agent
+// once, before any recovery, migration or password derivation.
+priv fn prepare_unlock(mut e: Engine, password: [u8], now: std.time.Timestamp, tick: u64) -> StoreConfig
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let agent = e.caller.agent.is_some()
+    if agent {
+        check_kill(mut e)?
+        refresh_policy(mut e, now)?
+        charge_agent(mut e, Now { time: now, tick })?
+        if lifetime_over(e.session, tick) { fail session_expired() }
+    }
+    for issue in recover_pending(e.root, password, now, false)? { e.warnings.push(issue.clone()) }
+    let cfg = load_config(e.root)?
+    if cfg.version < STORE_VERSION {
+        let _ = rewrite_files(mut e, password, password, .Migrate, now)?
+        cfg = load_config(e.root)?
+    }
+    cfg
+}
+
+priv fn finish_unlock(mut e: Engine, password: [u8], now: std.time.Timestamp, tick: u64,
+                      idle: Option<u64>, move key: std.crypto.Secret<[u8; 32]>)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let agent = e.caller.agent.is_some()
+    let installed = install_key(mut e.session, move key, password, idle, agent, tick)
+    errdefer clear_session(mut e.session)
+    if agent { check_kill(mut e)? }
+    if !installed { return }
+    let s = open_store(e.root, session_key(e.session))?
+    verify_files(s, session_key(e.session))?
+    refresh_policy(mut e, now)?
+    e.vault = .None
+    audit(e, "UNLOCK", "Vault unlocked", now)?
+}
+
+priv fn unlock_session(mut e: Engine, password: [u8], now: std.time.Timestamp, tick: u64)
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let cfg = prepare_unlock(mut e, password, now, tick)?
+    let key = config_key(cfg, password) catch { Invalid {} => fail wrong_password() }
+    finish_unlock(mut e, password, now, tick, cfg.autoLockMinutes, move key)?
+}
+
+priv fn lock_session(mut e: Engine, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    clear_session(mut e.session)
+    e.vault = .None
+    audit(e, "LOCK", "Vault locked", now)?
+}
+
+priv fn require_store(mut e: Engine) -> Store needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if !e.session.unlocked { fail locked() }
+    open_store(e.root, session_key(e.session)) catch {
+        Fault { code, message } => {
+            if code == "stale_key" { clear_session(mut e.session) }
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+}

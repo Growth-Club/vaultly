@@ -1,0 +1,56 @@
+namespace vaultly
+
+// Keep this separate from approved target scripts. It is unreachable from
+// the MCP dispatcher and requires the owner's freshly typed unlock.
+priv fn cli_owner_run(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() || !owner_present(cmd) { fail denied("Owner required.") }
+    let args = opts(cmd, "command")
+    let .Some(command) = args.try_remove(0) else { fail usage_error("Usage: vaultly run <vault> <command> [args...]") }
+    let vault = arg(cmd, "vault_name")
+    gate(mut e, "run", vault, now.time, now.tick)?
+    let s = require_store(mut e)?
+    if load_file(s, .Vault, vault)?.is_none() { fail missing_vault(vault) }
+    let m = material(mut e, vault, cf_keys(), now)?
+    defer clear_material(move m)
+    let allow = selected_keys(cmd)
+    let selected: Vec<str> = []
+    let skipped: Vec<str> = []
+    for row in m.index {
+        if allow is .Some(names) { if !has_name(names, row.name) { continue } }
+        if withheld(row.name, allow.is_some()) is .Some(reason) {
+            if allow.is_none() { skipped.push("${row.name} ($reason)") }
+            continue
+        }
+        selected.push(row.name.clone())
+    }
+    selected.sort()
+    skipped.sort()
+    if !skipped.is_empty() {
+        e.warnings.push("⚠ Not injecting ${skipped.len()} key(s): ${std.text.join(skipped, ", ")}. Name a key with --keys to inject it anyway.")
+    }
+    if selected.is_empty() { fail vault_empty(vault) }
+    check_expiry(m, selected, now)?
+    let set = store_patterns(mut e, .Output)?
+    defer clear_patterns(move set)
+    let env = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut env)
+    inject_variables(m, selected, mut env, mut set)?
+    let display = scrub_output(set, command)
+    let names = std.text.join(selected, ",")
+    audit(e, "RUN", "vault=$vault program=\"$display\" args=${args.len()} secrets=[$names]", now.time)?
+    let chain = checked_program(mut e, command, now)?
+    let timeout = opt_num(cmd, "timeout") ?? SCRIPT_TIMEOUT
+    let dir = arg(cmd, "cwd")
+    pause_transaction(mut e)?
+    let result = launch(e.remote, chain, args, env.view_of(), dir, "", timeout, set) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, scrub_output(set, message)) },
+    }
+    resume_transaction(mut e)?
+    if result.scrubbed { audit(e, "SCRUB", "Scrubbed secret values from output of: $display", std.sys.Clock.wall())? }
+    let out = result.stdout.clone()
+    let err = "ℹ Injected: ${std.text.join(selected, ", ")}\n${result.stderr}"
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    if !err.ends_with("\n") { err.push("\n") }
+    Output { out, err, code: if result.code >= 0 && result.code <= 255 { result.code.to_u8() } else { 1 } }
+}

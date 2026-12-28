@@ -1,5 +1,8 @@
 # Vaultly master progress
 
+> This record predates the Blood port. For the current source layout, build
+> commands and release checks, see the [Blood workspace guide](docs/engineering/15-blood-port.md).
+
 Working record of the product, engineering and research pass of 20 to 23 December 2026. It
 is written so that another engineer or agent can continue without the conversation. The
 details are in [`docs/engineering/`](docs/engineering/); start with

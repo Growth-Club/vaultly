@@ -1,0 +1,86 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct ActivityEvent {
+    id: str
+    ts: i64
+    label: str
+}
+
+@derive(std.Json)
+priv struct ListedEvent {
+    id: u64
+    ts: i64
+    label: str
+}
+
+priv fn event_field(name: str, max: u64) -> str {
+    if name.is_empty() { return "(invalid name)" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !alphanumeric(c) && c != '-' && c != '_' && c != '.' && c != '@' { return "(invalid name)" }
+    }
+    if name.len() > max { return "${name[..max]}..." }
+    name.clone()
+}
+
+// Only the receipt id, completion time and a bounded label cross this
+// boundary. Never include details, URLs, provider IDs, arguments or notes.
+priv fn activity_event(caller: str, r: Receipt) -> Option<ActivityEvent> {
+    let id = r.operationId
+    if !id.starts_with("op_") || id.len() != 19 || !has_name(states(), r.state) { return .None }
+    for i in 3..19 { if (try nibble(id.byte(i))) is .Err(_) { return .None } }
+    let .Some(ended) = parse_instant(r.finishedAt) else { return .None }
+    let label = "${event_field(caller, 52)}: ${event_field(r.operation, 24)}"
+    if r.target is .Some(target) { label.push(" ${event_field(target, 52)}") }
+    label.push(" in ${event_field(r.vault, 52)}: ${r.state}")
+    if r.errorCode is .Some(code) { label.push(" [${event_field(code, 24)}]") }
+    .Some(ActivityEvent { id: id.clone(), ts: ended.seconds, label })
+}
+
+priv fn pending_activity(lines: Vec<str>, last: Option<str>, set: PatternSet) -> Vec<ActivityEvent> fails { Fault } {
+    let events: Vec<ActivityEvent> = []
+    for line in lines {
+        if !line.contains("\"receipt\"") { continue }
+        let entry = json_value(line)
+        let .Some(receipt) = entry.get_view("receipt") else { continue }
+        let record = std.json.decode<Receipt>(receipt.encode()) catch { std.json.Bad { .. } => continue }
+        if last == .Some(record.operationId.clone()) { events = []; continue }
+        let caller = get_text(entry, "agent") ?? "owner"
+        if activity_event(caller, record) is .Some(event) { events.push(event) }
+    }
+    for event in events {
+        if scrub_output(set, event.label) != event.label {
+            fail denied("The name of an agent, a vault or a target contains a stored value, so nothing was sent. To see which: vaultly receipts show ${event.id}")
+        }
+    }
+    events
+}
+
+priv fn event_batch(events: Vec<ActivityEvent>, start: u64, end: u64) -> str {
+    let items: Vec<std.json.Value> = []
+    for i in start..end { items.push(json_value(std.json.encode(events[i]))) }
+    format_doc(jobject([("events", values_json(items))]), false)
+}
+
+priv fn platform_confirmed(answer: std.json.Value, count: u64) -> u64 fails { Fault } {
+    let unreadable = fault("cli", "The Platform's answer could not be read.")
+    let .Some(known) = number(answer, "known") else { fail unreadable }
+    let .Some(recorded) = number(answer, "recorded") else { fail unreadable }
+    if known > count || recorded != count - known { fail fault("cli", "The Platform did not confirm every event.") }
+    known
+}
+
+priv fn event_preview(events: Vec<ActivityEvent>, base: str, quiet: bool) -> Output {
+    let out = ""
+    let place = if base.is_empty() { "a Platform" } else { base.clone() }
+    if !quiet { out.push("`vaultly platform send` would send ${events.len()} event(s) to $place, with your token and nothing else:\n\n") }
+    let start: u64 = 0
+    while start < events.len() {
+        let end = if events.len() - start > 100 { start + 100 } else { events.len() }
+        let data = event_batch(events, start, end)
+        out.push("POST $PLATFORM_RECEIPTS\n${data.replace("},{", "},\n{")}\n")
+        start = end
+    }
+    Output { out }
+}

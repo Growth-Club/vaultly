@@ -1,0 +1,189 @@
+namespace vaultly
+
+@derive(std.Json, Eq)
+priv struct Approval {
+    id: str
+    agent: str
+    scope: Scope
+    @std.Json(omit_empty)
+    reason: Option<str> = .None
+    requestedAt: str
+    status: str
+    @std.Json(omit_empty)
+    mode: Option<str> = .None
+    @std.Json(omit_empty)
+    decidedAt: Option<str> = .None
+    expiresAt: str
+    @std.Json(omit_empty)
+    note: Option<str> = .None
+    @std.Json(omit_empty)
+    usedBy: Option<str> = .None
+    @std.Json(omit_empty)
+    usedAt: Option<str> = .None
+    @std.Json(omit_empty)
+    mac: Option<str> = .None
+    @std.Json(omit_empty)
+    signature: Option<PhoneSignature> = .None
+}
+
+@derive(std.Json)
+priv struct ApprovalFile {
+    version: u32 = 1
+    records: Vec<Approval>
+}
+
+priv fn approval_status(record: Approval, now: std.time.Timestamp) -> str {
+    if record.status == "pending" || record.status == "approved" {
+        let .Some(end) = parse_instant(record.expiresAt) else { return "expired" }
+        if !before(instant(now), end) { return "expired" }
+    }
+    record.status.clone()
+}
+
+priv fn approval_open(record: Approval, now: std.time.Timestamp) -> bool {
+    let status = approval_status(record, now)
+    status == "pending" || status == "approved"
+}
+
+// The signed representation has a fixed field order. Scope parameters
+// are a sorted map. Absent mode and decision time are explicit nulls here.
+priv fn approval_signed(r: Approval) -> str {
+    let out = "{\"v\":1,\"id\":${std.json.encode(r.id)},\"agent\":${std.json.encode(r.agent)}"
+    out.push(",\"scope\":${std.json.encode(r.scope)},\"mode\":${std.json.encode(r.mode)}")
+    out.push(",\"decided_at\":${std.json.encode(r.decidedAt)},\"expires_at\":${std.json.encode(r.expiresAt)}}")
+    out
+}
+
+priv fn request_fingerprint(r: Approval) -> str {
+    let obj = std.json.Value.parse(std.json.encode(r.scope)) ?? .Null
+    let canonical_scope = canonical(obj, false) ?? "null"
+    hex(std.crypto.sha256("[${std.json.encode(r.id)},${std.json.encode(r.agent)},$canonical_scope]"))
+}
+
+priv fn phone_challenge(r: Approval) -> [u8; 32] {
+    std.crypto.sha256("vaultly/approval-on-a-phone/v1/${approval_signed(r)}")
+}
+
+priv fn approval_signed_by(r: Approval, phones: Vec<Phone>) -> bool needs { Crypto } {
+    let .Some(by) = r.signature else { return false }
+    for phone in phones {
+        if phone.id == by.phone { return (try check_assertion(phone, phone_challenge(r), by.assertion)).is_ok() }
+    }
+    false
+}
+
+priv fn approval_refusal(r: Approval, agent: str, scope: Scope, key: [u8], phones: Vec<Phone>, now: std.time.Timestamp)
+    -> Option<str> needs { Crypto } {
+    let status = approval_status(r, now)
+    if status == "expired" { return .Some("expired at ${r.expiresAt}") }
+    if status != "approved" { return .Some("is $status") }
+    let sealed = key.len == 32 && valid_owner_mac(key, "operation-approval", approval_signed(r), r.mac ?? "")
+    if !sealed && !approval_signed_by(r, phones) { return .Some("was not signed by this vault's owner") }
+    if r.agent != agent { return .Some("belongs to agent '${r.agent}'") }
+    let diff = differences(r.scope, scope, r.mode == .Some("until"))
+    if diff.is_empty() { return .None }
+    let why = std.text.join(diff, "; ")
+    .Some("does not match: $why")
+}
+
+priv fn approval_fields(doc: std.json.Value) -> bool {
+    if !fields_valid(doc, ["version", "records"]) || number(doc, "version") != .Some(1) { return false }
+    let .List { items } = doc.get("records") ?? .Null else { return false }
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        if !fields_valid(entry, ["id", "agent", "scope", "reason", "requestedAt", "status", "mode", "decidedAt",
+                                 "expiresAt", "note", "usedBy", "usedAt", "mac", "signature"]) { return false }
+        if !fields_valid(entry.get("scope") ?? .Null, ["operation", "vault", "target", "params"]) { return false }
+        if entry.get_view("signature") is .Some(sig) {
+            if sig.is_null() { continue }
+            if !fields_valid(sig, ["phone", "assertion"]) ||
+               !fields_valid(sig.get("assertion") ?? .Null, ["credentialId", "clientData", "authenticatorData", "signature"]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn load_approvals(root: str) -> Vec<Approval> needs { VaultFiles } fails { Fault, std.sys.IoError } {
+    let path = fs_join(root, "approvals.json")
+    let .Some(raw) = controlled_file(path)? else { return [] }
+    let doc = strict_json(raw, "approvals file '$path'")?
+    let error = fault("config_corrupt", "Config file is corrupt: approvals file '$path' is invalid")
+    if !approval_fields(doc) { fail error }
+    let file = std.json.decode<ApprovalFile>(raw) catch { std.json.Bad { .. } => fail error }
+    let ids = std.Set.new<str>()
+    for i in 0..file.records.len() {
+        let row = file.records[i]
+        if !ids.insert(row.id.clone()) || !has_name(["pending", "approved", "denied", "cancelled", "used", "revoked", "expired"], row.status) {
+            fail error
+        }
+        if row.mode is .Some(mode) { if mode != "once" && mode != "until" { fail error } }
+        if (try validate_scope(row.scope)).is_err() { fail error }
+        if row.scope.params is .Some(obj) {
+            let sorted = std.json.object()
+            for name in keys_of(obj) { sorted.push(name, obj.get(name) ?? .Null) }
+            file.records[i].scope.params = if obj.len() == 0 { .None } else { .Some(sorted.finish()) }
+        }
+    }
+    file.records
+}
+
+priv fn save_approvals(root: str, rows: Vec<Approval>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let data = pretty(std.json.encode(ApprovalFile { records: rows.clone() })) catch {
+        std.json.Bad { .. } => fail bad_request("invalid approval record")
+    }
+    publish(fs_join(root, "approvals.json"), data, false)?
+}
+
+priv fn unknown_approval(id: str) -> Fault { bad_request("no approval request with id '$id'") }
+
+priv fn approval_position(rows: Vec<Approval>, id: str) -> u64 fails { Fault } {
+    for i in 0..rows.len() { if rows[i].id == id { return i } }
+    fail unknown_approval(id)
+}
+
+priv fn prune_requests(records: Vec<Approval>, now: std.time.Timestamp) -> Vec<Approval> {
+    let retained: Vec<Approval> = []
+    let cutoff = instant(now)
+    cutoff.seconds -= 30 * 86400
+    let finished: u64 = 0
+    let i = records.len()
+    while i > 0 {
+        i -= 1
+        let row = records[i]
+        if !approval_open(row, now) {
+            let .Some(start) = parse_instant(row.requestedAt) else { continue }
+            if !before(cutoff, start) || finished >= 200 { continue }
+            finished += 1
+        }
+        retained.push(row.clone())
+    }
+    retained.reverse()
+    retained
+}
+
+priv fn add_request(root: str, agent: str, scope: Scope, reason: Option<str>, now: std.time.Timestamp)
+    -> (Approval, bool) needs { VaultFiles, std.os.Libc, std.sys.Random } fails { Fault, std.sys.IoError } {
+    validate_scope(scope)?
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = prune_requests(load_approvals(root)?, now)
+    let count: u64 = 0
+    for row in rows {
+        if row.agent != agent || approval_status(row, now) != "pending" { continue }
+        if row.scope == scope { return (row.clone(), false) }
+        count += 1
+    }
+    if count >= 20 {
+        fail rate_error("agent '$agent' already has $count open approval requests; cancel some or wait for the owner")
+    }
+    let record = Approval {
+        id: new_id("apr")?, agent: agent.clone(), scope: scope.clone(),
+        reason: clean_note(reason ?? ""), requestedAt: iso(now), status: "pending",
+        expiresAt: ttl_expiry(now, 86400)?
+    }
+    rows.push(record.clone())
+    save_approvals(root, rows)?
+    (record, true)
+}

@@ -32,26 +32,26 @@ touches() {
   printf '%s\n' "$changed" | grep -qE "$1"
 }
 
-# The CLI's tests also read the documents, the workflows and the website.
-if touches '^(apps/cli/|apps/web/src/|\.github/|docs/|[^/]+\.md$)'; then
-  (
-    cd apps/cli/rust
-    cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
-    cargo +stable test --locked --workspace --quiet
-    cargo +stable test --locked -p vaultly --features test-hooks --quiet
-  )
+# Cross-runtime comparisons with the pinned reference run in Blood parity CI.
+if touches '^(apps/|packages/|scripts/blood/|\.github/|\.githooks/|workspace\.blood$|package\.lock$)'; then
+  blood check --frozen
+  blood lint --frozen
+  blood test --frozen --release
 fi
-if touches '^apps/platform/'; then
+if touches '^(apps/cli/|scripts/blood/|\.github/|docs/|[^/]+\.md$)'; then
+  python3 scripts/blood/test_cli_version.py
+  python3 apps/cli/blood/sync_phone.py --check
+fi
+if touches '^(apps/platform/|packages/(db|wire|wasm)/|workspace\.blood$|package\.lock$)'; then
   (
     cd apps/platform
-    cargo +stable clippy --locked --all-targets -- -D warnings
-    cargo +stable test --locked --quiet
+    npm run --silent typecheck
     npm run --silent test:worker
   )
 fi
-if touches '^packages/db/'; then
-  (cd packages/db && npm run --silent check && npm test --silent)
+if touches '^(packages/db/|workspace\.blood$|package\.lock$)'; then
+  (cd packages/db && npm run --silent check && npm run --silent check:registry && npm test --silent)
 fi
-if touches '^apps/web/'; then
-  (cd apps/web && npm run --silent lint -- --max-warnings 0 && npx --no-install tsc --noEmit)
+if touches '^(apps/web/|packages/wasm/|workspace\.blood$|package\.lock$)'; then
+  (cd apps/web && npm run --silent lint)
 fi

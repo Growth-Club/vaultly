@@ -1,0 +1,83 @@
+namespace vaultly
+
+priv fn characters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() { out.push(read_scalar(text, mut at)) }
+    out
+}
+
+// A saved wildcard position allows backtracking without a recursive call
+// per input character. A single star cannot cross a directory boundary.
+priv fn pattern_part(pattern: str, text: str) -> bool {
+    let p = characters(pattern)
+    let s = characters(text)
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = p.len()
+    let cursor: u64 = 0
+    while j < s.len() {
+        if i < p.len() && p[i] == '*' { star = i; i += 1; cursor = j }
+        else if i < p.len() && (p[i] == '?' || p[i] == s[j]) { i += 1; j += 1 }
+        else if star != p.len() { i = star + 1; cursor += 1; j = cursor }
+        else { return false }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+priv fn matches_path(pattern: str, path: str) -> bool {
+    let p: Vec<str> = []
+    for word in std.text.split(pattern, "/") {
+        if word != "." && !word.is_empty() { p.push(word.clone()) }
+    }
+    let s = std.text.split(path, "/")
+    let i: u64 = 0
+    let j: u64 = 0
+    let star = p.len()
+    let cursor: u64 = 0
+    while j < s.len() {
+        if i < p.len() && p[i] == "**" { star = i; i += 1; cursor = j }
+        else if i < p.len() && pattern_part(p[i], s[j]) { i += 1; j += 1 }
+        else if star != p.len() { i = star + 1; cursor += 1; j = cursor }
+        else { return false }
+    }
+    while i < p.len() && p[i] == "**" { i += 1 }
+    i == p.len()
+}
+
+priv struct MigrationListing {
+    files: Vec<str> = []
+    unclassified: Vec<str> = []
+}
+
+priv fn walk_migrations(root: str, dir: str, prefix: str, depth: u64, pattern: str, mut out: MigrationListing)
+    needs { std.sys.Fs } fails { Fault } {
+    if depth > 8 { fail denied("migrations directory '$root' is nested too deeply") }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail denied("cannot list local migrations '$dir': I/O error") }
+    for entry in entries {
+        let rel = "$prefix${entry.name}"
+        if entry.kind == .Dir {
+            walk_migrations(root, fs_join(dir, entry.name), "$rel/", depth + 1, pattern, mut out)?
+        } else if entry.kind == .File || entry.kind == .Symlink {
+            if matches_path(pattern, rel) { out.files.push(rel) }
+            else if std.text.ascii_lower_str(rel).ends_with(".sql") { out.unclassified.push(rel) }
+        }
+    }
+}
+
+priv fn migration_files(dir: str, pattern: Option<str>) -> MigrationListing needs { std.sys.Fs } fails { Fault } {
+    let select = (pattern ?? "").trim()
+    let listing = MigrationListing {}
+    walk_migrations(dir, dir, "", 0, if select.is_empty() { "*.sql" } else { select }, mut listing)?
+    listing.files.sort()
+    listing.unclassified.sort()
+    listing
+}
+
+priv fn pending_migrations(files: Vec<str>, applied: Vec<str>) -> Vec<str> {
+    let pending: Vec<str> = []
+    for name in files { if !has_name(applied, name) { pending.push(name.clone()) } }
+    pending.sort()
+    pending
+}

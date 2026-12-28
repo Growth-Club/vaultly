@@ -1,0 +1,52 @@
+namespace vaultly
+
+priv fn worker_failed(e: Engine, t: Target, detail: str) -> Fault
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    audit(e, "DEPLOY", "target=${t.id} provider=worker status=failed reason=post_deploy_mismatch mismatches=[$detail]", std.sys.Clock.wall())?
+    denied("Worker deployment for target '${t.id}' failed post-deploy verification: $detail. The deploy script ran; the owner should review the live Worker and the repository's deploy script and Wrangler config.")
+}
+
+priv fn worker_config(t: Target, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    verify_config(t)?
+    wrangler(path)?
+}
+
+priv fn verify_worker(mut e: Engine, op: Operation, t: Target, started: Now) -> (str, Vec<str>)
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let .Some(path) = t.config_path else {
+        return ("not_checked", ["the target has no pinned Wrangler config to compare the live Worker with; re-adopt it with `vaultly target adopt`"])
+    }
+    let config = worker_config(t, path) catch {
+        Fault { message, .. } => {
+            let reason = "the pinned Wrangler config changed or became unreadable during the deploy ($message)"
+            fail worker_failed(e, t, reason)?
+        },
+    }
+    let routes = declared_routes(config)
+    let result = compare_worker(mut e, op, t, config, routes, started)
+    if !result.mismatches.is_empty() { fail worker_failed(e, t, std.text.join(result.mismatches, "; "))? }
+    let complete = result.unverified.is_empty()
+    let status = if complete { "verified" } else { "partial" }
+    let details = std.text.join(result.unverified, "; ")
+    audit(e, "DEPLOY_VERIFY", "target=${t.id} provider=worker status=$status routes=${routes.len()} unverified=[$details]", std.sys.Clock.wall())?
+    (if complete { "confirmed" } else { "partial" }, result.unverified)
+}
+
+priv fn deploy_worker(mut e: Engine, mut op: Operation, original: Target, dir: str) -> Deployment
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    spend(mut e, mut op, clock_now())?
+    let t = original.clone()
+    if bootstrap_storage(mut e, mut op, t)? is .Some(digest) { t.config_digest = .Some(digest) }
+    let allowed = cf_auth_names(mut e, t, false, clock_now())?
+    let started = clock_now()
+    if t.worker_package_deploy {
+        verify_package(e, t)?
+        let scripts = std.text.join(resolved_scripts(dir, "deploy") ?? [], ",")
+        audit_result(mut e, "DEPLOY_SCRIPTS", "target=${t.id} npm=[$scripts]", started.time)
+    }
+    let run = run_script(mut e, mut op, t, "deploy", dir, allowed, "DEPLOY_RUN", 1800000)?
+    if run.code != 0 { fail command_failed("Worker deployment for target '${t.id}'", run) }
+    let (verification, unverified) = verify_worker(mut e, op, t, started)?
+    audit_result(mut e, "DEPLOY", "target=${t.id} provider=worker status=success verification=$verification", std.sys.Clock.wall())
+    Deployment { target: t.id.clone(), provider: "worker", verification, unverified }
+}

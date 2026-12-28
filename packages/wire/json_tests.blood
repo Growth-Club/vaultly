@@ -1,0 +1,11 @@
+namespace wire
+
+test "distinguish invalid surrogates, pairs and literal escapes" {
+    assert valid_unicode(r#""\ud83d\ude02""#)
+    assert valid_unicode(r#""\\ud800""#)
+    assert valid_unicode(r#""�""#)
+    assert !valid_unicode(r#""\uD800""#)
+    assert !valid_unicode(r#""\uDC00""#)
+    assert !valid_unicode(r#""\uD800\u0021""#)
+    assert !valid_unicode(r#""\\\uD800""#)
+}

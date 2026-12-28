@@ -1,0 +1,47 @@
+namespace vaultly
+
+test "JSON string escapes are decoded without allocating a value string" {
+    let plain = decode_secret(r#"test\"\\\/\b\f\t\n\r\u00e9\ud83c\udf0d"#)?
+    defer std.crypto.Secret.wipe(move plain)
+    let expected: Vec<u8> = ['t', 'e', 's', 't', 34, 92, 47, 8, 12, 9, 10, 13, 195, 169, 240, 159, 140, 141]
+    assert std.bytes.eq(plain.expose_bytes(), expected)
+    let encoded = make_entry(plain.expose_bytes(), Dates {})?
+    defer std.crypto.Secret.wipe(move encoded)
+    let recovered = secret_at(std.json.Cursor.new(encoded.expose_bytes()))?
+    defer std.crypto.Secret.wipe(move recovered)
+    assert std.bytes.eq(recovered.expose_bytes(), plain.expose_bytes())
+}
+
+test "time zones, fractions, leap years and carry-forward expiry" {
+    let t = std.time.parse_rfc3339("2026-01-01T01:00:00.200Z")?
+    assert iso(t) == "2026-01-01T01:00:00.200Z"
+    assert ttl_expiry(t, 60)? == "2026-01-01T01:01:00.200Z"
+    assert normalize_expiry(" 2030-01-01T00:00:00.001999+01:00 ")? == "2029-12-31T23:00:00.001Z"
+    assert normalize_expiry("9999-12-31T23:59:59Z")? == "9999-12-31T23:59:59.000Z"
+    assert normalize_expiry("2000-02-29T23:59:59.010Z")? == "2000-02-29T23:59:59.010Z"
+    assert parse_instant("2100-02-29T00:00:00Z").is_none()
+    assert parse_instant("2026-02-30T00:00:00Z").is_none()
+    assert parse_instant("2030-01-01").is_none()
+    let data = Dates {
+        updated: "2020-05-05T09:02:30.555Z", expires: .Some("2020-05-06T09:02:30.123Z"),
+    }
+    assert carried_expiry("demo/x", data, t)? == .Some("2026-01-02T00:59:59.768Z")
+    data.expires = .Some(data.updated.clone())
+    assert (try carried_expiry("demo/x", data, t)).is_err()
+    data.expires = .Some("unknown")
+    assert (try carried_expiry("demo/x", data, t)).is_err()
+    assert earlier_expiry(.Some("bad"), .Some("2030-01-01T00:00:00Z")) == .Some("bad")
+    assert earlier_expiry(.Some("2030-01-01T00:00:00Z"), .Some("bad")) == .Some("bad")
+}
+
+test "raw entry ranges preserve escapes and order with surrounding whitespace" {
+    let src = r#" { "Z": [1, 2] ,  "Q\u0058" : {"n":1} , "A" : "text"  } "#
+    let doc = amend_object(src, "M", "false")?
+    defer std.crypto.Secret.wipe(move doc)
+    assert std.bytes.eq(doc.expose_bytes(), r#"{"A":"text","M":false,"QX":{"n":1},"Z":[1, 2]}"#)
+    let removed = amend_object(doc.expose_bytes(), "QX", "")?
+    defer std.crypto.Secret.wipe(move removed)
+    assert std.bytes.eq(removed.expose_bytes(), r#"{"A":"text","M":false,"Z":[1, 2]}"#)
+    let duplicate: Option<Vec<NamedChunk>> = try index_object(r#"{"A":0,"\u0041":1}"#)
+    assert duplicate.is_none()
+}

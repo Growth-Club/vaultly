@@ -1,0 +1,19 @@
+name: Blood web build tools
+description: Prepare an isolated Blood SDK, LLVM and Binaryen on an Ubuntu 26.04 build runner
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y llvm-21 clang-21 lld-21 binaryen
+        python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
+        echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+        echo "$RUNNER_TEMP/sdk" >> "$GITHUB_PATH"
+        echo "BLOOD_CC=/usr/lib/llvm-21/bin/clang" >> "$GITHUB_ENV"
+        echo "BLOOD_WASM_LD=/usr/lib/llvm-21/bin/wasm-ld" >> "$GITHUB_ENV"
+    - shell: bash
+      run: |
+        blood pkg fetch
+        git diff --exit-code -- package.lock
+        blood pkg fetch --frozen

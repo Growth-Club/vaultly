@@ -1,0 +1,186 @@
+namespace vaultly
+
+priv const BENCH_NO_PROGRAM: str = "Pass `--vaultly` to run the program checks."
+
+priv fn bench_secret() -> std.crypto.Secret<Vec<u8>> needs { std.sys.Random } fails { Fault } {
+    generate(52, false) catch { _ => fail fault("bench", "Could not create synthetic data.") }
+}
+
+// All program invocations replace the environment, use an isolated HOME and
+// pass only fresh benchmark data. The OS credential store stays disabled.
+priv fn bench_program(path: str, home: str, args: Vec<str>, password: [u8]) -> std.sys.Command {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.cwd = home.clone()
+    let env: Vec<str> = ["HOME=$home", "VAULTLY_DIR=${fs_join(home, "store")}", "NO_COLOR=1"]
+    if password.len > 0 {
+        let generated = std.text.from_utf8_slice(password) ?? ""
+        env.push("VAULTLY_MASTER_PASSWORD=$generated")
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = NS_MINUTE
+    cmd
+}
+
+priv linear struct BenchClient {
+    child: std.sys.IoChild
+    id: u64 = 0
+    stateless: bool = false
+}
+
+priv fn bench_abort(move c: BenchClient) needs { std.sys.Process } {
+    let BenchClient { child, .. } = c
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn bench_connect(path: str, home: str, args: Vec<str>, password: [u8]) -> BenchClient
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = bench_program(path, home, args, password)
+    cmd.timeout_ns = NS_MINUTE * 30
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    BenchClient { child: move child }
+}
+
+priv fn bench_close(mut c: BenchClient) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    c.child.close_stdin()
+    match c.child.wait_within(NS_SECOND * 10)? {
+        .Some(.Code { code }) => "$code",
+        .Some(.Signal { .. }) => "killed",
+        _ => "still running",
+    }
+}
+
+priv fn bench_send(mut c: BenchClient, method: str, params: std.json.Value) fails { std.sys.IoError } {
+    c.id += 1
+    let args = params.clone()
+    if c.stateless {
+        let meta = jobject([(MCP_META_VERSION, jstr(MCP_STATELESS)), (MCP_META_CLIENT, jobject([]))])
+        args = changed_field(args, "_meta", .Some(meta))
+    }
+    let message = jobject([("jsonrpc", jstr("2.0")), ("id", jnum(c.id)), ("method", jstr(method)), ("params", args)])
+    c.child.write_all("${message.encode()}\n")?
+}
+
+priv fn bench_answer(mut c: BenchClient) -> std.json.Value fails { Fault, std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut line)
+    loop {
+        let n = c.child.read_stdout_within(mut line, NS_MINUTE)?
+        if n == 0 || line.len() > 128 * 1024 * 1024 { fail fault("bench", "Incomplete MCP response.") }
+        if line.view_of()[line.len() - 1] == 10 { break }
+    }
+    let value = json_value(std.text.from_utf8_slice(line.view_of()) ?? "")
+    if number(value, "id") != .Some(c.id) { fail fault("bench", "Unexpected MCP response identifier.") }
+    value
+}
+
+priv fn bench_rpc(mut c: BenchClient, method: str, params: std.json.Value) -> std.json.Value
+    fails { Fault, std.sys.IoError } {
+    bench_send(mut c, method, params)?
+    bench_answer(mut c)?
+}
+
+priv fn bench_hello(mut c: BenchClient, version: str = MCP_LATEST) -> str fails { Fault, std.sys.IoError } {
+    if version == MCP_STATELESS {
+        c.stateless = true
+        let response = bench_rpc(mut c, "server/discover", jobject([]))?
+        let result = response.get("result") ?? .Null
+        for v in response_items(result.get("supportedVersions") ?? .Null) {
+            if v.as_str() == .Some(version.clone()) { return version.clone() }
+        }
+        return "unsupported"
+    }
+    let info = jobject([("name", jstr("vaultly-bench")), ("version", jstr("0"))])
+    let params = jobject([("protocolVersion", jstr(version)), ("capabilities", jobject([])), ("clientInfo", info)])
+    let response = bench_rpc(mut c, "initialize", params)?
+    c.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    field(response.get("result") ?? .Null, "protocolVersion").clone()
+}
+
+priv fn bench_params(name: str, args: std.json.Value) -> std.json.Value {
+    jobject([("name", jstr(name)), ("arguments", args.clone())])
+}
+
+priv fn bench_tool(mut c: BenchClient, name: str, args: std.json.Value) -> std.json.Value
+    fails { Fault, std.sys.IoError } {
+    let response = bench_rpc(mut c, "tools/call", bench_params(name, args))?
+    response.get("result") ?? .Null
+}
+
+priv fn bench_result(result: std.json.Value) -> str {
+    if result is .Null { return "no result" }
+    if flag(result, "isError") { return get_text(result, "code") ?? "no code" }
+    "ok"
+}
+
+priv fn bench_outcome(mut c: BenchClient, name: str, args: std.json.Value) -> str fails { Fault, std.sys.IoError } {
+    bench_result(bench_tool(mut c, name, args)?)
+}
+
+priv fn bench_app() -> std.json.Value { jobject([("vaultName", jstr("app"))]) }
+
+priv fn bench_seed(home: str, password: [u8], secret: [u8])
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env, VaultFiles, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let now = clock_now()
+    let root = fs_join(home, "store")
+    let e = new_engine(root, Caller { agent: .Some(BENCH_AGENT) }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    initialize_files(root, password, now)?
+    unlock_session(mut e, password, now.time, now.tick)?
+    let _ = write_credential(mut e, "app", "DATABASE_URL", secret, Mutation {}, now)?
+}
+
+priv fn bench_startup(setup: BenchSetup) -> Scenario
+    needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, VaultFiles, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B01", title: "Time to the first useful agent operation",
+        fixture: "Start in an empty home, initialize a temporary store with the storage engine, write one generated credential, then connect an MCP client to list key names."
+    }
+    let .Some(path) = setup.vaultly else { bench_note(mut s, BENCH_NO_PROGRAM); return s }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-startup")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let home = temp.path()
+    let start = std.sys.Clock.now()
+    let demo = std.sys.Process.run_status(bench_program(path, home, ["demo"], ""))?
+    measure(mut s, "`vaultly demo`, which needs no setup", bench_ms(start) / 1000.0, "s")
+    bench_ok(mut s, "The demo runs in an empty home directory", demo.status is .Code { code: 0 })
+    expect(mut s, "Files the demo leaves behind", "0", "${std.sys.Fs.list(home)?.len()}")
+    let password = bench_secret()?
+    defer std.crypto.Secret.wipe(move password)
+    let secret = bench_secret()?
+    defer std.crypto.Secret.wipe(move secret)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    absorb(mut private, secret.expose_bytes())
+    absorb(mut private, password.expose_bytes())
+    let t = std.sys.Clock.now()
+    bench_seed(home, password.expose_bytes(), secret.expose_bytes())?
+    let elapsed = bench_ms(t)
+    let root = fs_join(home, "store")
+    bench_ok(mut s, "Vault initialized", std.sys.Fs.exists(config_path(root))?)
+    bench_ok(mut s, "Credential written", std.sys.Fs.exists(kind_path(root, .Vault, "app")?)?)
+    let log = read_text(audit_path(root, 0))?
+    expect(mut s, "Password or value in audit log", "false", "${artifact_contains(private, log)}")
+    let entry = std.sys.Process.run_status(bench_program(path, home, ["mcp", "install", "--client", "claude-code"], ""))?
+    bench_ok(mut s, "`vaultly mcp install` names the program", entry.status is .Code { code: 0 } && entry.stdout.contains("\"command\""))
+    let begin = std.sys.Clock.now()
+    let client = bench_connect(path, home, ["mcp"], password.expose_bytes())?
+    defer bench_abort(move client)
+    let agreed = bench_hello(mut client)?
+    let keys = bench_tool(mut client, "vault_keys", bench_app())?
+    let agent = bench_ms(begin)
+    bench_ok(mut s, "The agent sees the name", keys.encode().contains("DATABASE_URL"))
+    expect(mut s, "The agent sees the value", "false", "${artifact_contains(private, keys.encode())}")
+    bench_ok(mut s, "The MCP session initialized and exited normally", agreed == MCP_LATEST && bench_close(mut client)? == "0")
+    measure(mut s, "Accounts or services needed", 0.0)
+    measure(mut s, "Programs to install", 1.0)
+    measure(mut s, "Size of the program", std.sys.Fs.lstat(path)?.len.to_f64() / 1e6, "MB")
+    measure(mut s, "Running time of store initialization and write", elapsed, "ms")
+    measure(mut s, "From starting the server to the first answer", agent, "ms")
+    bench_note(mut s, "This benchmark does not exercise the owner's terminal prompts or OS credential store. The MCP child receives a disposable password in an isolated environment.")
+    s
+}

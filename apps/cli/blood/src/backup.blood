@@ -1,0 +1,119 @@
+namespace vaultly
+
+priv struct SavedVault {
+    name: str
+    file: VaultFile
+}
+
+priv struct Backup {
+    config: Option<StoreConfig> = .None
+    vaults: Vec<SavedVault> = []
+    created: Option<str> = .None
+}
+
+priv struct BackupSummary {
+    name: str
+    keys: u64
+}
+
+priv fn backup_error(reason: str) -> Fault { fault("backup_conflict", "Backup does not match this store: $reason") }
+
+priv fn backup_checksum(config: std.json.Value, vaults: std.json.Value, v2: bool) -> str fails { Fault } {
+    let data = if v2 { jobject([("config", config.clone()), ("vaults", vaults.clone())]) } else { vaults.clone() }
+    let text = canonical(data, false) catch { _ => fail backup_error("Invalid backup data.") }
+    hex(std.crypto.sha256(text))
+}
+
+priv fn backup_snapshot(s: Store, key: [u8], at: std.time.Timestamp) -> std.json.Value
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    verify_files(s, key)?
+    let obj = std.json.object()
+    for name in file_names(s.root, .Vault)? {
+        let .Some(file) = load_file(s, .Vault, name)? else { fail corrupt_file(name) }
+        obj.push(name, json_value(std.json.encode(file)))
+    }
+    let vaults = obj.finish()
+    let config = json_value(std.json.encode(s.config))
+    let checksum = backup_checksum(config, vaults, true)?
+    jobject([("version", jnum(1)), ("createdAt", jstr(iso(at))), ("checksum", jstr(checksum)),
+             ("checksumVersion", jnum(2)), ("config", config), ("vaults", vaults)])
+}
+
+priv fn hex_field(s: str) -> bool {
+    for i in 0..s.len() { if (try nibble(s.byte(i))).is_err() { return false } }
+    true
+}
+
+priv fn valid_file_encoding(file: VaultFile) -> bool {
+    if file.version == 0 || file.version > STORE_VERSION || file.iv.len() != 32 || file.authTag.len() != 32 ||
+       file.data.len() % 2 != 0 { return false }
+    hex_field(file.iv) && hex_field(file.authTag) && hex_field(file.data)
+}
+
+priv fn parse_backup(raw: str) -> Backup fails { Fault } {
+    let doc = std.json.Value.parse(raw) catch { _ => fail fault("cli", "Backup is not valid JSON.") }
+    if !wire.valid_unicode(raw) { fail fault("cli", "Backup is not valid JSON.") }
+    let vaults = doc.get("vaults") ?? .Null
+    if !vaults.is_object() { fail fault("cli", "Backup has no 'vaults' object.") }
+    let config = doc.get("config") ?? .Null
+    if get_text(doc, "checksum") is .Some(expected) {
+        if expected != backup_checksum(config, vaults, number(doc, "checksumVersion") == .Some(2))? {
+            fail fault("cli", "Backup checksum mismatch — refusing to restore.")
+        }
+    }
+    let result = Backup { created: get_text(doc, "createdAt") }
+    if doc.get_view("config").is_some() {
+        let cfg = std.json.decode<StoreConfig>(config.encode()) catch { _ => fail fault("cli", "Invalid backup config.") }
+        check_settings(cfg) catch { _ => fail fault("cli", "Unsupported backup configuration.") }
+        result.config = .Some(cfg)
+    }
+    let seen = std.Set.new<str>()
+    for name in keys_of(vaults) {
+        let safe = safe_name(name)?
+        if !seen.insert(safe.clone()) { fail backup_error("duplicate sanitized destination name") }
+        let value = vaults.get(name) ?? .Null
+        let file = std.json.decode<VaultFile>(value.encode()) catch { _ => fail corrupt_file(safe) }
+        if !valid_file_encoding(file) { fail corrupt_file(safe) }
+        result.vaults.push(SavedVault { name: safe, file })
+    }
+    result.vaults.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+priv fn missing_from_backup(root: str, backup: Backup) -> Vec<str>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let saved = std.Set.new<str>()
+    for v in backup.vaults { let _ = saved.insert(v.name.clone()) }
+    let removed: Vec<str> = []
+    for name in file_names(root, .Vault)? {
+        if !saved.contains(name) { removed.push(name.clone()) }
+    }
+    removed
+}
+
+priv fn check_backup(backup: Backup, key: [u8], version: u32, foreign: bool) -> Vec<BackupSummary>
+    needs { Crypto } fails { Fault } {
+    let records: Vec<Record> = []
+    if backup.config is .Some(cfg) {
+        records = records_for(cfg, key) catch { _ => fail backup_error("the backup's config was altered") }
+    }
+    let summary: Vec<BackupSummary> = []
+    for item in backup.vaults {
+        let file = item.file
+        let name = item.name
+        if find_record(records, record_name(.Vault, name)) is .Some(i) {
+            if !check_generation(records[i], file.generation ?? 0) { fail backup_error("the backup was altered") }
+        }
+        if (try aad(file, .Vault, name, version)).is_err() { fail corrupt_file(name) }
+        let bytes = decrypt_file(key, .Vault, name, version, file) catch {
+            _ => {
+                let whose = if foreign { "the backup's" } else { "this store's" }
+                fail backup_error("vault '$name' does not decrypt with $whose key")
+            },
+        }
+        defer std.crypto.Secret.wipe(move bytes)
+        let items = entry_ranges(name, bytes.expose_bytes())?
+        summary.push(BackupSummary { name: name.clone(), keys: items.len() })
+    }
+    summary
+}

@@ -1,0 +1,149 @@
+namespace vaultly
+
+priv struct Caller {
+    // Construct the owner case only after the human terminal check.
+    agent: Option<str>
+}
+
+priv fn cli_agent() -> Caller { Caller { agent: .Some(CLI_AGENT) } }
+
+@derive(Copy, Eq)
+priv enum Layer { Owner, Environment, Unsigned }
+
+priv struct Restrictions {
+    kind: Layer
+    entries: Vec<AgentPolicy>
+}
+
+priv struct Policies {
+    base: AgentPolicy
+    entries: Vec<AgentPolicy> = []
+    layers: Vec<Restrictions> = []
+    disabled: Option<str> = .None
+    paused: Option<str> = .None
+    warnings: Vec<str> = []
+    status: str = "absent"
+}
+
+priv fn policy_index(entries: Vec<AgentPolicy>, name: str) -> Option<u64> {
+    for i in 0..entries.len() { if entries[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn applicable(entries: Vec<AgentPolicy>, name: str) -> Option<u64> {
+    if policy_index(entries, name) is .Some(pos) { return .Some(pos) }
+    policy_index(entries, "*")
+}
+
+priv fn effective(p: Policies, agent: str) -> AgentPolicy {
+    if applicable(p.entries, agent) is .Some(pos) { return p.entries[pos].clone() }
+    p.base.clone()
+}
+
+priv fn policy_summaries(p: Policies) -> Vec<std.json.Value> {
+    let rows = p.entries.clone()
+    if policy_index(rows, "*").is_none() { rows.push(p.base.clone()) }
+    rows.sort_by { a, b => a.name.cmp(b.name) }
+    let result: Vec<std.json.Value> = []
+    for row in rows { result.push(policy_json(row)) }
+    result
+}
+
+priv fn read_entry(mut entries: Vec<AgentPolicy>, mut warnings: Vec<str>, name: str, value: std.json.Value,
+                   limit: u64, at: std.time.Timestamp, sealed: bool) fails { Invalid } {
+    if policy_index(entries, name).is_some() { fail Invalid {} }
+    if name != "*" && value.get_view("allowed_vaults").is_none() {
+        warnings.push("agent-policy entry '$name' does not state allowed_vaults, so it gets no vaults (only its per-vault grants apply). Add \"allowed_vaults\": [\"<vault>\", ...] (or \"*\") and run: VAULTLY_HUMAN_MODE=1 vaultly policy seal")
+    }
+    entries.push(read_agent(name, value, limit, at, sealed)?)
+}
+
+priv fn parse_policies(raw: str, limit: u64, at: std.time.Timestamp, sealed: bool)
+    -> (Vec<AgentPolicy>, Vec<str>) fails { Invalid } {
+    if !wire.valid_unicode(raw) { fail Invalid {} }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail Invalid {} }
+    let _ = canonical(doc, false)?
+    let entries: Vec<AgentPolicy> = []
+    let warnings: Vec<str> = []
+    if doc is .List { items } {
+        for i in 0..items.len() {
+            let value = items.get(i)
+            read_entry(mut entries, mut warnings, require_text(value, "name")?, value, limit, at, sealed)?
+        }
+    } else if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            read_entry(mut entries, mut warnings, keys.get(i), values.get(i), limit, at, sealed)?
+        }
+    } else { fail Invalid {} }
+    (entries, warnings)
+}
+
+priv fn owner_policies(mut p: Policies, path: str, raw: str, mac: Option<str>, key: [u8],
+                       now: std.time.Timestamp) needs { Crypto } fails { Fault } {
+    let sealed = false
+    if mac is .Some(signature) {
+        if key.len > 0 {
+            if !valid_owner_mac(key, "agent-policy", raw, signature) {
+                fail denied("the seal of '$path' does not match its contents (edited outside `vaultly policy`, or sealed for another vault store)")
+            }
+            sealed = true
+        }
+    }
+    let (entries, warnings) = parse_policies(raw, p.base.limit, now, sealed) catch {
+        Invalid {} => fail fault("config_corrupt", "Config file is corrupt: policy file '$path' is invalid")
+    }
+    p.warnings = warnings
+    if sealed {
+        p.status = "sealed"
+        p.entries = entries
+    } else {
+        p.status = if mac.is_some() { "pending" } else { "unsealed" }
+        if mac.is_none() {
+            p.warnings.push("agent-policy.json is not sealed, so it can only narrow the built-in default agent policy (its grants are ignored). The owner must run: VAULTLY_HUMAN_MODE=1 vaultly policy seal")
+        }
+        p.layers.push(Restrictions { kind: .Unsigned, entries })
+    }
+}
+
+priv fn policy_file(mut p: Policies, path: str, key: [u8], now: std.time.Timestamp)
+    needs { VaultFiles, Crypto } fails { std.sys.IoError, Fault } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail e,
+    }
+    verify_controlled_file(path, info)?
+    let raw = read_text(path)?
+    let mac_path = "$path.mac"
+    let mac: Option<str> = if std.sys.Fs.exists(mac_path)? { .Some(read_text(mac_path, 4096)?) } else { .None }
+    owner_policies(mut p, path, raw, mac, key, now)?
+}
+
+priv fn default_limit() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("VAULTLY_MAX_OPS_PER_MINUTE") ?? ""
+    let n = std.num.parse_u64(raw.trim()) ?? 60
+    if n == 0 || n > 60 { 60 } else { n }
+}
+
+priv fn load_policies(root: str, key: [u8], now: std.time.Timestamp)
+    -> Policies needs { std.sys.Env, VaultFiles, Crypto } fails { std.sys.IoError, Fault } {
+    let p = Policies { base: baseline(false, default_limit(), now) }
+    let env = (std.sys.Env.var("VAULTLY_AGENT_POLICY") ?? "").trim()
+    if !env.is_empty() {
+        let raw = read_text(env)?
+        let (entries, _) = parse_policies(raw, p.base.limit, now, false) catch {
+            Invalid {} => fail fault("config_corrupt", "Config file is corrupt: policy file '$env' is invalid")
+        }
+        p.layers.push(Restrictions { kind: .Environment, entries })
+    }
+    let path = fs_join(root, "agent-policy.json")
+    let reason: Option<str> = .None
+    policy_file(mut p, path, key, now) catch {
+        Fault { message, .. } => { reason = .Some(message) },
+        std.sys.IoError { .. } => { reason = .Some("'$path' could not be read") },
+    }
+    if reason is .Some(why) {
+        p.status = "invalid"
+        p.disabled = .Some("🚫 Agent operations are disabled: $why. The owner must fix the file and run: VAULTLY_HUMAN_MODE=1 vaultly policy seal")
+    }
+    p
+}

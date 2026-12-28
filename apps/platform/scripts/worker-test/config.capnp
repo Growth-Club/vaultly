@@ -28,6 +28,7 @@ const test :Workerd.Config = (
       modules = [
         (name = "test.mjs", esModule = embed "test.mjs"),
         (name = "migrations.sql", text = embed "migrations.sql"),
+        (name = "target/blood/worker.wasm", wasm = embed "worker.wasm"), # blood
         (name = "cloudflare/worker.js", esModule = embed "cloudflare/worker.js"),
         (name = "cloudflare/registry.js", esModule = embed "cloudflare/registry.js"), # unbundled
         (name = "package.json", json = embed "package.json") # unbundled

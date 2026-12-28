@@ -1,0 +1,96 @@
+namespace vaultly
+
+priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn jbool(b: bool) -> std.json.Value { .Bool { value: b } }
+priv fn jnum(n: u64) -> std.json.Value { std.json.Value.parse("$n") ?? .Null }
+
+priv fn jobject(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let obj = std.json.object()
+    for pair in fields {
+        let (name, value) = pair
+        obj.push(name, value)
+    }
+    obj.finish()
+}
+
+priv fn changed_field(obj: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { out.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    if replacement is .Some(v) { out.push(name, v) }
+    out.finish()
+}
+
+priv fn strings(values: Vec<str>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(values)) ?? .Null
+}
+
+priv fn get_text(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(item) = obj.get_view(key) else { return .None }
+    item.as_str()
+}
+
+priv fn number(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(item) = obj.get_view(key) else { return .None }
+    item.as_u64()
+}
+
+priv fn has_name(names: Vec<str>, key: str) -> bool {
+    for name in names { if name == key { return true } }
+    false
+}
+
+priv fn keys_of(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if obj is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(keys.get(i).clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn fields_valid(obj: std.json.Value, allowed: Vec<str>) -> bool {
+    if !obj.is_object() { return false }
+    let names = keys_of(obj)
+    for i in 0..names.len() {
+        if !has_name(allowed, names[i]) || (i > 0 && names[i] == names[i - 1]) { return false }
+    }
+    true
+}
+
+priv fn require_text(obj: std.json.Value, name: str) -> str fails { Invalid } {
+    let .Some(s) = get_text(obj, name) else { fail Invalid {} }
+    s
+}
+
+priv fn maybe_text(obj: std.json.Value, name: str) -> Option<str> fails { Invalid } {
+    let .Some(value) = obj.get_view(name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(s) = value.as_str() else { fail Invalid {} }
+    .Some(s)
+}
+
+priv fn maybe_bool(obj: std.json.Value, name: str, fallback: bool) -> bool fails { Invalid } {
+    let .Some(value) = obj.get_view(name) else { return fallback }
+    let .Some(b) = value.as_bool() else { fail Invalid {} }
+    b
+}
+
+priv fn to_strings(value: std.json.Value) -> Vec<str> fails { Invalid } {
+    let .List { items } = value else { fail Invalid {} }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Some(s) = items.get(i).as_str() else { fail Invalid {} }
+        out.push(s)
+    }
+    out
+}
+
+priv fn maybe_strings(obj: std.json.Value, name: str) -> Option<Vec<str>> fails { Invalid } {
+    let .Some(value) = obj.get_view(name) else { return .None }
+    if value.is_null() { return .None }
+    .Some(to_strings(value)?)
+}

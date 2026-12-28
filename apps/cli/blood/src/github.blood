@@ -1,0 +1,136 @@
+namespace vaultly
+
+priv fn trimmed_range(raw: [u8], from: u64, until: u64, quotes: bool) -> Chunk {
+    let lo = from
+    let hi = until
+    while lo < hi {
+        let b = raw[lo]
+        if b > 32 && (!quotes || (b != 39 && b != 34)) { break }
+        lo += 1
+    }
+    while hi > lo {
+        let b = raw[hi - 1]
+        if b > 32 && (!quotes || (b != 39 && b != 34)) { break }
+        hi -= 1
+    }
+    Chunk { start: lo, end: hi }
+}
+
+// Only inspect the routing options. A gh hosts file can also contain its
+// own login, so neither decode it into a text object nor log its contents.
+priv fn gh_route(data: [u8], hosts: bool) fails { Fault } {
+    let i: u64 = 0
+    let socket = "http_unix_socket:"
+    while i < data.len {
+        let end = std.bytes.find_byte(data, i, data.len, 10)
+        let range = trimmed_range(data, i, end, false)
+        let root = range.start == i
+        i = end + 1
+        let line = data[range.start..range.end]
+        if line.len == 0 || line[0] == '#' { continue }
+        if line.len >= socket.len() && std.bytes.eq(line[..socket.len()], socket) {
+            let value = trimmed_range(line, socket.len(), line.len, true)
+            if value.end > value.start { fail denied("refusing GitHub sync: the gh config sets http_unix_socket") }
+        }
+        if hosts && root && line[line.len - 1] == ':' {
+            let name = trimmed_range(line, 0, line.len - 1, true)
+            let host = line[name.start..name.end]
+            if !std.bytes.eq(host, "github.com") {
+                let label = std.text.from_utf8_lossy(host)
+                if !ascii_name(label, 255, ".-_") { fail denied("refusing GitHub sync: the gh config authenticates a non-default host") }
+                fail denied("refusing GitHub sync: the gh config authenticates a non-default host '$label'")
+            }
+        }
+    }
+}
+
+priv fn gh_environment(mut env: std.bytes.Bytes, e: Engine)
+    needs { std.sys.Fs, std.sys.Env, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_none() {
+        if std.sys.Env.var("HOME") is .Some(home) { child_variable(mut env, "HOME", home)? }
+        return
+    }
+    let root: Option<str> = if e.remote.loopback_port.is_some() || e.remote.demo.is_some() { .Some(fs_join(e.root, ".owner-home")) }
+               else { system_path(1, "") }
+    let .Some(home) = root else { fail denied("cannot resolve the owner's home directory for gh") }
+    let path = if Desktop.host() == 3 { "AppData\\Roaming\\GitHub CLI" } else { ".config/gh" }
+    let dir = fs_join(home, path)
+    for file in ["config.yml", "hosts.yml"] {
+        let source = fs_join(dir, file)
+        if !std.sys.Fs.exists(source)? { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(source, 8388608)?
+        defer std.bytes.Bytes.zeroize(mut data)
+        gh_route(data.view_of(), file == "hosts.yml")?
+    }
+    child_variable(mut env, "HOME", home)?
+    child_variable(mut env, "GH_CONFIG_DIR", dir)?
+}
+
+priv fn sync_github(mut e: Engine, mut op: Operation, repo: str, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let vault = op.scope.vault.clone()
+    let key = param(op.scope, "key") ?? ""
+    let name = param(op.scope, "name") ?? ""
+    let env = param(op.scope, "environment") ?? "-"
+    let m = material(mut e, vault, [key.clone()], now)?
+    defer clear_material(move m)
+    let value = credential(m, key)?
+    defer std.crypto.Secret.wipe(move value)
+    if value.expose_bytes().len == 0 { fail bad_request("source credential is empty") }
+    let subject = "vault=$vault key=$key repo=$repo env=$env secret=$name"
+    spend(mut e, mut op, clock_now())?
+    audit(e, "GITHUB_SYNC", subject, std.sys.Clock.wall())?
+    let args: Vec<str> = ["secret", "set", name.clone(), "--repo", repo.clone()]
+    if param(op.scope, "environment").is_some() { args.push("--env"); args.push(env.clone()) }
+    let variables = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut variables)
+    gh_environment(mut variables, e)?
+    let chain = checked_program(mut e, "gh", clock_now())?
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    absorb(mut set, value.expose_bytes())
+    check_kill(mut e)?
+    op.provider_change = true
+    let result = launch(e.remote, chain, args, variables.view_of(), "", value.expose_bytes(), 120000, set) catch {
+        Fault { code, message } => {
+            audit_result(mut e, "GITHUB_SYNC_RESULT", "$subject status=error (failed to start)", std.sys.Clock.wall())
+            fail Fault { code, message }
+        },
+    }
+    let status = if result.code == 0 { "success" } else { "failed" }
+    audit_result(mut e, "GITHUB_SYNC_RESULT", "$subject status=$status exit=${result.code}", std.sys.Clock.wall())
+    if result.scrubbed { audit_result(mut e, "SCRUB", "Scrubbed secret values from GitHub sync output", std.sys.Clock.wall()) }
+    if result.code != 0 { fail command_failed("GitHub secret sync to '$repo/$name' (env $env)", result) }
+    "Synced '$key' from vault '$vault' to GitHub secret '$repo/$name' (env $env, value never shown)"
+}
+
+priv fn github_sync(mut e: Engine, source: CredentialRef, repo: str, name: str, env: Option<str>, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let scope = github_scope(source, repo, name, env)?
+    let op = begin_operation(mut e, scope, false, now)?
+    let status = sync_github(mut e, mut op, repo, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            fail Fault { code, message }
+        },
+        std.sys.IoError { .. } => {
+            fail_operation(mut e, op, "io", clock_now())
+            fail io_fault()
+        },
+    }
+    finish_operation(mut e, op, Outcome { verification: .Some("accepted") }, clock_now())
+    status
+}
+
+priv fn github_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let vault = required(args, "sourceVault")?
+    let key = required(args, "sourceKey")?
+    let repo = required(args, "repo")?
+    let name = required(args, "secretName")?
+    let env = arg_text(args, "environment")?
+    copied_reply(github_sync(mut e, credential_ref(vault, key), repo, name, env, now)?, "github:$repo", name, env)
+}

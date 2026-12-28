@@ -1,0 +1,113 @@
+namespace vaultly
+
+priv fn target_log(t: Target) -> str {
+    "target=${t.id} provider=${provider_label(t.provider)} vault=${t.vault} project=${t.project} account=${t.account_id}"
+}
+
+priv fn cli_register_target(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { std.sys.Fs, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let provider = arg(cmd, "provider")
+    if !has_name(["worker", "pages"], provider) { fail fault("cli", "Provider must be pages or worker") }
+    let path = canonical_path(arg(cmd, "project_dir"))?
+    let t = Target { id: arg(cmd, "id"), provider, vault: arg(cmd, "vault"), account_id: arg(cmd, "account_id"),
+                     project: arg(cmd, "project"), project_dir: path.clone(), build_command: arg(cmd, "build_command"),
+                     output_dir: arg(cmd, "output_dir"), branch: opt(cmd, "branch"), pinned_files: package_pins(path) ?? [],
+                     publish_source_maps: .Some(arg(cmd, "source_maps") == "publish"), created_at: iso(now.time) }
+    validate_target(t)?
+    if resolve_account(mut e, t.vault, now)? != url_encode(t.account_id) {
+        fail fault("cli", "Vault account ID does not match target account ID")
+    }
+    let detail = target_log(t)
+    audit(e, "TARGET_ADD_REQUEST", detail, now.time)?
+    let rows: Vec<Target> = []
+    let replaced = false
+    for row in load_targets(e.root)? {
+        if row.id == t.id { replaced = true } else { rows.push(row.clone()) }
+    }
+    rows.push(t.clone())
+    save_targets(e.root, rows)?
+    audit(e, "TARGET_ADD", "$detail replaced=$replaced", now.time)?
+    print_out("✓ Registered deployment target '${t.id}'")
+}
+
+priv fn cli_remove_target(e: Engine, id: str, now: Now) -> Output
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    audit(e, "TARGET_REMOVE_REQUEST", "target=$id", now.time)?
+    let rows: Vec<Target> = []
+    let removed: Option<Target> = .None
+    for t in load_targets(e.root)? {
+        if t.id == id { removed = .Some(t.clone()) } else { rows.push(t.clone()) }
+    }
+    let .Some(old) = removed else { return print_error("Target '$id' not found") }
+    save_targets(e.root, rows)?
+    audit(e, "TARGET_REMOVE", target_log(old), now.time)?
+    print_out("✓ Removed deployment target '$id'")
+}
+
+priv fn source_maps_choice(e: Engine, id: str, choice: bool, now: Now) -> Target
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Only the owner (human mode) can change whether a target publishes source maps") }
+    let detail = "target=$id publish_source_maps=$choice"
+    audit(e, "TARGET_SOURCE_MAPS", detail, now.time)?
+    let rows = load_targets(e.root)?
+    for i in 0..rows.len() {
+        if rows[i].id == id {
+            if rows[i].publish_source_maps != .Some(choice) {
+                rows[i].publish_source_maps = .Some(choice)
+                save_targets(e.root, rows)?
+            }
+            return rows[i].clone()
+        }
+    }
+    audit(e, "TARGET_SOURCE_MAPS_FAILED", "$detail error=target was not found", now.time)?
+    fail denied("Deployment target '$id' was not found")
+}
+
+priv fn pin_after_adoption(e: Engine, cmd: Cli, now: Now) -> str
+    needs { Desktop, std.sys.Fs, std.os.Libc, Crypto } {
+    let warning = "Pin later with: VAULTLY_HUMAN_MODE=1 vaultly target pin"
+    let report = pin_programs(e, ["npm", "npx"], now) catch {
+        Fault { message, .. } => return "⚠ Could not pin npm/npx: $message. $warning\n",
+        std.sys.IoError { .. } => return "⚠ Could not pin npm/npx: I/O error. $warning\n",
+    }
+    let text = ""
+    if !has(cmd, "json") && !has(cmd, "quiet") {
+        for pin in report.pins { text.push("  pinned ${pin.command} -> ${pin.path} (sha256 ${pin.sha256[..16]})\n") }
+    }
+    text
+}
+
+priv fn cli_adopt(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } {
+    let path = arg(cmd, "config")
+    let netlify = (fs_name(path) ?? "") == "netlify.toml"
+    let vault = if netlify { arg(cmd, "vault") } else { cf_vault(arg(cmd, "vault")) }
+    let create = has(cmd, "create")
+    let t = try {
+        let registered = adopt_target(mut e, vault, path, create, now)?
+        if opt(cmd, "source_maps") is .Some(choice) {
+            source_maps_choice(e, registered.id, choice == "publish", now)?
+        } else { registered }
+    } catch {
+        Fault { message, .. } => return adoption_error(e, cmd, message),
+        std.sys.IoError { .. } => return adoption_error(e, cmd, io_fault().message),
+    }
+    let err = if !netlify && e.caller.agent.is_none() { pin_after_adoption(e, cmd, now) } else { "" }
+    if cli_machine(e, cmd) {
+        let result = print_doc(jobject([("status", jstr("adopted")), ("target", target_json(t))]), false)
+        result.err = err
+        return result
+    }
+    let status = if create { "Adopted (provisioning)" } else { "Adopted" }
+    let label = match t.provider { "netlify" => "Netlify site", "pages" => "Pages project", _ => "Worker" }
+    Output { out: "✓ $status target '${t.id}' for $label '${t.project}'\n", err }
+}
+
+priv fn adoption_error(e: Engine, cmd: Cli, message: str) -> Output {
+    if !cli_machine(e, cmd) { return print_error(message) }
+    let result = print_doc(jobject([("status", jstr("error")), ("error", jstr(message))]), false)
+    result.code = 1
+    result
+}

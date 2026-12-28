@@ -1,0 +1,216 @@
+namespace vaultly
+
+// Output from a subprocess needs partial and whitespace-normalized matches.
+// For MCP a partial or low-entropy match would turn redaction into an oracle.
+// Build artifacts are binary, and have their own minimum length.
+@derive(Copy, Eq)
+priv enum PatternMode { Output, Mcp, Artifact }
+
+priv const ORIGINAL: u8 = 1
+priv const STRIPPED: u8 = 2
+priv const DECODED: u8 = 4
+priv const INNER: u8 = 8
+
+@derive(Copy)
+priv struct Pattern {
+    start: u64
+    length: u64
+    // One-based index of the first matching suffix for a split pattern.
+    suffix: u64
+    flags: u8
+    next: u64
+}
+
+@derive(Copy)
+priv struct Ending {
+    row: u64
+    start: u64
+    length: u64
+    next: u64
+    multiple: bool = false
+}
+
+// A single arena owns all bytes, including encoded forms, and is wiped on
+// replacement and disposal. The index stores only positions in this arena.
+priv linear struct PatternSet {
+    mode: PatternMode
+    arena: std.bytes.Bytes
+    rows: Vec<Pattern> = []
+    buckets: Vec<u64>
+    endings: Vec<Ending> = []
+    suffixes: Vec<u64> = []
+    short: u64 = 0
+    blocked: u8 = 0
+    ucd: Option<CanonicalData> = .None
+    failed: bool = false
+}
+
+priv fn buckets(count: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(count)
+    for _ in 0..count { out.push(0) }
+    out
+}
+
+priv fn patterns(mode: PatternMode) -> PatternSet {
+    PatternSet { mode, arena: std.bytes.Bytes.new(), buckets: buckets(128) }
+}
+
+priv fn clear_patterns(move set: PatternSet) {
+    let PatternSet { arena, .. } = set
+    std.bytes.Bytes.zeroize(mut arena)
+}
+
+priv fn reserve_private(mut bytes: std.bytes.Bytes, extra: u64) {
+    let need = bytes.len() + extra
+    if bytes.cap() >= need { return }
+    let cap = bytes.cap() * 2 + 256
+    if need > cap { cap = need }
+    let next = std.bytes.Bytes.with_capacity(cap)
+    next.push_bytes(bytes.view_of())
+    std.bytes.Bytes.zeroize(mut bytes)
+    bytes = move next
+}
+
+priv fn ending_bucket(src: [u8], end: u64, count: u64) -> u64 {
+    let tail = std.bytes.load_u64_le(src, end - 8)
+    (std.u64.wrapping_mul(tail, 0x9e3779b97f4a7c15) >> 32) & (count - 1)
+}
+
+priv fn reindex(mut set: PatternSet) {
+    let n = 2 * set.buckets.len()
+    let next = buckets(n)
+    for i in 0..set.rows.len() {
+        let p = set.rows[i]
+        if p.length < 8 { continue }
+        let id = ending_bucket(set.arena.view_of(), p.start + p.length, n)
+        set.rows[i].next = next[id]
+        next[id] = i + 1
+    }
+    set.buckets = move next
+}
+
+// Many tokens can share the first eight characters. Store that prefix
+// once. Index its possible endings separately to avoid walking all previous
+// tokens on each insertion. Buckets hold only positions in the wiped arena.
+priv fn suffix_bucket(row: u64, text: [u8], n: u64) -> u64 {
+    (ending_bucket(text, 8, n) ^ row) & (n - 1)
+}
+
+priv fn insert_ending(mut set: PatternSet, row: u64, text: [u8]) {
+    if text.len < 8 { set.failed = true; return }
+    if set.endings.len() == set.suffixes.len() {
+        let n = if set.suffixes.is_empty() { 32u64 } else { set.suffixes.len() * 2 }
+        set.suffixes = buckets(n)
+        for i in 0..set.endings.len() {
+            let item = set.endings[i]
+            let id = suffix_bucket(item.row, set.arena.view_of()[item.start..], n)
+            set.endings[i].next = set.suffixes[id]
+            set.suffixes[id] = i + 1
+        }
+    }
+    let id = suffix_bucket(row, text, set.suffixes.len())
+    let pos = set.suffixes[id]
+    while pos != 0 {
+        let item = set.endings[pos - 1]
+        if item.row == row && item.length == text.len &&
+           std.bytes.eq(set.arena.view_of()[item.start..item.start + item.length], text) { return }
+        pos = item.next
+    }
+    let start = set.arena.len()
+    reserve_private(mut set.arena, text.len)
+    set.arena.push_bytes(text)
+    set.endings.push(Ending { row, start, length: text.len, next: set.suffixes[id] })
+    set.suffixes[id] = set.endings.len()
+    let first = set.rows[row].suffix
+    if first == 0 { set.rows[row].suffix = set.endings.len() }
+    else { set.endings[first - 1].multiple = true }
+}
+
+priv fn insert_pattern(mut set: PatternSet, bytes: [u8], flags: u8, suffix: [u8] = "") {
+    if bytes.len == 0 || (bytes.len < 8 && set.mode != .Output) { return }
+    if set.rows.len() >= set.buckets.len() { reindex(mut set) }
+    let long = bytes.len >= 8
+    let bucket = if long { ending_bucket(bytes, bytes.len, set.buckets.len()) } else { 0 }
+    let head = if long { set.buckets[bucket] } else { set.short }
+    let pos = head
+    while pos != 0 {
+        let p = set.rows[pos - 1]
+        let end = p.start + p.length
+        if p.length == bytes.len && (p.suffix == 0) == (suffix.len == 0) &&
+           std.bytes.eq(set.arena.view_of()[p.start..end], bytes) {
+            if suffix.len > 0 { insert_ending(mut set, pos - 1, suffix) }
+            set.rows[pos - 1].flags = p.flags | flags
+            return
+        }
+        pos = p.next
+    }
+    let start = set.arena.len()
+    reserve_private(mut set.arena, bytes.len + suffix.len)
+    set.arena.push_bytes(bytes)
+    set.rows.push(Pattern { start, length: bytes.len, suffix: 0, flags, next: head })
+    if suffix.len > 0 {
+        let row = set.rows.len() - 1
+        insert_ending(mut set, row, suffix)
+    }
+    if long { set.buckets[bucket] = set.rows.len() } else { set.short = set.rows.len() }
+}
+
+priv fn guess_resistant(bytes: [u8]) -> bool {
+    if bytes.len < 16 { return false }
+    let n: u64 = 0
+    let unique: u64 = 0
+    let size: u64 = 32
+    while size < 2 * bytes.len { size *= 2 }
+    let table = std.bytes.Bytes.with_capacity(12 * size)
+    defer std.bytes.Bytes.zeroize(mut table)
+    table.resize(12 * size, 0)
+    let at: u64 = 0
+    while at < bytes.len {
+        let cp = read_scalar(bytes, mut at)
+        n += 1
+        let slot = (std.u64.wrapping_mul(cp.to_u64(), 0x9e3779b97f4a7c15) >> 32) & (size - 1)
+        loop {
+            let entry = slot * 12
+            let count = std.bytes.load_u64_le(table.view_of(), entry + 4)
+            if count == 0 {
+                table.put_u32_le(entry, cp)
+                table.put_u64_le(entry + 4, 1)
+                unique += 1
+                break
+            }
+            if std.bytes.load_u32_le(table.view_of(), entry) == cp {
+                table.put_u64_le(entry + 4, count + 1)
+                break
+            }
+            slot = (slot + 1) & (size - 1)
+        }
+    }
+    if n < 16 || unique < 8 { return false }
+    let entropy: f64 = 0.0
+    for i in 0..size {
+        let count = std.bytes.load_u64_le(table.view_of(), 12 * i + 4)
+        if count > 0 {
+            let p = count.to_f64() / n.to_f64()
+            entropy -= p * std.f64.log2(p)
+        }
+    }
+    entropy >= 3.0 && entropy * n.to_f64() >= 56.0
+}
+
+priv const REDACTED: str = "[REDACTED]"
+
+priv fn marker(set: PatternSet) -> str {
+    if (set.blocked & 1) == 0 { return REDACTED }
+    if (set.blocked & 2) == 0 { return "[FILTERED]" }
+    if (set.blocked & 4) == 0 { return "[HIDDEN]" }
+    "[X]"
+}
+
+priv fn protect_marker(mut set: PatternSet, value: [u8]) {
+    let candidates = [REDACTED, "[FILTERED]", "[HIDDEN]"]
+    let bit: u8 = 1
+    for s in candidates {
+        if std.bytes.find(s, 0, s.len(), value) != s.len() { set.blocked |= bit }
+        bit = bit << 1
+    }
+}

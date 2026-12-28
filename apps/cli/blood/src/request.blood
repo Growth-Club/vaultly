@@ -1,0 +1,134 @@
+namespace vaultly
+
+@repr(transparent)
+priv linear struct HttpBuffer { priv raw: u64 }
+
+@derive(Copy, Eq)
+priv enum Service { Cloudflare, Vercel, Netlify, GitLab, Render, Supabase, Neon }
+
+@derive(Copy, Eq)
+priv enum Method { Get, Post, Put, Patch, Delete }
+
+priv struct Providers {
+    demo: Option<DemoSite> = .None
+    loopback_port: Option<u64> = .None
+    programs: Option<str> = .None
+    extra_dirs: Vec<str> = []
+}
+
+priv fn http_service_name(service: Service) -> str {
+    match service {
+        .Cloudflare => "Cloudflare", .Vercel => "Vercel", .Netlify => "Netlify", .GitLab => "GitLab",
+        .Render => "Render", .Supabase => "Supabase", .Neon => "Neon",
+    }
+}
+
+priv fn service_base(remote: Providers, service: Service) -> str {
+    if remote.loopback_port is .Some(port) { return "http://127.0.0.1:$port" }
+    match service {
+        .Cloudflare => "https://api.cloudflare.com/client/v4",
+        .Vercel => "https://api.vercel.com",
+        .Netlify => "https://api.netlify.com",
+        .GitLab => "https://gitlab.com",
+        .Render => "https://api.render.com",
+        .Supabase => "https://api.supabase.com",
+        .Neon => "https://console.neon.tech",
+    }
+}
+
+// The CLI and MCP release entries cannot select this. Test programs supply a
+// port, never an origin or a mutable base URL.
+priv fn simulated_providers() -> Providers needs { std.sys.Env } fails { Fault } {
+    let url = std.sys.Env.var("VAULTLY_TEST_PROVIDER") ?? ""
+    let base = "http://127.0.0.1:"
+    let invalid = bad_request("a test provider must be http://127.0.0.1:<port>")
+    if !url.starts_with(base) { fail invalid }
+    let port = std.num.parse_u64(url[base.len()..]) ?? 0
+    if port == 0 || port > 65535 { fail invalid }
+    Providers { loopback_port: .Some(port), programs: std.sys.Env.var("VAULTLY_TEST_PROGRAMS") }
+}
+
+priv fn service_error(service: Service, issue: str) -> Fault {
+    fault(if service == .Cloudflare { "cloudflare_error" } else { "provider_error" },
+          "${http_service_name(service)} request failed: $issue")
+}
+
+priv fn header(mut headers: std.bytes.Bytes, prefix: str, value: [u8]) fails { Fault } {
+    for b in value {
+        if (b < 32 && b != 9) || b == 127 { fail bad_request("invalid HTTP header value") }
+    }
+    reserve_private(mut headers, prefix.len() + value.len + 1)
+    headers.push_str(prefix)
+    headers.push_bytes(value)
+    headers.push_byte(0)
+}
+
+priv fn json_header(mut headers: std.bytes.Bytes) fails { Fault } {
+    header(mut headers, "Content-Type: ", "application/json")?
+}
+
+priv linear struct HttpReply {
+    status: i32
+    body: std.crypto.Secret<Vec<u8>>
+}
+
+priv fn wipe_http(move reply: HttpReply) {
+    let HttpReply { body, .. } = reply
+    std.crypto.Secret.wipe(move body)
+}
+
+priv fn success_status(status: i32) -> bool { status >= 200 && status < 300 }
+
+priv fn method_id(verb: Method) -> i32 {
+    match verb { .Get => 0, .Post => 1, .Put => 2, .Patch => 3, .Delete => 4 }
+}
+
+priv fn http_request(remote: Providers, service: Service, verb: Method, path: str,
+                     headers: [u8], body: [u8], retry: bool) -> HttpReply
+    needs { Desktop, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") ||
+       path.contains("#") || path.contains("\u{0}") || path.contains("\r") || path.contains("\n") {
+        fail bad_request("invalid provider path")
+    }
+    if remote.demo is .Some(site) { return demo_http(site, service, verb, path, body)? }
+    let url = "${service_base(remote, service)}$path"
+    let local: i32 = if remote.loopback_port.is_some() { 1 } else { 0 }
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let .Some(buffer) = Desktop.send(method_id(verb), url, headers, body, local, 300) else {
+            fail service_error(service, "could not prepare the request")
+        }
+        defer close_http(move buffer)
+        let status = Desktop.response_status(buffer)
+        if retry && attempt < 3 && ((status >= 500 && status < 600) || status < 0) {
+            if local == 0 { std.sys.Clock.sleep(std.time.millis(attempt.to_i64() * 200)) }
+            continue
+        }
+        if status == -2 && service == .Neon { fail service_error(.Neon, "no connection") }
+        if status == -2 && service == .Netlify && verb == .Post {
+            fail service_error(service, "no connection: error sending request for url ($url)")
+        }
+        if status <= 0 { fail service_error(service, "error sending request for url ($url)") }
+        let len = Desktop.response_size(buffer)
+        let data = std.bytes.Bytes.with_capacity(len)
+        errdefer std.bytes.Bytes.zeroize(mut data)
+        data.resize(len, 0)
+        if Desktop.read_response(buffer, mut data.slice_mut(0, len)) != 1 {
+            fail service_error(service, "could not read the response")
+        }
+        return HttpReply { status, body: std.crypto.Secret.new(data.into_vec()) }
+    }
+}
+
+pub fn simulator.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let captured = capture_env() catch { Fault { .. } => return 1 }
+        defer std.crypto.Secret.wipe(move captured)
+        let remote = simulated_providers() catch { Fault { .. } => return 2 }
+        mcp_server(std.os.args(), captured.expose_bytes(), remote) catch {
+            Fault { message, .. } => { std.sys.Stdio.eprintln("✗ $message"); return 1 },
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+}

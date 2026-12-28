@@ -1,2 +1,3 @@
 self-hosted-runner:
-  labels: [nuc, data2, repo-growth-club-vaultly]
+  # actionlint 1.7.12 predates GitHub's two hosted Ubuntu 26.04 labels.
+  labels: [nuc, data2, repo-growth-club-vaultly, ubuntu-26.04, ubuntu-26.04-arm]

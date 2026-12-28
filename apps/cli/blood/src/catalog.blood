@@ -1,0 +1,101 @@
+namespace vaultly
+
+priv fn field(obj: std.json.Value, name: str) -> str {
+    let value = obj.get(name) ?? std.json.Value.Null
+    value.as_str() ?? ""
+}
+
+priv fn flag(obj: std.json.Value, name: str) -> bool {
+    let value = obj.get(name) ?? std.json.Value.Null
+    value.as_bool() ?? false
+}
+
+priv fn padded(s: str, width: u64) -> str {
+    // Rust's string field widths count Unicode scalars, including combining
+    // marks. The terminal applies its own display-column limit afterwards.
+    let used: u64 = 0
+    for _ in s.chars() {
+        if used == width { break }
+        used += 1
+    }
+    let out = s.clone()
+    while used < width { out.push(" "); used += 1 }
+    out
+}
+
+priv fn permission(tool: std.json.Value, markdown: bool) -> str {
+    let op = field(tool, "operation")
+    let allowed = flag(tool, "allowedInNewStore")
+    if !markdown {
+        if allowed { return "default" }
+        return if op == "" { "none" } else { op }
+    }
+    let text = "none"
+    if op != "" {
+        text = "`$op`"
+        if allowed { text.push(" (default)") }
+        else if flag(tool, "allowedByDefault") { text.push(" (default in older stores)") }
+    }
+    let extra = tool.get("alsoNeeds") ?? std.json.Value.Null
+    if extra is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let other = field(item, "operation")
+            let when = field(item, "for")
+            text.push(", `$other` for $when")
+        }
+    }
+    if flag(tool, "ownerCanApproveOnce") { text.push("; or one approval") }
+    text
+}
+
+priv fn row(tool: std.json.Value, markdown: bool, color: bool) -> str {
+    let name = field(tool, "tool")
+    let needs_text = permission(tool, markdown)
+    if !markdown {
+        let title = field(tool, "title")
+        let style = if flag(tool, "allowedInNewStore") { "32" } else { "33" }
+        return "  ${padded(name, 26)} ${padded(title, 28)} ${paint(needs_text, style, color)}\n"
+    }
+    let description = field(tool, "description").replace("|", "\\|")
+    let since = field(tool, "since")
+    let suffix = if since == "unreleased" { " *(unreleased)*" }
+                 else if since == VERSION { " *(new in $VERSION)*" } else { "" }
+    let changes = match field(tool, "effect") {
+        "local" => "this machine",
+        "provider" => "the provider",
+        _ => "nothing",
+    }
+    if changes != "nothing" && flag(tool, "destructive") { changes.push(", can remove or replace") }
+    "| `$name`$suffix | $description | $needs_text | $changes |\n"
+}
+
+priv fn render(rows: Vec<str>, fingerprint: str, markdown: bool, quiet: bool, color: bool)
+    -> str fails { std.json.Bad } {
+    let categories: Vec<str> = ["metadata", "credential_write", "recovery", "administrative",
+                                "provider_read", "provider_write", "deployment", "maintenance", "outbound_sync"]
+    let titles: Vec<str> = ["Metadata", "Credential writes", "Recovery", "Session, approvals and labels",
+                            "Cloudflare discovery", "Provider changes", "Deployment", "Maintenance", "Outbound sync"]
+    let tools: Vec<std.json.Value> = []
+    for raw in rows { tools.push(std.json.Value.parse(raw)?) }
+    let out = ""
+    for i in 0..categories.len() {
+        if markdown {
+            out.push("### ${titles[i]}\n\n| Tool | What it does | Permission | Changes |\n|---|---|---|---|\n")
+        } else { out.push("\n${bold(titles[i], color)}\n") }
+        for tool in tools {
+            if field(tool, "category") == categories[i] { out.push(row(tool, markdown, color)) }
+        }
+        if markdown { out.push("\n") }
+    }
+    if markdown {
+        out.push("### Error codes\n\n")
+        out.push(error_table())
+    } else {
+        if !quiet {
+            out.push("\n${rows.len()} tools. \"default\": agents may call it unless you say otherwise. The others name the grant they need. A store without a policy file, as older versions made it, also allows `delete`.\n")
+        }
+        out.push("Fingerprint of this list: $fingerprint\n")
+    }
+    out
+}

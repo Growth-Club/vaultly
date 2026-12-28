@@ -1,0 +1,92 @@
+namespace vaultly
+
+priv const BENCH_KEY: str = "STRIPE_SECRET_KEY"
+priv const BENCH_ROLE: str = "neon:sample-app/br-main/orders"
+
+priv fn bench_actor(ops: Vec<str>, now: Now) -> AgentPolicy {
+    AgentPolicy { name: BENCH_AGENT, ops: Allowed { list: ops.clone() }, limit: 1000000, created: iso(now.time) }
+}
+
+priv fn bench_rule(destination: str, environment: Option<str> = .None) -> SyncRule {
+    SyncRule { vault: DEMO_PRODUCTION, key: BENCH_KEY, destination: destination.clone(), environment: environment.clone() }
+}
+
+priv fn bench_allowed(now: Now) -> AgentPolicy {
+    let ops: Vec<str> = []
+    for name in operations() {
+        if name != "admin" && name != "read_value" && name != "provider_rotate" { ops.push(name.clone()) }
+    }
+    let actor = bench_actor(ops, now)
+    actor.rules = [bench_rule("acme/web"), bench_rule("acme", .Some("preview")), bench_rule("gitlab:acme/web", .Some("production"))]
+    actor.grants = [Grant { operation: "provider_rotate", vault: DEMO_PRODUCTION, targets: [BENCH_ROLE] }]
+    actor
+}
+
+priv fn bench_site(mut e: Engine, site: DemoSite) fails { Fault } {
+    if e.remote.demo.is_none() || e.root != fs_join(site.root, "store") || site.scenario.is_none() {
+        fail fault("bench", "Expected a dedicated temporary workspace.")
+    }
+    e.caller = Caller { agent: .Some(BENCH_AGENT) }
+    e.remote.demo = .Some(site.clone())
+}
+
+priv fn bench_workspace(mut e: Engine, mut private: PatternSet, root: str, actor: AgentPolicy) -> DemoSite
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let tag = hex(std.sys.Random.bytes(12) catch { _ => fail io_fault() })
+    let _ = demo_setup(mut e, mut private, root, tag)?
+    let site = DemoSite { root: root.clone(), scenario: .Some(FixtureProvider { actor: actor.clone(), tag }) }
+    let path = fs_join(fs_join(root, "bin"), if std.os.target() is .Windows { "gh.exe" } else { "gh" })
+    publish(path, "Vaultly offline copy simulator\n", true)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    restrict_fd(fd, PRIVATE_DIR)?
+    let pins = read_pins(e.root, session_key(e.session))?
+    for pin in capture_pins(e.remote, "gh", iso(std.sys.Clock.wall()))? { pins.push(pin.clone()) }
+    write_pins(e.root, session_key(e.session), pins)?
+    bench_site(mut e, site)?
+    site
+}
+
+priv fn bench_set(mut e: Engine, mut site: DemoSite, actor: AgentPolicy, mode: FixtureBehavior = .Success)
+    fails { Fault } {
+    let .Some(previous) = site.scenario else { fail io_fault() }
+    site.scenario = .Some(FixtureProvider { actor: actor.clone(), tag: previous.tag.clone(), behavior: mode })
+    bench_site(mut e, site)?
+}
+
+priv fn bench_disclosures(e: Engine, private: PatternSet, site: DemoSite) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = fixture_count(site.root, "disclosure")
+    for name in ["audit.log", "approvals.json", "deployment-targets.json"] {
+        let path = fs_join(e.root, name)
+        if !std.sys.Fs.exists(path)? { continue }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+        defer std.bytes.Bytes.zeroize(mut raw)
+        if artifact_contains(private, raw.view_of()) { found += 1 }
+    }
+    found
+}
+
+priv fn bench_target(e: Engine, id: str) -> Target needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for t in load_targets(e.root)? { if t.id == id { return t.clone() } }
+    fail fault("bench", "Unknown target in benchmark fixture.")
+}
+
+priv fn bench_request(e: Engine, id: str, now: Now) -> Approval
+    needs { VaultFiles, std.os.Libc, std.sys.Random } fails { Fault, std.sys.IoError } {
+    let target = bench_target(e, id)?
+    let scope = target_scope(target, .None, false, .None)
+    let (record, _) = add_request(e.root, BENCH_AGENT, scope, .None, now.time)?
+    record
+}
+
+priv fn bench_tool_list() -> std.json.Value fails { Fault } {
+    mcp_tool_list(false) catch { _ => fail fault("bench", "Could not load the MCP registry.") }
+}
+
+priv fn bench_call(mut e: Engine, mut r: Redactor, tools: std.json.Value, tool: str, args: std.json.Value)
+    -> std.json.Value needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } {
+    let raw = answer(mut e, mut r, bench_message(tool, args, 1), false, tools, Repository {})
+    json_value(raw).get("result") ?? .Null
+}

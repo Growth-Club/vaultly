@@ -1,0 +1,148 @@
+// Shared file operations. All callers hold the store lock around a whole
+// transaction. None of the helpers below reopens a path to take a nested lock.
+namespace vaultly
+
+priv const PRIVATE_FILE: u32 = 384 // 0600
+priv const PRIVATE_DIR: u32 = 448 // 0700
+priv const LOCK_WAIT_NS: u64 = 10000000000
+
+priv fn file_error(path: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: path.clone() }
+}
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR) catch {
+        std.sys.IoError { kind: .Exists, .. } => return,
+        e => fail e,
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { fail file_error(path) }
+    let dirs: Vec<str> = []
+    let current = path.clone()
+    while !std.sys.Fs.exists(current)? {
+        dirs.push(current.clone())
+        let parent = fs_parent(current) ?? "."
+        if parent.is_empty() || parent == current { break }
+        current = parent
+    }
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        make_private_dir(dirs[i])?
+        if std.sys.Fs.lstat(dirs[i])?.kind != .Dir { fail file_error(dirs[i]) }
+    }
+    if std.sys.Fs.lstat(path)?.kind != .Dir { fail file_error(path) }
+}
+
+priv fn restrict_fd(fd: std.os.Fd, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_fd(fd)?
+    if (info.mode.to_u32() & 511) != mode {
+        std.os.fchmod(fd.borrow().raw_fd(), mode) catch {
+            std.os.Errno { .. } => fail file_error("private permissions"),
+        }
+    }
+}
+
+priv fn prepare_dir(path: str) needs { VaultFiles, std.os.Libc } fails { std.sys.IoError } {
+    private_dir(path)?
+    if std.os.target() is .Windows {
+        if WinAccess.inspect(path, 2) < 0 { fail file_error(path) }
+        return
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.kind != .Dir { fail file_error(path) }
+    restrict_fd(fd, PRIVATE_DIR)?
+}
+
+priv fn prepare_store(root: str) needs { VaultFiles, std.os.Libc } fails { std.sys.IoError } {
+    prepare_dir(root)?
+    for kind in [Kind.Vault, Kind.Trash, Kind.History] { prepare_dir(kind_dir(root, kind))? }
+}
+
+priv fn sync_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = fs_parent(path) ?? "."
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir }))?
+}
+
+priv fn remove_durable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    sync_parent(path)?
+}
+
+priv fn publish(path: str, data: [u8], create_only: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+    staged.write_all(data) catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        },
+    }
+    if !create_only {
+        std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+        return
+    }
+    // Only a link can publish the staged name without replacing a concurrent
+    // creator. The same-directory temporary is removed on either outcome.
+    let (tmp, fd) = std.sys.AtomicFile.into_parts(move staged)
+    errdefer std.sys.Fs.remove_os(tmp) ?? ()
+    std.sys.Fs.sync(fd, .Stable) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close(move fd)?
+    std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path))?
+    std.sys.Fs.remove_os(tmp)?
+    sync_parent(path)?
+}
+
+priv fn read_text(path: str, max: u64 = 1073741824) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, max)?
+    data.into_str() catch { std.Malformed { .. } => fail file_error(path) }
+}
+
+priv fn lock_file(path: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, PRIVATE_FILE)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.nlink > 1 { fail file_error(path) }
+    restrict_fd(fd, PRIVATE_FILE)?
+    move fd
+}
+
+priv fn wait_lock(fd: std.os.Fd, mode: std.os.FlockMode, start: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    loop {
+        std.sys.Fs.lock(fd, mode) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() - start >= LOCK_WAIT_NS {
+                    fail fault("store_busy", "Vault store is busy: another process is using it. Retry shortly.")
+                }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            e => fail e,
+        }
+        return
+    }
+}
+
+priv fn store_lock(root: str, write: bool) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, Fault } {
+    private_dir(root)?
+    let start = std.sys.Clock.now()
+    let queue = lock_file(fs_join(root, ".queue.lock"))?
+    defer std.sys.Fs.close_quiet(move queue)
+    let guard = lock_file(fs_join(root, ".write.lock"))?
+    errdefer std.sys.Fs.close_quiet(move guard)
+    wait_lock(queue, .ExclusiveNonBlocking, start)?
+    wait_lock(guard, if write { .ExclusiveNonBlocking } else { .SharedNonBlocking }, start)?
+    move guard
+}

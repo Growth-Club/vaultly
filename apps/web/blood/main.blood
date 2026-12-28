@@ -1,0 +1,95 @@
+namespace website
+
+priv fn released(tag: str) -> bool {
+    if !tag.starts_with("v") { return false }
+    let parts = tag[1..].clone().split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn write(site: str, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.text.into_bytes(text.clone())
+    std.sys.Fs.write("$site/$file", bytes.into_vec())?
+}
+
+priv fn copy(site: str, source: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.copy_file(source, "$site/$file")?
+}
+
+priv fn assets(site: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("$site/assets")?
+    for name in ["_headers", "_redirects", "install.sh", "security.txt", "llms.txt", "logo.svg", "og.png", "vault-assembly.webp"] {
+        copy(site, "blood/public/$name", name)?
+    }
+    copy(site, "blood/vendor/albert-sans.woff2", "assets/albert-sans.woff2")?
+    copy(site, "blood/vendor/LICENSE-albert-sans", "assets/LICENSE-albert-sans")?
+    copy(site, "blood/templates/LICENSE-lucide", "assets/LICENSE-lucide")?
+    copy(site, "blood/vendor/LICENSE-tailwind", "assets/LICENSE-tailwind")?
+    copy(site, "blood/browser.mjs", "assets/browser.mjs")?
+    copy(site, "build/blood/controls.mjs", "assets/controls.mjs")?
+    let base = std.sys.Fs.read_text("blood/vendor/preflight.css")?
+    let style = std.sys.Fs.read_text("blood/base.css")?
+    style.push("\n@layer base {\n")
+    style.push(std.text.replace(base, "--theme(", "var("))
+    style.push("\n}\n")
+    style.push(std.sys.Fs.read_text("blood/launch.css")?)
+    write(site, "assets/site.css", style)?
+}
+
+priv fn load(name: str, logo: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Invalid } {
+    render(std.sys.Fs.read_text("blood/templates/$name.html")?, logo)?
+}
+
+priv fn build(site: str, release: bool) needs { std.sys.Fs } fails { Invalid, std.sys.IoError, std.Malformed } {
+    assets(site)?
+    let logo = std.sys.Fs.read_text("blood/templates/logo.svg")?.trim()
+    let nav = load("navigation", logo)?
+    let footer = load("footer", logo)?
+    let schema = std.sys.Fs.read_text("blood/templates/software.json")?
+    let routes = pages()
+    let sitemap = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for page in routes {
+        let body = match page.name {
+            "docs" => guide(docs_guide(release))?,
+            "self_hosted" => guide(self_hosted_guide())?,
+            "cloudflare" => guide(cloudflare_guide())?,
+            _ => load(page.name, logo)?,
+        }
+        let html = head(page, routes[0])
+        html.push("<body><a class=\"skip-link\" href=\"#main\">Skip to content</a>$nav<main id=\"main\" tabindex=\"-1\">")
+        html.push(body)
+        html.push("</main>$footer<script type=\"application/ld+json\">$schema</script>")
+        if body.contains("class=\"command\"") { html.push(command_feedback()?) }
+        html.push("</body></html>\n")
+        if page.name == "missing" {
+            write(site, "404.html", html)?
+            std.sys.Fs.make_dir_all("$site/404")?
+            write(site, "404/index.html", html)?
+        } else {
+            sitemap.push("<url>\n<loc>$ORIGIN${page.path}</loc>\n</url>\n")
+            std.sys.Fs.make_dir_all("$site${page.path}")?
+            write(site, "${page.path[1..]}index.html", html)?
+        }
+    }
+    sitemap.push("</urlset>\n")
+    write(site, "sitemap.xml", sitemap)?
+    write(site, "robots.txt", "User-Agent: *\nAllow: /\n\nSitemap: $ORIGIN/sitemap.xml\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let release = released(std.sys.Env.var("VAULTLY_RELEASE_TAG") ?? "")
+        let site = std.sys.Env.var("VAULTLY_SITE_STAGE") ?? "build/blood/site"
+        let result: Option<()> = try build(site, release)
+        if result.is_some() { return 0 }
+        std.sys.Stdio.eprintln("Web export failed. Check the templates, browser controls and local asset dependencies in apps/web.")
+        1
+    }
+}

@@ -1,0 +1,64 @@
+// No ambient authority. The host supplies keyboard and browser events and
+// renders this flat list with createElement and textContent. Only literal
+// tags, attributes and action names come from the renderer.
+namespace phone_ui
+
+@derive(std.Json)
+priv struct Element {
+    tag: str
+    parent: u64 = 0
+    text: str = ""
+    style: str = ""
+    id: str = ""
+    labelFor: str = ""
+    value: str = ""
+    action: str = ""
+    date: str = ""
+}
+
+priv fn screen(which: str, name: str, origin: str) -> Vec<Element> {
+    match which {
+        "unsupported" => [
+            Element { tag: "h2", text: "This browser has no passkeys" },
+            Element { tag: "p", text: "Open this page over https:// in an up-to-date browser." },
+        ],
+        "pair" => [
+            Element { tag: "h2", text: "Pair this phone" },
+            Element { tag: "p", text: "It makes a passkey, unlocked with your fingerprint, your face or the phone's code. With it you can approve what your agents ask for." },
+            Element { tag: "label", labelFor: "name", text: "Name of this phone" },
+            Element { tag: "input", id: "name", value: "My phone" },
+            Element { tag: "button", action: "pair", text: "Make a passkey" },
+        ],
+        "paired" => [
+            Element { tag: "h2", text: "Paired" },
+            Element { tag: "p", text: "$name can approve requests now. On your computer, run vaultly phone serve, then open this page again without the pairing link." },
+            Element { tag: "p", text: "Tip: add $origin to your home screen.", style: "muted" },
+        ],
+        "empty" => [
+            Element { tag: "h2", text: "Nothing to decide" },
+            Element { tag: "p", style: "muted", text: "New requests appear here while this page is open." },
+        ],
+        _ => [
+            Element { tag: "h2", text: "Approve requests" },
+            Element { tag: "p", style: "muted", text: "Unlock with the passkey of this phone to see what your agents ask for." },
+            Element { tag: "button", action: "unlock", text: "Unlock" },
+        ],
+    }
+}
+
+@derive(std.Json)
+priv struct Plan {
+    steps: Vec<str> = []
+    message: str = ""
+}
+
+priv fn flow(action: str) -> Plan {
+    match action {
+        "unlock" => Plan { steps: ["start", "sign", "open", "requests", "poll"] },
+        "pair" => Plan { steps: ["pair", "create", "paired", "finish"] },
+        "approve" => Plan { steps: ["prepare", "sign", "approve", "requests"], message: "Approved." },
+        "deny" => Plan { steps: ["deny", "requests"], message: "Denied." },
+        "revoke" => Plan { steps: ["revoke", "requests"], message: "Taken back." },
+        _ => Plan {},
+    }
+}

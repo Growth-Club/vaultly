@@ -1,0 +1,65 @@
+namespace vaultly
+
+test "known export from the independent reference fixture is bound to the v2 domain" {
+    provide { Crypto } {
+        let blob = EncryptedExport {
+            version: 2, salt: SALT, kdf: .Some(standard_kdf()),
+            iv: "06060606060606060606060606060606",
+            authTag: "7ac8d7e50dfd5ad4b34b009e44745753",
+            ciphertext: "740a257dd2dd5f806c4fc6eb091e7418c7a83667e83b8857c6a2a209f0da5ed0e6e4e93a9844fe9a53b2007d8b98bd3689386ae225ec316c301fe0bbe69877ce8cd8d05c5ede9117e174764707768003dd11c9b9312fe972f46c89fb7bbfb507f0a7d10031b90789fa93",
+        }
+        let key = derive_key("vaultly-known-answer-password", SALT, "pbkdf2-sha256", 600000)?
+        defer std.crypto.Secret.wipe(move key)
+        let data = unpack_export(blob, key.expose_bytes())?
+        defer std.crypto.Secret.wipe(move data)
+        let index = index_map(data.expose_bytes(), true)?
+        assert index.len() == 1 && index[0].name == "K"
+        blob.version = 1
+        let accepted = try_export(blob, key.expose_bytes())
+        assert !accepted
+    }
+}
+
+priv fn try_export(blob: EncryptedExport, key: [u8]) -> bool needs { Crypto } {
+    let data = unpack_export(blob, key) catch { Fault { .. } => return false }
+    std.crypto.Secret.wipe(move data)
+    true
+}
+
+test "encrypted imports enforce source, keep earlier expiry and change history only when needed" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-transfer")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [44; 32]
+        let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let s = seed_test_store(root, key)?
+        let req = Mutation { expiry: .Some("2026-01-03T12:00:00.000Z") }
+        let _ = mutate(mut s, key, "app", "A", "a", req, now)?
+        let input = "{\"Z\":\"z\",\"A\":\"a\"}"
+        assert import_values(mut s, key, "app", input, false, true, now)? == 2
+        assert history_list(s, key, "app", "A", now)?.is_empty()
+        let (blob, count) = encrypt_export(s, "app", key, now)?
+        assert count == 2 && same_store(s.config, blob)
+        let rejected: Option<u64> = try import_encrypted(mut s, key, "other", blob, "", true, now)
+        assert rejected.is_none() && load_file(s, .Vault, "other")?.is_none()
+        let file = kind_path(root, .Vault, "app")?
+        let before = read_text(file)?
+        for invalid in ["{\"A\":\"changed\",\"home\":\"x\"}", "{\"A\":\"changed\",\"B\":42}", "{\"A\":\"1\",\"A\":\"2\"}"] {
+            let failed: Option<u64> = try import_values(mut s, key, "app", invalid, false, true, now)
+            assert failed.is_none()
+        }
+        assert read_text(file)? == before && history_list(s, key, "app", "A", now)?.is_empty()
+        let short = Mutation { expiry: .Some("2026-01-02T00:00:00.000Z") }
+        let _ = mutate(mut s, key, "app", "A", "next", short, now)?
+        assert import_encrypted(mut s, key, "app", blob, "", true, now)? == 2
+        assert history_list(s, key, "app", "A", now)?.len() == 2
+        let data = read_entries(s, .Vault, "app", key)?
+        defer std.crypto.Secret.wipe(move data)
+        let rows = list_metadata(data.expose_bytes(), now)?
+        assert rows.len() == 2 && rows[0].key == "A" && rows[0].expiresAt == short.expiry
+        verify_files(open_store(root, key)?, key)?
+    }
+}

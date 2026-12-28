@@ -1,0 +1,137 @@
+namespace native
+
+// Preserve the existing on-disk order and the omission of sent_id for
+// manually recorded events. Listing never returns the client's receipt id.
+@derive(std.Json)
+priv struct Event {
+    ts: u64
+    label: str
+    @std.Json(omit_empty)
+    sent_id: Option<str> = .None
+}
+
+priv struct Scan {
+    rows: Vec<platform.ListedEvent> = []
+    known: std.Set<str> = std.Set.new<str>()
+    count: u64 = 0
+}
+
+@derive(Copy)
+priv struct Corrupt {}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+priv fn visit(mut result: Scan, bytes: [u8], page: Option<platform.Page>) -> bool fails { Corrupt } {
+    if std.bytes.trim_ascii(bytes).len == 0 { return true }
+    if !wire.valid_unicode(bytes) { fail Corrupt {} }
+    let decoded: Option<Event> = try std.json.decode_bytes<Event>(bytes)
+    let .Some(event) = decoded else { fail Corrupt {} }
+    result.count += 1
+    if page is .Some(p) {
+        if result.count > (p.after ?? p.offset) {
+            result.rows.push(platform.ListedEvent { id: result.count, ts: event.ts, label: event.label.clone() })
+        }
+        return result.rows.len() < p.limit
+    }
+    if event.sent_id is .Some(id) { let _ = result.known.insert(id) }
+    true
+}
+
+// Only newlines commit records. An unfinished final line is ignored during
+// reads. A malformed *complete* line must be reported even on skipped pages.
+priv fn scan(fd: std.os.Fd, page: Option<platform.Page>) -> Scan
+    needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let result = Scan {}
+    let partial = std.bytes.Bytes.new()
+    let block = std.bytes.Bytes.new()
+    while true {
+        block.clear()
+        if std.sys.Fs.read_some(fd, mut block)? == 0 { break }
+        let data = block.view_of()
+        let start: u64 = 0
+        for i in 0..data.len {
+            if data[i] == '\n' {
+                partial.push_bytes(data[start..i])
+                if !visit(mut result, partial.view_of(), page)? { return result }
+                partial.clear()
+                start = i + 1
+            }
+        }
+        partial.push_bytes(data[start..])
+    }
+    result
+}
+
+priv fn tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.size(fd)?
+    while end > 0 {
+        let start = if end > 4096 { end - 4096 } else { 0u64 }
+        let data = std.sys.Fs.read_exact_at(fd, start, end - start)?
+        let i = data.len()
+        while i > 0 {
+            i -= 1
+            if data[i] == '\n' { return start + i + 1 }
+        }
+        end = start
+    }
+    0
+}
+
+priv fn lines(batch: platform.Decision, mut known: std.Set<str>) -> (str, u64) needs { std.sys.Clock } {
+    if batch.action == "record" {
+        let event = Event { ts: now(), label: batch.text.clone() }
+        return ("${std.json.encode(event)}\n", 1)
+    }
+    let count: u64 = 0
+    let text = ""
+    for sent in batch.events {
+        if known.insert(sent.id.clone()) {
+            let event = Event { ts: sent.ts, label: sent.label.clone(), sent_id: .Some(sent.id.clone()) }
+            text.push(std.json.encode(event))
+            text.push("\n")
+            count += 1
+        }
+    }
+    (text, count)
+}
+
+priv fn store(dir: str, request: platform.Decision) -> platform.Decision
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Corrupt } {
+    let path = std.path.join(dir, "events.jsonl")
+    if request.action == "status" { return platform.status(std.sys.Fs.exists(path) ?? false) }
+    if request.action == "list" {
+        if !std.sys.Fs.exists(path)? { return platform.json("[]") }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Shared)?
+        let page = scan(fd, .Some(request.page))?
+        return platform.json(std.json.encode(page.rows))
+    }
+    if request.action != "receipts" && request.action != "record" { fail Corrupt {} }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    // 0600. Hold the file lock across receipt lookup, tail repair and fsync
+    // so two submitters cannot both accept the same receipt.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    let result = if request.action == "receipts" { scan(fd, .None)? } else { Scan {} }
+    let (text, count) = lines(request, mut result.known)
+    if count > 0 {
+        let offset = tail(fd)?
+        if offset < std.sys.Fs.size(fd)? { std.sys.Fs.truncate(fd, offset)? }
+        let bytes: [u8] = text
+        let written: u64 = 0
+        while written < bytes.len {
+            let n = std.sys.Fs.write_at(fd, offset + written, bytes[written..])?
+            if n == 0 { fail std.sys.IoError { kind: .Invalid, path: "events.jsonl" } }
+            written += n
+        }
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if request.action == "record" { return platform.recorded() }
+    platform.receipts(request.events.len(), count)
+}

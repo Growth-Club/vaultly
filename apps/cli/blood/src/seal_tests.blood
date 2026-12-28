@@ -1,0 +1,20 @@
+namespace vaultly
+
+test "the vault-set seal covers tombstones and auto-lock" {
+    provide { Crypto } {
+        let key: [u8; 32] = [42; 32]
+        let entries: Vec<Record> = [
+            Record { path: "vault/demo", generation: 4, deleted: false },
+            Record { path: "history/demo", generation: 2, deleted: true },
+        ]
+        let mac = "2d415c7dae4e26f19b36dfec6eb5b93c9057a63dff62a528ba5bfde0da3e1ce6"
+        verify_set(key, .Some(5), entries, mac)?
+        assert (try verify_set(key, .None, entries, mac)).is_err()
+        assert check_generation(entries[0], 4)
+        assert !check_generation(entries[0], 3)
+        assert !check_generation(entries[1], 2)
+        assert check_generation(entries[1], 3)
+        entries[1].deleted = false
+        assert (try verify_set(key, .Some(5), entries, mac)).is_err()
+    }
+}

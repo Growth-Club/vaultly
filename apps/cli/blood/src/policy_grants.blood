@@ -1,0 +1,152 @@
+namespace vaultly
+
+priv struct GrantPlan {
+    vaults: Vec<str>
+    scoped: Vec<Grant> = []
+    rule: Option<SyncRule> = .None
+    limits: str = ""
+}
+
+priv fn scope_name(name: str) fails { Fault } {
+    if !canonical_name(name) {
+        fail fault("invalid_vault_name", "Vault name '$name' is invalid. Use letters, numbers, hyphens, and underscores.")
+    }
+}
+
+priv fn grant_plan(root: str, cmd: Cli, operation: str, at: std.time.Timestamp) -> GrantPlan
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let plan = GrantPlan { vaults: opts(cmd, "vault") }
+    for name in plan.vaults { scope_name(name)? }
+    let sync = false
+    for flag in ["sync_key", "sync_dest", "sync_name", "sync_env", "sync_team"] {
+        if has(cmd, flag) { sync = true }
+    }
+    if sync {
+        if operation != "github_sync" && operation != "secret_sync" {
+            fail usage_error("--sync-* flags apply only to github_sync and secret_sync.")
+        }
+        if !has(cmd, "sync_key") || !has(cmd, "sync_dest") || plan.vaults.len() != 1 {
+            fail usage_error("A sync rule needs --sync-key, --sync-dest and exactly one --vault.")
+        }
+        plan.rule = .Some(SyncRule { vault: plan.vaults[0].clone(), key: arg(cmd, "sync_key"), destination: arg(cmd, "sync_dest"),
+                                     name: opt(cmd, "sync_name"), environment: opt(cmd, "sync_env"), team: opt(cmd, "sync_team") })
+    }
+    let targets = opts(cmd, "target")
+    let expires: Option<str> = .None
+    if !targets.is_empty() { plan.limits.push(" targets=${std.text.join(targets, ",")}") }
+    if opt_num(cmd, "minutes") is .Some(minutes) {
+        let until = ttl_expiry(at, minutes * 60)?
+        expires = .Some("${until[..19]}Z")
+        plan.limits.push(" for=${minutes}m")
+    }
+    if operation == "provider_rotate" {
+        if targets.is_empty() {
+            fail usage_error("provider_rotate needs --target neon:<project id>/<branch id>/<role name>: a grant for a whole vault does not count")
+        }
+        if plan.vaults.len() != 1 { fail usage_error("a role needs exactly one --vault: the one with its credentials") }
+        for role in targets {
+            let _ = neon_role(role) catch { Fault { message, .. } => fail usage_error(message) }
+        }
+        plan.scoped.push(Grant { operation: operation.clone(), vault: plan.vaults[0].clone(), targets, expires_at: expires })
+    } else if !targets.is_empty() {
+        if operation != "deploy" && operation != "run" { fail usage_error("--target applies to deploy, run and provider_rotate only") }
+        for id in targets {
+            let t = cli_find_target(root, id)?
+            if !plan.vaults.is_empty() && !has_name(plan.vaults, t.vault) {
+                fail usage_error("target '$id' uses vault '${t.vault}'")
+            }
+            let grouped = for i in 0..plan.scoped.len() {
+                if plan.scoped[i].vault == t.vault { plan.scoped[i].targets.push(id.clone()); break true }
+            } else { false }
+            if !grouped {
+                plan.scoped.push(Grant { operation: operation.clone(), vault: t.vault.clone(), targets: [id.clone()], expires_at: expires.clone() })
+            }
+        }
+        plan.scoped.sort_by { a, b => a.vault.cmp(b.vault) }
+        plan.vaults = []
+        for g in plan.scoped { plan.vaults.push(g.vault.clone()) }
+    } else if expires.is_some() {
+        if plan.vaults.is_empty() { fail usage_error("--for needs --vault or --target: say what the grant is for") }
+        for vault in plan.vaults {
+            plan.scoped.push(Grant { operation: operation.clone(), vault: vault.clone(), expires_at: expires.clone() })
+        }
+    }
+    plan
+}
+
+priv fn grant_op(mut p: AgentPolicy, operation: str, plan: GrantPlan) {
+    if plan.scoped.is_empty() {
+        if plan.vaults.is_empty() { let _ = change_allowed(mut p.ops, operation, false) }
+        for vault in plan.vaults { let _ = change_assignment(mut p.by_vault, vault, operation, false) }
+    } else {
+        for grant in plan.scoped {
+            let renewed: Vec<Grant> = []
+            for old in p.grants {
+                if old.operation == operation && old.vault == grant.vault &&
+                   std.json.encode(old.targets) == std.json.encode(grant.targets) { continue }
+                renewed.push(old.clone())
+            }
+            renewed.push(grant.clone())
+            p.grants = renewed
+        }
+    }
+    if plan.rule is .Some(rule) {
+        for current in p.rules { if std.json.encode(current) == std.json.encode(rule) { return } }
+        p.rules.push(rule.clone())
+    }
+}
+
+priv fn prune_grants(doc: std.json.Value, at: std.time.Timestamp) -> std.json.Value {
+    let threshold = instant(at)
+    threshold.seconds -= 30 * 86400
+    let result = std.json.object()
+    for name in keys_of(doc) {
+        let entry = doc.get(name) ?? .Null
+        if entry.get_view("scoped_grants") is .Some(grants) {
+            let remaining: Vec<std.json.Value> = []
+            for item in response_items(grants) {
+                if parse_instant(field(item, "expires_at")) is .Some(until) {
+                    if !before(threshold, until) { continue }
+                }
+                remaining.push(item.clone())
+            }
+            let next: Option<std.json.Value> = if remaining.is_empty() { .None } else { .Some(values_json(remaining)) }
+            entry = changed_field(entry, "scoped_grants", next)
+        }
+        result.push(name, entry)
+    }
+    result.finish()
+}
+
+priv fn apply_policy_fields(entry: std.json.Value, p: AgentPolicy, names: Vec<str>) -> std.json.Value {
+    let out = entry.clone()
+    let data = policy_json(p)
+    for name in names {
+        let v: Option<std.json.Value> = try data.get(name)
+        out = changed_field(out, name, v)
+    }
+    out
+}
+
+priv fn preview_lines(entries: Vec<AgentPolicy>, agent: str, now: Now) -> Vec<str> {
+    let .Some(idx) = policy_index(entries, agent) else { return [] }
+    let lines: Vec<str> = []
+    for line in std.text.split(describe_policy(entries[idx], now.time), "\n") {
+        if !line.is_empty() { lines.push(line.trim()) }
+    }
+    lines
+}
+
+priv fn grant_preview(doc: PolicyDocument, after: std.json.Value, agent: str, path: str, now: Now) -> Output
+    needs { std.sys.Env } fails { Fault } {
+    let next = policy_document(after.encode(), path, now.time)?
+    let before = preview_lines(doc.entries, agent, now)
+    let proposed = preview_lines(next.entries, agent, now)
+    let out = "Nothing was written. '$agent' would have:\n"
+    for line in proposed {
+        let mark = if has_name(before, line) { " " } else { "+" }
+        out.push("  $mark $line\n")
+    }
+    for line in before { if !has_name(proposed, line) { out.push("  - $line\n") } }
+    Output { out }
+}

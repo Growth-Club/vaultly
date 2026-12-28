@@ -1,0 +1,185 @@
+namespace vaultly
+
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail fault("crypto", "Secure randomness unavailable.") }
+    "${prefix}_${hex(bytes)}"
+}
+
+@derive(std.Json, Eq)
+priv struct Phone {
+    id: str
+    name: str
+    origin: str
+    credentialId: str
+    publicKey: str
+    addedAt: str
+}
+
+@derive(std.Json, Eq)
+priv struct Assertion {
+    credentialId: str
+    clientData: str
+    authenticatorData: str
+    signature: str
+}
+
+@derive(std.Json, Eq)
+priv struct PhoneSignature {
+    phone: str
+    assertion: Assertion
+}
+
+@derive(std.Json)
+priv struct NewPasskey {
+    credentialId: str
+    clientData: str
+    authenticatorData: str
+    publicKey: str
+}
+
+@derive(std.Json)
+priv struct PhoneFile {
+    version: u32
+    phones: Vec<Phone>
+    mac: str
+}
+
+priv fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn unb64url(text: str) -> Vec<u8> fails { Invalid } {
+    let bytes = std.enc.base64_decode_vec(text, .UrlNoPad) catch { std.Malformed { .. } => fail Invalid {} }
+    if b64url(bytes) != text { fail Invalid {} }
+    bytes
+}
+
+priv fn page_origin(raw: str) -> str fails { Fault } {
+    let u = std.url.parse(raw.trim()) catch {
+        std.Malformed { .. } => fail bad_request("the address must look like https://computer.example.ts.net"),
+    }
+    if u.path != "/" || u.query.is_some() || u.fragment.is_some() || !u.userinfo.is_empty() {
+        fail bad_request("give only the start of the address, such as https://computer.example.ts.net")
+    }
+    if u.scheme != "https" && !(u.scheme == "http" && u.host == "localhost") {
+        fail bad_request("the address must start with https://, because phones refuse passkeys without it")
+    }
+    if u.host != "localhost" {
+        let numeric = true
+        for c in u.host.chars() { if (c < '0' || c > '9') && c != '.' { numeric = false } }
+        if numeric || u.host.contains(":") || !u.host.contains(".") {
+            fail bad_request("phones accept a passkey only for a name such as computer.example.ts.net, not for an IP address")
+        }
+    }
+    platform_url(raw)?
+}
+
+priv fn ceremony(kind: str, origin: str, challenge: [u8], client: [u8], auth: [u8]) fails { Invalid } {
+    let data = std.json.Value.parse_bytes(client) catch { std.json.Bad { .. } => fail Invalid {} }
+    let _ = canonical(data, false)?
+    if field(data, "type") != kind || field(data, "challenge") != b64url(challenge) ||
+       field(data, "origin") != origin || maybe_bool(data, "crossOrigin", false)? { fail Invalid {} }
+    let url = std.url.parse(origin) catch { std.Malformed { .. } => fail Invalid {} }
+    let rp = std.crypto.sha256(url.host)
+    if auth.len < 37 || !std.bytes.eq(auth[..32], rp) || (auth[32] & 5) != 5 { fail Invalid {} }
+}
+
+priv fn check_assertion(phone: Phone, challenge: [u8], assertion: Assertion) needs { Crypto } fails { Invalid } {
+    if assertion.credentialId != phone.credentialId { fail Invalid {} }
+    let client = unb64url(assertion.clientData)?
+    let signed = unb64url(assertion.authenticatorData)?
+    ceremony("webauthn.get", phone.origin, challenge, client, signed)?
+    for byte in std.crypto.sha256(client) { signed.push(byte) }
+    let point = unb64url(phone.publicKey)?
+    let signature = unb64url(assertion.signature)?
+    if Crypto.verify_passkey(point, signed, signature) != 1 { fail Invalid {} }
+}
+
+priv fn phone_key(origin: str, challenge: [u8], new: NewPasskey) -> str needs { Crypto } fails { Invalid } {
+    let data = unb64url(new.authenticatorData)?
+    let client = unb64url(new.clientData)?
+    ceremony("webauthn.create", origin, challenge, client, data)?
+    let spki = unb64url(new.publicKey)?
+    let header = unhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")?
+    if spki.len() != 91 || spki[26] != 4 || !std.bytes.eq(spki.view_of()[..26], header) { fail Invalid {} }
+    if Crypto.passkey_valid(spki.view_of()[26..]) != 1 { fail Invalid {} }
+    let id = unb64url(new.credentialId)?
+    if id.is_empty() || id.len() > 1023 { fail Invalid {} }
+    b64url(spki.view_of()[26..])
+}
+
+priv fn new_phone(name: str, origin: str, challenge: [u8], new: NewPasskey, now: std.time.Timestamp) -> Phone
+    needs { std.sys.Random, Crypto } fails { Fault } {
+    let public = phone_key(origin, challenge, new) catch { Invalid {} => fail bad_request("the new passkey is not valid") }
+    let clean = ""
+    for c in name.chars() { if !misleading(c) { std.text.push_scalar(mut clean, c) } }
+    clean = prefix_chars(clean, 40).trim()
+    if clean.trim().is_empty() { clean = "Phone" }
+    Phone { id: new_id("phn")?, name: clean, origin: origin.clone(), credentialId: new.credentialId.clone(),
+            publicKey: public, addedAt: iso(now) }
+}
+
+priv fn controlled_file(path: str) -> Option<str> needs { VaultFiles } fails { Fault, std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        other => fail other,
+    }
+    verify_controlled_file(path, meta)?
+    .Some(read_text(path)?)
+}
+
+priv fn strict_json(raw: str, label: str) -> std.json.Value fails { Fault } {
+    let failure = fault("config_corrupt", "Config file is corrupt: $label")
+    if !wire.valid_unicode(raw) { fail failure }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail failure }
+    if (try canonical(doc, false)).is_err() { fail failure }
+    doc
+}
+
+priv fn load_phones(root: str, key: [u8], sealed: bool) -> Vec<Phone>
+    needs { VaultFiles, Crypto } fails { Fault, std.sys.IoError } {
+    let path = fs_join(root, "phones.json")
+    let .Some(raw) = controlled_file(path)? else { return [] }
+    let doc = strict_json(raw, "phones file '$path'")?
+    let error = fault("config_corrupt", "Config file is corrupt: phones file '$path' is invalid")
+    if !fields_valid(doc, ["version", "phones", "mac"]) { fail error }
+    let .List { items } = doc.get("phones") ?? .Null else { fail error }
+    for i in 0..items.len() {
+        if !fields_valid(items.get(i), ["id", "name", "origin", "credentialId", "publicKey", "addedAt"]) { fail error }
+    }
+    let file = std.json.decode<PhoneFile>(raw) catch { std.json.Bad { .. } => fail error }
+    if file.version != 1 { fail error }
+    if sealed && (key.len != 32 || !valid_owner_mac(key, "paired-phones", std.json.encode(file.phones), file.mac)) {
+        return []
+    }
+    file.phones
+}
+
+priv fn save_phones(root: str, key: [u8], phones: Vec<Phone>)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let mac = owner_mac(key, "paired-phones", std.json.encode(phones)) catch {
+        Invalid {} => fail fault("crypto", "Cannot seal the list of paired phones")
+    }
+    let file = PhoneFile { version: 1, phones: phones.clone(), mac }
+    let text = pretty(std.json.encode(file)) catch { std.json.Bad { .. } => fail bad_request("invalid phone record") }
+    publish(fs_join(root, "phones.json"), text, false)?
+}
+
+priv fn update_phone(root: str, key: [u8], add: Option<Phone>, id: str) -> Phone
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let guard = locked_state(fs_join(root, "phones.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let phones = load_phones(root, key, true)?
+    if add is .Some(phone) {
+        if phones.len() >= 5 { fail bad_request("five phones are paired already; remove one with `vaultly phone remove`") }
+        phones.push(phone.clone())
+        save_phones(root, key, phones)?
+        return phone.clone()
+    }
+    for i in 0..phones.len() {
+        if phones[i].id == id {
+            let removed = phones.remove(i) catch { std.NotFound {} => fail bad_request("no paired phone '$id'") }
+            save_phones(root, key, phones)?
+            return removed
+        }
+    }
+    fail bad_request("no paired phone '$id'")
+}

@@ -1,0 +1,89 @@
+namespace vaultly
+
+priv fn tui_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+priv fn tui_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn tui_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+priv fn columns(c: u32) -> u64 {
+    if c < 128 { return if c < 32 || c == 127 { 0 } else { 1 } }
+    let lo: u64 = 0
+    let hi = TUI_RANGES
+    while lo + 1 < hi {
+        let middle = (lo + hi) / 2
+        if (TUI_WIDTHS[middle] >> 2) <= c { lo = middle }
+        else { hi = middle }
+    }
+    (TUI_WIDTHS[lo] & 3).to_u64()
+}
+
+priv fn fit_width(text: str, width: u64) -> str {
+    let used: u64 = 0
+    let out = ""
+    for c in text.chars() {
+        if tui_control(c) { continue }
+        used += columns(c)
+        if used > width { break }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn wrap_width(text: str, width: u64) -> Vec<str> {
+    let max: u64 = if width == 0 { 1 } else { width }
+    let used: u64 = 0
+    let row = ""
+    let rows: Vec<str> = []
+    for c in text.chars() {
+        if tui_control(c) { continue }
+        let cells = columns(c)
+        if used + cells > max && !row.is_empty() {
+            rows.push(move row)
+            row = ""
+            used = 0
+        }
+        used += cells
+        std.text.push_scalar(mut row, c)
+    }
+    if !row.is_empty() { rows.push(row) }
+    rows
+}
+
+priv fn previous_char(text: str, cursor: u64) -> u64 {
+    let at = tui_sub(cursor, 1)
+    while at > 0 && (text.byte(at) & 192) == 128 { at -= 1 }
+    at
+}
+
+priv fn next_char(text: str, cursor: u64) -> u64 {
+    if cursor >= text.len { return text.len }
+    let next = cursor
+    let _ = read_scalar(text, mut next)
+    next
+}
+
+priv fn tui_char(text: str, cursor: u64) -> u32 {
+    if cursor >= text.len { return 0 }
+    let pos = cursor
+    read_scalar(text, mut pos)
+}
+
+priv fn tui_words(text: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for word in std.text.split(text, " ") {
+        if !word.is_empty() { args.push(word.clone()) }
+    }
+    args
+}
+
+priv fn without_slashes(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len && text.byte(at) == 47 { at += 1 }
+    text[at..].clone()
+}
+
+priv fn tui_rule(length: u64) -> str {
+    let rule = ""
+    for _ in 0..length { rule.push("─") }
+    rule
+}

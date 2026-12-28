@@ -1,0 +1,106 @@
+// D1 stores only metadata. The name registry never accepts credential values.
+namespace registry
+
+@derive(std.Json)
+pub struct Team {
+    pub id: str
+    pub name: str
+    pub createdAt: i64
+}
+
+@derive(Copy, Eq)
+pub enum Role { Owner, Admin, Member }
+
+pub fn Role.name(role: Role) -> str {
+    match role { .Owner => "owner", .Admin => "admin", .Member => "member" }
+}
+
+pub fn parse_role(name: str) -> Option<Role> {
+    match name {
+        "owner" => .Some(.Owner),
+        "admin" => .Some(.Admin),
+        "member" => .Some(.Member),
+        _ => .None,
+    }
+}
+
+pub struct Account {
+    pub id: str
+    pub teamId: str
+    pub email: str
+    pub role: Role = .Member
+    pub createdAt: i64
+}
+
+@derive(std.Json)
+pub struct Vault {
+    pub id: str
+    pub teamId: str
+    pub name: str
+    pub createdAt: i64
+    pub updatedAt: i64
+}
+
+@derive(std.Json)
+pub struct AuditEvent {
+    pub id: i64
+    pub eventId: i64
+    pub vaultId: Option<str>
+    pub ts: i64
+    pub label: str
+    pub createdAt: i64
+}
+
+priv struct Table {
+    name: str
+    columns: Vec<str>
+    indices: Vec<str>
+}
+
+priv fn tables() -> Vec<Table> {
+    let id = "`id` text PRIMARY KEY NOT NULL"
+    let created = "`created_at` integer DEFAULT (unixepoch()) NOT NULL"
+    let team = "`team_id` text NOT NULL"
+    let team_fk = "FOREIGN KEY (`team_id`) REFERENCES `teams`(`id`) ON UPDATE no action ON DELETE cascade"
+    let name = "`name` text NOT NULL"
+    [
+        Table {
+            name: "accounts",
+            columns: [id.clone(), team.clone(), "`email` text NOT NULL",
+                      "`role` text DEFAULT 'member' NOT NULL", created.clone(), team_fk.clone()],
+            indices: ["CREATE UNIQUE INDEX `accounts_team_email_unique` ON `accounts` (`team_id`,`email`);"],
+        },
+        Table {
+            name: "audit_events",
+            columns: ["`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL", "`event_id` integer NOT NULL",
+                      "`vault_id` text", "`ts` integer NOT NULL", "`label` text NOT NULL", created.clone(),
+                      "FOREIGN KEY (`vault_id`) REFERENCES `vaults`(`id`) ON UPDATE no action ON DELETE set null"],
+            indices: [
+                "CREATE UNIQUE INDEX `audit_events_event_id_unique` ON `audit_events` (`event_id`);",
+                "CREATE INDEX `audit_events_ts_idx` ON `audit_events` (`ts`);",
+                "CREATE INDEX `audit_events_vault_idx` ON `audit_events` (`vault_id`);",
+            ],
+        },
+        Table { name: "teams", columns: [id.clone(), name.clone(), created.clone()], indices: [] },
+        Table {
+            name: "vaults",
+            columns: [id, team, name, created, "`updated_at` integer DEFAULT (unixepoch()) NOT NULL", team_fk],
+            indices: [
+                "CREATE UNIQUE INDEX `vaults_team_name_unique` ON `vaults` (`team_id`,`name`);",
+                "CREATE INDEX `vaults_team_idx` ON `vaults` (`team_id`);",
+            ],
+        },
+    ]
+}
+
+// Match the checked-in baseline, including Wrangler's statement delimiters.
+// Previously applied migration files are immutable.
+pub fn baseline() -> str {
+    let statements: Vec<str> = []
+    for table in tables() {
+        let columns = std.text.join(table.columns, ",\n\t")
+        statements.push("CREATE TABLE `${table.name}` (\n\t$columns\n);\n")
+        for index in table.indices { statements.push(index.clone()) }
+    }
+    std.text.join(statements, "--> statement-breakpoint\n")
+}

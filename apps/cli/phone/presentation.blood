@@ -1,0 +1,82 @@
+namespace phone_ui
+
+// This code runs on the serving computer. The document policy permits
+// same-origin scripts but forbids dynamic code compilation in the browser.
+@derive(std.Json)
+priv struct Screens {
+    locked: Vec<Element>
+    unsupported: Vec<Element>
+    pair: Vec<Element>
+    empty: Vec<Element>
+}
+
+@derive(std.Json)
+priv struct Actions {
+    unlock: Plan
+    pair: Plan
+    approve: Plan
+    deny: Plan
+    revoke: Plan
+}
+
+@derive(std.Json)
+priv struct Messages {
+    offline: str = "Your computer does not answer. Is `vaultly phone serve` still running?"
+    failed: str = "Something went wrong."
+    reload: str = "Reload the page."
+    cancelled: str = "Not confirmed. Nothing was changed."
+    serviceName: str = "Vaultly"
+    accountName: str = "Vaultly approvals"
+}
+
+@derive(std.Json)
+priv struct Interface {
+    screens: Screens
+    actions: Actions
+    messages: Messages = Messages {}
+    pollMs: u32 = 5000
+    dismissMs: u32 = 4000
+    maxName: u32 = 40
+}
+
+pub fn bootstrap() -> str {
+    let screens = Screens {
+        locked: screen("locked", "", ""),
+        unsupported: screen("unsupported", "", ""),
+        pair: screen("pair", "", ""),
+        empty: screen("empty", "", ""),
+    }
+    let actions = Actions {
+        unlock: flow("unlock"), pair: flow("pair"), approve: flow("approve"),
+        deny: flow("deny"), revoke: flow("revoke"),
+    }
+    std.json.encode(Interface { screens, actions })
+}
+
+@derive(std.Json)
+priv struct Card {
+    id: str
+    seen: str
+    view: Vec<Element>
+}
+
+@derive(std.Json)
+priv struct Cards { cards: Vec<Card> }
+
+pub fn cards(data: std.json.Value) -> str {
+    let result: Vec<Card> = []
+    if (data.get("requests") ?? .Null) is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let request = item.get("request") ?? .Null
+            result.push(Card {
+                id: field(request, "id"), seen: field(item, "seen"), view: request_card(request)
+            })
+        }
+    }
+    std.json.encode(Cards { cards: result })
+}
+
+pub fn paired(name: str, origin: str) -> str {
+    std.json.encode(screen("paired", name, origin))
+}

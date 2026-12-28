@@ -1,0 +1,11 @@
+namespace registry
+
+pub const DEFAULT_TEAM_ID: str = "self-hosted"
+pub const DEFAULT_TEAM_NAME: str = "Self-hosted"
+
+// All dynamic values are bound separately by the D1 host.
+pub const ENSURE_TEAM: str = "INSERT INTO teams (id, name) VALUES (?, ?) ON CONFLICT(id) DO NOTHING"
+pub const LIST_VAULTS: str = "SELECT id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt FROM vaults WHERE team_id = ? ORDER BY name"
+pub const UPSERT_VAULT: str = "INSERT INTO vaults (id, team_id, name, created_at, updated_at) VALUES (?, ?, ?, unixepoch(), unixepoch()) ON CONFLICT(team_id, name) DO UPDATE SET updated_at = unixepoch()"
+pub const SELECT_VAULT: str = "SELECT id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt FROM vaults WHERE team_id = ? AND name = ?"
+pub const INDEX_EVENTS: str = "INSERT INTO audit_events (event_id, ts, label) SELECT value ->> 'id', value ->> 'ts', value ->> 'label' FROM json_each(?) WHERE true ON CONFLICT(event_id) DO NOTHING"

@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -43,13 +44,12 @@ PORT = str(_probe.getsockname()[1])
 _probe.close()
 BASE = f"http://127.0.0.1:{PORT}"
 
-target_dir = Path(
-    os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[1] / "target")
-)
-binary = target_dir / "debug/vaultly-platform"
+target_dir = Path(__file__).resolve().parents[1] / "target/blood"
+binary = Path(sys.argv[1]).resolve(strict=True) if len(sys.argv) == 2 else target_dir / "vaultly-platform"
 data_dir = tempfile.mkdtemp(prefix="vaultly-platform-smoke-")
 env = {
-    **os.environ,
+    "PATH": os.environ["PATH"],
+    "HOME": data_dir,
     "PLATFORM_TOKEN": VIEWER,
     "PLATFORM_ADMIN_TOKEN": ADMIN,
     "PLATFORM_BIND": "127.0.0.1",

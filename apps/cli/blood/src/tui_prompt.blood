@@ -1,0 +1,149 @@
+namespace vaultly
+
+priv enum TuiAction {
+    Quit
+    Clear
+    Browse
+    Run { args: Vec<str>, path: str }
+}
+
+priv struct Composer {
+    catalog: Vec<Hint>
+    history: Vec<str> = []
+}
+
+priv struct Prompt {
+    draft: Draft = Draft {}
+    picked: bool = false
+    selected: u64 = 0
+    recalled: u64
+    notice: str = ""
+}
+
+priv fn input_notice(error: str, path: str) -> str {
+    let prefix = "error: the following required arguments were not provided:\n  "
+    if error.starts_with(prefix) {
+        let rest = error[prefix.len..].clone()
+        let parts = std.text.split(rest, "\n\n")
+        let expected = parts[0].clone()
+        return "Required: ${expected.replace("\n  ", ", ")}"
+    }
+    if error.starts_with("error: unexpected argument") { return "Unrecognized argument. See /help $path." }
+    "Check the arguments and values. See /help $path."
+}
+
+// Recall and headers contain only a path taken from the static catalog.
+// Submitted values never enter the history, errors or the command header.
+priv fn submit_draft(mut composer: Composer, text: str) -> TuiAction fails { Fault } {
+    let input = without_slashes(text)
+    if input.trim().is_empty() || input.trim().starts_with("#") {
+        fail fault("tui", "Type a command or choose one from the menu.")
+    }
+    let args = build_words(input) catch { _ => fail fault("tui", "Finish the quoted argument before running.") }
+    if has_name(["exit", "quit", "clear", "vaults"], args[0]) {
+        if args.len() != 1 { fail fault("tui", "This session command takes no arguments.") }
+        return match args[0] { "clear" => .Clear, "vaults" => .Browse, _ => .Quit }
+    }
+    let .Some(i) = hint_for(composer.catalog, args) else { fail fault("tui", "Unknown Vaultly command. Type / to browse.") }
+    let path = composer.catalog[i].path.clone()
+    let cmd = parse_cli(args) catch {
+        Fault { message, .. } => fail fault("tui", input_notice(message, path)),
+    }
+    if cmd.display == "missing" { fail fault("tui", "Choose a subcommand. Add a space to see the list.") }
+    if cmd.path == "tui" && cmd.display.is_empty() { return .Browse }
+    let n = composer.history.len()
+    if n == 0 || composer.history[n - 1] != path {
+        if n == 64 { let _ = composer.history.try_remove(0) }
+        composer.history.push(path.clone())
+    }
+    .Run { args, path }
+}
+
+priv fn prompt_hint(menu: Menu, state: Prompt) -> str {
+    if !state.notice.is_empty() { return state.notice.clone() }
+    if menu.items.is_empty() { return "/ commands   ↑ recall   /vaults browse   ctrl-d exit" }
+    if !menu.flags { return "↑↓ select   tab complete   enter run   esc cancel" }
+    if state.picked { "↑↓ select   tab or enter insert" } else { "↑↓ select   tab insert   enter run" }
+}
+
+priv fn prompt_rows(state: Prompt, menu: Menu, width: u64, height: u64, color: bool) -> Vec<str> {
+    let extra: u64 = if menu.usage.is_some() { 6 } else { 5 }
+    let limit = tui_min(6, tui_sub(height, extra))
+    let room = tui_sub(width, 1)
+    let rule = paint(tui_rule(tui_min(room, 100)), "90", color)
+    let prompt = show_draft(state.draft, tui_sub(width, 4))
+    let lines: Vec<str> = [rule.clone(), "${paint("❯", "1;36", color)} $prompt", rule.clone()]
+    if menu.usage is .Some(usage) {
+        let first = ""
+        for c in usage.chars() {
+            if tui_control(c) { break }
+            std.text.push_scalar(mut first, c)
+        }
+        lines.push(paint(fit_width(first, room), "90", color))
+    }
+    let start = tui_sub(state.selected, tui_sub(limit, 1))
+    let end = tui_min(menu.items.len(), start + limit)
+    for i in start..end {
+        let entry = menu.items[i]
+        let cursor = if i == state.selected { "›" } else { " " }
+        let slash = if menu.flags { "" } else { "/" }
+        let row = fit_width("$cursor $slash${padded(entry.name, 21)} ${entry.about}", room)
+        lines.push(paint(row, "1;36", color && i == state.selected))
+    }
+    lines.push(paint(fit_width(prompt_hint(menu, state), room), "90", color))
+    if height < lines.len() {
+        let _ = lines.try_remove(0)
+        while lines.len() > height && lines.len() > 1 { let _ = lines.try_pop() }
+    }
+    lines
+}
+
+priv fn prompt_input(mut composer: Composer, mut state: Prompt, menu: Menu, input: Stroke) -> Option<TuiAction> {
+    let key = input.key
+    let draft = state.draft.text
+    let n = menu.items.len()
+    let count = composer.history.len()
+    if key == .End || (key == .Interrupt && draft.is_empty()) { return .Some(.Quit) }
+    if key == .Cancel || key == .Interrupt {
+        state.draft = Draft {}
+    } else if key == .Up || key == .Down {
+        if n == 0 {
+            if draft.is_empty() || state.recalled < count {
+                state.recalled = if key == .Up { tui_sub(state.recalled, 1) } else { tui_min(state.recalled + 1, count) }
+                state.draft = if state.recalled < count { draft_text("/${composer.history[state.recalled]}") } else { Draft {} }
+                state.notice = ""
+            }
+        } else {
+            state.selected = if key == .Up { tui_sub(state.selected, 1) } else { tui_min(state.selected + 1, n - 1) }
+            state.picked = true
+        }
+        return .None
+    } else if key == .Tab && n != 0 {
+        complete_draft(mut state.draft, menu, state.selected)
+    } else if key == .Enter {
+        if draft.trim().is_empty() { return .None }
+        if n != 0 && (state.picked || draft == "/") {
+            complete_draft(mut state.draft, menu, state.selected)
+            if menu.flags {
+                state.picked = false
+                state.selected = 0
+                state.notice = ""
+                return .None
+            }
+        }
+        let result = submit_draft(mut composer, state.draft.text) catch {
+            Fault { message, .. } => {
+                state.notice = message
+                state.picked = false
+                state.selected = 0
+                return .None
+            },
+        }
+        return .Some(move result)
+    } else { edit_draft(mut state.draft, input) }
+    state.selected = 0
+    state.picked = false
+    state.notice = ""
+    state.recalled = count
+    .None
+}

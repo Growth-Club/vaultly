@@ -1,0 +1,217 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct Finding {
+    severity: str
+    check: str
+    message: str
+}
+
+priv fn finding(level: str, check: str, message: str) -> Finding {
+    Finding { severity: level.clone(), check: check.clone(), message: message.clone() }
+}
+
+priv fn store_owned(name: str) -> bool {
+    if has_name(["config.json", "agent-policy.json", "agent-policy.json.mac", "agent-policy.lock", "approvals.json",
+                 "approvals.lock", "phones.json", "phones.lock", "agent-identities.json", "agent-identities.lock",
+                 "audit.log", "audit.anchor", "deployment-targets.json", "keychain-auto-unlock.json", "rate-limit.json",
+                 "refusals.json", "executable-pins.json", "killswitch", "platform.json", "vaults", "history", "trash",
+                 "deleted-vaults", "exports", ".write.lock", ".queue.lock", ".provision.lock", "broker.lock", "broker-builds"], name) {
+        return true
+    }
+    if name.starts_with("audit.log.") {
+        let generation = std.num.parse_u64(name[10..]) ?? 0
+        if generation >= 1 && generation <= AUDIT_GENERATIONS { return true }
+    }
+    name.starts_with("audit.log.torn-") || name.starts_with(".rekey-backup-") || name.starts_with(".restore-backup-") ||
+        name.starts_with(".platform.json.") || (name.starts_with(".") && name.contains(".tmp."))
+}
+
+priv fn store_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let dir = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return paths }
+    if dir.kind != .Dir { return paths }
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if !store_owned(entry.name) { continue }
+        let path = fs_join(root, entry.name)
+        if entry.kind == .File { paths.push(path.clone()); continue }
+        if entry.kind != .Dir { continue }
+        paths.push(path.clone())
+        for child in std.sys.Fs.list(path) ?? [] {
+            if child.kind == .File { paths.push(fs_join(path, child.name)) }
+        }
+    }
+    paths.push(root.clone())
+    paths
+}
+
+priv fn repair_path(path: str) -> bool needs { VaultFiles, std.os.Libc } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let state = WinAccess.inspect(path, 1)
+        if state < 0 { fail file_error(path) }
+        return state == 1
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    let mode = if info.kind == .Dir { PRIVATE_DIR } else if info.kind == .File && info.nlink == 1 { PRIVATE_FILE }
+               else { fail file_error(path) }
+    if (info.mode.to_u32() & 511) == mode { return false }
+    restrict_fd(fd, mode)?
+    true
+}
+
+priv fn repair_permissions(root: str) -> Finding needs { VaultFiles, std.os.Libc } {
+    let fixed: u64 = 0
+    let errors: Vec<str> = []
+    for path in store_paths(root) {
+        let changed = repair_path(path) catch { std.sys.IoError { .. } => { errors.push("$path: cannot set private permissions"); continue } }
+        if changed { fixed += 1 }
+    }
+    if errors.is_empty() { return finding("ok", "fix", "$fixed file(s) set to private permissions") }
+    finding("warn", "fix", "$fixed file(s) fixed; failed: ${std.text.join(errors, ", ")}")
+}
+
+priv fn permissions_finding(root: str) -> Finding needs { VaultFiles } {
+    let bad: Vec<str> = []
+    for path in store_paths(root) {
+        let label = if path == root { "(store directory)" } else { path[root.len() + 1..].clone() }
+        let data = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => { bad.push("$label (cannot be checked: I/O error)"); continue },
+        }
+        if std.os.target() is .Windows {
+            let state = WinAccess.inspect(path, 0)
+            if state < 0 { bad.push("$label (cannot be checked: I/O error)") }
+            else if state == 1 { bad.push("$label (accessible by other users)") }
+            continue
+        }
+        let bits = data.mode.to_u32() & 511
+        if (bits & 63) == 0 { continue }
+        let owner = if bits >= 64 { "${bits / 64}" } else { "" }
+        let group = if bits >= 8 { "${(bits / 8) % 8}" } else { "" }
+        bad.push("$label (0o$owner$group${bits % 8})")
+    }
+    if bad.is_empty() { return finding("ok", "permissions", "store directory and files are private (no group/other access)") }
+    finding("error", "permissions", "group/other access on: ${std.text.join(bad, ", ")}. Fix with: vaultly doctor --fix")
+}
+
+priv fn running_broker(root: str) -> Option<str> needs { std.sys.Fs } {
+    let path = fs_join(root, "broker.lock")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if file.kind != .File { return .None }
+    std.sys.Fs.lock(fd, .SharedNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Some(read_text(path, 16384) ?? ""),
+        std.sys.IoError { .. } => return .None,
+    }
+    .None
+}
+
+priv fn diagnostic_policy(mut rows: Vec<Finding>, root: str, now: Now)
+    needs { VaultFiles, Crypto } {
+    let p = Policies { base: baseline(false, 60, now.time) }
+    let issue = ""
+    policy_file(mut p, fs_join(root, "agent-policy.json"), "", now.time) catch {
+        Fault { message, .. } => { issue = message },
+        std.sys.IoError { .. } => { issue = io_fault().message },
+    }
+    if !issue.is_empty() { rows.push(finding("error", "policy", "agent-policy.json cannot be used: $issue")) }
+    else { rows.push(finding("ok", "policy", "agent-policy.json is absent or valid")) }
+    for warning in p.warnings { rows.push(finding("warn", "policy", warning)) }
+    let known = configured_identities(root)
+    let unknown: Vec<str> = []
+    for layer in p.layers {
+        for entry in layer.entries {
+            if !has_name(["*", MCP_AGENT, CLI_AGENT], entry.name) && !has_name(known, entry.name) {
+                unknown.push(entry.name.clone())
+            }
+        }
+    }
+    unknown.sort()
+    for name in unknown { rows.push(finding("warn", "policy", unknown_identity(name))) }
+}
+
+priv fn diagnostic_keychain(mut rows: Vec<Finding>, root: str, supplied: bool)
+    needs { std.sys.Env, VaultFiles, Desktop } {
+    let scope = keychain_scope(root) ?? ""
+    let available = !scope.is_empty() && keychain_action(scope, .Master, 0, false, "") == 1
+    let exists = available && keychain_action(scope, .Master, 1, false, "") == 1
+    let backend = keychain_name()
+    if !available { rows.push(finding("info", "keychain", "OS credential store unavailable")) }
+    else {
+        if default_store(root) && keychain_action(scope, .Master, 1, true, "") == 1 {
+            rows.push(finding("warn", "keychain-legacy", "A legacy unscoped master-password item (readable by any application without a prompt) is still present. Run `vaultly keychain store` or `vaultly keychain remove` to migrate or delete it."))
+        }
+        let state = auto_unlock_description(root, scope)
+        if !exists { rows.push(finding("warn", "keychain", "$backend available but no master password stored. Run: vaultly keychain store")) }
+        else if !auto_allowed(root, scope) { rows.push(finding("warn", "keychain", "Master password stored in $backend, but agent auto-unlock is $state")) }
+        else { rows.push(finding("ok", "keychain", "Master password stored in $backend (agent auto-unlock $state)")) }
+    }
+    let source = if supplied { "VAULTLY_MASTER_PASSWORD env" } else if exists { backend } else { "interactive prompt" }
+    rows.push(finding("info", "password", source))
+}
+
+priv fn doctor(cmd: Cli, supplied: bool) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let root = store_root()?
+    let rows: Vec<Finding> = []
+    if has(cmd, "fix") {
+        cli_guard(cmd, .Confirm, owner_present(cmd))?
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        rows.push(repair_permissions(root))
+    }
+    diagnostic_policy(mut rows, root, clock_now())
+    let initialized = std.sys.Fs.exists(config_path(root))?
+    if initialized {
+        rows.push(finding("ok", "initialized", "Vaultly is initialized"))
+        let issue = ""
+        let _: Option<StoreConfig> = try {
+            let guard = store_lock(root, false)?
+            defer std.sys.Fs.close_quiet(move guard)
+            .Some(load_config(root)?)
+        } catch {
+            Fault { message, .. } => { issue = message; .None },
+            std.sys.IoError { .. } => { issue = io_fault().message; .None },
+        }
+        if issue.is_empty() { rows.push(finding("ok", "config", "config.json is valid")) }
+        else { rows.push(finding("error", "config", "Corrupt config.json: $issue")) }
+        rows.push(finding("info", "directory", root))
+        let names = file_names(root, .Vault) ?? []
+        rows.push(finding("info", "vaults", "${names.len()} vault(s) found"))
+    } else { rows.push(finding("error", "initialized", "Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init")) }
+    diagnostic_keychain(mut rows, root, supplied)
+    let isolation = if running_broker(root) is .Some(agents) {
+        "separate users (experimental): a broker serves $agents; other users cannot read this store"
+    } else { "same user: the policy limits what agents do through Vaultly, but programs that run as you can read every file you can, this store included" }
+    rows.push(finding("info", "isolation", isolation))
+    rows.push(permissions_finding(root))
+    if initialized {
+        let info = std.sys.Fs.lstat(audit_path(root, 0)) catch { std.sys.IoError { .. } => {
+            rows.push(finding("warn", "audit", "No audit log yet"))
+            return display_diagnostics(cmd, rows)
+        } }
+        rows.push(finding("info", "audit", "audit.log ${info.len} bytes"))
+    }
+    display_diagnostics(cmd, rows)
+}
+
+priv fn display_diagnostics(cmd: Cli, rows: Vec<Finding>) -> Output {
+    let result = Output {}
+    if !has(cmd, "quiet") { result.out.push("${bold("\n🩺 Vaultly Diagnostics\n", cmd.color)}\n") }
+    for row in rows {
+        if row.severity == "error" { result.code = 1 }
+        let icon = match row.severity {
+            "ok" => green("✓", cmd.color),
+            "warn" => yellow("⚠", cmd.color),
+            "error" => red("✗", cmd.color),
+            _ => cyan("ℹ", cmd.color),
+        }
+        result.out.push("  $icon ${dim(row.check, cmd.color)}: ${row.message}\n")
+    }
+    result.out.push("\n")
+    if has(cmd, "json") { result.out = print_doc(json_value(std.json.encode(rows))).out }
+    result
+}

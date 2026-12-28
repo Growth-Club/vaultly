@@ -1,0 +1,55 @@
+namespace vaultly
+
+test "owner seals cover exact bytes under the right purpose" {
+    provide { Crypto } {
+        let key: [u8; 32] = [42; 32]
+        let tag = owner_mac(key, "agent-policy", "{}")?
+        assert tag == "3bf2cdb5d600e31f8a8fe281cd762c5158c7d74abced0b768b17cc777ffde08b"
+        assert valid_owner_mac(key, "agent-policy", "{}", " $tag\n")
+        assert !valid_owner_mac(key, "agent-policy", "{ }", tag)
+        assert !valid_owner_mac(key, "operation-approval", "{}", tag)
+    }
+}
+
+test "config round trip preserves optional settings and authenticates tombstones" {
+    provide { Crypto } {
+        let key: [u8; 32] = [17; 32]
+        let other: [u8; 32] = [2; 32]
+        let cfg = new_config(SALT, key, "2026-12-23T10:00:00.000Z", .None)?
+        let raw = std.json.encode(cfg)
+        assert !raw.contains("backup") && !raw.contains("autoLockMinutes")
+        let next = std.json.decode<StoreConfig>(raw)?
+        assert current_key(next, key)
+        assert !current_key(next, other)
+        assert records_for(next, key)?.is_empty()
+        assert generation_id(cfg) == generation_id(next)
+        let records: Vec<Record> = [Record { path: "trash/demo", generation: 4, deleted: true }]
+        next.autoLockMinutes = .Some(10)
+        next.vaultSet = .Some(signed_set(key, next.autoLockMinutes, records)?)
+        let decoded = std.json.decode<StoreConfig>(std.json.encode(next))?
+        let entries = records_for(decoded, key)?
+        assert entries.len() == 1 && entries[0].deleted
+        decoded.autoLockMinutes = .None
+        let changed: Option<Vec<Record>> = try records_for(decoded, key)
+        assert changed.is_none()
+    }
+}
+
+test "a verifier from a legacy store is valid only for that version" {
+    provide { Crypto } {
+        let key: [u8; 32] = [8; 32]
+        let config = new_config(SALT, key, "2026-12-23T10:00:00.000Z", .None)?
+        config.verifier = payload(key, "", "vaultly-ok")?
+        assert !current_key(config, key)
+        config.version = 2
+        assert current_key(config, key)
+        config.verifier = payload(key, "vaultly/v3/verifier", "vaultly-ok")?
+        assert !current_key(config, key)
+        config.version = 3
+        assert current_key(config, key)
+        config.version = 4
+        assert !current_key(config, key)
+        config.version = 5
+        assert (try check_settings(config)).is_err()
+    }
+}

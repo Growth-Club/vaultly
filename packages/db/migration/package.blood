@@ -1,0 +1,6 @@
+Package {
+    name: "migration"
+    caps: [.Stdio]
+    entry: "migration.main"
+    deps: [Dep { name: "registry", caps: [] }]
+}

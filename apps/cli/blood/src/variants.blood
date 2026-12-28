@@ -1,0 +1,210 @@
+namespace vaultly
+
+priv fn alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn uri_byte(b: u8) -> bool {
+    alphanumeric(b) || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' ||
+        b == '*' || b == 39 || b == '(' || b == ')'
+}
+
+priv fn add_variant(mut set: PatternSet, value: [u8], flags: u8) {
+    if set.mode != .Output || value.len < 8 {
+        insert_pattern(mut set, value, flags)
+        return
+    }
+    let i: u64 = 0
+    let start: u64 = 0
+    let short = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut short)
+    while i < value.len {
+        let before = i
+        if white(read_scalar(value, mut i)) {
+            if start == 0 { short.reserve(value.len) }
+            short.push_bytes(value[start..before])
+            start = i
+        }
+    }
+    if start == 0 { insert_pattern(mut set, value, flags | STRIPPED); return }
+    insert_pattern(mut set, value, flags)
+    short.push_bytes(value[start..])
+    if short.len() >= 8 { insert_pattern(mut set, short.view_of(), STRIPPED | (flags & INNER)) }
+}
+
+priv fn uri_variants(mut set: PatternSet, raw: [u8]) {
+    let need = false
+    let spaces = false
+    for b in raw {
+        if !uri_byte(b) { need = true }
+        if b == 32 { spaces = true }
+    }
+    if !need { return }
+    let enc = std.bytes.Bytes.with_capacity(raw.len * 3)
+    defer std.bytes.Bytes.zeroize(mut enc)
+    for form in [false, true] {
+        if form && !spaces { continue }
+        for upper in [true, false] {
+            if !upper && form && set.mode == .Artifact { continue }
+            let digits: std.enc.Case = if upper { .Upper } else { .Lower }
+            enc.clear()
+            for b in raw {
+                if uri_byte(b) { enc.push_byte(b) }
+                else if form && b == 32 { enc.push_byte(43) }
+                else {
+                    enc.push_byte(37)
+                    enc.push_hex(b.to_u64(), 2, digits)
+                }
+            }
+            add_variant(mut set, enc.view_of(), ORIGINAL)
+        }
+    }
+    if spaces && set.mode == .Output {
+        enc.clear()
+        for b in raw {
+            if b == 32 { enc.push_byte(43) } else { enc.push_byte(b) }
+        }
+        insert_pattern(mut set, enc.view_of(), DECODED)
+    }
+}
+
+priv fn utf16_escape(mut out: std.bytes.Bytes, cp: u32, upper: bool) {
+    let digits: std.enc.Case = if upper { .Upper } else { .Lower }
+    out.push_str("\\u")
+    if cp < 0x10000 { out.push_hex(cp.to_u64(), 4, digits); return }
+    let n = cp.to_u64() - 0x10000
+    out.push_hex(0xd800 + (n >> 10), 4, digits)
+    out.push_str("\\u")
+    out.push_hex(0xdc00 + (n & 1023), 4, digits)
+}
+
+priv fn json_variants(mut set: PatternSet, raw: [u8]) {
+    let needed = for b in raw {
+        if b >= 128 || b < 32 || b == '"' || b == '\\' || b == '/' || b == '<' || b == '>' || b == '&' {
+            break true
+        }
+    } else { false }
+    if !needed { return }
+    let enc = std.bytes.Bytes.with_capacity(6 * raw.len + 4)
+    defer std.bytes.Bytes.zeroize(mut enc)
+    for variant in 0..6 {
+        enc.clear()
+        let p: u64 = 0
+        while p < raw.len {
+            let cp = read_scalar(raw, mut p)
+            if cp > 127 && variant <= 2 { utf16_escape(mut enc, cp, variant == 1); continue }
+            if variant == 3 && (cp == '<' || cp == '>' || cp == '&' || cp == 0x2028 || cp == 0x2029) {
+                utf16_escape(mut enc, cp, false)
+                continue
+            }
+            if cp == '/' && (variant == 2 || variant == 4) { enc.push_str("\\/"); continue }
+            match cp {
+                8 => enc.push_str("\\b"),
+                9 => enc.push_str("\\t"),
+                10 => enc.push_str("\\n"),
+                12 => enc.push_str("\\f"),
+                13 => enc.push_str("\\r"),
+                34 => enc.push_str("\\\""),
+                92 => enc.push_str("\\\\"),
+                _ => {
+                    if cp < 32 { utf16_escape(mut enc, cp, false) } else { let _ = enc.push_scalar(cp) }
+                },
+            }
+        }
+        add_variant(mut set, enc.view_of(), ORIGINAL)
+    }
+}
+
+priv fn hex_variants(mut set: PatternSet, raw: [u8]) {
+    if raw.len < 6 { return }
+    let enc = std.bytes.Bytes.with_capacity(4 * raw.len)
+    defer std.bytes.Bytes.zeroize(mut enc)
+    for digits in [std.enc.Case.Upper, std.enc.Case.Lower] {
+        for kind in 0..3 {
+            if kind > 0 && set.mode == .Artifact { continue }
+            enc.clear()
+            for c in raw {
+                if kind == 1 { enc.push_str("\\x") }
+                if kind == 2 && !enc.is_empty() { enc.push_str(":") }
+                enc.push_hex(c.to_u64(), 2, digits)
+            }
+            add_variant(mut set, enc.view_of(), ORIGINAL)
+        }
+    }
+}
+
+priv fn base64_variants(mut set: PatternSet, raw: [u8]) {
+    let minimum: u64 = if set.mode == .Artifact { 12 } else { 8 }
+    let padded = std.bytes.Bytes.with_capacity(raw.len + 2)
+    defer std.bytes.Bytes.zeroize(mut padded)
+    let enc = std.bytes.Bytes.with_capacity(4 * (raw.len / 3 + 2))
+    defer std.bytes.Bytes.zeroize(mut enc)
+    for k in 0..3 {
+        padded.clear()
+        padded.resize(k, 0)
+        padded.push_bytes(raw)
+        for alphabet in [std.enc.Base64.Standard, std.enc.Base64.Url] {
+            let len = std.enc.base64_encoded_len(padded.len(), alphabet)
+            enc.resize(len, 0)
+            let n = std.enc.base64_encode_into(padded.view_of(), alphabet, mut enc.slice_mut(0, len))
+            if k == 0 {
+                let trimmed = n
+                while trimmed > 0 && enc.byte(trimmed - 1) == '=' { trimmed -= 1 }
+                add_variant(mut set, enc.view_of()[..trimmed], ORIGINAL)
+                if trimmed < n && set.mode != .Artifact { add_variant(mut set, enc.view_of(), ORIGINAL) }
+            }
+            let start = (8 * k + 5) / 6
+            let end = 8 * padded.len() / 6
+            if end >= start + minimum && end <= n {
+                add_variant(mut set, enc.view_of()[start..end], ORIGINAL | INNER)
+            }
+        }
+    }
+}
+
+priv fn partial_variants(mut set: PatternSet, raw: [u8]) {
+    if raw.len < 17 { return }
+    let offsets: Vec<u64> = []
+    let pos: u64 = 0
+    let spaces = false
+    while pos < raw.len {
+        offsets.push(pos)
+        if white(read_scalar(raw, mut pos)) { spaces = true }
+    }
+    let n = offsets.len()
+    if n < 17 { return }
+    offsets.push(raw.len)
+    insert_pattern(mut set, raw[..offsets[8]], ORIGINAL, raw[offsets[n - 8]..])
+    if !spaces {
+        for i in 0..(n - 15) {
+            insert_pattern(mut set, raw[offsets[i]..offsets[i + 16]], ORIGINAL | STRIPPED)
+        }
+    }
+}
+
+priv fn absorb(mut set: PatternSet, value: [u8]) {
+    if value.len == 0 || set.failed { return }
+    if set.mode == .Artifact && value.len < 8 { return }
+    if !std.bytes.is_valid_utf8_range(value, 0, value.len) { set.failed = true; return }
+    if set.mode == .Mcp && !guess_resistant(value) { return }
+    if set.mode == .Output { protect_marker(mut set, value) }
+    add_variant(mut set, value, ORIGINAL | DECODED)
+    if std.bytes.find_non_ascii(value, 0, value.len) < value.len {
+        if set.ucd.is_none() {
+            set.ucd = try unicode_data()
+            if set.ucd.is_none() { set.failed = true; return }
+        }
+        let d = std.bytes.Bytes.with_capacity(value.len * 16)
+        let c = std.bytes.Bytes.with_capacity(value.len * 16)
+        defer std.bytes.Bytes.zeroize(mut d)
+        defer std.bytes.Bytes.zeroize(mut c)
+        if set.ucd is .Some(data) { normalized_forms(data, value, mut d, mut c) }
+        add_variant(mut set, d.view_of(), ORIGINAL | DECODED)
+        add_variant(mut set, c.view_of(), ORIGINAL | DECODED)
+    }
+    uri_variants(mut set, value)
+    base64_variants(mut set, value)
+    json_variants(mut set, value)
+    hex_variants(mut set, value)
+    if set.mode == .Output { partial_variants(mut set, value) }
+}

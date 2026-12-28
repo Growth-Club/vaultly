@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: package-release.sh BINARY RUST_TARGET TAG OUTPUT_DIRECTORY
+# Usage: package-release.sh BINARY TARGET TAG OUTPUT_DIRECTORY [NOTICES]
 set -euo pipefail
 binary=$1
 target=$2
@@ -26,6 +26,11 @@ work=$(mktemp -d "$out/.package.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/$name"
 install -m 755 "$binary" "$work/$name/vaultly"
-tar -czf "$work/$name.tar.gz" -C "$work" "$name"
+if [[ -n "${5:-}" ]]; then
+  install -m 644 "$5" "$work/$name/THIRD-PARTY-NOTICES.txt"
+  python3 "$(dirname "$0")/../blood/release/archive.py" "$work/$name"
+else
+  tar -czf "$work/$name.tar.gz" -C "$work" "$name"
+fi
 (cd "$work" && shasum -a 256 "$name.tar.gz" > "$name.sha256")
 mv "$work/$name.tar.gz" "$work/$name.sha256" "$out/"

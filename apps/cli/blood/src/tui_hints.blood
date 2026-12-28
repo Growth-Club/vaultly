@@ -1,0 +1,137 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct HintFlag {
+    long: str
+    short: str
+    about: str
+    takes: bool
+}
+
+@derive(std.Json)
+priv struct Hint {
+    path: str
+    about: str
+    usage: str
+    flags: Vec<HintFlag> = []
+    trailing: u64 = 0
+}
+
+priv struct Suggestion {
+    name: str
+    about: str
+}
+
+priv struct Menu {
+    items: Vec<Suggestion> = []
+    flags: bool = false
+    start: u64 = 0
+    end: u64 = 0
+    usage: Option<str> = .None
+}
+
+priv fn tui_catalog() -> Vec<Hint> needs { Desktop } fails { Fault } {
+    let raw = cli_data(TUI_HINTS)?
+    let list = std.json.decode<Vec<Hint>>(raw) catch { _ => fail fault("cli", "Missing terminal command definitions.") }
+    list.push(Hint { path: "exit", about: "End the session", usage: "/exit" })
+    list.push(Hint { path: "quit", about: "End the session", usage: "/quit" })
+    list.push(Hint { path: "vaults", about: "Browse vaults and key names", usage: "/vaults" })
+    list.push(Hint { path: "clear", about: "Clear the session screen", usage: "/clear" })
+    list.sort_by { a, b => a.path.cmp(b.path) }
+    list
+}
+
+priv fn hint_for(catalog: Vec<Hint>, args: Vec<str>) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..catalog.len() {
+        let path = catalog[i].path
+        if path.len <= best { continue }
+        let word: u64 = 0
+        let matches = for part in std.text.split(path, " ") {
+            while word < args.len() && (args[word] == "-q" || args[word] == "--quiet") { word += 1 }
+            if word == args.len() || args[word] != part { break false }
+            word += 1
+        } else { true }
+        if matches { found = .Some(i); best = path.len }
+    }
+    found
+}
+
+priv fn after_child(cmd: Hint, args: Vec<str>) -> bool {
+    if cmd.trailing == 0 { return false }
+    let i: u64 = 0
+    let positional: u64 = 0
+    while i < args.len() && (args[i] == "-q" || args[i] == "--quiet") { i += 1 }
+    i += std.text.split(cmd.path, " ").len()
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if word.starts_with("-") {
+            for flag in cmd.flags {
+                if flag.takes && (word == flag.long || word == flag.short) { i += 1; break }
+            }
+        } else {
+            positional += 1
+            if positional >= cmd.trailing { return true }
+        }
+    }
+    false
+}
+
+priv fn draft_menu(catalog: Vec<Hint>, draft: Draft, recall: bool) -> Menu {
+    let text = draft.text
+    let cursor = draft.cursor
+    let menu = Menu { end: cursor }
+    let found = hint_for(catalog, tui_words(without_slashes(text)))
+    if found is .Some(i) { menu.usage = .Some(catalog[i].usage.clone()) }
+    if recall { return menu }
+    if cursor == text.len && text.starts_with("/") {
+        for entry in catalog {
+            if entry.path.starts_with(text[1..]) {
+                menu.items.push(Suggestion { name: entry.path.clone(), about: entry.about.clone() })
+            }
+        }
+    }
+    if !menu.items.is_empty() { return menu }
+    let .Some(index) = found else { return menu }
+    let cmd = catalog[index]
+    let start = cursor
+    while start > 0 {
+        let before = previous_char(text, start)
+        if white(tui_char(text, before)) { break }
+        start = before
+    }
+    let fragment = text[start..cursor]
+    if !fragment.starts_with("-") { return menu }
+    let end = cursor
+    while end < text.len && !white(tui_char(text, end)) { end = next_char(text, end) }
+    for i in start..end {
+        let b = text.byte(i)
+        if b != 45 && !alphanumeric(b) { return menu }
+    }
+    let args = build_words(without_slashes(text[..cursor])) catch { Fault { .. } => return menu }
+    if args.try_pop() != .Some(fragment.clone()) || has_name(args, "--") || after_child(cmd, args) { return menu }
+    menu.flags = true
+    menu.start = start
+    menu.end = end
+    for flag in cmd.flags {
+        for name in [flag.long.clone(), flag.short.clone()] {
+            if name.starts_with(fragment) { menu.items.push(Suggestion { name: name.clone(), about: flag.about.clone() }) }
+        }
+    }
+    menu.items.sort_by { a, b => a.name.cmp(b.name) }
+    menu
+}
+
+priv fn complete_draft(mut draft: Draft, menu: Menu, selected: u64) {
+    if selected >= menu.items.len() { return }
+    let name = menu.items[selected].name
+    if !menu.flags { draft = draft_text("/$name "); return }
+    edit_span(mut draft, menu.start, menu.end, name)
+    if white(tui_char(draft.text, draft.cursor)) { draft.cursor = next_char(draft.text, draft.cursor) }
+    else {
+        let pos = draft.cursor
+        edit_span(mut draft, pos, pos, " ")
+    }
+}

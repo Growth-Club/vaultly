@@ -171,20 +171,26 @@ behind the experimental `vaultly broker`. See the
 
 ## Working on this repository
 
-- Use `cargo +stable` (the Linux dependencies need Rust 1.89 or newer) and leave
+- The CLI, Platform and website are written in Blood. `workspace.blood` pins the
+  compiler: install it in a private directory with `scripts/blood/sdk.py` and run
+  `blood check`, `blood lint` and `blood test`, each with `--frozen`. The
+  [workspace guide](docs/engineering/15-blood-port.md) has every command.
+- The Rust original is only a reference for the parity checks, exported from Git
+  history by `scripts/blood/reference.sh`. Use `cargo +stable` for it and leave
   the user's global toolchain unchanged.
 - Turn on the Git hooks once per clone: `git config core.hooksPath .githooks`.
   Do not skip them with `--no-verify`.
 - No AI attribution in commits or pull requests: no `Co-Authored-By` line for an
   assistant and no "Generated with" line. A hook and CI refuse them.
 - Default tests must not touch a real credential store. The ignored Linux
-  round-trip test uses one synthetic key in a temporary directory; run it only
-  when the owner asks. A custom store needs `VAULTLY_ALLOW_KEYCHAIN=1` to use
+  round-trip test in the reference uses one synthetic key in a temporary
+  directory; run it only when the owner asks. A custom store needs `VAULTLY_ALLOW_KEYCHAIN=1` to use
   the OS credential store at all.
 - Use made-up values, temporary directories and simulated providers. Never test
   against a real vault or account.
-- Tool contracts live in `apps/cli/rust/crates/vaultly-core/src/capability.rs`.
-  After changing one, or a command, run
-  `UPDATE_DOCS=1 cargo +stable test -p vaultly docs::` in `apps/cli/rust` to
-  write the tables again. The tests fail when a document names a tool that does
-  not exist, misses one, or states a wrong count.
+- Tool contracts live in `apps/cli/blood/src/contract.blood`, commands in
+  `apps/cli/blood/src/cli_data.blood`. `scripts/blood/check_sources.py` compares
+  them with the reference and checks the documentation tables. It fails when a
+  document names a tool that does not exist, misses one, or states a wrong count.
+  [CONTRIBUTING.md](apps/cli/CONTRIBUTING.md#reference-and-documentation) shows how
+  to write the tables again.

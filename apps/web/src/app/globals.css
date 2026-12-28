@@ -1,8 +1,0 @@
-@import "tailwindcss";
-
-/* Tailwind supplies the reset and the few utilities the pages use (sr-only).
-   All site styling lives in launch.css. */
-@theme {
-  --font-sans: var(--font-albert), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-}

@@ -1,0 +1,155 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct PreflightCheck {
+    name: str
+    status: str
+    detail: str
+}
+
+@derive(std.Json)
+priv struct Preflight {
+    target: str
+    readiness: str = "ready"
+    checks: Vec<PreflightCheck> = []
+    nextActions: Vec<str> = []
+    changes: Vec<str>
+    verification: str
+    provider: str
+    vault: str
+    project: str
+    accountId: str
+    @std.Json(omit_empty)
+    environment: Option<str> = .None
+    @std.Json(omit_empty)
+    branch: Option<str> = .None
+    @std.Json(omit_empty)
+    revision: Option<str> = .None
+    @std.Json(omit_empty)
+    projectFound: Option<bool> = .None
+    @std.Json(omit_empty)
+    workerFound: Option<bool> = .None
+    workerSecretNames: Vec<str> = []
+    databases: Vec<D1Preflight> = []
+    @std.Json(omit_empty)
+    maintenanceScripts: Vec<str> = []
+    complete: bool = true
+    @std.Json(omit_empty)
+    errors: Vec<str> = []
+}
+
+priv fn verification_text(provider: str) -> str {
+    match provider {
+        "pages" => "Vaultly asks Cloudflare until the deployment is live, for about a minute; one that is still processing is reported as submitted, not as successful",
+        "netlify" => "Vaultly asks Netlify until the deploy is ready and the site serves it, for about a minute; one that is still processing is reported as submitted, not as successful",
+        _ => "Vaultly compares the live Worker, its routes and custom domains with the adopted config, and reports what it could not check",
+    }
+}
+
+priv fn maintenance_scripts(t: Target) -> Vec<str> needs { std.sys.Fs } {
+    if t.provider == "netlify" { return [] }
+    let scripts = package_scripts(t.project_dir, false) ?? .Null
+    let names: Vec<str> = []
+    for script in approved_scripts() {
+        if get_text(scripts, script.name).is_none() { continue }
+        let hooks = resolved_scripts(t.project_dir, script.name) ?? []
+        for name in hooks { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn report_for(t: Target, op: Operation) -> Preflight needs { std.sys.Fs } {
+    Preflight { target: t.id.clone(), changes: scope_effects(op.scope), verification: verification_text(t.provider),
+                provider: t.provider.clone(), vault: t.vault.clone(), project: t.project.clone(), accountId: t.account_id.clone(),
+                branch: t.branch.clone(), revision: param(op.scope, "revision"), maintenanceScripts: maintenance_scripts(t) }
+}
+
+priv fn report_ok(mut r: Preflight, name: str, detail: str) {
+    r.checks.push(PreflightCheck { name: name.clone(), status: "ok", detail: detail.clone() })
+}
+
+priv fn attention(mut r: Preflight, name: str, detail: str, next: str = "") {
+    if r.readiness == "ready" { r.readiness = "needs_attention" }
+    r.checks.push(PreflightCheck { name: name.clone(), status: "attention", detail: detail.clone() })
+    if !next.is_empty() { r.nextActions.push(next.clone()) }
+}
+
+@derive(Copy)
+priv enum BlockReason { Blocked, MissingConfiguration, Expired }
+
+priv fn blocked(mut r: Preflight, name: str, detail: str, next: str, why: BlockReason = .Blocked) {
+    if has_name(["ready", "needs_attention", "incomplete"], r.readiness) {
+        r.readiness = match why {
+            .MissingConfiguration => "missing_configuration",
+            .Expired => "credential_expired",
+            .Blocked => "blocked",
+        }
+    }
+    r.checks.push(PreflightCheck { name: name.clone(), status: "blocked", detail: detail.clone() })
+    r.nextActions.push(next.clone())
+}
+
+priv fn unknown_check(mut r: Preflight, name: str, detail: str) {
+    if r.readiness == "ready" || r.readiness == "needs_attention" { r.readiness = "incomplete" }
+    r.complete = false
+    r.checks.push(PreflightCheck { name: name.clone(), status: "unknown", detail: detail.clone() })
+    r.errors.push(detail.clone())
+}
+
+priv fn first_names(names: Vec<str>) -> str {
+    let display: Vec<str> = []
+    for name in names {
+        if display.len() == 5 { break }
+        display.push(name.clone())
+    }
+    let text = std.text.join(display, ", ")
+    if names.len() > 5 { text.push(" and ${names.len() - 5} more") }
+    text
+}
+
+priv fn report_migrations(mut r: Preflight, t: Target, checks: Vec<DatabaseCheck>) needs { std.sys.Fs } {
+    let waiting = false
+    for check in checks {
+        let db = check.report
+        r.databases.push(db.clone())
+        let name = db.databaseName
+        if placeholder_id(db.databaseId) {
+            if t.allow_create {
+                attention(mut r, "migrations", "D1 '$name' has no id yet; this deploy uses the account's database of that name, or creates it")
+            } else {
+                blocked(mut r, "migrations", "D1 '$name' has a placeholder id in the Wrangler config",
+                        "Put the real database id in the config, or adopt the target with allowCreate (`--create`)", .MissingConfiguration)
+            }
+            continue
+        }
+        if db.error is .Some(error) { unknown_check(mut r, "migrations", "D1 '$name': $error"); continue }
+        let notes: Vec<str> = []
+        if !db.pending.is_empty() {
+            waiting = true
+            notes.push("${db.pending.len()} pending (${first_names(db.pending)})")
+        }
+        let unsafe_files: Vec<str> = []
+        for verdict in db.verdicts { if !verdict.safe { unsafe_files.push(verdict.file.clone()) } }
+        if !unsafe_files.is_empty() { notes.push("not safe to apply: ${std.text.join(unsafe_files, ", ")}") }
+        if !db.unclassified.is_empty() { notes.push("not selected by the migrations pattern: ${std.text.join(db.unclassified, ", ")}") }
+        if !db.appliedWithoutLocalFile.is_empty() {
+            notes.push("applied but missing locally: ${std.text.join(db.appliedWithoutLocalFile, ", ")}")
+            r.nextActions.push("Scripts that change something are refused while D1 '$name' has applied a migration without a local file. Restore the file from version control. If it is lost, the owner can review the schema and accept the entry: `vaultly target accept-migration ${t.id} <MIGRATION> --reason <TEXT>`")
+        }
+        if notes.is_empty() {
+            let suffix = if db.acceptedWithoutLocalFile.is_empty() { "" }
+                         else { "; accepted by the owner without a local file: ${std.text.join(db.acceptedWithoutLocalFile, ", ")}" }
+            report_ok(mut r, "migrations", "D1 '$name' has none pending$suffix")
+        } else {
+            attention(mut r, "migrations", "D1 '$name': ${std.text.join(notes, "; ")}")
+        }
+    }
+    if waiting {
+        let scripts = package_scripts(t.project_dir, false) ?? .Null
+        if get_text(scripts, "migrate:apply").is_some() {
+            r.nextActions.push("A deploy does not apply migrations. Apply them first: deploy_target_exec with script migrate:apply and confirm APPLY, or `vaultly exec ${t.id} migrate:apply --confirm APPLY`")
+        } else {
+            r.nextActions.push("A deploy does not apply migrations, and there is no migrate:apply script to run here: ask the owner to apply them first")
+        }
+    }
+}

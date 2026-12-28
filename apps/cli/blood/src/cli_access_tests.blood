@@ -1,0 +1,61 @@
+namespace vaultly
+
+// The command identities come from the Rust agent_gate cases and dispatch
+// arms. Check access decisions on parsed data only. These tests have no
+// filesystem, keychain, environment, terminal or process capabilities.
+test "owner operations stay outside the agent command set" {
+    for path in [
+        "add", "get", "env", "export", "delete", "import", "run", "rollback", "scan",
+        "trap add", "trap list", "trap remove", "trash purge", "human approve",
+        "policy deny", "policy revoke", "policy seal", "agent add", "agent block", "agent unblock",
+        "cf add", "cf remove", "cf secrets", "cf dns upsert", "cf dns delete",
+        "target add", "target remove", "target accept-migration",
+        "phone list", "phone pair", "phone remove",
+        "platform login", "platform logout", "platform status", "platform activity", "platform send",
+    ] {
+        assert !cli_schema(path)?.required
+        assert cli_access(Cli { path: path.clone() }) == .Owner
+    }
+    for path in ["init", "unlock", "kill", "passwd", "restore", "approvals approve", "keychain store", "human revoke"] {
+        assert !cli_schema(path)?.required
+        assert cli_access(Cli { path: path.clone() }) == .Terminal
+    }
+    for path in ["approvals deny", "approvals revoke", "keychain remove", "phone serve"] {
+        assert !cli_schema(path)?.required
+        assert cli_access(Cli { path: path.clone() }) == .Confirm
+    }
+}
+
+test "explicit flags and positional arguments select the expected CLI gate" {
+    let variants: Vec<(str, str, CliAccess, CliAccess)> = [
+        ("backup", "check", .Owner, .Terminal),
+        ("policy grant", "dry_run", .Owner, .Terminal),
+        ("policy validate", "file", .Owner, .Terminal),
+        ("list", "vault_name", .Locked, .Unlocked),
+        ("trash restore", "secret_key", .Owner, .Unlocked),
+        ("target pin", "show", .Owner, .Unlocked),
+        ("doctor", "fix", .Optional, .Confirm),
+        ("mcp install", "write", .Locked, .Confirm),
+        ("deploy", "allow_secret_in_output", .Unlocked, .Owner),
+        ("target adopt", "source_maps", .Unlocked, .Owner),
+        ("integrity", "accept", .Unlocked, .Terminal),
+    ]
+    for item in variants {
+        let (path, id, original, explicit) = item
+        let schema = cli_schema(path)?
+        let found = false
+        for spec in schema.args { if spec.id == id { found = true } }
+        assert found
+        let cmd = Cli { path: path.clone() }
+        assert cli_access(cmd) == original
+        cmd.args.push(CliValue { id: id.clone(), fallback: true })
+        assert cli_access(cmd) == original
+        cmd.args[0].fallback = false
+        assert cli_access(cmd) == explicit
+    }
+    assert cli_access(parse_cli(["deploy", "example", "--allow-secret-in-output"])?) == .Owner
+    assert cli_access(parse_cli(["target", "adopt", "--vault", "cf-example", "--config", "wrangler.jsonc",
+                                "--source-maps=publish"])?) == .Owner
+    assert cli_access(parse_cli(["integrity", "--accept", "--confirm", "ACCEPT"])?) == .Terminal
+    assert cli_access(parse_cli(["target", "pin", "--show"])?) == .Unlocked
+}

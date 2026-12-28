@@ -1,0 +1,93 @@
+namespace vaultly
+
+test "both backup checksums are deterministic and independent of property order" {
+    let config = json_value(r#"{"version":4}"#)
+    let vaults = json_value(r#"{"test":{"b":2,"a":1}}"#)
+    assert backup_checksum(config, vaults, true)? == "411bdd9f6706a452a2e26b13036e926f2c619be4f7a72c5eab96f8f0f44025a7"
+    assert backup_checksum(config, vaults, false)? == "8f5c9ce4aebfc742d406bd088d29799c8ff9eb8d0c277a06cfc5bec2d51e5190"
+    assert (try parse_backup(r#"{"checksum":"incorrect","vaults":{}}"#)).is_err()
+    assert (try parse_backup(r#"{"vaults":{"name":{}}}"#)).is_err()
+}
+
+test "a cross-key restore authenticates the full input, preserves metadata and removes only confirmed extra vaults" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-backup-test")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let from_dir = temp.join("source")?
+        let dest = temp.join("destination")?
+        let first = store_lock(from_dir, true)?
+        defer std.sys.Fs.close_quiet(move first)
+        let second = store_lock(dest, true)?
+        defer std.sys.Fs.close_quiet(move second)
+        let now = clock_now()
+        let p = generate(32, false)?
+        defer std.crypto.Secret.wipe(move p)
+        let q = generate(32, false)?
+        defer std.crypto.Secret.wipe(move q)
+        let value = generate(48, false)?
+        defer std.crypto.Secret.wipe(move value)
+        initialize_files(from_dir, p.expose_bytes(), now)?
+        initialize_files(dest, q.expose_bytes(), now)?
+        let ka = config_key(load_config(from_dir)?, p.expose_bytes())?
+        defer std.crypto.Secret.wipe(move ka)
+        let kb = config_key(load_config(dest)?, q.expose_bytes())?
+        defer std.crypto.Secret.wipe(move kb)
+        let a = open_store(from_dir, ka.expose_bytes())?
+        let b = open_store(dest, kb.expose_bytes())?
+        let _ = mutate(mut a, ka.expose_bytes(), "src", "TEST", value.expose_bytes(), Mutation {}, now.time)?
+        save_entries(mut b, .Vault, "extra", kb.expose_bytes(), "{}", .None, now.time)?
+        save_entries(mut b, .Trash, "extra", kb.expose_bytes(), "{}", .None, now.time)?
+        let doc = backup_snapshot(a, ka.expose_bytes(), now.time)?
+        let backup = parse_backup(format_doc(doc))?
+        let summary = check_backup(backup, ka.expose_bytes(), STORE_VERSION, false)?
+        assert summary.len() == 1 && summary[0].keys == 1
+        let plan = restore_preview(dest, backup, true)?
+        assert plan.foreign && plan.removed.len() == 1
+        let failed: Option<RestoreResult> = try restore_backup(dest, backup, plan, true, q.expose_bytes(), "", now.time)
+        assert failed.is_none()
+        assert file_names(dest, .Vault)?[0] == "extra"
+        let restored = restore_backup(dest, backup, plan, true, q.expose_bytes(), p.expose_bytes(), now.time)?
+        assert restored.reencrypted && restored.count == 1 && restored.removed[0] == "extra"
+        assert file_names(dest, .Trash)?.is_empty()
+        assert snapshot_dirs(dest)?.is_empty()
+        let reopened = open_store(dest, kb.expose_bytes())?
+        verify_files(reopened, kb.expose_bytes())?
+        let one = read_entries(a, .Vault, "src", ka.expose_bytes())?
+        defer std.crypto.Secret.wipe(move one)
+        let two = read_entries(reopened, .Vault, "src", kb.expose_bytes())?
+        defer std.crypto.Secret.wipe(move two)
+        assert Crypto.equal(one.expose_bytes(), two.expose_bytes()) == 1
+        assert read_text(kind_path(from_dir, .Vault, "src")?)? != read_text(kind_path(dest, .Vault, "src")?)?
+    }
+}
+
+test "a deleted vault is recoverable once and never replaces a newer vault" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-tombstone")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let k = generate(32, false)?
+        defer std.crypto.Secret.wipe(move k)
+        let value = generate(32, false)?
+        defer std.crypto.Secret.wipe(move value)
+        let key = k.expose_bytes()
+        let s = seed_test_store(root, key)?
+        let _ = mutate(mut s, key, "test", "FIRST", value.expose_bytes(), Mutation {}, now.time)?
+        let copy = keep_copy(s, "test", now.time)?
+        assert delete_vault(mut s, key, "test", now.time)?
+        let _ = mutate(mut s, key, "test", "SECOND", value.expose_bytes(), Mutation {}, now.time)?
+        let replaced: Option<()> = try restore_deleted_files(mut s, key, "test", now)
+        assert replaced.is_none() && std.sys.Fs.exists(copy)?
+        assert vault_metadata(s, key, "test", now)?[0].key == "SECOND"
+        assert delete_vault(mut s, key, "test", now.time)?
+        restore_deleted_files(mut s, key, "test", now)?
+        assert !std.sys.Fs.exists(copy)? && deleted_names(root)?.is_empty()
+        let opened = open_store(root, key)?
+        verify_files(opened, key)?
+        assert vault_metadata(opened, key, "test", now)?[0].key == "FIRST"
+        assert snapshot_dirs(root)?.is_empty()
+    }
+}

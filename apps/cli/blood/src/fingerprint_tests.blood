@@ -1,0 +1,41 @@
+namespace vaultly
+
+test "canonical MCP definitions ignore only top-level _meta" {
+    let one = parse_list(r#"{"result":{"tools":[{"name":"x","inputSchema":{"type":"object","_meta":1},"_meta":4}]}}"#)?
+    let two = parse_list(r#"[{"inputSchema":{"_meta":1,"type":"object"},"name":"x"}]"#)?
+    let other = parse_list(r#"[{"inputSchema":{"type":"object"},"name":"x"}]"#)?
+    assert one.fingerprint == two.fingerprint
+    assert one.fingerprint != other.fingerprint
+    let known = std.json.Value.parse(r#"{"name":"x","a":[1,"é\n"],"_meta":{"k":1}}"#)?
+    assert digest(canonical(known, true)?) == "sha256:59674b443a1c5a02af15a929521de399d5088fb753db8f2397833ef3af87237b"
+}
+
+test "edited catalogs and duplicate names are rejected" {
+    assert (try parse_list(r#"{"tools":[],"fingerprint":"edited"}"#)).is_err()
+    assert (try parse_list(r#"[{"name":"n","inputSchema":{}},{"name":"n","inputSchema":{}}]"#)).is_err()
+    assert (try parse_list(r#"[{"tool":"n"}]"#)).is_err()
+    assert (try parse_list("{}")).is_err()
+    assert (try parse_fingerprint("x")).is_err()
+    assert printable("a\nb") == "(invalid identifier)"
+}
+
+test "catalog diagnostics distinguish malformed data without quoting it" {
+    let cases = [
+        ("{", "it is not a JSON document"),
+        ("{}", "it has no list of tools"),
+        (r#"[{"inputSchema":{}}]"#, "it has a tool without a name"),
+        (r#"[{"tool":"untrusted"}]"#, "it has a tool without a fingerprint; an older Vaultly wrote it"),
+        (r#"[{"name":"a","inputSchema":{}},{"name":"a","inputSchema":{}}]"#, "it lists one tool twice"),
+        (r#"{"tools":[],"fingerprint":"untrusted"}"#, "its own fingerprint does not fit its tools, so it was edited"),
+    ]
+    for item in cases {
+        let (text, expected) = item
+        let message = try {
+            let _ = parse_catalog(text)?
+            ""
+        } catch { CatalogError { reason } => reason }
+        assert message == expected
+    }
+    let saved = parse_list(r#"{"fingerprint":null,"result":{"tools":[]}}"#)?
+    assert saved.fingerprint == parse_list("[]")?.fingerprint
+}

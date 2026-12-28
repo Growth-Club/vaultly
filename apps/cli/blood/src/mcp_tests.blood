@@ -1,0 +1,27 @@
+namespace vaultly
+
+test "the demo only advertises implemented tools and does not echo rejected arguments" {
+    let tools = tools_result()?
+    let registry = parse_list(tools)?
+    assert registry.tools.len() == 4
+    for tool in registry.tools { assert offered(tool.name) }
+    let data = DemoData { keys: [], size: 0, created: "", updated: "" }
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+    assert respond(notification, data, tools).is_empty()
+    let retired = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_run","arguments":{"unexpected":"not-for-output"}}}"#
+    let message = respond(retired, data, tools)
+    assert message.contains("-32602") && !message.contains("not-for-output")
+    let extra = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"vault_keys","arguments":{"vaultName":"acme","extra":true}}}"#
+    assert respond(extra, data, tools).contains("-32602")
+    assert respond("bad", data, tools).contains("-32700")
+    assert respond("[]", data, tools).contains("-32600")
+}
+
+test "the public catalog and the full MCP schema set have the same fingerprint" {
+    let rows = std.text.join(contract_rows(), ",")
+    let definitions = std.text.join(definition_rows(), ",")
+    let summaries = parse_list("[$rows]")?
+    let tools = parse_list("[$definitions]")?
+    assert summaries.fingerprint == tools.fingerprint
+    assert summaries.tools.len() == 45
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "controls"
+    caps: []
+    ffi: Ffi { symbols: [
+        "theme", "choose", "advance", "example", "step", "revealed", "permission", "finished", "delay",
+        "toggle", "checked", "count", "position"
+    ] }
+}

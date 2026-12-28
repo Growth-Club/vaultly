@@ -1,0 +1,127 @@
+namespace vaultly
+
+priv fn stage_label(stage: std.json.Value, key: str) -> str {
+    let name = get_text(stage, key) ?? "unknown"
+    if name.len() > 32 { return "unknown" }
+    for c in name.chars() { if (c < 'a' || c > 'z') && c != '_' { return "unknown" } }
+    name
+}
+
+priv fn pages_stage(data: std.json.Value) -> PublishStage {
+    let stage = data.get("latest_stage") ?? .Null
+    let name = stage_label(stage, "name")
+    let status = stage_label(stage, "status")
+    if flag(data, "is_skipped") { return PublishStage { state: "ended", details: "Cloudflare skipped it" } }
+    if name == "deploy" && status == "success" {
+        return PublishStage { state: "ready", details: "", data: data.clone() }
+    }
+    if has_name(["failure", "canceled", "skipped"], status) {
+        return PublishStage { state: "ended", details: "stage '$name' ended as '$status'" }
+    }
+    PublishStage { details: "stage '$name' is '$status'", data: data.clone() }
+}
+
+priv fn wait_for_pages(mut e: Engine, t: Target, base: str, initial: std.json.Value) -> PublishStage
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { std.sys.IoError } {
+    let stage = pages_stage(initial)
+    let id = path_segment(field(initial, "id")) catch { Fault { .. } => return stage }
+    let path = "$base/deployments/$id"
+    for wait in status_delays() {
+        if stage.state != "working" { break }
+        pause_transaction(mut e)?
+        wait_status(e.remote, wait)
+        resume_transaction(mut e)?
+        let res = cf_read(mut e, t.vault, path) catch {
+            Fault { code, .. } => { stage.details = "its status could not be read ($code)"; continue },
+            std.sys.IoError { .. } => { stage.details = "its status could not be read (io)"; continue },
+        }
+        if !success_status(res.status) { stage.details = "its status could not be read (HTTP ${res.status})"; continue }
+        let data = res.data.get("result") ?? .Null
+        if data.is_object() { stage = pages_stage(data) }
+    }
+    stage
+}
+
+priv fn pages_confirm(mut e: Engine, t: Target, upload: Upload, path: str, data: std.json.Value, notes: Vec<str>)
+    -> Deployment needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let id = get_text(data, "id")
+    let shown = id ?? "-"
+    let count = upload.files.len()
+    let log = "target=${t.id} provider=pages"
+    audit_result(mut e, "DEPLOY", "$log status=submitted files=$count deployment=$shown", std.sys.Clock.wall())
+    let stage = wait_for_pages(mut e, t, path, data)?
+    let live = stage.state == "ready"
+    let state = if live { "verified" } else if stage.state == "ended" { "failed" } else { "pending" }
+    let extra = if live { "" } else { " detail=[${stage.details}]" }
+    audit_result(mut e, "DEPLOY_VERIFY", "$log status=$state deployment=$shown$extra", std.sys.Clock.wall())
+    if stage.state == "ended" { fail cf_error("Pages deployment '$shown' did not go live: ${stage.details}") }
+    let issues = notes.clone()
+    if !live { issues.push("the deployment is not live yet: ${stage.details}") }
+    let url = get_text(stage.data, "url")
+    if url.is_none() {
+        let aliases = response_items(stage.data.get("aliases") ?? .Null)
+        if !aliases.is_empty() { url = aliases[0].as_str() }
+    }
+    let env = field(stage.data, "environment")
+    let environment: Option<str> = if env == "production" || env == "preview" { .Some(env) } else { .None }
+    let verification = if !live { "pending" } else if issues.is_empty() { "confirmed" } else { "partial" }
+    Deployment { target: t.id.clone(), provider: "pages", status: if live { "success" } else { "submitted" },
+                 deploymentId: id, url, verification, unverified: issues, environment, files: count,
+                 skippedSourceMaps: if upload.skipped == 0 { .None } else { .Some(upload.skipped) } }
+}
+
+priv fn submit_pages(mut e: Engine, mut op: Operation, t: Target, path: str, headers: [u8], form: [u8])
+    -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    check_kill(mut e)?
+    op.provider_change = true
+    // A repeated deployment POST could change the published version again.
+    let res = http_request(e.remote, .Cloudflare, .Post, "$path/deployments", headers, form, false)?
+    defer wipe_http(move res)
+    let response = std.json.Value.parse_bytes(res.body.expose_bytes()) catch {
+        _ => fail service_error(.Cloudflare, "error decoding response body")
+    }
+    let patterns = store_patterns(mut e, .Output)?
+    defer clear_patterns(move patterns)
+    let data = scrub_data(patterns, response)
+    if !success_status(res.status) || (data.get("success") ?? .Null).as_bool() == .Some(false) {
+        fail cf_error("Pages deployment failed with HTTP ${res.status}: ${cf_messages(data)}")
+    }
+    let result = data.get("result") ?? .Null
+    if result is .Null { fail cf_error("Pages deployment returned no result") }
+    result
+}
+
+priv fn deploy_pages(mut e: Engine, mut op: Operation, original: Target, output: str, allow: bool) -> Deployment
+    needs { VaultFiles, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let t = original.clone()
+    let upload = prepare_upload(mut e, t, output, allow)?
+    if upload.worker.is_none() && is_dir(fs_join(t.project_dir, "functions")) {
+        fail bad_request("target '${t.id}' has Pages Functions (${t.project_dir}/functions), which Vaultly cannot build; publish it with the script wrangler:pages-deploy (deploy_target_exec), or let the build write _worker.js")
+    }
+    spend(mut e, mut op, clock_now())?
+    if bootstrap_storage(mut e, mut op, t)? is .Some(digest) { t.config_digest = .Some(digest) }
+    let m = material(mut e, t.vault, cf_keys(), clock_now())?
+    defer clear_material(move m)
+    let api = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut api)
+    cf_headers(mut api, m)?
+    let base = "/accounts/${url_encode(t.account_id)}/pages/projects/${path_segment(t.project)?}"
+    upload_assets(mut e, mut op, t, upload.files, base, api.view_of())?
+    let form = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut form)
+    let boundary = pages_form(mut form, t, upload)?
+    header(mut api, "Content-Type: ", "multipart/form-data; boundary=$boundary")?
+    verify_config(t)?
+    let notes = pages_settings_update(mut e, mut op, t, base, upload.worker.is_some())?
+    let deployment = submit_pages(mut e, mut op, t, base, api.view_of(), form.view_of())?
+    pages_confirm(mut e, t, upload, base, deployment, notes)?
+}
+
+test "Pages verification only counts a successful deploy stage as live" {
+    let ok = jobject([("latest_stage", jobject([("name", jstr("deploy")), ("status", jstr("success"))]))])
+    assert pages_stage(ok).state == "ready"
+    assert pages_stage(changed_field(ok, "is_skipped", .Some(jbool(true)))).state == "ended"
+    let built = jobject([("latest_stage", jobject([("name", jstr("build")), ("status", jstr("success"))]))])
+    assert pages_stage(built).state == "working"
+    assert stage_label(jobject([("status", jstr("not safe!"))]), "status") == "unknown"
+}

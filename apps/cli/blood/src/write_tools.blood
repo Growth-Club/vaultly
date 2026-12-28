@@ -1,0 +1,127 @@
+namespace vaultly
+
+priv fn generated_value(length: u64, symbols: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Random } fails { Fault } {
+    generate(length, symbols) catch {
+        Invalid {} => fail invalid_argument("length must be between 16 and 4096."),
+        std.os.Errno { .. } => fail fault("crypto", "Secure random generator unavailable."),
+    }
+}
+
+priv fn add_reply(mut e: Engine, args: std.json.Value, raw: [u8], generated: bool, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let name = required(args, "key")?
+    let (length, symbols) = if generated { arg_generation(args)? } else { (0u64, false) }
+    let value = if generated { generated_value(length, symbols)? } else { arg_secret(raw, "value")? }
+    defer std.crypto.Secret.wipe(move value)
+    let expiry = arg_expiry(args, now)?
+    let _ = write_credential(mut e, vault, name, value.expose_bytes(), Mutation { expiry: expiry.clone() }, now)?
+    let note = expires_note(expiry)
+    let result = if generated {
+        reply("✓ Generated '$name' in '$vault' ($length chars)$note. Stored encrypted — value not shown.",
+            [("vault", jstr(vault)), ("key", jstr(name)), ("length", jnum(length))])
+    } else {
+        reply("✓ Stored '$name' in '$vault'$note. Encrypted. Cannot be read back.",
+            [("vault", jstr(vault)), ("key", jstr(name)), ("stored", jbool(true))])
+    }
+    add_expiry(mut result, expiry)
+    result
+}
+
+priv fn rotate_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let (length, symbols) = arg_generation(args)?
+    let expiry = arg_expiry(args, now)?
+    let request = Mutation { change: .Rotate, carry: expiry.is_none(), expiry }
+    let name = arg_text(args, "key")?
+    let expired = arg_flag(args, "expired")?
+    let keys: Vec<str> = []
+    let issued: Vec<str> = []
+    if name is .Some(k) {
+        if expired { fail invalid_argument("pass either key or expired=true, not both") }
+        keys.push(k.clone())
+    } else if expired {
+        for row in read_keys(mut e, vault, .None, false, now)? {
+            if !row.expired { continue }
+            if issuer(row.key).is_some() { issued.push(row.key.clone()) }
+            else { keys.push(row.key.clone()) }
+        }
+    } else { fail invalid_argument("key is required unless expired=true") }
+    let result = reply("", [("vault", jstr(vault)), ("replaced", strings(keys)), ("changedAtProvider", jbool(false))])
+    let left = ""
+    if !issued.is_empty() {
+        let names = std.text.join(issued, ", ")
+        left = "\nExpired and left as they are: $names. Their provider has to issue new ones, which the owner then stores."
+        reply_field(mut result, "renewAtProvider", strings(issued))
+    }
+    if keys.is_empty() {
+        result.text = "✓ No expired credentials to replace in '$vault'.$left"
+        return result
+    }
+    let done: Vec<str> = []
+    let failed: Vec<str> = []
+    let first = ""
+    let new_expiry: Option<str> = .None
+    for key in keys {
+        let value = generated_value(length, symbols)?
+        defer std.crypto.Secret.wipe(move value)
+        let saved = write_credential(mut e, vault, key, value.expose_bytes(), request, now) catch {
+            Fault { code, message } => {
+                if keys.len() == 1 || code == "integrity_violation" || code == "rate_limit" ||
+                    e.policy.paused.is_some() || message.contains("Killswitch active") {
+                    fail Fault { code, message }
+                }
+                if failed.is_empty() { first = code.clone() }
+                failed.push("$key: $message")
+                continue
+            },
+            _ => ?,
+        }
+        if keys.len() == 1 { new_expiry = saved.expiry.clone() }
+        done.push("'$key'")
+    }
+    if !failed.is_empty() {
+        let failures = std.text.join(failed, "; ")
+        fail fault(first, "Rotated ${done.len()} of ${keys.len()} expired credential(s) in '$vault'; ${failed.len()} failed: $failures")
+    }
+    let names = std.text.join(done, ", ")
+    let note = expires_note(new_expiry)
+    result.text = "✓ Rotated $names in '$vault': new random value stored, previous version kept in history$note. New value not shown.\nOnly Vaultly's copy changed. If a provider issued this credential, the new value does not work there: undo it with vault_rollback, and the owner creates a new one at the provider."
+    let used = dependents(e, vault, keys)
+    if !used.is_empty() {
+        result.text.push("\nStill using the old value, or affected by the change:")
+        for item in used { result.text.push("\n  - ${dependent_name(item)}") }
+        reply_field(mut result, "usedBy", std.json.Value.parse(std.json.encode(used)) ?? .Null)
+    }
+    result.text.push(left)
+    add_expiry(mut result, new_expiry)
+    result
+}
+
+priv fn delete_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let key = required(args, "key")?
+    let result = write_credential(mut e, vault, key, "", Mutation { change: .Delete }, now)?
+    if !result.changed { fail fault("secret_not_found", "'$key' not found in '$vault'.") }
+    reply("✓ Deleted '$key' from '$vault'. vault_trash_restore brings it back.",
+          [("vault", jstr(vault)), ("key", jstr(key)), ("deleted", jbool(true))])
+}
+
+priv fn restore_reply(mut e: Engine, args: std.json.Value, rollback: bool, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let key = required(args, "key")?
+    if rollback {
+        let .Some(version) = arg_number(args, "version")? else { fail invalid_argument("Missing required argument 'version'.") }
+        if !restore(mut e, vault, key, .Some(version), now)? {
+            fail fault("secret_not_found", "Version $version not found for $vault/$key.")
+        }
+        return reply("Restored $vault/$key to version $version. Only Vaultly's copy changed; a provider may no longer accept this value.",
+            [("vault", jstr(vault)), ("key", jstr(key)), ("version", jnum(version)), ("changedAtProvider", jbool(false))])
+    }
+    if !restore(mut e, vault, key, .None, now)? { fail fault("secret_not_found", "No trashed secret $vault/$key.") }
+    reply("Restored $vault/$key from trash.", [("vault", jstr(vault)), ("key", jstr(key)), ("restored", jbool(true))])
+}

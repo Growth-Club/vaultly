@@ -1,0 +1,68 @@
+namespace vaultly
+
+priv fn reopen_killed(mut e: Engine) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    if !std.sys.Fs.exists(config_path(e.root))? { return print_error("Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init") }
+    let password = owner_secret(mut e, "🔑 Master password (typed): ")?
+    defer std.crypto.Secret.wipe(move password)
+    if password.expose_bytes().len == 0 { return print_error("Re-opening needs the master password typed at an interactive terminal.") }
+    let now = clock_now()
+    unlock_session(mut e, password.expose_bytes(), now.time, now.tick)?
+    if !killed(e.root)? { return print_out("ℹ No killswitch was active.") }
+    let _ = void_approvals(e.root, now.time)?
+    remove_durable(fs_join(e.root, "killswitch"))?
+    audit(e, "KILLSWITCH_CLEARED", "Killswitch cleared by the owner", now.time)?
+    print_out("✓ Killswitch cleared; the vault is open again.")
+}
+
+priv fn cli_kill(mut e: Engine) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let name = keychain_name()
+    if !owner_confirm(mut e, "🚨 KILLSWITCH: Lock vault and clear the $name entry?")? { return print_out("Cancelled.") }
+    let now = std.sys.Clock.wall()
+    clear_session(mut e.session)
+    let result = Output {}
+    let marker = fs_join(e.root, "killswitch")
+    if (try publish(marker, "killswitch\n", false)).is_err() {
+        audit(e, "KILL_FAILED", "🚨 Killswitch marker could not be written", now)?
+        result.err.push("✗ Killswitch marker could NOT be written; other Vaultly processes (MCP servers) are NOT stopped.\n")
+    } else {
+        result.out.push("🚨 Killswitch activated:\n✓ Killswitch marker written; every Vaultly process refuses operations\n✓ Vault locked (key wiped from memory)\n")
+        let revoked: Option<u64> = try void_approvals(e.root, now)
+        if revoked.is_none() { e.warnings.push("⚠ Vaultly: approvals could not be ended yet.") }
+        let detail = if keychain_inert() {
+            result.out.push("✓ $name untouched (custom store)\n")
+            "keychain untouched"
+        } else {
+            match remove_keychain_item(e.root, .Master) {
+                1 => { result.out.push("✓ $name cleared\n"); "keychain cleared" },
+                -1 => { result.out.push("✓ $name (no entry found)\n"); "no keychain entry" },
+                n => {
+                    result.err.push("✗ $name NOT cleared: ${keychain_error(n).message}\n")
+                    "keychain clear FAILED"
+                },
+            }
+        }
+        audit(e, "KILL", "🚨 Killswitch activated — vault locked, $detail", now) catch {
+            Fault { .. } | std.sys.IoError { .. } => result.err.push("✗ Failed to record the emergency stop in the audit log.\n"),
+        }
+    }
+    match remove_keychain_item(e.root, .HumanApproval) {
+        1 => result.out.push("✓ Owner approval revoked\n"),
+        -1 => result.out.push("✓ Owner approval (none active)\n"),
+        -2 => result.out.push("✓ Owner approval (credential store unavailable)\n"),
+        n => result.err.push("✗ Owner approval NOT revoked: ${keychain_error(n).message}\n"),
+    }
+    if !result.err.is_empty() {
+        audit_result(mut e, "KILL_PARTIAL", "Killswitch incomplete: at least one step failed", now)
+        result.code = 1
+        result.err.push("✗ The killswitch is incomplete (see above). Unlock the keyring and run `vaultly kill` again.\n")
+    } else {
+        result.out.push("  To re-open (never `vaultly init`, which deletes every vault), at a terminal:\n    VAULTLY_HUMAN_MODE=1 vaultly unlock           (typed master password)\n    VAULTLY_HUMAN_MODE=1 vaultly keychain store   (for agent auto-unlock)\n")
+    }
+    result
+}

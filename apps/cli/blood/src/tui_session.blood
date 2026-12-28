@@ -1,0 +1,175 @@
+namespace vaultly
+
+priv fn browser_reload(mut b: Browser, mut e: Engine, password: [u8], status: bool = false)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } {
+    browser_refresh(mut b, mut e, password, status) catch {
+        Fault { message, .. } => { b.notice = message },
+        std.sys.IoError { .. } => { b.notice = io_fault().message },
+    }
+    e.caller = browser_reader(b.owner)
+}
+
+priv fn browser_tick(mut b: Browser, mut e: Engine, password: [u8]) -> bool
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { std.sys.IoError } {
+    let now = clock_now()
+    if expire(mut e.session, now.tick) {
+        b.alarm = ""
+        b.rows = []
+        b.notice = "Vault locked."
+        return true
+    }
+    let requests = browser_modified(fs_join(e.root, "approvals.json")) != b.approvals_changed
+    let audit_changed = browser_modified(audit_path(e.root, 0)) != b.log_changed
+    if !requests && !audit_changed { return false }
+    let waiting = b.waiting
+    let uses = b.uses
+    if requests && b.tab == .Requests {
+        browser_reload(mut b, mut e, password)
+    } else {
+        start_transaction(mut e) catch { Fault { .. } | std.sys.IoError { .. } => return false }
+        defer end_transaction(mut e)
+        if requests { browser_requests(mut b, mut e, now) }
+        if audit_changed { browser_traps(mut b, mut e) }
+    }
+    if b.waiting > waiting || b.uses > uses { std.sys.Stdio.write_out("\u{7}")? }
+    requests || b.uses > uses
+}
+
+priv fn interact(mut b: Browser, mut e: Engine, password: [u8], color: bool) -> Navigation
+    needs { std.sys.Tty, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { std.sys.IoError } {
+    let t = enter_terminal(true)?
+    defer leave_terminal(t)
+    loop {
+        let size = tui_size()?
+        std.sys.Stdio.write_out(browser_screen(b, size, color))?
+        while !key_ready(500)? {
+            let changed = browser_tick(mut b, mut e, password)?
+            let dims = tui_size()?
+            if size != dims || changed {
+                size = dims
+                std.sys.Stdio.write_out(browser_screen(b, size, color))?
+            }
+        }
+        let action = navigate(mut b, tui_key()?, e.session.unlocked)
+        match action {
+            .Stay => (),
+            .Reload => browser_reload(mut b, mut e, password),
+            .CheckStatus => browser_reload(mut b, mut e, password, true),
+            .Open(tab) => {
+                b.tab = tab
+                b.filter = ""
+                b.typing = false
+                b.selected = 0
+                browser_reload(mut b, mut e, password)
+            },
+            _ => return action,
+        }
+    }
+}
+
+priv fn browser_unlock(mut e: Engine, owner: bool)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let secret = read_tty("🔑 Master password: ", true)?
+    defer std.crypto.Secret.wipe(move secret)
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    e.caller = browser_reader(browser_authorized(e, owner, now))
+    defer { e.caller = browser_reader(owner) }
+    unlock_session(mut e, secret.expose_bytes(), now.time, now.tick)?
+}
+
+priv fn tui_browse(root: str, owner: bool, password: [u8], remote: Providers, no_color: bool, color: bool) -> bool
+    needs { std.sys.Tty, std.sys.Process, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { std.sys.IoError } {
+    let e = new_engine(root, browser_reader(owner), MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    e.remote = remote.clone()
+    if !owner { e.remote.extra_dirs = [] }
+    let b = Browser { owner }
+    browser_reload(mut b, mut e, password)
+    loop {
+        match interact(mut b, mut e, password, color)? {
+            .Leave => return false,
+            .Palette => return true,
+            .Run(args) => {
+                let command = fit_width(std.text.join(args, " "), std.u64.MAX)
+                std.sys.Stdio.write_out("❯ /$command\n")?
+                tui_command(args, no_color)?
+                let line = read_tty("Press Enter to go back. ", false) catch { Fault { .. } => return false }
+                std.crypto.Secret.wipe(move line)
+                browser_reload(mut b, mut e, password)
+            },
+            .Unlock => {
+                let error = ""
+                browser_unlock(mut e, owner) catch {
+                    Fault { message, .. } => error = message,
+                    std.sys.IoError { .. } => error = io_fault().message,
+                }
+                browser_reload(mut b, mut e, password)
+                if !error.is_empty() { b.notice = error }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn tui_alerts(root: str, password: [u8])
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto } {
+    if !(std.sys.Fs.exists(config_path(root)) ?? false) { return }
+    let now = clock_now()
+    let e = new_engine(root, browser_reader(human_authorized(root, now.time).is_some()), MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    start_transaction(mut e) catch { Fault { .. } | std.sys.IoError { .. } => return }
+    defer end_transaction(mut e)
+    cli_automatic(mut e, password, now) catch { Fault { .. } => return }
+    e.caller = browser_reader(true)
+    std.sys.Stdio.write_err_bytes(trap_report(mut e).warning) ?? ()
+}
+
+priv fn tui_run(cmd: Cli, password: [u8], remote: Providers)
+    needs { std.sys.Tty, std.sys.Process, std.sys.Signals, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random,
+            std.sys.Stdio, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    if Desktop.is_terminal(0) != 1 || Desktop.is_terminal(1) != 1 { fail fault("tui", "an interactive terminal is required") }
+    let signals = std.sys.Signals.open([.Int])?
+    defer signals.close() ?? ()
+    let root = store_root()?
+    let owner = owner_present(cmd)
+    let color = cmd.color
+    tui_banner(owner && human_authorized(root, std.sys.Clock.wall()).is_some(), color)?
+    if owner { tui_alerts(root, password) }
+    let composer = Composer { catalog: tui_catalog()? }
+    let menu = false
+    loop {
+        let action = tui_prompt(mut composer, menu, color)?
+        menu = false
+        match action {
+            .Quit => return,
+            .Browse => menu = tui_browse(root, owner, password, remote, has(cmd, "no_color"), color)?,
+            .Clear => {
+                std.sys.Stdio.write_out("\u{1b}[2J\u{1b}[H")?
+                tui_banner(owner && human_authorized(root, std.sys.Clock.wall()).is_some(), color)?
+            },
+            .Run { args, path } => {
+                std.sys.Stdio.write_out("❯ /$path\n")?
+                tui_command(args, has(cmd, "no_color"))?
+            },
+        }
+    }
+}
+
+priv fn cli_tui(cmd: Cli, password: [u8], remote: Providers) -> u8
+    needs { std.sys.Tty, std.sys.Process, std.sys.Signals, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random,
+            std.sys.Stdio, std.os.Libc, Desktop, Crypto } {
+    if std.os.target() is .Windows {
+        return cli_emit(print_error("The full-screen interface does not run on Windows. Use `vaultly status` and `vaultly approvals`."))
+    }
+    tui_run(cmd, password, remote) catch {
+        Fault { message, .. } => { std.sys.Stdio.eprintln("Vaultly TUI: $message"); return 1 },
+        _ => { std.sys.Stdio.eprintln("Vaultly TUI: terminal I/O error"); return 1 },
+    }
+    0
+}

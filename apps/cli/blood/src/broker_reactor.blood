@@ -1,0 +1,97 @@
+namespace vaultly
+
+priv fn service_peer(mut e: Engine, mut peer: BrokerPeer, tools: std.json.Value, busy: bool)
+    -> bool needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.os.Libc, Desktop, Crypto }
+    fails { Fault } {
+    if peer.sent < peer.tx.len() {
+        let written = std.sys.Net.send_from(peer.fd, peer.tx, peer.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true,
+            std.sys.IoError { .. } => return false,
+        }
+        if written == 0 { return false }
+        peer.sent += written
+        peer.progress = std.sys.Clock.now()
+        if peer.sent < peer.tx.len() { return true }
+        std.bytes.Bytes.zeroize(mut peer.tx)
+        peer.sent = 0
+        if peer.input.len() == 0 { return true }
+    } else if peer.input.len() == 0 {
+        let n = std.sys.Net.recv_upto(peer.fd, mut peer.input, 65536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true,
+            std.sys.IoError { .. } => return false,
+        }
+        if n == 0 {
+            if peer.transfer.phase != .Request || (!peer.overflow && peer.line.len() == 0) { return false }
+            peer.input.push_byte(10)
+        }
+    }
+    let incoming = std.mem.replace(mut peer.input, std.bytes.Bytes.new())
+    errdefer std.bytes.Bytes.zeroize(mut incoming)
+    let pos = peer.offset
+    peer.offset = pos + broker_bytes(mut e, mut peer, tools, incoming.view_of()[pos..], busy)?
+    if peer.offset == incoming.len() {
+        std.bytes.Bytes.zeroize(mut incoming)
+        peer.offset = 0
+    }
+    peer.input = move incoming
+    peer.progress = std.sys.Clock.now()
+    true
+}
+
+priv fn admit_peer(mut e: Engine, mut peers: Vec<BrokerPeer>, mut poller: std.sys.Poller, listener: std.os.Fd,
+                   agents: Vec<BrokerAgent>, serial: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto }
+    fails { std.sys.IoError } {
+    let fd = std.sys.Unix.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let uid = std.sys.Unix.peer(fd)?.uid()
+    let .Some(name) = broker_name(agents, uid) else {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("⚠ Refused a connection from user $uid")
+        let guard = store_lock(e.root, true) catch { Fault { .. } | std.sys.IoError { .. } => return }
+        defer std.sys.Fs.close_quiet(move guard)
+        e.caller = Caller { agent: .Some("unknown") }
+        e.vault = .None
+        e.operation = .None
+        audit(e, "BROKER_REFUSED", "user=$uid", std.sys.Clock.wall()) ?? ()
+        return
+    }
+    let count: u64 = 0
+    for i in 0..peers.len() { if peers[i].uid == uid { count += 1 } }
+    if count >= 8 {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("⚠ Refused a connection from user $uid: 8 are open")
+        return
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: serial }, std.sys.Interest.of(.Readable))?
+    peers.push(broker_peer(move fd, serial, uid, name, std.sys.Clock.now()))
+}
+
+priv fn drop_peer(mut peers: Vec<BrokerPeer>, i: u64, mut poller: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Net } {
+    let client = peers.swap_remove(i) catch { std.NotFound {} => return }
+    std.sys.Poll.deregister_fd(mut poller, client.fd.borrow()) ?? ()
+    disconnect_peer(move client)
+}
+
+priv fn drain_peers(move peers: Vec<BrokerPeer>) needs { std.sys.Fs, std.sys.Net } {
+    for peer in move peers { disconnect_peer(move peer) }
+}
+
+priv fn tick_peer(mut e: Engine, mut peers: Vec<BrokerPeer>, i: u64, mut poller: std.sys.Poller, tools: std.json.Value)
+    needs { std.sys.Poll, std.sys.Net, VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Desktop, Crypto } {
+    let busy = for j in 0..peers.len() {
+        if j != i && peers[i].uid == peers[j].uid && transfer_busy(peers[j].transfer) { break true }
+    } else { false }
+    let was_writing = peers[i].tx.len() > 0
+    let ok = service_peer(mut e, mut peers[i], tools, busy) ?? false
+    if ok {
+        let writing = peers[i].tx.len() > 0
+        if writing == was_writing { return }
+        let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        let token = std.sys.Token { raw: peers[i].id }
+        if (try std.sys.Poll.modify_fd(mut poller, peers[i].fd.borrow(), token, interest)).is_ok() { return }
+    }
+    drop_peer(mut peers, i, mut poller)
+}

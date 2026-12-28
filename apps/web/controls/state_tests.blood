@@ -1,0 +1,68 @@
+namespace controls
+
+test "switching back to the system theme removes the override" {
+    assert theme(0, 0) == 2
+    assert theme(0, 1) == 1
+    assert theme(1, 0) == 2
+    assert theme(2, 0) == 0
+    assert theme(1, 1) == 0
+    assert theme(2, 1) == 1
+}
+
+test "demo completes before switching and waits while hidden" {
+    let first = choose(0)
+    assert step(first) == 5
+    assert finished(first) == 1
+    let frame = first
+    for i in 0..15 {
+        assert delay(frame, 0, 1) == 0
+        assert delay(frame, 1, 0) == 0
+        assert delay(frame, 1, 1) == (if i % 5 == 0 { 3600 } else { 950 })
+        assert advance(frame, 1) == frame
+        frame = advance(frame, 0)
+    }
+    assert frame == first
+    assert example(advance(first, 0)) == 1
+    assert step(advance(first, 0)) == 1
+    assert revealed(advance(first, 0), 0) == 1
+    assert revealed(advance(first, 0), 1) == 0
+    assert example(choose(2)) == 2
+}
+
+test "the demo reveals each step and only switches on an allowed request after the check" {
+    let frame: i32 = 0
+    while frame < 15 {
+        let step: i32 = 0
+        while step < 4 {
+            assert revealed(frame, step) == (if step <= frame % 5 { 1 } else { 0 })
+            step += 1
+        }
+        assert permission(frame, 0) == 0
+        assert permission(frame, 1) == (if frame % 5 > 0 { 1 } else { 0 })
+        assert finished(frame) == (if frame % 5 == 4 { 1 } else { 0 })
+        frame += 1
+    }
+}
+
+test "each guide keeps independent marks" {
+    let bits = toggle(toggle(0, 0), 2)
+    assert count(bits, 4) == 2
+    assert count(bits, 2) == 1
+    assert count(toggle(bits, 0), 4) == 1
+    assert checked(bits, 2) == 1
+    assert checked(bits, 1) == 0
+    assert checked(bits, 31) == 0
+}
+
+test "guide storage preserves v1 ordering, including reselecting an earlier step" {
+    let marks = toggle(toggle(0, 2), 0)
+    assert position(marks, 2, 0) == 0 && position(marks, 0, 0) == 1
+    assert position(marks, 1, 0) == -1
+    marks = toggle(marks, 1)
+    assert position(marks, 0, 1) == 0 && position(marks, 2, 1) == 1 && position(marks, 1, 1) == 2
+    marks = toggle(marks, 0)
+    assert position(marks, 0, 0) == -1 && position(marks, 1, 0) == 0 && position(marks, 2, 0) == 1
+    assert position(0, 2, 2) == -1
+    assert position(toggle(0, 30), 30, 30) == 0
+    assert position(toggle(0, 31), 31, 31) == -1
+}

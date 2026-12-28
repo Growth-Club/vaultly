@@ -1,0 +1,96 @@
+// Credentials arrive as borrowed byte slices separate from the JSON request.
+// The WASM host erases their input buffers at the end of this synchronous call.
+namespace worker
+
+@derive(std.Json)
+priv struct Request {
+    method: str
+    path: str
+    query: str
+    hasAdmin: bool
+    database: bool
+}
+
+priv fn write(text: str, mut out: [u8]) -> i32 {
+    if text.len() > out.len { return -1 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_i32()
+}
+
+@export("plan")
+pub fn plan(input: [u8], header: [u8], viewer: [u8], admin: [u8], mut out: [u8]) -> i32 {
+    let parsed: Option<Request> = try std.json.decode_bytes<Request>(input)
+    let .Some(req) = parsed else { return -1 }
+    let role: platform.Role = if !platform.usable(viewer)
+        || (req.hasAdmin && (!platform.usable(admin) || std.crypto.ct_eq(viewer, admin)))
+        || (!req.hasAdmin && admin.len > 0) {
+        .Misconfigured
+    } else {
+        platform.authenticate(viewer, admin, header)
+    }
+    let storage: platform.Storage = if req.database { .Worker } else { .MissingD1 }
+    let decision = platform.route(req.method, req.path, req.query, role, storage)
+    write(std.json.encode(decision), mut out)
+}
+
+// Bind the results of local D1 and Durable Object operations to the same
+// response contract as the native service. Counters never travel as strings.
+@export("complete")
+pub fn complete(action: [u8], total: u32, added: u32, mut out: [u8]) -> i32 {
+    let name = std.text.from_utf8_slice(action) ?? ""
+    let decision = match name {
+        "status" => platform.status(added != 0),
+        "record" => platform.recorded(),
+        "receipts" => platform.receipts(total.to_u64(), added.to_u64()),
+        "oversize" => platform.error(413, "request body too large"),
+        "malformed" => platform.error(400, "invalid JSON body"),
+        _ => platform.unavailable(),
+    }
+    write(std.json.encode(decision), mut out)
+}
+
+@export("body")
+pub fn body(action: [u8], payload: [u8], mut out: [u8]) -> i32 {
+    let name = std.text.from_utf8_slice(action) ?? ""
+    let skip: u64 = if payload.len >= 3 && payload[0] == 0xef && payload[1] == 0xbb && payload[2] == 0xbf { 3 } else { 0 }
+    write(std.json.encode(platform.body(name, payload[skip..], true)), mut out)
+}
+
+@derive(std.Json)
+priv struct Settings {
+    headers: std.json.Value
+    unavailable: platform.Decision
+    pageKeys: Vec<str>
+    auditName: str = "platform"
+    maxBody: u64 = platform.MAX_BODY
+    teamId: str = registry.DEFAULT_TEAM_ID
+    teamName: str = registry.DEFAULT_TEAM_NAME
+    ensureTeam: str = registry.ENSURE_TEAM
+    listVaults: str = registry.LIST_VAULTS
+    upsertVault: str = registry.UPSERT_VAULT
+    selectVault: str = registry.SELECT_VAULT
+    indexEvents: str = registry.INDEX_EVENTS
+    createEvents: str = "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)"
+    createSentIds: str = "CREATE TABLE IF NOT EXISTS sent_ids (id TEXT PRIMARY KEY) WITHOUT ROWID"
+    hasEvents: str = "SELECT EXISTS(SELECT 1 FROM events) AS present"
+    after: str = "SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ?"
+    offset: str = "SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?"
+    insert: str = "INSERT INTO events (ts, label) VALUES (?, ?)"
+    last: str = "SELECT last_insert_rowid() AS id"
+    sent: str = "INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id"
+}
+
+@export("settings")
+pub fn settings(mut out: [u8]) -> i32 {
+    let headers = std.json.object()
+    for header in platform.response_headers() {
+        let (name, value) = header
+        headers.push(name, .Str { value: value.clone() })
+    }
+    let config = Settings {
+        headers: headers.finish(),
+        unavailable: platform.unavailable(),
+        pageKeys: ["limit", "offset", "after"],
+    }
+    write(std.json.encode(config), mut out)
+}

@@ -1,0 +1,53 @@
+namespace vaultly
+
+// Standalone browser test fixture. No CLI, user store, policy, account,
+// keychain or credential provider is reachable from this entry point.
+priv fn phone_fixture() -> u8
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Net,
+            std.sys.Poll, std.sys.Signals, std.os.Libc, Desktop, Crypto }
+    fails { Fault, Invalid, std.json.Bad, std.sys.IoError } {
+    let tmp = std.test.TempDir.with_prefix("vaultly-phone-ui")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = tmp.path()
+    let random = phone_random(32)?
+    defer std.Vec.zeroize(mut random)
+    let now = clock_now()
+    prepare_store(root)?
+    let cfg = new_config(hex(phone_random(32)?), random, iso(now.time), .None)?
+    save_config(root, cfg, true)?
+    for v in ["first", "second", "third"] {
+        let s = Scope { operation: "export_encrypted", vault: v.clone() }
+        let _ = add_request(root, "test-agent", s, .Some("Show <em>text</em> literally"), now.time)?
+    }
+    let listener = phone_listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let origin = page_origin("http://localhost:$port")?
+    let link = stdin_value()?
+    defer std.crypto.Secret.wipe(move link)
+    if link.expose_bytes().len != 43 { return 2 }
+    let pair = Pairing {
+        digest: hex(std.crypto.sha256(link.expose_bytes())), origin, challenge: phone_random(32)?,
+        until: now.tick + NS_MINUTE
+    }
+    std.sys.Stdio.write_out("$port\n")?
+    let paired = phone_http(root, random, listener, PhonePage { pairing: .Some(move pair) })?
+    if paired.is_none() || load_phones(root, random, true)?.len() != 1 { return 3 }
+    std.sys.Stdio.write_out("ready\n")?
+    let _ = phone_http(root, "", listener, PhonePage {})?
+    let records = load_approvals(root)?
+    if records.len() != 3 || records[0].status != "denied" || records[1].status != "revoked" ||
+       records[2].status != "approved" || records[2].mode != .Some("once") { return 4 }
+    let decision = find_approval(root, random, "test-agent", records[2].scope, clock_now().time)?
+    if decision.record.is_none() { return 5 }
+    0
+}
+
+pub fn phone_simulator.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        phone_fixture() catch {
+            Fault { code, .. } => { std.sys.Stdio.eprintln(code); return 1 },
+            Invalid {} | std.json.Bad { .. } | std.sys.IoError { .. } => return 1,
+        }
+    }
+}

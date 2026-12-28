@@ -4,8 +4,9 @@
 through approved operations. No tool returns a stored credential, the master
 password, or any part of either.
 
-The tables on this page are generated from the server's own registry
-(`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
+The tables on this page reflect the [server registry](../blood/src/contract.blood)
+and are checked against the [pinned reference](../../../scripts/blood/reference.py).
+Tools marked *(new in 1.3.0)*
 need at least that version, and *(unreleased)* ones are in the source tree only;
 the latest release, 1.3.0, has the others.
 `vaultly capabilities` prints the same list for the binary you run, and

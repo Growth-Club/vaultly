@@ -1,0 +1,109 @@
+namespace vaultly
+
+// Offsets into a decoded credential. Never convert the address or password
+// to a str. The endpoint is compared with the provider's branch metadata.
+priv struct Place {
+    key: str
+    old: Chunk
+    endpoint: Option<Chunk> = .None
+}
+
+priv fn has_controls(bytes: [u8], spaces: bool) -> bool {
+    let at: u64 = 0
+    while at < bytes.len {
+        let cp = read_scalar(bytes, mut at)
+        if cp < 32 || (cp >= 127 && cp <= 159) || (spaces && white(cp)) { return true }
+    }
+    false
+}
+
+priv fn bad_place(key: str, why: str) -> Fault { bad_request("'$key' $why. Nothing was changed") }
+
+priv fn neon_place(key: str, raw: [u8], user: str) -> Place fails { Fault } {
+    let scheme = std.bytes.find(raw, 0, raw.len, "://")
+    if scheme == raw.len {
+        if raw.len == 0 || has_controls(raw, true) {
+            fail bad_place(key, "does not hold a password or a Postgres address")
+        }
+        return Place { key: key.clone(), old: Chunk { start: 0, end: raw.len } }
+    }
+    let kind = raw[..std.bytes.find_byte(raw, 0, scheme, '+')]
+    if !std.bytes.eq(kind, "postgres") && !std.bytes.eq(kind, "postgresql") {
+        fail bad_place(key, "holds an address of something else than Postgres")
+    }
+    let login = scheme + 3
+    let end = login
+    let at = raw.len
+    while end < raw.len {
+        let b = raw[end]
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { at = end }
+        end += 1
+    }
+    let colon = std.bytes.find_byte(raw, login, at, ':')
+    if at == raw.len || colon >= at {
+        fail bad_place(key, "holds an address without a user and password in front of the host")
+    }
+    if !std.bytes.eq(raw[login..colon], user) { fail bad_place(key, "holds the address of another role") }
+    let start = colon + 1
+    let pw = raw[start..at]
+    if (std.bytes.find(pw, 0, pw.len, "endpoint") == 0 || std.bytes.find(pw, 0, pw.len, "project") == 0) &&
+       (std.bytes.find(pw, 0, pw.len, "=") != pw.len || std.bytes.find(pw, 0, pw.len, "%3D") != pw.len) {
+        fail bad_place(key, "has more than the password in the password's place")
+    }
+    let host = at + 1
+    let stop = host
+    while stop < end && raw[stop] != '.' && raw[stop] != ':' { stop += 1 }
+    if stop >= host + 7 && std.bytes.eq(raw[stop - 7..stop], "-pooler") { stop -= 7 }
+    Place { key: key.clone(), old: Chunk { start, end: at }, endpoint: .Some(Chunk { start: host, end: stop }) }
+}
+
+priv fn push_url_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    reserve_private(mut out, 3 * raw.len)
+    for b in raw {
+        if alphanumeric(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) }
+        else { out.push_byte(37); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+}
+
+priv fn inject_password(place: Place, value: [u8], password: [u8]) -> std.crypto.Secret<Vec<u8>> {
+    if place.endpoint.is_none() { return std.crypto.Secret.new(password.to_vec()) }
+    let bytes = std.bytes.Bytes.with_capacity(value.len + password.len * 3)
+    bytes.push_bytes(value[..place.old.start])
+    push_url_bytes(mut bytes, password)
+    bytes.push_bytes(value[place.old.end..])
+    std.crypto.Secret.new(bytes.into_vec())
+}
+
+priv fn same_password(places: Vec<Place>, m: Material, password: [u8]) -> bool needs { Crypto } fails { Fault } {
+    let encoded = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut encoded)
+    push_url_bytes(mut encoded, password)
+    for p in places {
+        let v = credential(m, p.key)?
+        defer std.crypto.Secret.wipe(move v)
+        let old = v.expose_bytes()[p.old.start..p.old.end]
+        if Crypto.equal(old, password) == 1 || Crypto.equal(old, encoded.view_of()) == 1 { return true }
+    }
+    false
+}
+
+priv fn other_places(places: Vec<Place>, m: Material, keys: Vec<str>) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    for item in m.index {
+        if has_name(keys, item.name) { continue }
+        let v = credential(m, item.name)?
+        defer std.crypto.Secret.wipe(move v)
+        let raw = v.expose_bytes()
+        for p in places {
+            if p.old.end - p.old.start < 8 { continue }
+            let source = credential(m, p.key)?
+            defer std.crypto.Secret.wipe(move source)
+            if std.bytes.find(raw, 0, raw.len, source.expose_bytes()[p.old.start..p.old.end]) < raw.len {
+                names.push(item.name.clone())
+                break
+            }
+        }
+    }
+    names
+}

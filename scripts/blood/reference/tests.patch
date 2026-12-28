@@ -1,0 +1,146 @@
+--- a/crates/vaultly-core/src/engine.rs
++++ b/crates/vaultly-core/src/engine.rs
+@@ -589,6 +589,9 @@
+         self.copy_base = Some(self.cf_base.clone());
+         self.pages_status_waits.fill(Duration::ZERO);
+         if let Some(programs) = programs {
++            // Stand-in programs must never inspect or inherit the real gh
++            // configuration, even when reached via the test-hooks binary.
++            self.owner_home_override = Some(self.store.dir().join(".owner-home"));
+             let mut dirs = platform::shell_tool_dirs();
+             dirs.insert(0, programs);
+             self.trust_only(dirs);
+--- a/crates/vaultly/src/main.rs
++++ b/crates/vaultly/src/main.rs
+@@ -71,6 +71,8 @@
+
+ mod access;
+ mod activity;
++#[cfg(all(test, unix))]
++mod blood_schema;
+ mod clients;
+ mod demo;
+ #[cfg(test)]
+--- a/crates/vaultly/src/docs.rs
++++ b/crates/vaultly/src/docs.rs
+@@ -32,7 +32,7 @@
+     "docs/engineering",
+ ];
+ /// The website, which describes the latest release.
+-const WEBSITE: &[&str] = &["apps/web/src/app", "apps/web/public/llms.txt"];
++const WEBSITE: &[&str] = &["apps/web/blood"];
+
+ /// First words of tool names; other words with an underscore are ignored.
+ const TOOL_PREFIXES: &[&str] = &[
+@@ -50,7 +50,7 @@
+ ];
+
+ fn root() -> PathBuf {
+-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../..")
++    PathBuf::from(std::env::var_os("VAULTLY_SOURCE_TREE").expect("set the Blood source tree"))
+ }
+
+ /// The text files under `places`, with their path from the repository root.
+@@ -60,7 +60,7 @@
+             for entry in std::fs::read_dir(path).unwrap() {
+                 collect(&entry.unwrap().path(), found);
+             }
+-        } else if ["md", "tsx", "txt"]
++        } else if ["md", "blood", "html", "txt"]
+             .map(Some)
+             .contains(&path.extension().and_then(|e| e.to_str()))
+         {
+@@ -525,25 +525,39 @@
+     let newest = "curl -fsSL https://usevaultly.dev/install.sh | bash";
+     for file in [
+         "README.md",
+-        "apps/web/public/install.sh",
+-        "apps/web/src/app/page.tsx",
+-        "apps/web/src/app/docs/page.tsx",
++        "apps/web/blood/public/install.sh",
++        "apps/web/blood/content.blood",
++        "apps/web/blood/guides.blood",
+     ] {
+         assert!(read(file).contains(newest), "{file}: {newest}");
+     }
+-    let website = read("apps/web/src/app/changelog/page.tsx");
++    let website = read("apps/web/blood/templates/changelog.html");
+     assert_eq!(
+-        version_after(&website, "ver: \"v"),
++        version_after(&website, "class=\"version-tag\">v"),
+         released,
+         "website changelog"
+     );
+     let formula = read("Formula/vaultly.rb");
+-    let archive = version_after(&formula, "/archive/refs/tags/v");
+-    assert_eq!(
+-        archive.trim_end_matches('.'),
+-        released,
+-        "Formula/vaultly.rb"
+-    );
++    if formula.contains("/archive/refs/tags/v") {
++        let archive = version_after(&formula, "/archive/refs/tags/v");
++        assert_eq!(
++            archive.trim_end_matches('.'),
++            released,
++            "Formula/vaultly.rb"
++        );
++    } else {
++        assert_eq!(version_after(&formula, "  version \""), released);
++        for target in [
++            "aarch64-apple-darwin",
++            "x86_64-apple-darwin",
++            "aarch64-unknown-linux-gnu",
++            "x86_64-unknown-linux-gnu",
++        ] {
++            let asset =
++                format!("/releases/download/v{released}/vaultly-{target}-v{released}.tar.gz");
++            assert!(formula.contains(&asset), "Formula/vaultly.rb: {asset}");
++        }
++    }
+     let tools = read("apps/cli/docs/mcp-tools.md");
+     let latest = version_after(&tools, "the latest release, ");
+     assert_eq!(latest, released, "apps/cli/docs/mcp-tools.md");
+@@ -581,12 +595,18 @@
+     let audit = read(".github/workflows/audit.yml");
+     for place in [
+         "apps/web",
++        "apps/web/scripts/browser",
+         "apps/platform",
+         "packages/db",
+         ".github/ci-tools",
+     ] {
+         assert!(root().join(place).join("package-lock.json").exists());
+-        assert!(audit.contains(place), "audit.yml: {place}");
++        assert!(
++            audit
++                .split([',', '[', ']'])
++                .any(|entry| entry.trim() == place),
++            "audit.yml: {place}"
++        );
+     }
+ }
+
+@@ -594,18 +614,17 @@
+ /// works without a grant.
+ #[test]
+ fn the_website_lists_every_released_tool_with_its_permission() {
+-    let page = std::fs::read_to_string(root().join("apps/web/src/app/agents/page.tsx")).unwrap();
++    let page = std::fs::read_to_string(root().join("apps/web/blood/tools.blood")).unwrap();
+     let latest = latest_release();
+     for tool in CAPABILITIES.iter().filter(|c| is_released(c, &latest)) {
+         let groups: Vec<&str> = page
+-            .lines()
+-            .filter(|line| line.contains(" · "))
+-            .filter(|line| line.split([' ', '"']).any(|word| word == tool.tool))
++            .split("ToolGroup {")
++            .filter(|group| group.split('"').any(|word| word == tool.tool))
+             .collect();
+         assert_eq!(groups.len(), 1, "{}", tool.tool);
+         // `cf_secrets` lists names without a grant; the page says so.
+         let free = tool.allowed_by_default() && tool.tool != "cf_secrets";
+-        let stated = groups[0].contains("allowed from the start");
++        let stated = groups[0].contains("grant: false,");
+         assert_eq!(stated, free, "{}", tool.tool);
+     }
+ }

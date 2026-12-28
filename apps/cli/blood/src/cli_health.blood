@@ -1,0 +1,210 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct Health {
+    vault: str
+    key: str
+    state: str
+    @std.Json(omit_empty)
+    expiresAt: Option<str> = .None
+    @std.Json(omit_empty)
+    daysLeft: Option<i64> = .None
+    @std.Json(omit_empty)
+    ageDays: Option<i64> = .None
+    @std.Json(omit_empty)
+    usedBy: Vec<Dependent> = []
+}
+
+priv fn usage_for(targets: Vec<Target>, copies: Vec<KnownCopy>, vault: str, key: str) -> Vec<Dependent> {
+    let used: Vec<Dependent> = []
+    for t in targets {
+        if t.vault == vault && has_name(target_keys(t), key) {
+            used.push(Dependent { kind: "target", name: t.id.clone() })
+        }
+    }
+    for c in copies { if c.vault == vault && c.key == key { used.push(c.dest.clone()) } }
+    used
+}
+
+priv fn urgency(state: str) -> u64 {
+    match state { "expired" => 0, "expiring_soon" => 1, "valid" => 2, _ => 3 }
+}
+
+priv fn health_item(vault: str, m: Metadata, now: Now) -> Health {
+    let item = Health { vault: vault.clone(), key: m.key.clone(), state: expiry_state(m, now, 14),
+                        expiresAt: m.expiresAt.clone() }
+    let start = instant(now.time)
+    if !m.unknownTimestamps && parse_instant(m.updatedAt) is .Some(at) {
+        let age = days_left(start, at)
+        item.ageDays = .Some(if age < 0 { 0 } else { age })
+    }
+    if m.expiresAt is .Some(s) && parse_instant(s) is .Some(end) {
+        let seconds = end.seconds - start.seconds
+        if seconds < 0 && end.nanos > start.nanos { seconds += 1 }
+        else if seconds > 0 && end.nanos < start.nanos { seconds -= 1 }
+        let days = seconds / 86400
+        if seconds % 86400 < 0 { days -= 1 }
+        item.daysLeft = .Some(days)
+    }
+    item
+}
+
+priv fn health_report(mut e: Engine, vault: Option<str>, now: Now) -> Vec<Health>
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vaults: Vec<str> = []
+    if vault is .Some(name) {
+        gate(mut e, "read_keys", name, now.time, now.tick)?
+        vaults.push(name.clone())
+    } else { vaults = readable_vaults(mut e, now)? }
+    let s = require_store(mut e)?
+    let targets = load_targets(e.root)?
+    let copies = known_copies(e, vaults)
+    let result: Vec<Health> = []
+    for v in vaults {
+        for m in vault_metadata(s, session_key(e.session), v, now)? {
+            let item = health_item(v, m, now)
+            item.usedBy = usage_for(targets, copies, v, m.key)
+            result.push(item)
+        }
+    }
+    result.sort_by { a, b =>
+        if a.state != b.state { urgency(a.state).cmp(urgency(b.state)) }
+        else if a.daysLeft != b.daysLeft { (a.daysLeft ?? std.i64.MIN).cmp(b.daysLeft ?? std.i64.MIN) }
+        else if a.vault != b.vault { a.vault.cmp(b.vault) }
+        else { a.key.cmp(b.key) }
+    }
+    result
+}
+
+priv fn expiry_text(item: Health, now: Now) -> str {
+    if item.state == "expired" {
+        let .Some(at) = parse_instant(item.expiresAt ?? "") else { return "expired (its date cannot be read)" }
+        let days = days_left(instant(now.time), at)
+        if days == 0 { return "expired less than a day ago" }
+        return "expired $days day(s) ago"
+    }
+    if item.daysLeft is .Some(days) { return "expires in $days day(s)" }
+    "no expiry date"
+}
+
+priv fn pause_text(paused: Vec<Pause>, color: bool) -> str {
+    let out = ""
+    for p in paused {
+        if p.until.len() < 16 { continue }
+        let time = "${p.until[..10]} ${p.until[11..16]} UTC"
+        let verb = if p.active { "is" } else { "was" }
+        out.push("${yellow("⚠", color)} '${p.agent}' $verb paused until $time: too many of its calls were refused.\n")
+        out.push("  What it tried: vaultly audit. End the pause or this notice: vaultly agent unblock '${p.agent}'. Stop it for good: vaultly agent block '${p.agent}'\n")
+    }
+    out
+}
+
+priv fn cli_health(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let report = health_report(mut e, opt(cmd, "vault_name"), now)?
+    let paused = pauses(e.root, e.caller, now.time)?
+    let alarm = trap_report(mut e)
+    if has(cmd, "json") {
+        let data: Vec<(str, std.json.Value)> = [("credentials", json_value(std.json.encode(report))),
+                                               ("pausedAgents", json_value(std.json.encode(paused)))]
+        if e.caller.agent.is_none() { data.push(("trapsUsed", alarm.data)) }
+        return print_doc(jobject(data))
+    }
+    let full = has(cmd, "all")
+    let color = cmd.color
+    let expired: u64 = 0
+    let soon: u64 = 0
+    let indefinite: u64 = 0
+    let entries = ""
+    for item in report {
+        if item.state == "expired" { expired += 1 }
+        if item.state == "expiring_soon" { soon += 1 }
+        if item.state == "no_expiry" { indefinite += 1 }
+        if !full && urgency(item.state) > 1 { continue }
+        let expiry = expiry_text(item, now)
+        let when = match item.state {
+            "expired" => red(expiry, color),
+            "expiring_soon" => yellow(expiry, color),
+            "no_expiry" => dim(expiry, color),
+            _ => expiry,
+        }
+        let age = if item.ageDays is .Some(days) { ", stored $days day(s) ago" } else { "" }
+        entries.push("\n  ${item.vault}/${bold(item.key, color)}  $when${dim(age, color)}\n")
+        for d in item.usedBy { entries.push("    used by ${dependent_name(d)}\n") }
+    }
+    let out = pause_text(paused, color)
+    out.push("${report.len()} credential(s): $expired expired, $soon expiring soon, $indefinite without an expiry date\n")
+    out.push(alarm.warning)
+    out.push(entries)
+    if !has(cmd, "quiet") {
+        if !full && report.len() > expired + soon { out.push("\n${dim("Every credential: vaultly health --all", color)}\n") }
+        if expired + soon > 0 {
+            let advice = "Get the new value from the provider, then store it with `vaultly add`. Vaultly replaces its own copy only: revoke the old value at the provider, and sync the copies again (vaultly sync status)."
+            out.push("\n${dim(advice, color)}\n")
+        }
+    }
+    Output { out }
+}
+
+@derive(std.Json)
+priv struct CopyStatus {
+    vault: str
+    key: str
+    destination: Dependent
+    state: str
+    @std.Json(omit_empty)
+    lastCopiedAt: Option<str> = .None
+    @std.Json(omit_empty)
+    sourceChangedAt: Option<str> = .None
+}
+
+priv fn copy_status(mut e: Engine, now: Now) -> Vec<CopyStatus>
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vaults = readable_vaults(mut e, now)?
+    let s = require_store(mut e)?
+    let copies = known_copies(e, vaults)
+    let out: Vec<CopyStatus> = []
+    for copy in copies {
+        let item = CopyStatus { vault: copy.vault.clone(), key: copy.key.clone(), destination: copy.dest.clone(),
+                                state: "source_missing", lastCopiedAt: copy.copied.clone() }
+        for m in vault_metadata(s, session_key(e.session), copy.vault, now)? {
+            if m.key != copy.key { continue }
+            item.sourceChangedAt = .Some(m.updatedAt.clone())
+            item.state = "no_record"
+            if parse_instant(copy.copied ?? "") is .Some(at) {
+                item.state = "out_of_date"
+                if parse_instant(m.updatedAt) is .Some(changed) && !before(at, changed) { item.state = "up_to_date" }
+            }
+            break
+        }
+        out.push(item)
+    }
+    out
+}
+
+priv fn cli_sync_status(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let copies = copy_status(mut e, now)?
+    if has(cmd, "json") { return print_doc(jobject([("copies", json_value(std.json.encode(copies)))])) }
+    if copies.is_empty() {
+        return print_out("No copies outside Vaultly are known. A copy is known once a sync rule names it or a sync succeeded.")
+    }
+    let out = ""
+    for c in copies {
+        let state = match c.state {
+            "up_to_date" => green("up to date", cmd.color),
+            "out_of_date" => red("out of date", cmd.color),
+            "no_record" => yellow("never copied, as far as the log shows", cmd.color),
+            _ => yellow("source deleted from the vault", cmd.color),
+        }
+        out.push("  ${c.vault}/${bold(c.key, cmd.color)}  →  ${dependent_name(c.destination)}  $state\n")
+        if c.state == "out_of_date" && c.lastCopiedAt is .Some(at) && c.sourceChangedAt is .Some(changed) {
+            out.push("    ${dim("copied $at, changed $changed", cmd.color)}\n")
+        }
+    }
+    if !has(cmd, "quiet") {
+        let advice = "This compares dates in Vaultly's own log. Providers do not let anyone read a stored secret back, so a change made there is not visible here."
+        out.push("\n${dim(advice, cmd.color)}\n")
+    }
+    Output { out }
+}

@@ -1,5 +1,9 @@
 # 07. Implementation tracker
 
+> Test names and paths below describe the original implementation. The
+> [Blood verification guide](15-blood-port.md#run-the-checks-locally) explains
+> how to compare the current tree with its archived reference.
+
 What was done for each of the fourteen tasks, how it is tested, and what is left. State:
 23 December 2026, branch `feature/approved-operations` on top of `a7ee793`.
 

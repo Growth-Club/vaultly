@@ -1,0 +1,113 @@
+namespace vaultly
+
+// Only encrypted data and metadata cross this boundary. The owner of each
+// decrypted buffer must consume it by wiping it, including on error paths.
+priv fn check_verifier(key: [u8], verifier: std.json.Cursor)
+    needs { Crypto } fails { Invalid, std.json.Bad } {
+    let iv = verifier.field("iv")?.as_str()?
+    let tag = verifier.field("authTag")?.as_str()?
+    let ciphertext = verifier.field("ciphertext")?.as_str()?
+    if iv.len() != 32 || tag.len() != 32 || ciphertext.len() != 20 { fail Invalid {} }
+    let wire = unhex("$iv$ciphertext$tag")?
+    let plain: [u8; 10] = [0; 10]
+    defer std.mem.volatile_zero(mut plain)
+    if Crypto.open(key, "vaultly/v4/verifier", wire, mut plain) != 1 ||
+       !std.bytes.eq(plain, "vaultly-ok") { fail Invalid {} }
+}
+
+priv fn read_records(entries: std.json.Cursor) -> Vec<Record> fails { std.json.Bad } {
+    let cursor = entries
+    let records: Vec<Record> = []
+    loop {
+        let .Some(entry) = cursor.next_field()? else { break }
+        records.push(Record {
+            path: entry.key_str()?,
+            generation: entry.value.field("generation")?.as_u64()?,
+            deleted: entry.value.bool_or("deleted", false)?,
+        })
+    }
+    records
+}
+
+priv fn store_key(password: [u8], config: std.json.Cursor)
+    -> std.crypto.Secret<[u8; 32]> needs { Crypto } fails { Invalid, std.json.Bad } {
+    if config.field("version")?.as_u64()? != 4 { fail Invalid {} }
+    let salt = config.field("salt")?.as_str()?
+    if config.opt_field("kdf")? is .Some(kdf) {
+        let algorithm = kdf.field("algorithm")?.as_str()?
+        let rounds = kdf.field("iterations")?.as_u64()?
+        if rounds > 50000000 { fail Invalid {} }
+        return derive_key(password, salt, algorithm, rounds.to_u32())?
+    }
+    derive_key(password, salt, "pbkdf2-sha256", 600000)?
+}
+
+@derive(std.Json)
+priv struct Metadata {
+    key: str
+    createdAt: str
+    updatedAt: str
+    @std.Json(omit_empty)
+    expiresAt: Option<str>
+    expired: bool
+    @std.Json(omit_empty)
+    expiryInvalid: Option<bool>
+    unknownTimestamps: bool
+}
+
+priv fn metadata(entry: std.json.Field, now: std.time.Timestamp)
+    -> Metadata fails { Invalid, std.json.Bad } {
+    let name = entry.key_str()?
+    if !key_name_ok(name) { fail Invalid {} }
+    describe_entry(name, dates(entry.value)?, now)
+}
+
+priv fn describe_entry(name: str, d: Dates, now: std.time.Timestamp) -> Metadata {
+    let expired = false
+    let invalid = false
+    if d.expires is .Some(text) {
+        if parse_instant(text) is .Some(at) { expired = before(at, instant(now)) }
+        else { expired = true; invalid = true }
+    }
+    Metadata {
+        key: name.clone(), createdAt: d.created.replace("z", "Z"), updatedAt: d.updated.clone(),
+        expiresAt: d.expires.clone(), expired, expiryInvalid: if invalid { .Some(true) } else { .None },
+        unknownTimestamps: d.created.is_empty()
+    }
+}
+
+priv fn list_metadata(plain: [u8], now: std.time.Timestamp)
+    -> Vec<Metadata> fails { Invalid, std.json.Bad } {
+    let cursor = std.json.Cursor.new(plain)
+    let rows: Vec<Metadata> = []
+    loop {
+        let .Some(item) = cursor.next_field()? else { break }
+        rows.push(metadata(item, now)?)
+    }
+    rows.sort_by { a, b => a.key.cmp(b.key) }
+    for i in 1..rows.len() {
+        if rows[i - 1].key == rows[i].key { fail Invalid {} }
+    }
+    rows
+}
+
+// An authenticated v4 snapshot, supplied by the caller. No path resolution,
+// session state, policy, locking or implicit access to a local store here.
+priv fn snapshot_metadata(password: [u8], config_bytes: [u8], name: str,
+                          file: VaultFile, now: std.time.Timestamp)
+    -> Vec<Metadata> needs { Crypto } fails { Invalid, std.json.Bad } {
+    let config = std.json.Cursor.new(config_bytes)
+    let key = store_key(password, config)?
+    defer std.crypto.Secret.wipe(move key)
+    check_verifier(key.expose_bytes(), config.field("verifier")?)?
+    let seal = config.field("vaultSet")?
+    let records = read_records(seal.field("entries")?)?
+    verify_set(key.expose_bytes(), config.opt_u64("autoLockMinutes")?, records, seal.field("mac")?.as_str()?)?
+    let .Some(generation) = file.generation else { fail Invalid {} }
+    for entry in records {
+        if entry.path == "vault/$name" && !check_generation(entry, generation) { fail Invalid {} }
+    }
+    let plain = decrypt_file(key.expose_bytes(), .Vault, name, 4, file)?
+    defer std.crypto.Secret.wipe(move plain)
+    list_metadata(plain.expose_bytes(), now)?
+}

@@ -1,0 +1,146 @@
+namespace vaultly
+
+priv const HANDOVER_ID: str = "vaultly-handover"
+priv const HANDOVER_METHOD: str = "vaultly/handover"
+priv const FRAME_MAX: u64 = 16384
+priv const BROKER_IDLE: u64 = 30 * NS_SECOND
+
+@derive(Copy, Eq)
+priv enum Sending { Commit, Settings, Build }
+
+priv struct Subject {
+    target: str
+    kind: Sending
+}
+
+// Inspect only the method, tool and target id. In particular, ordinary
+// vault writes must pass through the relay without decoding their values.
+priv fn handed_subject(raw: [u8]) -> Option<Subject> {
+    let request = std.json.Cursor.new(raw)
+    if rpc_text(request, "method") != .Some("tools/call") { return .None }
+    let .Some(id) = rpc_field(request, "id") else { return .None }
+    if rpc_id(id).is_none() { return .None }
+    let .Some(params) = rpc_field(request, "params") else { return .None }
+    let .Some(args) = rpc_field(params, "arguments") else { return .None }
+    let name = rpc_text(params, "name") ?? ""
+    if name == "approval_request" && rpc_text(args, "tool") == .Some("deploy_target") {
+        let .Some(inner) = rpc_field(args, "arguments") else { return .None }
+        let .Some(target) = rpc_text(inner, "targetId") else { return .None }
+        return .Some(Subject { target, kind: .Commit })
+    }
+    let kind: Sending = match name {
+        "deploy_target" => .Build,
+        "deploy_target_preflight" => .Settings,
+        _ => return .None,
+    }
+    let .Some(target) = rpc_text(args, "targetId") else { return .None }
+    .Some(Subject { target, kind })
+}
+
+priv fn wrapped_message(raw: [u8]) -> Option<[u8]> from {raw} {
+    if std.bytes.find(raw, 0, raw.len, HANDOVER_METHOD) == raw.len { return .None }
+    let request = std.json.Cursor.new(raw)
+    if rpc_text(request, "method") != .Some(HANDOVER_METHOD) { return .None }
+    let .Some(params) = rpc_field(request, "params") else { return .Some("null") }
+    let .Some(message) = rpc_field(params, "message") else { return .Some("null") }
+    .Some(message.raw() ?? "null")
+}
+
+priv fn handover_reply(value: std.json.Value) -> str {
+    rpc_result(std.json.encode(HANDOVER_ID), format_doc(value, false))
+}
+
+priv fn checked_revision(doc: std.json.Value) -> Option<str> {
+    let raw = field(doc, "revision")
+    if (raw.len != 40 && raw.len != 64) || (try unhex(raw)).is_err() { return .None }
+    .Some(raw)
+}
+
+priv fn broker_target(mut e: Engine, subject: Subject, now: Now) -> Target
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    check_kill(mut e)?
+    refresh_policy(mut e, now.time)?
+    deployment_target(e, subject.target, now)?
+}
+
+priv fn expect_files(mut e: Engine, t: Target, revision: Option<str>, now: Now)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if t.provider == "worker" { fail denied("A Worker cannot be handed over.") }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    enter(mut e, .Some(t.vault.clone()), now.time, now.tick)?
+    if !e.session.unlocked { fail locked() }
+    let scope = target_scope(t, .None, true, revision)
+    let d = decide_scope(e, scope, now)
+    if !d.allowed { let _ = matched_approval(e, scope, d, now)? }
+    charge_agent(mut e, now)?
+}
+
+@derive(Copy, Eq)
+priv enum ReceivePhase { Request, Revision, First, Frame, Body }
+
+priv struct Transfer {
+    phase: ReceivePhase = .Request
+    kind: Sending = .Commit
+    target: Option<Target> = .None
+    revision: Option<str> = .None
+    message: std.bytes.Bytes
+    received: Received
+    remaining: u64 = 0
+    started: u64 = 0
+}
+
+priv fn empty_transfer() -> Transfer {
+    Transfer { message: std.bytes.Bytes.new(), received: no_files() }
+}
+
+priv fn transfer_busy(t: Transfer) -> bool {
+    t.phase != .Request && t.phase != .Revision
+}
+
+priv fn clean_transfer(mut t: Transfer) needs { std.sys.Fs } {
+    remove_files(mut t.received)
+    std.bytes.Bytes.zeroize(mut t.message)
+    t = empty_transfer()
+}
+
+priv fn start_transfer(mut e: Engine, mut t: Transfer, message: [u8], now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto } {
+    t.message.push_bytes(message)
+    if handed_subject(message) is .Some(sub) {
+        let target: Option<Target> = try broker_target(mut e, sub, now)
+        if target is .Some(found) {
+            t.kind = sub.kind
+            t.phase = .Revision
+            t.target = .Some(found.clone())
+            return handover_reply(jobject([("target", target_json(found))]))
+        }
+    }
+    handover_reply(jobject([("target", .Null)]))
+}
+
+priv fn send_decision(mut e: Engine, mut t: Transfer, doc: std.json.Value, busy: bool, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } {
+    t.revision = checked_revision(doc)
+    t.phase = .Request
+    if t.target is .Some(target) {
+        let permitted: Option<()> = if t.kind == .Commit { .None } else { try expect_files(mut e, target, t.revision, now) }
+        if permitted.is_some() {
+            if busy {
+                t.received.error = .Some("another build of this agent is on its way to the broker; try again after it")
+            } else {
+                t.phase = .First
+                t.received = stage_build(e.root) catch {
+                    Fault { .. } | std.sys.IoError { .. } => {
+                        let result = no_files()
+                        result.error = .Some("the broker cannot store the build (io)")
+                        result
+                    },
+                }
+            }
+        }
+    }
+    handover_reply(jobject([("send", jbool(t.phase == .First))]))
+}

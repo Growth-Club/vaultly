@@ -1,5 +1,9 @@
 # 08. Benchmark results
 
+> These measurements and reproduction commands predate the Blood port.
+> Use the [Blood benchmark suite](15-blood-port.md#platform-database-website-and-benchmarks)
+> for current measurements. Scenario B01 now excludes owner prompts and the OS keychain.
+
 Ten scenarios compare what Vaultly does with what it should do, and measure time and size.
 The numbers are in [benchmarks/results.md](benchmarks/results.md), and as data in
 [results.json](benchmarks/results.json). This page says what they show, what they do not

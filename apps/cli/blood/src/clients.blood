@@ -1,0 +1,219 @@
+namespace vaultly
+
+priv struct McpClient {
+    title: str
+    file: str
+    format: str = "plain"
+    servers: Vec<str> = ["mcpServers"]
+    add: str = ""
+}
+
+priv fn config_directory(home: str) -> str needs { Desktop, std.sys.Env } {
+    if Desktop.host() == 2 { return fs_join(home, "Library/Application Support") }
+    if Desktop.host() == 3 { return system_path(6, "") ?? fs_join(home, "AppData/Roaming") }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if fs_absolute(xdg) { return xdg }
+    fs_join(home, ".config")
+}
+
+priv fn mcp_client(name: str, path: Option<str>) -> McpClient needs { std.sys.Env, Desktop } fails { Fault } {
+    let home = std.sys.home_dir() ?? "."
+    let cfg = config_directory(home)
+    let client = match name {
+        "claude-code" => McpClient { title: "Claude Code", file: ".mcp.json", add: "claude mcp add --scope user vaultly" },
+        "claude" => McpClient { title: "Claude Desktop", file: fs_join(cfg, "Claude/claude_desktop_config.json") },
+        "codex" => McpClient { title: "Codex", file: fs_join(home, ".codex/config.toml"), add: "codex mcp add vaultly",
+                               format: "toml", servers: ["mcp_servers"] },
+        "cursor" => McpClient { title: "Cursor", file: fs_join(home, ".cursor/mcp.json"), format: "typed" },
+        "gemini" => McpClient { title: "Gemini CLI", file: fs_join(home, ".gemini/settings.json") },
+        "opencode" => McpClient { title: "OpenCode", file: "opencode.jsonc", format: "command", servers: ["mcp", "servers"],
+                                  add: "opencode mcp add vaultly --global" },
+        "vscode" => {
+            let base = std.sys.Env.var("COPILOT_HOME") ?? fs_join(home, ".copilot")
+            McpClient { title: "VS Code", file: fs_join(base, "mcp-config.json"), format: "copilot" }
+        },
+        "zed" => {
+            let file = if Desktop.host() == 3 { fs_join(cfg, "Zed/settings.json") } else { fs_join(home, ".config/zed/settings.json") }
+            McpClient { title: "Zed", file, servers: ["context_servers"] }
+        },
+        _ => fail usage_error("unknown client '$name'"),
+    }
+    if path is .Some(file) { client.file = file.clone() }
+    if name == "vscode" {
+        let file = client.file.replace("\\", "/")
+        if file == ".vscode/mcp.json" || file.ends_with("/.vscode/mcp.json") {
+            client.servers = ["servers"]
+            client.format = "typed"
+        }
+    }
+    client
+}
+
+priv fn client_env() -> std.json.Value needs { std.sys.Env } {
+    let env = std.json.object()
+    for key in ["VAULTLY_ALLOW_KEYCHAIN", "VAULTLY_DIR"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push(key, jstr(value)) }
+    }
+    env.finish()
+}
+
+priv fn client_entry(client: McpClient, program: str, args: Vec<str>, env: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if client.format == "command" {
+        let full: Vec<str> = [program.clone()]
+        for part in args { full.push(part.clone()) }
+        obj.push("type", jstr("local"))
+        obj.push("command", strings(full))
+    } else {
+        obj.push("command", jstr(program))
+        obj.push("args", strings(args))
+        if client.format == "typed" || client.format == "copilot" { obj.push("type", jstr("stdio")) }
+        if client.format == "copilot" { obj.push("tools", strings(["*"])) }
+    }
+    if !keys_of(env).is_empty() { obj.push(if client.format == "command" { "environment" } else { "env" }, env) }
+    obj.finish()
+}
+
+priv fn client_snippet(client: McpClient, entry: std.json.Value) -> str {
+    if client.format == "toml" {
+        let text = "[mcp_servers.vaultly]\n"
+        for key in ["command", "args"] { text.push("$key = ${format_doc(entry.get(key) ?? .Null, false)}\n") }
+        if entry.get_view("env") is .Some(env) {
+            text.push("\n[mcp_servers.vaultly.env]\n")
+            for name in keys_of(env) { text.push("$name = ${format_doc(env.get(name) ?? .Null, false)}\n") }
+        }
+        return text
+    }
+    let value = jobject([("vaultly", entry.clone())])
+    let i = client.servers.len()
+    while i > 0 { i -= 1; value = jobject([(client.servers[i].clone(), value)]) }
+    format_doc(value)
+}
+
+priv fn shell_quote(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+priv fn quoted_component(text: str) -> str {
+    if !text.is_empty() && ascii_name(text, text.len(), "/._-+=:@%") { return text.clone() }
+    shell_quote(text)
+}
+
+priv fn add_client_line(add: str, program: str, args: Vec<str>, env: std.json.Value) -> str {
+    let line = add.clone()
+    for name in keys_of(env) { line.push(" --env ${quoted_component("$name=${field(env, name)}")}") }
+    line.push(" -- ${quoted_component(program)}")
+    for part in args { line.push(" ${quoted_component(part)}") }
+    line
+}
+
+priv fn client_document(client: McpClient, name: str, agent: Option<str>, interactive: bool, quiet: bool) -> Output
+    needs { std.sys.Env, Desktop } {
+    let args: Vec<str> = ["mcp"]
+    if agent is .Some(identity) { args.push("--agent"); args.push(identity.clone()) }
+    let env = client_env()
+    let program = self_program()
+    let entry = client_entry(client, program, args, env)
+    let snippet = client_snippet(client, entry)
+    if !interactive { return print_out(snippet) }
+    let out = if !client.add.is_empty() {
+        let line = add_client_line(client.add, program, args, env)
+        "# ${client.title} can add it itself:\n\n$line\n\n# Or add this to ${client.file}:\n\n"
+    } else { "# Merge into ${client.file} (or re-run with --write):\n\n" }
+    out.push("$snippet\n")
+    let err = if agent.is_none() && !quiet {
+        "\nAdd `--agent $name` to give ${client.title} its own permissions, limits and audit entries.\n"
+    } else { "" }
+    Output { out, err }
+}
+
+// Merge only the specified client branch. All unrelated client configuration
+// remains in wipeable buffers and is excluded from both output streams.
+priv fn client_merge(data: [u8], path: Vec<str>, index: u64, entry: [u8]) -> std.crypto.Secret<Vec<u8>>
+    fails { Invalid, std.json.Bad } {
+    if index == path.len() { return amend_object(data, "vaultly", entry)? }
+    let key = path[index]
+    for row in index_object(data)? {
+        if row.name != key { continue }
+        let updated = client_merge(data[row.range.start..row.range.end], path, index + 1, entry)?
+        defer std.crypto.Secret.wipe(move updated)
+        return amend_object(data, key, updated.expose_bytes())?
+    }
+    let created = client_merge("{}", path, index + 1, entry)?
+    defer std.crypto.Secret.wipe(move created)
+    amend_object(data, key, created.expose_bytes())?
+}
+
+priv fn client_refusal(why: str, snippet: str) -> Output {
+    print_error("$why\n  Nothing was changed. Add this yourself:\n\n$snippet")
+}
+
+priv fn save_client(client: McpClient, agent: Option<str>) -> Output
+    needs { std.sys.Fs, std.sys.Env, Desktop } fails { std.sys.IoError } {
+    let args: Vec<str> = ["mcp"]
+    if agent is .Some(identity) { args.push("--agent"); args.push(identity.clone()) }
+    let entry = client_entry(client, self_program(), args, client_env())
+    let snippet = client_snippet(client, entry)
+    if client.format == "toml" { return client_refusal("Vaultly does not edit ${client.title}'s TOML file.", snippet) }
+    let file = client.file
+    let exists = std.sys.Fs.exists(file)?
+    let error = "'$file' is not plain JSON (comments count too); refusing to overwrite it."
+    let old = if exists {
+        std.sys.Fs.read_regular_bounded_nofollow(file, 16777216) catch { std.sys.IoError { .. } => return client_refusal(error, snippet) }
+    } else { std.bytes.Bytes.new() }
+    defer std.bytes.Bytes.zeroize(mut old)
+    if !exists { old.push_str("{}") }
+    if !object_bytes(old.view_of()) { return client_refusal(error, snippet) }
+    let merged = client_merge(old.view_of(), client.servers, 0, format_doc(entry, false)) catch {
+        Invalid {} | std.json.Bad { .. } => return client_refusal("'$file' has an unexpected structure.", snippet),
+    }
+    defer std.crypto.Secret.wipe(move merged)
+    let text = private_pretty(merged.expose_bytes()) catch { Invalid {} => return client_refusal(error, snippet) }
+    defer std.crypto.Secret.wipe(move text)
+    let parent = fs_parent(file) ?? "."
+    if !parent.is_empty() { private_dir(parent)? }
+    publish(file, text.expose_bytes(), !exists)?
+    print_out("✓ Updated $file\n  Restart ${client.title}. Unlock via `vaultly keychain store` to avoid a password prompt.")
+}
+
+priv fn register_client(root: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Fault, std.sys.IoError } {
+    require_identity(name)?
+    if name == CLI_AGENT || name == MCP_AGENT { return }
+    let fd = store_lock(root, true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let names = configured_identities(root)
+    if has_name(names, name) { return }
+    names.push(name.clone())
+    names.sort()
+    let doc = format_doc(strings(names))
+    publish(fs_join(root, "agent-identities.json"), "$doc\n", false)?
+}
+
+priv fn install_client(cmd: Cli) -> Output
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
+    let name = arg(cmd, "client")
+    let client = mcp_client(name, opt(cmd, "path"))?
+    let agent = opt(cmd, "agent")
+    let write = has(cmd, "write")
+    let owner = owner_present(cmd)
+    if write { cli_guard(cmd, .Confirm, owner)? }
+    let warning = ""
+    if owner {
+        if agent is .Some(identity) {
+            register_client(store_root()?, identity) catch { Fault { .. } | std.sys.IoError { .. } => {
+                warning = "⚠ Could not record agent identity '$identity'.\n"
+            } }
+        }
+    }
+    let output = if write { save_client(client, agent)? }
+                 else { client_document(client, name, agent, owner || Desktop.is_terminal(1) == 1, has(cmd, "quiet")) }
+    output.err = "$warning${output.err}"
+    output
+}
+
+test "MCP client merge replaces one branch, preserves other servers and refuses malformed JSON" {
+    let updated = client_merge("{\"mcp\":{\"servers\":{\"test\":{},\"vaultly\":false}},\"start\":[]}", ["mcp", "servers"], 0, "{\"args\":[\"mcp\"]}")?
+    defer std.crypto.Secret.wipe(move updated)
+    assert std.bytes.eq(updated.expose_bytes(), "{\"mcp\":{\"servers\":{\"test\":{},\"vaultly\":{\"args\":[\"mcp\"]}}},\"start\":[]}")
+    let bad = client_merge("{\"servers\":[]}", ["servers"], 0, "{}") catch { Invalid {} | std.json.Bad { .. } => return }
+    std.crypto.Secret.wipe(move bad)
+    assert false
+}

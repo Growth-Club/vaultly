@@ -1,0 +1,89 @@
+namespace vaultly
+
+// A transfer owns a private staging directory. Unknown or invalid entries
+// never become deployment inputs, even if other files were received earlier.
+priv struct Received {
+    dir: Option<str> = .None
+    error: Option<str> = .None
+    files: u64 = 0
+    bytes: u64 = 0
+    space: u64 = 0
+    hash: std.hash.Blake3
+}
+
+priv fn no_files() -> Received { Received { hash: std.hash.Blake3.new() } }
+
+priv fn remove_files(mut received: Received) needs { std.sys.Fs } {
+    if received.dir is .Some(path) { std.sys.Fs.remove_tree(path) ?? () }
+    received.hash.volatile_zero()
+    received = no_files()
+}
+
+priv fn stage_build(store: str) -> Received
+    needs { std.sys.Fs, std.sys.Random, Desktop } fails { Fault, std.sys.IoError } {
+    let base = fs_join(store, "broker-builds")
+    private_dir(base)?
+    let path = fs_join(std.sys.Fs.resolve(base)?, new_id("build")?)
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)?
+    errdefer std.sys.Fs.remove_tree(path) ?? ()
+    std.sys.Fs.create_dir_mode(fs_join(path, ".git"), PRIVATE_DIR)?
+    let space = Desktop.disk_space(path) / 2
+    Received { dir: .Some(path), hash: std.hash.Blake3.new(), space }
+}
+
+priv fn admit_entry(mut received: Received, name: str, size: u64) -> str fails { Fault } {
+    let shown = escaped_file(name)
+    let parts = std.text.split(name, "/")
+    if name.is_empty() || name.len > 1024 || has_controls(name, false) {
+        fail bad_request("'$shown' is not a path that can be handed over")
+    }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part == ".git" {
+            fail bad_request("'$shown' is not a path that can be handed over")
+        }
+    }
+    if size > MAX_ASSET_BYTES { fail bad_request("file '$shown' exceeds the 25 MiB file limit") }
+    if received.files >= MAX_ASSETS + 2000 || received.bytes + size > MAX_BUILD_BYTES {
+        fail bad_request("the build has more than 20,000 files or 2 GiB")
+    }
+    let cost = size + 4096 * parts.len()
+    if cost > received.space { fail bad_request("the disk of the broker's store is too full for this build") }
+    let .Some(dir) = received.dir else { fail bad_request("the broker cannot store the build") }
+    received.space -= cost
+    received.files += 1
+    received.bytes += size
+    let header: Vec<u8> = []
+    header.push_u64_le(name.len)
+    header.push_u64_le(size)
+    received.hash.update(header)
+    received.hash.update(name)
+    fs_join(dir, name)
+}
+
+// The sender cannot choose a mode or a link. Each parent is checked and
+// the last component is created exactly once. Bodies arrive in bounded chunks.
+priv fn receive_file(mut received: Received, name: str, size: u64) -> Lease from {}
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if received.error.is_some() { return .None }
+    let path = admit_entry(mut received, name, size)?
+    let .Some(dir) = received.dir else { fail bad_request("the broker cannot store the build") }
+    let parent = dir.clone()
+    let parts = std.text.split(name, "/")
+    for i in 0..(parts.len() - 1) {
+        parent = fs_join(parent, parts[i])
+        private_dir(parent)?
+    }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE)?
+    .Held(move file)
+}
+
+priv fn received_repo(received: Received, revision: Option<str>) -> Repository {
+    let repo = Repository { broker: true, revision: revision.clone(), issue: received.error.clone() }
+    if received.error.is_none() && received.dir.is_some() {
+        repo.root = received.dir.clone()
+        repo.files = received.files
+        repo.bytes = received.bytes
+        repo.digest = hex(received.hash.finish())
+    }
+    repo
+}

@@ -1,0 +1,152 @@
+namespace vaultly
+
+priv struct Repository {
+    broker: bool = false
+    revision: Option<str> = .None
+    root: Option<str> = .None
+    issue: Option<str> = .None
+    files: u64 = 0
+    bytes: u64 = 0
+    digest: str = ""
+}
+
+priv fn listing(title: str, truncated: bool, rows: Vec<str>) -> str {
+    let note = if truncated { " [TRUNCATED: more results exist than Vaultly reads]" } else { "" }
+    "$title (${rows.len()})$note:\n${bullets(rows)}"
+}
+
+priv fn targets_reply(mut e: Engine, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    refresh_policy(mut e, now.time)?
+    let targets = visible_targets(e, now)?
+    audit(e, "MCP_TARGETS", "visible=${targets.len()}", now.time)?
+    let rows: Vec<std.json.Value> = []
+    let legacy: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for t in targets {
+        let id: Option<str> = .Some(t.id.clone())
+        let deploy = access(decide(e.policy, e.caller, "deploy", t.vault, id, now.time))
+        let run = access(decide(e.policy, e.caller, "run", t.vault, id, now.time))
+        let row = jobject([("id", jstr(t.id)), ("provider", jstr(t.provider)), ("vault", jstr(t.vault)),
+                           ("project", jstr(t.project)), ("directory", jstr(t.project_dir)),
+                           ("deploy", jstr(deploy)), ("scripts", jstr(run))])
+        let branch = ""
+        if t.branch is .Some(b) {
+            row = changed_field(row, "branch", .Some(jstr(b)))
+            branch = " (branch $b)"
+        }
+        lines.push("${t.id}: ${t.provider} project ${t.project}$branch, vault ${t.vault}; deploy: ${access_words(deploy)}; scripts: ${access_words(run)}")
+        rows.push(row)
+        legacy.push(target_json(t))
+    }
+    let text = if lines.is_empty() {
+        "No deployment targets. deploy_target_adopt registers one from a Wrangler config or netlify.toml."
+    } else { listing("Deployment targets", false, lines) }
+    let result = reply(text, [("targets", values_json(rows))])
+    result.legacy.push(("targets", values_json(legacy)))
+    result
+}
+
+priv fn run_tool(mut e: Engine, name: str, raw: [u8], repo: Repository, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if repo.broker && broker_excludes(name) { fail unavailable_tool(name) }
+    let args = arguments(name, raw)?
+    match name {
+        "vault_list" => list_reply(mut e, now)?,
+        "vault_keys" | "vault_meta" => keys_reply(mut e, required(args, "vaultName")?, name == "vault_meta", now)?,
+        "vault_status" => status_reply(mut e, now)?,
+        "vault_audit" => audit_reply(mut e, args, now)?,
+        "policy_info" => policy_reply(mut e, args, now)?,
+        "project_check" => project_reply(mut e, args, now)?,
+        "receipt_list" => receipt_reply(mut e, args, now)?,
+        "vault_add" | "vault_generate" => add_reply(mut e, args, raw, name == "vault_generate", now)?,
+        "vault_rotate" => rotate_reply(mut e, args, now)?,
+        "vault_import" => import_reply(mut e, args, raw, now)?,
+        "vault_delete" => delete_reply(mut e, args, now)?,
+        "vault_history" => history_reply(mut e, required(args, "vaultName")?, required(args, "key")?, now)?,
+        "vault_rollback" | "vault_trash_restore" => restore_reply(mut e, args, name == "vault_rollback", now)?,
+        "vault_trash_list" => trash_reply(mut e, required(args, "vaultName")?, now)?,
+        "vault_export_encrypted" => export_reply(mut e, args, now)?,
+        "vault_import_encrypted" => restore_export_reply(mut e, args, now)?,
+        "vault_lock" => {
+            lock_session(mut e, now.time)?
+            reply("✓ Vault locked. Decryption key wiped from memory.", [("unlocked", jbool(false))])
+        },
+        "vault_unlock" => unlock_reply(mut e, now)?,
+        "approval_request" => request_reply(mut e, args, raw, repo.broker, repo.revision, now)?,
+        "approval_list" => approvals_reply(mut e, now)?,
+        "approval_cancel" => cancel_reply(mut e, required(args, "id")?, now)?,
+        "cf_account_label" => label_reply(mut e, args, now)?,
+        "github_secret_sync" => github_reply(mut e, args, now)?,
+        "secret_rotate_provider" => rotation_reply(mut e, args, now)?,
+        "secret_copy" | "vercel_env_sync" => copy_reply(mut e, args, name == "vercel_env_sync", now)?,
+        "cf_secrets" => worker_reply(mut e, args, raw, now)?,
+        "cf_accounts" | "cf_health" | "cf_zones" | "cf_dns_list" | "cf_pages_projects" |
+        "cf_workers_list" | "cf_worker_versions" | "cf_d1_list" | "cf_r2_list" | "cf_kv_list" =>
+            cloudflare_reply(mut e, name, args, now)?,
+        "deploy_targets" => targets_reply(mut e, now)?,
+        "deploy_target_adopt" => adopt_reply(mut e, args, now)?,
+        "deploy_target_preflight" => preflight_reply(mut e, args, repo, now)?,
+        "deploy_target_exec" => exec_reply(mut e, args, now)?,
+        "deploy_target" => deploy_reply(mut e, args, repo, now)?,
+        _ => fail unavailable_tool(name),
+    }
+}
+
+priv fn text_item(text: str) -> std.json.Value {
+    jobject([("type", jstr("text")), ("text", jstr(text))])
+}
+
+priv fn tool_content(text: str, receipt: Option<Receipt>) -> std.json.Value {
+    let items: Vec<std.json.Value> = [text_item(text)]
+    if receipt is .Some(r) { items.push(text_item(receipt_line(r))) }
+    values_json(items)
+}
+
+priv fn success_result(reply: Reply, receipt: Option<Receipt>) -> std.json.Value {
+    let data = reply.data.clone()
+    if receipt is .Some(r) {
+        data = changed_field(data, "receipt", .Some(std.json.Value.parse(std.json.encode(r)) ?? .Null))
+    }
+    let out = jobject([("content", tool_content(reply.text, receipt)), ("structuredContent", data)])
+    for pair in reply.legacy {
+        let (name, value) = pair
+        out = changed_field(out, name, .Some(value.clone()))
+    }
+    out
+}
+
+priv fn failure_result(error: Fault, receipt: Option<Receipt>, denial: Option<Denial>,
+                       fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let text = "✗ ${error.message} (code: ${error.code})"
+    let out = jobject([("content", tool_content(text, receipt)), ("isError", jbool(true)), ("code", jstr(error.code))])
+    for pair in fields {
+        let (name, value) = pair
+        out = changed_field(out, name, .Some(value.clone()))
+    }
+    if denial is .Some(d) { out = changed_field(out, "denial", .Some(std.json.Value.parse(std.json.encode(d)) ?? .Null)) }
+    if receipt is .Some(r) { out = changed_field(out, "receipt", .Some(std.json.Value.parse(std.json.encode(r)) ?? .Null)) }
+    out
+}
+
+priv fn io_fault() -> Fault { fault("io", "I/O error while accessing the vault store.") }
+
+priv fn reset_call(mut e: Engine) {
+    e.last_receipt = .None
+    e.last_denial = .None
+    e.receipt_issue = false
+    e.failure_fields = []
+    e.operation = .None
+    e.vault = .None
+}
+
+priv fn invoke_tool(mut e: Engine, name: str, raw: [u8], repo: Repository, now: Now) -> std.json.Value
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    reset_call(mut e)
+    let result = run_tool(mut e, name, raw, repo, now) catch {
+        Fault { code, message } => return failure_result(Fault { code, message }, e.last_receipt, e.last_denial, e.failure_fields),
+        std.sys.IoError { .. } => return failure_result(io_fault(), e.last_receipt, e.last_denial, e.failure_fields),
+    }
+    success_result(result, e.last_receipt)
+}

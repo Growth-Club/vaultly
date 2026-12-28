@@ -1,0 +1,23 @@
+Package {
+    name: "vaultly"
+    src: "src"
+    entry: "vaultly.main"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "phone_ui", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {
+        symbols: ["vaultly_passkey_valid", "vaultly_verify_passkey", "vaultly_seal", "vaultly_open", "vaultly_derive", "vaultly_mac", "vaultly_equal",
+                  "vaultly_private_open", "vaultly_private_same", "vaultly_private_close", "vaultly_private_directory", "vaultly_private_inspect", "vaultly_copy_permissions",
+                  "vaultly_host", "vaultly_optimized", "vaultly_disk_space", "vaultly_protect", "vaultly_master_env", "vaultly_platform_env", "vaultly_signals", "vaultly_stopping",
+                  "vaultly_is_terminal", "vaultly_empty_env", "vaultly_input", "vaultly_has_terminal", "vaultly_terminal_input", "vaultly_os_entry",
+                  "vaultly_send", "vaultly_response_free", "vaultly_response_size", "vaultly_response_read",
+                  "vaultly_response_status", "vaultly_system_path", "vaultly_launch", "vaultly_unpack",
+                  "vaultly_yaml_open", "vaultly_yaml_field", "vaultly_yaml_close"]
+        common: Link { c_sources: ["openssl.c", "host.c", "keyring.c", "request.c", "process.c", "compression.c", "yaml_reader.c"], libs: ["curl", "crypto", "z", "brotlidec", "yaml"] }
+        linux: Link { libs: ["dl"] }
+        macos: Link { frameworks: ["Security", "CoreFoundation"] }
+        windows: Link { c_sources: ["windows_files.c"], libs: ["advapi32", "shell32", "ole32", "uuid", "wer"] }
+    }
+}

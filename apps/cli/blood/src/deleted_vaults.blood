@@ -1,0 +1,131 @@
+namespace vaultly
+
+priv struct DeletedVault {
+    name: str
+    path: str
+}
+
+priv fn deleted_vaults(root: str) -> Vec<DeletedVault> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = fs_join(root, "deleted-vaults")
+    let rows: Vec<DeletedVault> = []
+    if !std.sys.Fs.exists(dir)? { return rows }
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail file_error(dir) }
+    for item in std.sys.Fs.list(dir)? {
+        if item.kind != .File || !item.name.ends_with(".vault") { continue }
+        let parts = std.text.split(item.name, ".")
+        if parts.len() < 3 || parts[0].is_empty() || (safe_name(parts[0]) ?? "") != parts[0] { continue }
+        rows.push(DeletedVault { name: parts[0].clone(), path: fs_join(dir, item.name) })
+    }
+    rows.sort_by { a, b => b.path.cmp(a.path) }
+    rows
+}
+
+priv fn deleted_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for file in deleted_vaults(root)? { if !has_name(names, file.name) { names.push(file.name.clone()) } }
+    names
+}
+
+priv fn keep_copy(s: Store, name: str, now: std.time.Timestamp) -> str
+    needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let safe = safe_name(name)?
+    let dir = fs_join(s.root, "deleted-vaults")
+    prepare_dir(dir)?
+    let stamp = iso(now).replace("-", "").replace(":", "")
+    let file = fs_join(dir, "$safe.$stamp.vault")
+    let source = kind_path(s.root, .Vault, safe)?
+    if load_file(s, .Vault, safe)?.is_none() { fail missing_vault(name) }
+    publish(file, read_text(source)?, true)?
+    file
+}
+
+priv fn remove_whole(mut e: Engine, vault: str, mut op: Operation, now: Now)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    spend(mut e, mut op, now)?
+    let s = require_store(mut e)?
+    let kept = keep_copy(s, vault, now.time)?
+    let source = kind_path(s.root, .Vault, vault)?
+    errdefer {
+        if std.sys.Fs.exists(source) ?? false { remove_durable(kept) ?? () }
+    }
+    audit(e, "DELETE_VAULT", vault, now.time)?
+    if !delete_vault(mut s, session_key(e.session), vault, now.time)? { fail missing_vault(vault) }
+}
+
+priv fn cli_delete_whole(mut e: Engine, cmd: Cli, vault: str) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let prompt = if cmd.path == "cf remove" { "Remove Cloudflare account '${arg(cmd, "name")}'?" }
+                 else { "Delete entire vault '$vault'?" }
+    if !owner_confirm(mut e, prompt)? { return Output {} }
+    let now = clock_now()
+    let scope = Scope { operation: "delete_vault", vault: vault.clone() }
+    let op = begin_operation(mut e, scope, false, now)?
+    remove_whole(mut e, vault, mut op, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            if code == "vault_not_found" { return print_error("Vault '$vault' not found") }
+            fail fault(code, message)
+        },
+        std.sys.IoError { .. } => {
+            fail_operation(mut e, op, "io", clock_now())
+            return print_error("Could not complete deletion of '$vault'. Check the encrypted recovery copy before retrying.")
+        },
+    }
+    finish_operation(mut e, op, Outcome {}, clock_now())
+    let out = "✓ Vault '$vault' deleted"
+    if !has(cmd, "quiet") { out.push("\n  Undo: VAULTLY_HUMAN_MODE=1 vaultly trash restore $vault") }
+    print_out(out)
+}
+
+priv fn restore_deleted(mut e: Engine, name: str, now: Now)
+    needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let s = require_store(mut e)?
+    restore_deleted_files(mut s, session_key(e.session), name, now)?
+}
+
+priv fn restore_deleted_files(mut s: Store, key: [u8], name: str, now: Now)
+    needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let safe = safe_name(name)?
+    if load_file(s, .Vault, safe)?.is_some() { fail bad_request("a vault named '$name' exists, and restoring would replace it") }
+    for copy in deleted_vaults(s.root)? {
+        if copy.name != safe { continue }
+        let file = std.json.decode<VaultFile>(read_text(copy.path)?) catch { _ => fail corrupt_file(name) }
+        let backup = Backup { vaults: [SavedVault { name: safe.clone(), file }] }
+        let _ = check_backup(backup, key, s.config.version, false) catch {
+            Fault { code: "backup_conflict", .. } => fail bad_request("the copy was made under an earlier master password, so this store cannot open it"),
+            _ => ?,
+        }
+        let point = save_point(s.root, s.config, false, [safe.clone()], [])?
+        let version = s.config.version
+        restore_payload(mut s, key, key, version, backup, [], now.time) catch {
+            _ => {
+                roll_back(s.root, point)?
+                fail recovery_issue("Restore failed. The recovery copy has been kept.")
+            },
+        }
+        finish_point(point, true)?
+        remove_durable(copy.path)?
+        return
+    }
+    fail missing_vault(name)
+}
+
+priv fn cli_restore_whole(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { std.sys.IoError } {
+    let name = arg(cmd, "vault_name")
+    let json = has(cmd, "json")
+    restore_deleted(mut e, name, now) catch {
+        Fault { message, .. } => {
+            if !json { return print_error(message) }
+            let result = print_doc(jobject([("vault", jstr(name)), ("status", jstr("failed")), ("error", jstr(message))]))
+            result.code = 1
+            return result
+        },
+        _ => ?,
+    }
+    if json { return print_doc(jobject([("vault", jstr(name)), ("status", jstr("restored"))])) }
+    print_out("✓ Vault '$name' is back")
+}

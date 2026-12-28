@@ -1,0 +1,87 @@
+namespace vaultly
+
+priv fn argv_warning(cmd: Cli, name: str) -> str {
+    if has(cmd, "quiet") { return "" }
+    "⚠ $name on the command line is visible in shell history and to other local processes. Omit it to use the hidden prompt, or use --value-stdin where offered.\n"
+}
+
+priv fn protected_copy(src: [u8]) -> std.crypto.Secret<Vec<u8>> {
+    let bytes = std.bytes.Bytes.with_capacity(src.len)
+    bytes.push_bytes(src)
+    std.crypto.Secret.new(bytes.into_vec())
+}
+
+priv fn stdin_value() -> std.crypto.Secret<Vec<u8>> needs { Desktop } fails { Fault } {
+    let capacity: u64 = 1048576
+    let data = std.bytes.Bytes.with_capacity(capacity)
+    defer std.bytes.Bytes.zeroize(mut data)
+    data.resize(capacity, 0)
+    let pos: u64 = 0
+    loop {
+        let limit = if capacity - pos < 4096 { capacity } else { pos + 4096 }
+        let count = Desktop.input(mut data.slice_mut(pos, limit))
+        if count < 0 { fail fault("cli", "Could not read the value from stdin.") }
+        if count == 0 { break }
+        let end = pos + count.to_u64()
+        while pos < end && data.view_of()[pos] != 10 { pos += 1 }
+        if pos < end { break }
+        if pos == capacity { fail fault("cli", "Input exceeds the maximum value size.") }
+    }
+    while pos > 0 && data.view_of()[pos - 1] == 13 { pos -= 1 }
+    if pos == 0 { fail fault("cli", "No value on stdin; nothing was changed.") }
+    if !std.bytes.is_valid_utf8_range(data.view_of(), 0, pos) { fail fault("cli", "Could not read the value from stdin: invalid UTF-8") }
+    protected_copy(data.view_of()[..pos])
+}
+
+priv fn owner_input(mut e: Engine, cmd: Cli, words: Vec<str>, prompt: str) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    if has(cmd, "value") { return protected_copy(cli_input(cmd, words, "value")) }
+    pause_transaction(mut e)?
+    let value = if has(cmd, "value_stdin") { stdin_value()? } else { terminal_line(prompt, true)? }
+    errdefer std.crypto.Secret.wipe(move value)
+    resume_transaction(mut e)?
+    move value
+}
+
+priv fn owner_confirm(mut e: Engine, prompt: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    pause_transaction(mut e)?
+    let answer = confirm(prompt)?
+    resume_transaction(mut e)?
+    answer
+}
+
+priv fn owner_secret(mut e: Engine, prompt: str, piped: bool = false) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    pause_transaction(mut e)?
+    let value = if piped { stdin_value()? } else { terminal_line(prompt, true)? }
+    errdefer std.crypto.Secret.wipe(move value)
+    resume_transaction(mut e)?
+    move value
+}
+
+priv fn owner_text(mut e: Engine, prompt: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    pause_transaction(mut e)?
+    let text = terminal_text(prompt)?
+    resume_transaction(mut e)?
+    text
+}
+
+priv fn output_file(path: str, data: [u8]) needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    let link: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let target = path.clone()
+    if link is .Some(info) {
+        if info.kind == .Symlink { target = canonical_path(path)? }
+        else if info.kind != .File { fail file_error(path) }
+    }
+    let parent = fs_parent(target) ?? "."
+    if !parent.is_empty() { private_dir(parent)? }
+    publish(target, data, false)?
+}

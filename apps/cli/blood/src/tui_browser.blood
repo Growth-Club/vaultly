@@ -1,0 +1,167 @@
+namespace vaultly
+
+@derive(Copy, Eq)
+priv enum Tab { Vaults, Keys, Requests, Activity, Health, Targets, Platform }
+
+priv struct BrowserRow {
+    text: str
+    id: str = ""
+}
+
+priv struct Browser {
+    owner: bool
+    tab: Tab = .Vaults
+    vault: str = ""
+    rows: Vec<BrowserRow> = []
+    selected: u64 = 0
+    filter: str = ""
+    typing: bool = false
+    notice: str = ""
+    confirm: bool = false
+    waiting: u64 = 0
+    paused: u64 = 0
+    approvals_changed: Option<i64> = .None
+    alarm: str = ""
+    uses: u64 = 0
+    log_changed: Option<i64> = .None
+}
+
+priv enum Navigation {
+    Stay
+    Leave
+    Palette
+    Run(Vec<str>)
+    Unlock
+    Open(Tab)
+    Reload
+    CheckStatus
+}
+
+priv fn browser_matches(b: Browser) -> Vec<u64> {
+    let wanted = std.text.lower(b.filter)
+    let hits: Vec<u64> = []
+    for i in 0..b.rows.len() {
+        if wanted.is_empty() || std.text.lower(b.rows[i].text).contains(wanted) { hits.push(i) }
+    }
+    hits
+}
+
+priv fn browser_command(b: Browser, input: Stroke, id: str) -> Option<Vec<str>> {
+    if id.is_empty() { return .None }
+    if input.key == .Enter {
+        return match b.tab {
+            .Requests => .Some(["approvals", "show", id.clone()]),
+            .Activity => .Some(["receipts", "show", id.clone()]),
+            .Targets => .Some(["preflight", id.clone()]),
+            _ => .None,
+        }
+    }
+    if b.tab == .Requests && input.key == .Char {
+        if input.text == "x" { return .Some(["approvals", if b.owner { "revoke" } else { "cancel" }, id.clone()]) }
+        if b.owner && input.text == "y" { return .Some(["approvals", "approve", id.clone()]) }
+        if b.owner && input.text == "n" { return .Some(["approvals", "deny", id.clone()]) }
+    }
+    .None
+}
+
+priv fn navigate(mut b: Browser, input: Stroke, unlocked: bool) -> Navigation {
+    if input.key == .Interrupt || input.key == .End { return .Leave }
+    if b.typing {
+        match input.key {
+            .Enter | .Down | .Up => b.typing = false,
+            .Cancel => { b.typing = false; b.filter = "" },
+            .Backspace => b.filter = b.filter[..previous_char(b.filter, b.filter.len)].clone(),
+            .Char | .Paste => b.filter.push(input.text),
+            _ => (),
+        }
+        b.selected = 0
+        return .Stay
+    }
+    let ch = if input.key == .Char { input.text.clone() } else { "" }
+    if b.confirm && (ch == "y" || ch == "n") {
+        b.confirm = false
+        if ch == "y" { return .CheckStatus }
+        b.notice = "Status check cancelled."
+        return .Stay
+    }
+    let hits = browser_matches(b)
+    let last = tui_sub(hits.len(), 1)
+    if b.selected < hits.len() {
+        let id = b.rows[hits[b.selected]].id.clone()
+        if browser_command(b, input, id) is .Some(args) { return .Run(args) }
+        if input.key == .Enter && b.tab == .Vaults && !id.is_empty() {
+            b.vault = id
+            return .Open(.Keys)
+        }
+    }
+    if input.key == .Cancel || input.key == .Backspace {
+        if !b.filter.is_empty() { b.filter = ""; b.selected = 0; return .Stay }
+        if b.tab == .Keys || input.key == .Backspace { return .Open(.Vaults) }
+        return .Leave
+    }
+    if input.key == .Down || ch == "j" { b.selected = tui_min(b.selected + 1, last) }
+    if input.key == .Up || ch == "k" { b.selected = tui_sub(b.selected, 1) }
+    if input.key == .Home || ch == "g" { b.selected = 0 }
+    if input.key == .Last || ch == "G" { b.selected = last }
+    if ch == "u" && !unlocked { return .Unlock }
+    if ch == "f" && !b.rows.is_empty() { b.typing = true }
+    match ch {
+        "q" => .Leave, "/" => .Palette, "r" => .Reload,
+        "v" => .Open(.Vaults), "a" => .Open(.Requests), "l" => .Open(.Activity),
+        "h" => .Open(.Health), "t" => .Open(.Targets), "p" => .Open(.Platform),
+        _ => .Stay,
+    }
+}
+
+priv fn row_keys(b: Browser) -> str {
+    if b.rows.is_empty() { return "" }
+    match b.tab {
+        .Vaults => "Enter opens a vault",
+        .Requests => if b.owner { "Enter reads a request   y approve   n deny   x take back" }
+                     else { "Enter reads a request   x cancels it" },
+        .Activity => "Enter shows the receipt",
+        .Targets => "Enter runs the read-only preflight",
+        _ => "",
+    }
+}
+
+priv fn browser_screen(b: Browser, size: Window, color: bool) -> str {
+    let title = match b.tab {
+        .Vaults => "Local vaults", .Keys => "Key names / ${b.vault}",
+        .Requests => "Approval requests", .Activity => "Activity",
+        .Health => "Credential health", .Targets => "Deployment targets", .Platform => "Connected Platform",
+    }
+    let heading = "VAULTLY   /   $title"
+    if b.waiting > 0 && b.tab != .Requests { heading.push("   ·   ${b.waiting} waiting for you: press a") }
+    if b.paused > 0 { heading.push("   ·   ${b.paused} agent(s) paused: vaultly agent list") }
+    let lines: Vec<str> = [heading]
+    if !b.alarm.is_empty() { lines.push(b.alarm.clone()) }
+    let cursor = if b.typing { "▏" } else { "" }
+    lines.push(if b.typing || !b.filter.is_empty() { "filter: ${b.filter}$cursor" } else { "" })
+    let visible = tui_sub(size.height, 5 + lines.len())
+    if visible == 0 { visible = 1 }
+    let start = tui_sub(b.selected, visible - 1)
+    let hits = browser_matches(b)
+    for i in start..tui_min(start + visible, hits.len()) {
+        let marker = if i == b.selected { ">" } else { " " }
+        lines.push("$marker ${b.rows[hits[i]].text}")
+    }
+    if !b.notice.is_empty() {
+        for line in wrap_width(b.notice, size.width) { lines.push(line.clone()) }
+    } else if !b.rows.is_empty() && hits.is_empty() { lines.push("Nothing matches the filter.") }
+    while lines.len() < tui_sub(size.height, 4) { lines.push("") }
+    lines.push("")
+    lines.push(row_keys(b))
+    lines.push("v vaults  a requests  l activity  h health  t targets  p platform")
+    lines.push("j/k move   f filter   r refresh   / commands   Esc back")
+    let out = "\u{1b}[?7l\u{1b}[H\u{1b}[2J"
+    for i in 0..tui_min(size.height, lines.len()) {
+        let safe = fit_width(lines[i], size.width)
+        if i > 0 { out.push("\r\n") }
+        if i == 1 && !b.alarm.is_empty() { out.push(paint(safe, "1;31", color)) }
+        else if i == 0 || safe.starts_with("> ") { out.push(paint(safe, "1;36", color)) }
+        else { out.push(safe) }
+    }
+    out.push("\u{1b}[?7h")
+    out
+}

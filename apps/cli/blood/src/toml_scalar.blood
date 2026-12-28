@@ -1,0 +1,161 @@
+namespace vaultly
+
+priv fn toml_space(mut doc: Document) {
+    while peek(doc) == 32 || peek(doc) == 9 { doc.pos += 1 }
+}
+
+priv fn toml_end(mut doc: Document) fails { SyntaxIssue } {
+    toml_space(mut doc)
+    if peek(doc) == '#' {
+        doc.pos = std.bytes.find_byte(doc.src, doc.pos, doc.src.len(), 10)
+    }
+    if doc.pos == doc.src.len() { return }
+    if accept_word(mut doc, "\r\n") || accept_word(mut doc, "\n") { return }
+    fail syntax_error("expected newline or comment")
+}
+
+priv fn toml_trivia(mut doc: Document) fails { SyntaxIssue } {
+    loop {
+        toml_space(mut doc)
+        let b = peek(doc)
+        if b != 10 && b != 13 && b != '#' { return }
+        toml_end(mut doc)?
+    }
+}
+
+priv fn toml_escape(mut doc: Document, mut value: std.bytes.Bytes, multi: bool) fails { SyntaxIssue } {
+    if multi {
+        toml_space(mut doc)
+        if accept_word(mut doc, "\r\n") || accept_word(mut doc, "\n") {
+            loop {
+                toml_space(mut doc)
+                if !accept_word(mut doc, "\r\n") && !accept_word(mut doc, "\n") { break }
+            }
+            return
+        }
+    }
+    let b = peek(doc)
+    doc.pos += 1
+    match b {
+        'b' => value.push_byte(8), 't' => value.push_byte(9), 'n' => value.push_byte(10),
+        'f' => value.push_byte(12), 'r' => value.push_byte(13), 'e' => value.push_byte(27),
+        34 | 92 => value.push_byte(b),
+        'x' | 'u' | 'U' => {
+            let digits: u64 = if b == 'x' { 2 } else if b == 'u' { 4 } else { 8 }
+            let cp: u32 = 0
+            for _ in 0..digits {
+                let n = nibble(peek(doc)) catch { _ => fail syntax_error("invalid unicode escape") }
+                doc.pos += 1
+                cp = (cp << 4) | n.to_u32()
+            }
+            if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { fail syntax_error("invalid unicode scalar") }
+            let _ = value.push_scalar(cp)
+        },
+        _ => fail syntax_error("invalid escape sequence"),
+    }
+}
+
+priv fn toml_string(mut doc: Document, key: bool) -> str fails { SyntaxIssue } {
+    let quote = peek(doc)
+    let long = if quote == 34 { "\"\"\"" } else { "'''" }
+    let multi = !key && accept_word(mut doc, long)
+    if multi { let _ = accept_word(mut doc, "\r\n") || accept_word(mut doc, "\n") }
+    else { doc.pos += 1 }
+    let value = std.bytes.Bytes.new()
+    while doc.pos < doc.src.len() {
+        let b = peek(doc)
+        if multi && accept_word(mut doc, long) {
+            for _ in 0..2 { if peek(doc) == quote { value.push_byte(quote); doc.pos += 1 } }
+            return value.into_str_lossy()
+        }
+        doc.pos += 1
+        if b == quote && !multi { return value.into_str_lossy() }
+        if quote == 34 && b == 92 { toml_escape(mut doc, mut value, multi)?; continue }
+        if multi && b == 13 && peek(doc) == 10 { continue }
+        if (b < 32 && b != 9 && !(multi && b == 10)) || b == 127 {
+            fail syntax_error("invalid character in string")
+        }
+        value.push_byte(b)
+    }
+    fail syntax_error("unterminated string")
+}
+
+priv fn toml_key(mut doc: Document) -> Vec<str> fails { SyntaxIssue } {
+    let parts: Vec<str> = []
+    loop {
+        if parts.len() >= 64 { fail syntax_error("TOML key is nested too deeply") }
+        toml_space(mut doc)
+        if peek(doc) == 34 || peek(doc) == 39 { parts.push(toml_string(mut doc, true)?) }
+        else {
+            let start = doc.pos
+            while alphanumeric(peek(doc)) || peek(doc) == '_' || peek(doc) == '-' { doc.pos += 1 }
+            if doc.pos == start { fail syntax_error("invalid key") }
+            parts.push(doc.src[start..doc.pos].clone())
+        }
+        toml_space(mut doc)
+        if !accept_word(mut doc, ".") { break }
+    }
+    parts
+}
+
+priv fn toml_datetime(word: str) -> Option<str> {
+    let date = word.len() >= 10 && word.byte(4) == '-' && word.byte(7) == '-'
+    let time = word.len() >= 5 && word.byte(2) == ':'
+    if !date && !time { return .None }
+    if date && word.len() == 10 {
+        if parse_instant("${word}T00:00:00Z").is_some() { return .Some(word.clone()) }
+        return .None
+    }
+    let fixed = word.replace(" ", "T").replace("t", "T").replace("z", "Z")
+    let full = if time { "2000-01-01T$fixed" } else { fixed.clone() }
+    if full.len() < 16 { return .None }
+    let suffix = full[11..]
+    if !suffix.ends_with("Z") && !suffix.contains("+") && !suffix.contains("-") { full.push("Z") }
+    if full.len() == 17 && full.ends_with("Z") { full = "${full[..16]}:00Z" }
+    if parse_instant(full).is_none() { return .None }
+    .Some(fixed)
+}
+
+priv fn toml_atom(mut doc: Document) -> std.json.Value fails { SyntaxIssue } {
+    let start = doc.pos
+    while doc.pos < doc.src.len() {
+        let c = peek(doc)
+        if c == 32 && doc.pos == start + 10 && doc.src.byte(start + 4) == '-' && doc.pos + 3 < doc.src.len() &&
+           doc.src.byte(doc.pos + 3) == ':' { doc.pos += 1; continue }
+        if c <= 32 || c == ',' || c == ']' || c == '}' || c == '#' { break }
+        doc.pos += 1
+    }
+    let word = doc.src[start..doc.pos].clone()
+    if word == "true" || word == "false" { return jbool(word == "true") }
+    if has_name(["nan", "inf", "+nan", "-nan", "+inf", "-inf"], word) { return .Null }
+    if toml_datetime(word) is .Some(date) { return jstr(date) }
+    if word.is_empty() || word.ends_with("_") || word.contains("__") { fail syntax_error("invalid value") }
+    let base: u64 = if word.starts_with("0x") { 16 } else if word.starts_with("0o") { 8 }
+                    else if word.starts_with("0b") { 2 } else { 10 }
+    if base != 10 {
+        if word.len() < 3 || word.byte(2) == '_' { fail syntax_error("invalid integer") }
+        let n: u64 = 0
+        for i in 2..word.len() {
+            if word.byte(i) == '_' { continue }
+            let digit = nibble(word.byte(i)) catch { _ => fail syntax_error("invalid integer") }
+            let d = digit.to_u64()
+            if d >= base || n > (9223372036854775807 - d) / base { fail syntax_error("invalid integer") }
+            n = n * base + d
+        }
+        return jnum(n)
+    }
+    for i in 0..word.len() {
+        if word.byte(i) == '_' && (i == 0 || word.byte(i - 1) < '0' || word.byte(i - 1) > '9' ||
+           word.byte(i + 1) < '0' || word.byte(i + 1) > '9') { fail syntax_error("invalid number") }
+    }
+    let stripped = word.replace("_", "")
+    let literal = if stripped.starts_with("+") { stripped[1..].clone() } else { stripped.clone() }
+    if literal.is_empty() || (literal.byte(0) != '-' && (literal.byte(0) < '0' || literal.byte(0) > '9')) {
+        fail syntax_error("invalid value")
+    }
+    let n = std.json.Value.parse(literal) catch { _ => fail syntax_error("invalid number") }
+    if !literal.contains(".") && !literal.contains("e") && !literal.contains("E") && n.as_i64().is_none() {
+        fail syntax_error("integer out of range")
+    }
+    n
+}

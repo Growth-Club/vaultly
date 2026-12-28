@@ -1,0 +1,104 @@
+namespace vaultly
+
+// A disposable authenticator fixture signed independently with Python cryptography.
+// Only its public key and public WebAuthn messages are retained.
+test "paired phone assertions bind the origin, challenge, authenticator and user verification" {
+    provide { VaultHost, Crypto, std.os.Libc } {
+        let origin = page_origin("https://fixture.example/")?
+        assert origin == "https://fixture.example"
+        assert (try page_origin("https://127.0.0.1")).is_err()
+        assert (try page_origin("http://fixture.example")).is_err()
+        assert (try page_origin("https://fixture.example/other")).is_err()
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let challenge: [u8; 32] = [12; 32]
+        let other: [u8; 32] = [13; 32]
+        let new = NewPasskey {
+            credentialId: "Zml4dHVyZQ", clientData: "eyJ0eXBlIjogIndlYmF1dGhuLmNyZWF0ZSIsICJvcmlnaW4iOiAiaHR0cHM6Ly9maXh0dXJlLmV4YW1wbGUiLCAiY3Jvc3NPcmlnaW4iOiBmYWxzZSwgImNoYWxsZW5nZSI6ICJEQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3In0",
+            authenticatorData: "mDspU7OoVn1Tn9K_jYzzXv7cLQT2esCGyllId4VyLfgFAAAAAQ",
+            publicKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnkfj5hcwg53nctWUqNKxsKWQwJEnfGuoGwKeWPzan5uqgIcESwjBhjdV3E2p56ZBMNjf7KUytB1trLyXHjhIIQ"
+        }
+        let phone = new_phone("test", origin, challenge, new, at)?
+        let assertion = Assertion {
+            credentialId: new.credentialId.clone(), clientData: "eyJ0eXBlIjogIndlYmF1dGhuLmdldCIsICJvcmlnaW4iOiAiaHR0cHM6Ly9maXh0dXJlLmV4YW1wbGUiLCAiY3Jvc3NPcmlnaW4iOiBmYWxzZSwgImNoYWxsZW5nZSI6ICJEQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3In0",
+            authenticatorData: new.authenticatorData.clone(), signature: "MEQCIFN2SEKwENXz69eickinDO9pPxAV0ilQCrwh8sFKK9xgAiB5owl6hGQb5xhYbIfcb9zY-16rEJMG3r_in5fozsqGgg"
+        }
+        check_assertion(phone, challenge, assertion)?
+        let page = PhonePage {}
+        let nonce: Vec<u8> = []
+        nonce.resize_u8(32, 12)
+        let now = Now { time: at, tick: 1000 }
+        let peers: Vec<Phone> = [phone.clone()]
+        page.challenges.push(PhoneNonce { bytes: nonce.clone(), until: now.tick + NS_MINUTE })
+        let answer = open_phone(mut page, peers, assertion, now)?
+        let token = field(answer, "token")
+        assert !token.is_empty() && page.challenges.is_empty()
+        assert (try open_phone(mut page, peers, assertion, now)).is_err()
+        assert phone_session(mut page, token, peers, now.tick + 15 * NS_MINUTE - 1)? == 0
+        assert (try phone_session(mut page, token, peers, now.tick + 15 * NS_MINUTE)).is_err()
+        assert page.sessions.is_empty()
+        page.challenges.push(PhoneNonce { bytes: nonce, until: now.tick + NS_MINUTE })
+        let again = open_phone(mut page, peers, assertion, now)?
+        assert (try phone_session(mut page, field(again, "token"), [], now.tick)).is_err()
+        assert page.sessions.is_empty()
+        assert (try check_assertion(phone, other, assertion)).is_err()
+        let temp = std.test.TempDir.with_prefix("vaultly-passkey")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let _ = update_phone(root, other, .Some(phone.clone()), "")?
+        assert load_phones(root, other, true)?.len() == 1
+        assert load_phones(root, challenge, true)?.is_empty()
+        let _ = update_phone(root, other, .None, phone.id)?
+        assert load_phones(root, other, true)?.is_empty()
+        let changed = phone.clone()
+        changed.origin = "https://other.example"
+        assert (try check_assertion(changed, challenge, assertion)).is_err()
+        assertion.authenticatorData = "mDspU7OoVn1Tn9K_jYzzXv7cLQT2esCGyllId4VyLfgBAAAAAQ"
+        assert (try check_assertion(phone, challenge, assertion)).is_err()
+        assertion.authenticatorData = new.authenticatorData.clone()
+        assertion.signature = "AQ"
+        assert (try check_assertion(phone, challenge, assertion)).is_err()
+    }
+}
+
+test "phone server limits challenges and retires expired approvals and pairing links" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let tmp = std.test.TempDir.with_prefix("vaultly-phone-expiry")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let page = PhonePage {}
+        let now = clock_now()
+        let first = start_phone(mut page, now)?
+        for _ in 0..64 { let _ = start_phone(mut page, now)? }
+        assert page.challenges.len() == 64
+        assert b64url(page.challenges[0].bytes) != field(first, "challenge")
+        expire_page(mut page, now.tick + 3 * NS_MINUTE)
+        assert page.challenges.is_empty()
+        let s = Scope { operation: "export_encrypted", vault: "demo" }
+        let (r, _) = add_request(root, "test", s, .None, now.time)?
+        let session = PhoneSession { digest: "", phone: "", until: now.tick + 15 * NS_MINUTE }
+        let input = jobject([("id", jstr(r.id)), ("seen", jstr(request_fingerprint(r)))])
+        for invalid in [0u64, 61u64] {
+            let changed = changed_field(input, "minutes", .Some(jnum(invalid)))
+            let answer: Option<std.json.Value> = try phone_prepare(mut session, root, changed, now)
+            assert answer.is_none() && session.waiting.is_none()
+        }
+        let stale = changed_field(input, "seen", .Some(jstr("unknown")))
+        let changed: Option<std.json.Value> = try phone_prepare(mut session, root, stale, now)
+        assert changed.is_none() && session.waiting.is_none()
+        let _ = phone_prepare(mut session, root, input, now)?
+        assert session.waiting.is_some()
+        page.sessions.push(move session)
+        expire_page(mut page, now.tick + 3 * NS_MINUTE)
+        assert page.sessions[0].waiting.is_none()
+        expire_page(mut page, now.tick + 15 * NS_MINUTE)
+        assert page.sessions.is_empty()
+        let raw = phone_random(32)?
+        defer std.Vec.zeroize(mut raw)
+        let link = b64url(raw)
+        page.pairing = .Some(Pairing {
+            origin: "https://example.org", digest: hex(std.crypto.sha256(link)), challenge: phone_random(32)?, until: now.tick
+        })
+        let expired: Option<std.json.Value> = try pair_device(mut page, root, "", "pair", jobject([("link", jstr(link))]), now)
+        assert expired.is_none()
+    }
+}

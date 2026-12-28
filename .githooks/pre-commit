@@ -11,17 +11,14 @@ staged() {
   git diff --cached --name-only --diff-filter=ACMR -- "$@"
 }
 
-for workspace in apps/cli/rust apps/platform; do
-  if [ -n "$(staged "$workspace/*.rs")" ]; then
-    (cd "$workspace" && cargo +stable fmt --all --check) || {
-      echo "pre-commit: run 'cargo +stable fmt --all' in $workspace" >&2
-      exit 1
-    }
-  fi
-done
+if [ -n "$(staged '*.blood' 'package.lock')" ]; then
+  blood check --frozen
+  blood lint --frozen
+fi
 
-if [ -n "$(staged 'apps/web/*.ts' 'apps/web/*.tsx' 'apps/web/*.mjs')" ]; then
-  (cd apps/web && npm run --silent lint -- --max-warnings 0)
+if [ -n "$(staged '*.js' '*.mjs' '*.cjs')" ]; then
+  git diff --cached --name-only --diff-filter=ACMR -z -- '*.js' '*.mjs' '*.cjs' |
+    xargs -0 -n 1 node --check
 fi
 
 scripts=$(staged '*.sh' '.githooks/*')

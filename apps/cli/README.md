@@ -1,9 +1,8 @@
 # Vaultly CLI and MCP server
 
-The Rust program behind [Vaultly](../../README.md): an encrypted credential
-store, an MCP server for AI agents, and a terminal interface for you. For what
-Vaultly is and how to install the release, start with the
-[main README](../../README.md).
+The [Blood workspace](../../workspace.blood) builds the Vaultly command
+line, terminal interface and MCP server. For the published version and its
+installer, start with the [main README](../../README.md).
 
 ## Find your way
 
@@ -73,31 +72,36 @@ default permissions.
 
 ## Build from source
 
-Needs Rust 1.89 or newer.
+To test this checkout, use the [isolated build and demo](blood/README.md).
+Keep the candidate in a separate directory and use disposable data. Opening a
+store from an older release can migrate it to a format that release can no
+longer read.
+
+The [source installer](install.sh) builds the current checkout on Linux
+x86-64, Linux ARM64 or Apple Silicon. It requires Python 3.12+, Git, curl,
+LLVM and Clang, CMake, Make and Perl. Linux also needs dpkg-deb. The
+[workspace guide](../../docs/engineering/15-blood-port.md#run-the-checks-locally)
+lists the complete build and verification dependencies. From the repository
+root, choose a private install directory for evaluation.
 
 ```bash
-git clone https://github.com/Growth-Club/vaultly.git
-cd vaultly/apps/cli/rust
-cargo +stable build --release --locked -p vaultly
-install -Dm755 target/release/vaultly ~/.local/bin/vaultly   # macOS: cp
-vaultly demo                                                 # try it on made-up data
+work=$(mktemp -d)
+mkdir -m 700 "$work/home"
+VAULTLY_BIN_DIR="$work/bin" bash apps/cli/install.sh
+(
+  cd "$work/home"
+  env -i HOME="$PWD" TMPDIR="$PWD" VAULTLY_DIR="$PWD/unused" "$work/bin/vaultly" demo
+)
 ```
 
-`apps/cli/install.sh` does the same. The build opens stores of older releases
-and migrates them once; older releases cannot read a migrated store, so take a
-`vaultly backup` first.
+The source build is unsigned. The installer checks the SDK, dependencies
+and binary version before replacing an existing executable. Use the
+[published installer](../../README.md#install) for the current release.
 
 ### Windows (experimental)
 
-There is no Windows release, but the source builds and passes its tests on
-Windows x64. It needs the C++ build tools of Visual Studio.
-
-```powershell
-cd vaultly\apps\cli\rust
-cargo build --release --locked -p vaultly
-.\target\release\vaultly.exe demo   # needs Git for Windows
-```
-
-`vaultly broker` and `vaultly tui` do not work there. Run owner commands in
-Windows Terminal or PowerShell, not in Git Bash
-([what else differs](docs/threat-model.md#on-windows-experimental)).
+[Build the Windows test executable](../../docs/engineering/15-blood-port.md#release-evidence)
+on Linux with the MinGW-w64 POSIX toolchain. The comparison workflow runs
+it on Windows x64 against the reference executable. Windows has no release
+archive. The broker and full-screen interface are Unix-only.
+See [Windows differences](docs/threat-model.md#on-windows-experimental).

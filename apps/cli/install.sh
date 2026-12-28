@@ -1,143 +1,80 @@
 #!/usr/bin/env bash
-# ─── Vaultly Installer ──────────────────────────────────────────
-# Builds Vaultly from source (Rust) and installs shell completions.
-# Usage: bash install.sh
+# Build the checked-out CLI with the pinned Blood compiler and native libraries.
+# The signed release installer is separate in scripts/install-release.sh.
 set -euo pipefail
 
-# ── Colors (safe when not a TTY) ────────────────────────────────
-if [ -t 1 ]; then
-  GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; RESET=$'\033[0m'
-else
-  GREEN=""; YELLOW=""; RED=""; RESET=""
-fi
-
-say()  { printf '%s\n' "$*"; }
-log()  { printf '%s%s%s\n' "$GREEN" "$*" "$RESET"; }
-warn() { printf '%s%s%s\n' "$YELLOW" "$*" "$RESET"; }
-die()  { printf '%s%s%s\n' "$RED" "$*" "$RESET" >&2; exit 1; }
-
-# ── Locate this script's repo root ──────────────────────────────
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PKG_PATH="$SCRIPT_DIR/rust/crates/vaultly"
-
-# ── Platform detection ──────────────────────────────────────────
-OS="$(uname -s)"
-case "$OS" in
-  Darwin)  PLATFORM="macOS" ;;
-  Linux)   PLATFORM="Linux" ;;
-  *)       warn "Unsupported platform: $OS. Vaultly may not build here." ;;
+die() { printf '%s\n' "$*" >&2; exit 1; }
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+[[ -f "$root/workspace.blood" && -f "$root/apps/cli/blood/src/contract.blood" ]] ||
+  die 'Run this source installer from a complete Vaultly checkout.'
+command -v python3 >/dev/null || die 'Building Vaultly from source requires Python 3.12 or later.'
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' ||
+  die 'Building Vaultly from source requires Python 3.12 or later.'
+version=$(python3 "$root/scripts/blood/cli_version.py")
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+  Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+  Darwin-arm64) target=aarch64-apple-darwin ;;
+  Darwin-x86_64) die 'The pinned compiler runs on Apple Silicon. Install the Intel Mac release with scripts/install-release.sh.' ;;
+  *) die 'The source installer supports x86-64 Linux, ARM64 Linux and Apple Silicon.' ;;
 esac
 
-say ""
-log "🔐 Vaultly Installer (${PLATFORM:-$OS})"
-log "================"
-say ""
-
-# True when dotted version $1 >= $2.
-version_ge() {
-  local -a a b
-  local i
-  IFS=. read -ra a <<< "$1"
-  IFS=. read -ra b <<< "$2"
-  for i in 0 1 2; do
-    (( ${a[i]:-0} > ${b[i]:-0} )) && return 0
-    (( ${a[i]:-0} < ${b[i]:-0} )) && return 1
-  done
-  return 0
+# Keep the explicit destination supported by earlier source installations.
+bin_dir=${VAULTLY_BIN_DIR:-"${CARGO_INSTALL_ROOT:-$HOME/.local}/bin"}
+mkdir -p "$bin_dir"
+bin_dir=$(cd "$bin_dir" && pwd -P)
+destination="$bin_dir/vaultly"
+[[ ! -d "$destination" && ! -L "$destination" ]] || die "Refusing to replace a directory or symlink at $destination."
+work=$(mktemp -d "${TMPDIR:-/tmp}/vaultly-build.XXXXXXXX")
+stage=""
+cleanup() {
+  rm -rf "$work"
+  if [[ -n "$stage" ]]; then rm -rf "$stage"; fi
 }
+trap cleanup EXIT
+mkdir -m 700 "$work/home"
 
-# ── Local source (never fall back to crates.io) ─────────────────
-# The project does not publish to crates.io, so a fallback `cargo install
-# vaultly` would run whatever code a third party registered under that name.
-if [ ! -d "$PKG_PATH" ]; then
-  die "Local source not found at '$PKG_PATH'.
-Run this script from a Vaultly checkout, install a prebuilt release with
-install-release.sh, or build a pinned tag:
-  cargo +stable install --locked --git https://github.com/Growth-Club/vaultly --tag vX.Y.Z vaultly"
-fi
-SOURCE_VERSION="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' "$SCRIPT_DIR/rust/Cargo.toml" | head -n 1)"
-[ -n "$SOURCE_VERSION" ] || die "Could not read the workspace version from $SCRIPT_DIR/rust/Cargo.toml."
-MSRV="$(sed -n 's/^rust-version = "\([0-9][0-9.]*\)"$/\1/p' "$SCRIPT_DIR/rust/Cargo.toml" | head -n 1)"
-MSRV="${MSRV:-1.89}"
-
-# ── Existing installation ───────────────────────────────────────
-CARGO_BIN_DIR="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"
-if command -v vaultly >/dev/null 2>&1; then
-  EXISTING="$(command -v vaultly)"
-  EXISTING_VERSION="$(vaultly version 2>/dev/null || true)"
-  warn "A 'vaultly' binary is already on your PATH: $EXISTING (version ${EXISTING_VERSION:-unknown})"
-  if [ "$(dirname -- "$EXISTING")" != "$CARGO_BIN_DIR" ]; then
-    warn "It is outside cargo's bin directory ($CARGO_BIN_DIR), so it will keep"
-    warn "shadowing the build installed here unless $CARGO_BIN_DIR comes first on PATH."
-  fi
-  if [ -n "${VAULTLY_FORCE_REINSTALL:-}" ]; then
-    warn "VAULTLY_FORCE_REINSTALL is set — reinstalling $SOURCE_VERSION anyway."
-  elif [ -z "$EXISTING_VERSION" ]; then
-    die "Could not read its version. Re-run with VAULTLY_FORCE_REINSTALL=1 to replace it."
-  elif [ "$EXISTING_VERSION" = "$SOURCE_VERSION" ]; then
-    log "Vaultly $SOURCE_VERSION is already installed. Re-run with VAULTLY_FORCE_REINSTALL=1 to rebuild it."
+# A version check never needs access to a personal store or keychain.
+read_version() {
+  (cd "$work/home" && env -i HOME="$PWD" VAULTLY_DIR="$PWD/unused" "$1" version)
+}
+if [[ -e "$destination" && -z "${VAULTLY_FORCE_REINSTALL:-}" ]]; then
+  existing=$(read_version "$destination" 2>/dev/null || true)
+  [[ "$existing" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    die "Cannot determine the existing version. Set VAULTLY_FORCE_REINSTALL=1 to replace it."
+  if [[ "$existing" == "$version" ]]; then
+    echo "Vaultly $version is already installed. Set VAULTLY_FORCE_REINSTALL=1 to rebuild it."
     exit 0
-  elif version_ge "$EXISTING_VERSION" "$SOURCE_VERSION"; then
-    die "Refusing to downgrade Vaultly $EXISTING_VERSION to this checkout's $SOURCE_VERSION.
-Re-run with VAULTLY_FORCE_REINSTALL=1 to downgrade anyway."
-  else
-    say "Upgrading Vaultly $EXISTING_VERSION to $SOURCE_VERSION."
   fi
+  python3 -c 'import sys; old, new = (tuple(map(int, v.split("."))) for v in sys.argv[1:]); sys.exit(old > new)' "$existing" "$version" ||
+    die "Refusing to downgrade Vaultly $existing to $version. Set VAULTLY_FORCE_REINSTALL=1 to replace it."
 fi
 
-# ── Ensure a Rust toolchain ($MSRV or newer) ────────────────────
-CARGO=(cargo)
-RUSTC=(rustc)
-if command -v rustup >/dev/null 2>&1; then
-  # Build with the stable toolchain whatever the default is (an older pinned
-  # default would fail with a cryptic dependency MSRV error).
-  rustup run stable rustc --version >/dev/null 2>&1 \
-    || die "rustup has no stable toolchain. Run 'rustup toolchain install stable' and re-run this script."
-  CARGO=(cargo +stable)
-  RUSTC=(rustup run stable rustc)
-  log "Using rustup's stable toolchain."
-else
-  if ! command -v cargo >/dev/null 2>&1; then
-    die "No Rust toolchain found. Install via https://rustup.rs then re-run this script."
-  fi
-  warn "rustup not found; using standalone 'cargo' ($(command -v cargo))."
+if [[ -d /usr/lib/llvm-21/bin ]]; then
+  export PATH="/usr/lib/llvm-21/bin:$PATH"
+elif [[ "$target" == *-darwin ]] && command -v brew >/dev/null; then
+  llvm=$(brew --prefix llvm@21)
+  export PATH="$llvm/bin:$PATH"
 fi
-command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH."
-RUSTC_VERSION="$("${RUSTC[@]}" --version 2>/dev/null | awk '{print $2}' | sed 's/-.*//')"
-if [ -z "$RUSTC_VERSION" ] || ! version_ge "$RUSTC_VERSION" "$MSRV"; then
-  die "Vaultly needs Rust $MSRV or newer; found ${RUSTC_VERSION:-no working rustc}.
-Update with 'rustup update stable' (or your package manager) and re-run this script."
+cc=${BLOOD_CC:-clang}
+for tool in "$cc" cmake make perl git curl; do
+  command -v "$tool" >/dev/null || die "Missing $tool. See docs/engineering/15-blood-port.md for the build requirements."
+done
+cache=${VAULTLY_BUILD_CACHE:-"$work/downloads"}
+printf 'Building Vaultly %s from local Blood sources for %s.\n' "$version" "$target"
+python3 "$root/scripts/blood/sdk.py" "$work/sdk" --cache "$cache"
+python3 "$root/scripts/blood/candidate.py" "$target" --cli-only --cc "$cc" \
+  --jobs "${VAULTLY_BUILD_JOBS:-4}" --sdk "$work/sdk" --workspace "$work/build" --cache "$cache"
+payload="$work/build/candidate"
+[[ $(read_version "$payload/vaultly") == "$version" ]] || die 'The built CLI version differs from the source contract.'
+
+# Stage on the destination filesystem so an interrupted build leaves the old CLI usable.
+stage=$(mktemp -d "$bin_dir/.vaultly-source.XXXXXXXX")
+install -m 755 "$payload/vaultly" "$stage/vaultly"
+[[ ! -d "$destination" && ! -L "$destination" ]] || die 'The install destination changed during the build.'
+mv -f "$stage/vaultly" "$destination"
+printf 'Installed Vaultly %s at %s. This is an unsigned source build.\n' "$version" "$destination"
+if [[ "$(command -v vaultly || true)" != "$destination" ]]; then
+  printf 'To use this build, put "%s" first on PATH.\n' "$bin_dir"
 fi
-
-# ── Build & install from source ─────────────────────────────────
-log "Building Vaultly $SOURCE_VERSION with Rust $RUSTC_VERSION (this may take a few minutes)..."
-INSTALL_ARGS=(--locked)
-if [ -n "${VAULTLY_FORCE_REINSTALL:-}" ]; then
-  INSTALL_ARGS+=(--force)
-fi
-"${CARGO[@]}" install --path "$PKG_PATH" "${INSTALL_ARGS[@]}"
-
-command -v vaultly >/dev/null 2>&1 || die "Install succeeded but 'vaultly' is not on PATH. Check your cargo bin dir (usually ~/.cargo/bin)."
-
-log "Installed: $(command -v vaultly)"
-
-# ── Next steps ──────────────────────────────────────────────────
-SHELL_NAME="$(basename -- "${SHELL:-}")"
-case "$SHELL_NAME" in
-  bash)   COMP_SHELL="bash" ;;
-  zsh)    COMP_SHELL="zsh" ;;
-  fish)   COMP_SHELL="fish" ;;
-  *)      COMP_SHELL="" ;;
-esac
-say ""
-log "✅ Vaultly installed successfully!"
-say ""
-say "Next steps:"
-say "  1. See it work with made-up credentials:  vaultly demo"
-say "  2. Create your store:                     VAULTLY_HUMAN_MODE=1 vaultly init"
-say "  3. Store a credential:                    VAULTLY_HUMAN_MODE=1 vaultly add <vault> <KEY>"
-say "  4. Connect your AI tool:                  vaultly mcp install --client <client>"
-if [ -n "$COMP_SHELL" ]; then
-  say "  Optional, shell completions:              VAULTLY_HUMAN_MODE=1 vaultly completions $COMP_SHELL --install"
-fi
-say ""
+printf 'Try the offline demo with "%s" demo.\n' "$destination"

@@ -1,0 +1,91 @@
+namespace vaultly
+
+// Only the agent-facing connector visits the checkout or starts the build.
+// Empty marker files communicate the presence of unsupported features.
+priv struct BuildEntries {
+    names: Vec<str> = []
+    paths: std.Map<str, str>
+    root: str
+}
+
+priv fn add_entry(mut entries: BuildEntries, place: str, source: str = "") needs { Desktop } {
+    let .Some(name) = beneath(place, entries.root) else { return }
+    if (try entries.paths.get(name)).is_err() { entries.names.push(name.clone()) }
+    entries.paths.insert(name, source.clone())
+}
+
+priv fn project_entries(t: Target) -> BuildEntries needs { std.sys.Fs, Desktop } {
+    let entries = BuildEntries { root: handover_base(t), paths: std.Map.new<str, str>() }
+    if target_config(t) is .Some(config) { add_entry(mut entries, config, config) }
+    let project = t.project_dir
+    if t.provider == "netlify" {
+        let pkg = fs_join(project, "package.json")
+        add_entry(mut entries, pkg, pkg)
+        for dir in [project.clone(), handover_base(t)] {
+            for part in non_static(dir) {
+                add_entry(mut entries, fs_join(fs_join(dir, part), ".vaultly-present"))
+            }
+        }
+    } else if has_functions(t) { add_entry(mut entries, fs_join(project, "functions/.vaultly-present")) }
+    entries
+}
+
+priv fn project_settings(t: Target, mut entries: BuildEntries) needs { std.sys.Fs, Desktop } {
+    if locate_manifest(t.project_dir) is .Some(manifest) {
+        add_entry(mut entries, fs_join(t.project_dir, MANIFEST), manifest)
+    }
+    let worker = fs_join(fs_join(t.project_dir, t.output_dir), "_worker.js")
+    if std.sys.Fs.exists(worker) ?? false { add_entry(mut entries, worker) }
+    if t.provider != "pages" { return }
+    let .Some(config) = target_config(t) else { return }
+    let doc = wrangler(config) catch { Fault { .. } => return }
+    let bindings: Option<Vec<D1Binding>> = try d1_bindings(doc)
+    for b in bindings ?? [] {
+        let dir = fs_join(entries.root, b.dir ?? "migrations")
+        if beneath(dir, entries.root).is_none() { continue }
+        let listing = migration_files(dir, b.pattern) catch { Fault { .. } => continue }
+        add_entry(mut entries, fs_join(dir, ".vaultly-present"))
+        for files in [listing.files.clone(), listing.unclassified.clone()] {
+            for file in files {
+                let path = fs_join(dir, file)
+                add_entry(mut entries, path, path)
+            }
+        }
+    }
+}
+
+priv fn broker_build_env(e: Engine, t: Target) -> Vec<(str, str)>
+    needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    verify_config(t)?
+    if t.provider != "netlify" { return [] }
+    verify_package(e, t)?
+    netlify_config(t)?.env
+}
+
+priv fn connector_entries(t: Target, kind: Sending, remote: Providers) -> BuildEntries
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Desktop } fails { Fault, std.sys.IoError } {
+    validate_target(t)?
+    let e = new_engine("", Caller { agent: .Some("build") }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    e.remote = remote.clone()
+    let (_, dir) = workspace_of(e, t)?
+    if kind != .Build {
+        let result = project_entries(t)
+        project_settings(t, mut result)
+        result.names.sort()
+        return result
+    }
+    let env = broker_build_env(e, t)?
+    let filter = patterns(.Output)
+    defer clear_patterns(move filter)
+    let build = clean_build(remote, build_words(t.build_command)?, env, dir, filter)?
+    if build.code != 0 { fail command_failed("Build for target '${t.id}'", build) }
+    let _ = broker_build_env(e, t)?
+    let upload = Upload {}
+    collect_files(output_dir(t)?, false, false, false, mut upload, false)?
+    let place = fs_join(t.project_dir, t.output_dir)
+    let entries = project_entries(t)
+    for f in upload.files { add_entry(mut entries, fs_join(place, f.relative), f.path) }
+    entries.names.sort()
+    entries
+}

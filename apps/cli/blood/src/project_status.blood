@@ -1,0 +1,134 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct EnvironmentStatus {
+    environment: str
+    vault: str
+    access: str = "ok"
+    complete: bool = false
+    required: u64
+    missing: Vec<str> = []
+    expired: Vec<str> = []
+    expiringSoon: Vec<str> = []
+    targets: Vec<str> = []
+    unknownTargets: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ProjectStatus {
+    project: str
+    complete: bool = true
+    environments: Vec<EnvironmentStatus> = []
+    @std.Json(omit_empty)
+    notes: Vec<str> = []
+}
+
+priv fn environment_text(s: EnvironmentStatus) -> str {
+    let title = "${s.environment} (vault ${s.vault}): "
+    if s.access == "no_access" { return "${title}not checked, you may not read this vault's credential names" }
+    if s.access == "no_vault" { return "${title}there is no such vault" }
+    let details: Vec<str> = []
+    if s.complete { details.push("all required credentials present (${s.required})") }
+    if !s.missing.is_empty() { details.push(std.text.join(["missing ", std.text.join(s.missing, ", ")], "")) }
+    if !s.expired.is_empty() { details.push(std.text.join(["expired ", std.text.join(s.expired, ", ")], "")) }
+    if !s.expiringSoon.is_empty() { details.push(std.text.join(["expiring soon ", std.text.join(s.expiringSoon, ", ")], "")) }
+    if !s.targets.is_empty() { details.push(std.text.join(["targets ", std.text.join(s.targets, ", ")], "")) }
+    if !s.unknownTargets.is_empty() { details.push(std.text.join(["unknown targets ", std.text.join(s.unknownTargets, ", ")], "")) }
+    title.push(std.text.join(details, "; "))
+    title
+}
+
+priv fn project_text(s: ProjectStatus) -> str {
+    let state = if s.complete { "every required credential is present" } else { "incomplete" }
+    let text = "Project ${s.project}: $state"
+    for env in s.environments { text.push("\n- ${environment_text(env)}") }
+    for note in s.notes { text.push("\nNote: $note") }
+    text
+}
+
+priv fn readable_vaults(mut e: Engine, now: Now) -> Vec<str>
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    let readable: Vec<str> = []
+    for vault in list_vaults(mut e, now.time, now.tick)? {
+        if decide(e.policy, e.caller, "read_keys", vault, .None, now.time).allowed { readable.push(vault.clone()) }
+    }
+    readable
+}
+
+priv fn expiry_state(m: Metadata, now: Now, days: u64) -> str {
+    if m.expired { return "expired" }
+    let .Some(text) = m.expiresAt else { return "no_expiry" }
+    let .Some(end) = parse_instant(text) else { return "expired" }
+    let cursor = instant(now.time)
+    if !before(cursor, end) { return "expired" }
+    if days >= 3652500 { return "expiring_soon" }
+    cursor.seconds += days.to_i64() * 86400
+    if !before(cursor, end) { return "expiring_soon" }
+    "valid"
+}
+
+priv fn compare_required(s: Store, key: [u8], required: Vec<str>, mut status: EnvironmentStatus, now: Now)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let stored = vault_metadata(s, key, status.vault, now)?
+    for name in required {
+        let found = false
+        for meta in stored {
+            if meta.key != name { continue }
+            found = true
+            let state = expiry_state(meta, now, 14)
+            if state == "expired" { status.expired.push(name.clone()) }
+            if state == "expiring_soon" { status.expiringSoon.push(name.clone()) }
+            break
+        }
+        if !found { status.missing.push(name.clone()) }
+    }
+    status.complete = status.missing.is_empty() && status.expired.is_empty()
+}
+
+priv fn project_status(mut e: Engine, start: str, only: Option<str>, now: Now) -> ProjectStatus
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let visible = readable_vaults(mut e, now)?
+    let m = project_manifest(start)?
+    let wanted = m.environments.clone()
+    if only is .Some(name) { wanted = [project_environment(m, name)?] }
+    let readable = for row in wanted { if has_name(visible, row.details.vault) { break true } } else { false }
+    if !readable { gate(mut e, "read_keys", wanted[0].details.vault, now.time, now.tick)? }
+    let s = require_store(mut e)?
+    let targets = visible_targets(e, now)?
+    let result = ProjectStatus { project: m.project.clone(), notes: shared_vaults(m) }
+    for env in wanted {
+        let required = required_names(m, env)
+        let vault = env.details.vault
+        let status = EnvironmentStatus { environment: env.name.clone(), vault: vault.clone(), required: required.len() }
+        for id in env.details.targets {
+            let registered = for t in targets { if t.id == id && t.vault == vault { break true } } else { false }
+            if registered { status.targets.push(id.clone()) } else { status.unknownTargets.push(id.clone()) }
+        }
+        if has_name(visible, vault) { compare_required(s, session_key(e.session), required, mut status, now)? }
+        else if e.caller.agent.is_some() { status.access = "no_access" }
+        else { status.access = "no_vault"; status.missing = required }
+        if !status.complete { result.complete = false }
+        result.environments.push(status)
+    }
+    audit(e, "PROJECT_CHECK", "project=${m.project} environments=${result.environments.len()} complete=${result.complete}", now.time)?
+    result
+}
+
+priv fn project_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let path = if e.remote.demo is .Some(site) { fs_join(site.root, "project") } else { std.path.resolve(".")? }
+    let status = project_status(mut e, path, arg_text(args, "environment")?, now)?
+    Reply { text: project_text(status), data: std.json.Value.parse(std.json.encode(status)) ?? .Null }
+}
+
+priv fn target_requirements(mut e: Engine, t: Target, now: Now) -> Option<EnvironmentStatus>
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let .Some(path) = locate_manifest(t.project_dir) else { return .None }
+    let m = load_project(path)?
+    let .Some(env) = target_environment(m, t.id, t.vault) else { return .None }
+    let s = require_store(mut e)?
+    let names = required_names(m, env)
+    let status = EnvironmentStatus { environment: env.name, vault: t.vault.clone(), required: names.len() }
+    compare_required(s, session_key(e.session), names, mut status, now)?
+    .Some(status)
+}

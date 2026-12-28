@@ -1,0 +1,82 @@
+namespace vaultly
+
+priv struct BrokerAgent {
+    uid: u32
+    name: str
+}
+
+priv fn broker_agents(cmd: Cli) -> Vec<BrokerAgent> fails { Fault } {
+    let list: Vec<BrokerAgent> = []
+    let used = std.Set.new<u32>()
+    for raw in opts(cmd, "agents") {
+        let (name, number) = agent_uid(raw)?
+        let uid = number.to_u32()
+        if !used.insert(uid) { fail usage_error("each user can have only one agent name") }
+        list.push(BrokerAgent { name, uid })
+    }
+    list.sort_by_key({ a => a.uid })
+    list
+}
+
+priv fn broker_label(agents: Vec<BrokerAgent>) -> str {
+    let served: Vec<str> = []
+    for agent in agents { served.push("${agent.name} (user ${agent.uid})") }
+    std.text.join(served, ", ")
+}
+
+priv fn broker_name(agents: Vec<BrokerAgent>, uid: u32) -> Option<str> {
+    for agent in agents { if agent.uid == uid { return .Some(agent.name.clone()) } }
+    .None
+}
+
+priv fn broker_directory(path: str) -> u32 needs { std.os.Libc } fails { Fault } {
+    let parent = fs_parent(path) ?? "."
+    let dir = if parent.is_empty() { "." } else { parent }
+    let info = std.os.stat_bytes(dir) catch {
+        _ => fail fault("cli", "No such file or directory (os error 2)"),
+    }
+    if (std.sys.stat_mode(info) & 18) != 0 {
+        fail fault("cli", "other users can write to $dir; use a directory only the broker's user can write to")
+    }
+    std.sys.stat_uid(info)
+}
+
+priv fn hold_broker(root: str, label: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let guard = lock_file(fs_join(root, "broker.lock"))?
+    errdefer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .ExclusiveNonBlocking) catch {
+        _ => fail fault("cli", "another broker already serves this store"),
+    }
+    std.sys.Fs.truncate(guard, 0)?
+    std.sys.Fs.write_all(guard, label)?
+    move guard
+}
+
+priv fn broker_listen(path: str) -> std.os.Fd from {}
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let _ = broker_directory(path)?
+    let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if info is .Some(meta) {
+        if (meta.mode.to_u32() & 61440) != 49152 { fail fault("cli", "$path exists and is not a socket") }
+        std.sys.Fs.remove(path)?
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 438)?
+    errdefer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    move listener
+}
+
+priv fn broker_dial(path: str) -> std.os.Fd from {}
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let owner = broker_directory(path)?
+    let fd = std.sys.Unix.connect(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail fault("cli", "No such file or directory (os error 2)"),
+        e => fail e,
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.sys.Unix.peer(fd)?.uid() != owner {
+        fail fault("cli", "the broker does not run as the user that owns the socket's directory")
+    }
+    move fd
+}

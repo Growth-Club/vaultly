@@ -1,0 +1,119 @@
+namespace vaultly
+
+priv fn check_bound_account(mut e: Engine, t: Target, now: Now)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if resolve_account(mut e, t.vault, now)? != t.account_id {
+        fail denied("Deployment target '${t.id}' is bound to a different Cloudflare account")
+    }
+}
+
+priv fn cf_auth_names(mut e: Engine, t: Target, backup: bool, now: Now) -> Vec<str>
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let m = material(mut e, t.vault, [], now)?
+    defer clear_material(move m)
+    require_scoped_cf(mut e, m, now)?
+    let names: Vec<str> = [CF_ACCOUNT]
+    if has_credential(m, CF_TOKEN) { names.push(CF_TOKEN.clone()) }
+    else {
+        audit_result(mut e, "CF_GLOBAL_KEY", "target=${t.id} vault=${t.vault} subprocess receives the user-level global API key (no CLOUDFLARE_API_TOKEN in vault)", now.time)
+        names.push(CF_EMAIL.clone())
+        names.push(CF_GLOBAL.clone())
+    }
+    if backup {
+        names.push("D1_BACKUP_R2_BUCKET")
+        names.push("D1_BACKUP_PASSPHRASE")
+        names.push("D1_BACKUP_OBJECT_KEY")
+    }
+    names
+}
+
+// Resolve only references to other names already selected for this script.
+// Keep every intermediate expansion in a buffer that gets wiped.
+priv fn expand_variable(mut text: std.bytes.Bytes, pattern: str, value: [u8]) fails { Fault } {
+    let raw = text.view_of()
+    if pattern.is_empty() || std.bytes.find(raw, 0, raw.len, pattern) == raw.len { return }
+    let out = std.bytes.Bytes.new()
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    let offset: u64 = 0
+    while offset < raw.len {
+        let i = std.bytes.find(raw, offset, raw.len, pattern)
+        if out.len() + i - offset > 16777216 { fail bad_request("expanded environment is too large") }
+        reserve_private(mut out, i - offset)
+        out.push_bytes(raw[offset..i])
+        if i == raw.len { break }
+        if out.len() + value.len > 16777216 { fail bad_request("expanded environment is too large") }
+        reserve_private(mut out, value.len)
+        out.push_bytes(value)
+        offset = i + pattern.len()
+    }
+    std.bytes.Bytes.zeroize(mut text)
+    text = move out
+}
+
+priv fn inject_variables(m: Material, names: Vec<str>, mut env: std.bytes.Bytes, mut set: PatternSet) fails { Fault } {
+    for name in names {
+        let item = credential(m, name)?
+        defer std.crypto.Secret.wipe(move item)
+        let text = std.bytes.Bytes.with_capacity(item.expose_bytes().len)
+        defer std.bytes.Bytes.zeroize(mut text)
+        text.push_bytes(item.expose_bytes())
+        for other in names {
+            let pattern = "\u{24}{$other}"
+            if std.bytes.find(text.view_of(), 0, text.len(), pattern) == text.len() { continue }
+            let value = credential(m, other)?
+            defer std.crypto.Secret.wipe(move value)
+            expand_variable(mut text, pattern, value.expose_bytes())?
+        }
+        absorb(mut set, text.view_of())
+        child_variable(mut env, name, text.view_of())?
+    }
+    if set.failed { fail fault("redaction_unavailable", "Could not compile credential patterns.") }
+}
+
+priv fn store_patterns(mut e: Engine, mode: PatternMode) -> PatternSet
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let s = require_store(mut e)?
+    let set = patterns(mode)
+    errdefer clear_patterns(move set)
+    absorb_store(mut set, s, session_key(e.session), e.session.password.expose_bytes())?
+    move set
+}
+
+priv fn run_script(mut e: Engine, mut op: Operation, t: Target, script: str, dir: str,
+                   names: Vec<str>, action: str, timeout: u64) -> RunResult
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let now = clock_now()
+    let m = material(mut e, t.vault, cf_keys(), now)?
+    defer clear_material(move m)
+    check_expiry(m, names, now)?
+    let selected: Vec<str> = []
+    for name in names { if has_credential(m, name) { selected.push(name.clone()) } }
+    selected.sort()
+    if selected.is_empty() { fail vault_empty(t.vault) }
+    let set = store_patterns(mut e, .Output)?
+    defer clear_patterns(move set)
+    let package = action != "DEPLOY_RUN" || t.worker_package_deploy
+    if !package && e.caller.agent.is_some() { fail denied("Agent deployments require a dynamically adopted Worker target") }
+    let program = if package { "npm" } else { "npx" }
+    let args: Vec<str> = if package { ["run", "--script-shell=${script_shell()}", script.clone()] }
+                         else { ["wrangler", "deploy", "--name", t.project.clone()] }
+    audit(e, action, "vault=${t.vault} program=\"$program\" args=${args.len()} secrets=[${std.text.join(selected, ",")}]", now.time)?
+    let env = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut env)
+    inject_variables(m, selected, mut env, mut set)?
+    let chain = checked_program(mut e, program, now)?
+    check_kill(mut e)?
+    verify_package(e, t)?
+    verify_config(t)?
+    op.provider_change = true
+    pause_transaction(mut e)?
+    let result = launch(e.remote, chain, args, env.view_of(), dir, "", timeout, set) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+    }
+    resume_transaction(mut e)?
+    if result.scrubbed {
+        audit_result(mut e, "SCRUB", "Scrubbed secret values from output of: $program", std.sys.Clock.wall())
+    }
+    result.injected = selected
+    result
+}

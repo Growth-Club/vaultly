@@ -1,0 +1,10 @@
+namespace migration
+
+// Keep the Worker registry pure. Only the local schema exporter writes to stdout.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let result: Option<()> = try std.sys.Stdio.write_out(registry.baseline())
+        if result.is_some() { return 0 }
+        1
+    }
+}

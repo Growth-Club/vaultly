@@ -1,0 +1,32 @@
+namespace vaultly
+
+// Row-major module digests from qrcodegen 1.8.0, encode_text(..., Low).
+// This exercises all four boosted levels, multiple Reed-Solomon blocks,
+// both character count widths, version 32 spacing and maximum capacity.
+test "the pairing page QR matches the reference encoder" {
+    let cases: Vec<(u64, str)> = [
+        (1, "351d42322f20f77defbb4a3673c7a0cb9745f64e33712d3837a244288da0354a"),
+        (12, "ecde222edf938140295ef9ba41531a33cc422f1ded2544d63962501d7cbe5163"),
+        (20, "8811f0cdd53892c6e7e1f5dc57ee36b7d45fa65cd69b17038cbb3121fa1dda94"),
+        (33, "78502580bdc536027be21763eba0b308179ad03cc137f2c211591734bce44598"),
+        (43, "6469f7c9cac02728e4cedacb84c5e96ac76dc13ab00952c3712b20ece1af2487"),
+        (62, "a6cc34b4d53d6a0841bce280a5f3f8a69af374eb3f789bcc7bc74b651f3faec1"),
+        (90, "746d8bff770920ffee490e566ff317bb9152f0ac99a53717cd1856b193cb86f4"),
+        (130, "a68aef57b7fe7c138162375544bf7390df258a7dce26959950f5791701b7b7e4"),
+        (225, "e51db5e218913d2e06167a4ec9299a2ee8b08a3bf9174bc07bf06d46c553a646"),
+        (275, "c1f0265305e01af0d986ce4d839d47a5d75bac383ffd54767cb20ab8dbc9fa08"),
+        (293, "5798066b9bce095cf09980d531fda0c5447b7c16bcd1017fc5f2cb04b24c9463"),
+        (345, "7fce36110dc9271fc6a878059387b3ed345d4f77f354f69981f434c8e39b6af0"),
+        (1930, "b1ec330613ebdc99eafcd9531af7a4153338a04f3a864919b3f73d8cddab148a"),
+        (2953, "1c9a441b2a4fa9c9c95c291de5f55cbfc67b477510e7a3da860001315717457b"),
+    ]
+    for pair in cases {
+        let (length, expected) = pair
+        let sample = "https://example.org/"
+        while sample.len < length { sample.push("a") }
+        let q = qr_link(sample[..length])
+        assert q.is_some()
+        if q is .Some(code) { assert hex(std.crypto.sha256(code.cells)) == expected }
+    }
+    assert qr_text("https://example.org/", false).starts_with("                               \n")
+}

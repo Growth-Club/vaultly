@@ -1,0 +1,187 @@
+namespace vaultly
+
+priv fn server_agent(args: Vec<str>) -> str fails { Fault } {
+    if args.is_empty() { return MCP_AGENT }
+    let name = if args.len() == 2 && args[0] == "--agent" { args[1].clone() }
+               else if args.len() == 1 && args[0].starts_with("--agent=") { args[0][8..].clone() }
+               else { fail invalid_argument("usage: vaultly-mcp [--agent <name>]") }
+    if !valid_identity(name) {
+        fail invalid_argument("invalid agent identity '$name': use 1-64 characters from [A-Za-z0-9_.-], starting with a letter or digit")
+    }
+    name
+}
+
+// Several MCP processes may start on the same store. Only release the lock
+// for local key derivation. A concurrent rekey or settings change invalidates
+// the attempt. Ordinary writes are checked against the live seal on unlock.
+priv fn startup_key(mut e: Engine, cfg: StoreConfig, password: [u8]) -> std.crypto.Secret<[u8; 32]>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    end_transaction(mut e)
+    let key = config_key(cfg, password) catch { Invalid {} => fail wrong_password() }
+    errdefer std.crypto.Secret.wipe(move key)
+    start_transaction(mut e)?
+    check_kill(mut e)?
+    let current = load_config(e.root)?
+    if cfg.version != current.version || cfg.kdf != current.kdf ||
+        cfg.autoLockMinutes != current.autoLockMinutes || generation_id(cfg) != generation_id(current) {
+        fail fault("stale_key", "Vault settings changed during startup. Unlock again.")
+    }
+    move key
+}
+
+priv fn try_unlock(mut e: Engine, password: [u8]) -> bool
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    let cfg = prepare_unlock(mut e, password, now.time, now.tick) catch {
+        Fault { code: "policy_denied", message } => fail fault("policy_denied", message),
+        Fault { .. } | std.sys.IoError { .. } => return false,
+    }
+    let key = startup_key(mut e, cfg, password) catch {
+        Fault { code: "wrong_password", .. } => return false,
+        _ => ?,
+    }
+    let ok: Option<()> = try finish_unlock(mut e, password, std.sys.Clock.wall(), now.tick, cfg.autoLockMinutes, move key)
+    ok.is_some()
+}
+
+priv fn server_start(mut e: Engine, supplied: [u8], now: Now)
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if !std.sys.Fs.exists(config_path(e.root))? {
+        fail fault("not_initialized", "Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init")
+    }
+    {
+        let guard = store_lock(e.root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        refresh_policy(mut e, now.time)?
+        if killed(e.root)? { fail denied("Killswitch active — the owner must re-open the vault with: VAULTLY_HUMAN_MODE=1 vaultly unlock") }
+    }
+    if auto_unlock_enabled(e.root) {
+        let pw = auto_password(e.root) catch { Fault { .. } | std.sys.IoError { .. } => empty_secret() }
+        defer std.crypto.Secret.wipe(move pw)
+        if pw.expose_bytes().len > 0 {
+            if try_unlock(mut e, pw.expose_bytes())? { std.sys.Stdio.eprintln("✓ Unlocked from ${keychain_name()}") }
+            else { std.sys.Stdio.eprintln("⚠ Keychain password invalid, falling back...") }
+        }
+    }
+    if !e.session.unlocked && supplied.len > 0 {
+        if try_unlock(mut e, supplied)? { std.sys.Stdio.eprintln("✓ Unlocked from env var") }
+        else { std.sys.Stdio.eprintln("⚠ Env var password invalid") }
+    }
+    if !e.session.unlocked && human_terminal() {
+        let entered = terminal_line("🔑 Master password: ", true)?
+        defer std.crypto.Secret.wipe(move entered)
+        if entered.expose_bytes().len > 0 {
+            let _ = try_unlock(mut e, entered.expose_bytes())?
+        }
+    }
+    if !e.session.unlocked { fail fault("locked", "Non-interactive unlock unavailable. ${unlock_hint()}") }
+    for warning in e.policy.warnings { std.sys.Stdio.eprintln("⚠ $warning") }
+    if e.policy.disabled is .Some(reason) { std.sys.Stdio.eprintln("⚠ $reason") }
+}
+
+priv fn close_mcp_session(mut e: Engine) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } {
+    let fd = store_lock(e.root, true) catch {
+        Fault { .. } | std.sys.IoError { .. } => { clear_session(mut e.session); return },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked: Option<()> = try lock_session(mut e, std.sys.Clock.wall())
+    if locked.is_none() { std.sys.Stdio.eprintln(AUDIT_WARNING) }
+}
+
+priv fn serve_stdio(mut e: Engine)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let tools = mcp_tool_list(false) catch { Invalid {} => fail fault("io", "Invalid MCP capability definitions.") }
+    let r = redactor()
+    defer close_redactor(move r)
+    let repo = Repository {}
+    if Desktop.signals() != 1 { fail fault("io", "Could not install shutdown handlers.") }
+    let identity = e.caller.agent ?? MCP_AGENT
+    std.sys.Stdio.eprintln("✓ Vaultly MCP server ready (agent identity: $identity)\n")
+    let line = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut line)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    defer std.bytes.Bytes.zeroize(mut chunk)
+    let overflow = false
+    while Desktop.stopping() == 0 {
+        chunk.resize(65536, 0)
+        let count = Desktop.input(mut chunk.slice_mut(0, 65536))
+        if count == -2 { break }
+        if count < 0 { fail fault("io", "Vaultly MCP server: stdin read failed; shutting down.") }
+        let end = count.to_u64()
+        let pos: u64 = 0
+        loop {
+            let next = std.bytes.find_byte(chunk.view_of(), pos, end, 10)
+            if !overflow {
+                let n = next - pos
+                if line.len() + n > MCP_MAX { overflow = true; std.bytes.Bytes.zeroize(mut line) }
+                else {
+                    reserve_private(mut line, n)
+                    line.push_bytes(chunk.view_of()[pos..next])
+                }
+            }
+            if next < end || count == 0 {
+                if overflow || line.len() > 0 {
+                    let response = answer(mut e, mut r, line.view_of(), overflow, tools, repo)
+                    std.bytes.Bytes.zeroize(mut line)
+                    for warning in e.warnings { std.sys.Stdio.eprintln(warning) }
+                    e.warnings = []
+                    if e.receipt_issue {
+                        std.sys.Stdio.eprintln("⚠ Vaultly: failed to write the operation receipt.")
+                        e.receipt_issue = false
+                    }
+                    if !response.is_empty() { std.sys.Stdio.write_out("$response\n")? }
+                }
+                overflow = false
+            }
+            if next == end || Desktop.stopping() != 0 { break }
+            pos = next + 1
+        }
+        std.bytes.Bytes.zeroize(mut chunk)
+        if count == 0 { break }
+    }
+}
+
+priv fn mcp_server(args: Vec<str>, password: [u8], remote: Providers) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let agent = server_agent(args)?
+    let now = clock_now()
+    let e = new_engine(store_root()?, Caller { agent: .Some(agent) }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    e.rate_scope = .Process
+    e.remote = remote.clone()
+    server_start(mut e, password, now)?
+    defer close_mcp_session(mut e)
+    serve_stdio(mut e)?
+    if Desktop.stopping() != 0 { std.sys.Stdio.eprintln("✓ Vaultly MCP server shutting down — key wiped.") }
+    0
+}
+
+priv fn mcp_entry(args: Vec<str>, supplied: [u8]) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto } {
+    mcp_server(args, supplied, local_programs()) catch {
+        Fault { code, message } => {
+            std.sys.Stdio.eprintln("✗ $message")
+            return if code == "invalid_request" { 2 } else { 1 }
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("✗ Vaultly MCP server: I/O error.")
+            return 1
+        },
+    }
+}
+
+pub fn mcp.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let captured = capture_env() catch {
+            Fault { message, .. } => { std.sys.Stdio.eprintln("✗ $message"); return 1 },
+        }
+        defer std.crypto.Secret.wipe(move captured)
+        mcp_entry(std.os.args(), captured.expose_bytes())
+    }
+}

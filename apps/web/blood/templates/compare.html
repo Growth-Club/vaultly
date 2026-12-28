@@ -1,0 +1,89 @@
+<header class="page-head">{{strip}}
+<div class="frame"><h1>How Vaultly compares</h1>
+<p class="intro">The question that matters with an AI agent is what ends up in its hands: the credential, a stand-in, or only a result.</p>
+</div>
+</header>
+<div class="frame page-body"><div class="table-scroll" role="region" aria-labelledby="compare-caption" tabindex="0"><table class="matrix comparison"><caption id="compare-caption">From each vendor’s documentation, checked on <!-- -->23 December 2026</caption><thead><tr>
+<th scope="col">Product</th>
+<th scope="col">What the agent gets</th>
+<th scope="col">Who approves</th>
+<th scope="col">Where secrets are stored</th>
+<th scope="col">Cost and licence</th>
+<th scope="col">Choose it when</th>
+</tr>
+</thead>
+<tbody><tr class="ours">
+<th scope="row">Vaultly 1.3.0</th>
+<td>Names and results. Vaultly calls the provider itself. Scripts of your own, such as a Worker’s deploy, run with that project’s token.</td>
+<td>The owner, for one exact call at the terminal, or as a grant for a vault, a deployment target or a limited time</td>
+<td>Encrypted files on your computer</td>
+<td>Free, MIT, no account</td>
+<td>Agents work on your own machine, and you deploy to Cloudflare.</td>
+</tr>
+<tr>
+<th scope="row">1Password</th>
+<td>Its local Environments MCP server returns names, never values. An agent can read a mounted .env file.</td>
+<td>A prompt in the desktop app for each Environment, valid until 1Password locks</td>
+<td>Your 1Password account</td>
+<td>Commercial</td>
+<td>Your team already keeps its secrets there, or you need Windows.</td>
+</tr>
+<tr>
+<th scope="row">Infisical</th>
+<td>Agent Vault (preview): a proxy adds the credential to the agent’s request. Its separate MCP server returns values unless you turn that off.</td>
+<td>Rules for each host, method and path</td>
+<td>Infisical Cloud or your own server</td>
+<td>MIT core. Enterprise features need a licence</td>
+<td>Agents call many different APIs, or a team needs sharing and dynamic secrets.</td>
+</tr>
+<tr>
+<th scope="row">Doppler</th>
+<td>Values, as environment variables or through its experimental MCP server</td>
+<td>Change requests for configuration, on the Team plan</td>
+<td>Doppler’s cloud. On-premises on the Enterprise plan</td>
+<td>Free for 3 users, then paid by user</td>
+<td>A team wants one place for the configuration of many services.</td>
+</tr>
+<tr>
+<th scope="row">HashiCorp Vault</th>
+<td>Its MCP server (beta) can read and write secrets, so values can reach the model</td>
+<td>Vault policies</td>
+<td>Your own server</td>
+<td>Business Source License 1.1. Each version becomes MPL 2.0 after four years</td>
+<td>You run infrastructure and need short-lived credentials, such as database users.</td>
+</tr>
+<tr>
+<th scope="row">Varlock</th>
+<td>Placeholders, with a local proxy (early preview) that puts in the real value. A plain “varlock run” passes real values.</td>
+<td>Rules for each host, method and path. An approver is planned</td>
+<td>An encrypted local file, or a provider such as 1Password</td>
+<td>Free, MIT</td>
+<td>The agent must call an API that Vaultly has no operation for.</td>
+</tr>
+</tbody>
+</table>
+</div>
+<section class="page-section" aria-labelledby="missing">
+<h2 id="missing">What Vaultly does not have</h2>
+<ul class="plain-list">
+<li>A way to call any API with a stored credential. Vaultly has fixed operations for Cloudflare, GitHub Actions and Vercel.</li>
+<li>Shared vaults, single sign-on, or sync between your machines.</li>
+<li>A build for Windows or for Linux on ARM64.</li>
+<li>Rotation at the provider. Vaultly replaces its own copy; you issue the new credential yourself.</li>
+<li>Isolation from other programs that run as your OS user.</li>
+</ul>
+<p>Read the <a href="/security/#master-password">security model</a> before you let an agent run code.</p>
+</section>
+<section class="page-section" aria-labelledby="sources">
+<h2 id="sources">Sources</h2>
+<ul class="plain-list">
+<li>Vaultly<!-- -->:<!-- --> <span><a href="https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/threat-model.md">threat model</a></span><span>, <a href="https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md">tools</a></span></li>
+<li>1Password<!-- -->:<!-- --> <span><a href="https://www.1password.dev/environments/mcp-server">Environments MCP server</a></span><span>, <a href="https://www.1password.dev/security-for-ai">security for AI</a></span></li>
+<li>Infisical<!-- -->:<!-- --> <span><a href="https://infisical.com/platform/agent-vault">Agent Vault</a></span><span>, <a href="https://github.com/Infisical/infisical-mcp-server">MCP server</a></span><span>, <a href="https://github.com/Infisical/infisical">licence</a></span><span>, <a href="https://infisical.com/docs/documentation/platform/dynamic-secrets/overview">dynamic secrets</a></span></li>
+<li>Doppler<!-- -->:<!-- --> <span><a href="https://docs.doppler.com/docs/mcp">MCP server</a></span><span>, <a href="https://www.doppler.com/pricing">pricing</a></span></li>
+<li>HashiCorp Vault<!-- -->:<!-- --> <span><a href="https://developer.hashicorp.com/vault/docs/mcp-server/overview">MCP server</a></span><span>, <a href="https://developer.hashicorp.com/vault/docs/secrets/databases">database credentials</a></span><span>, <a href="https://github.com/hashicorp/vault/blob/main/LICENSE">licence</a></span></li>
+<li>Varlock<!-- -->:<!-- --> <span><a href="https://varlock.dev/guides/proxy/">proxy</a></span><span>, <a href="https://varlock.dev/guides/proxy/rules/">proxy rules</a></span></li>
+</ul>
+<p>These products change quickly. If a cell is wrong, <a href="https://github.com/Growth-Club/vaultly/issues">open an issue</a>.</p>
+</section>
+</div>

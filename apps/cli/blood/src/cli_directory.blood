@@ -1,0 +1,67 @@
+namespace vaultly
+
+priv fn escaped_file(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        match c {
+            9 => out.push("\\t"),
+            10 => out.push("\\n"),
+            13 => out.push("\\r"),
+            34 => out.push("\\\""),
+            39 => out.push("\\'"),
+            92 => out.push("\\\\"),
+            _ => {
+                if misleading(c) {
+                    let n = c.to_u64()
+                    let digits = "0123456789abcdef"
+                    let code = ""
+                    loop {
+                        let i = n & 15
+                        code = "${digits[i..i + 1]}$code"
+                        n = n >> 4
+                        if n == 0 { break }
+                    }
+                    out.push("\\u{$code}")
+                } else { std.text.push_scalar(mut out, c) }
+            },
+        }
+    }
+    out
+}
+
+priv fn scan_result(report: ScanReport, json: bool, quiet: bool) -> Output {
+    let result = Output {}
+    if json { result = print_doc(json_value(std.json.encode(report))) }
+    else {
+        let out = ""
+        let warn = false
+        for hit in report.found {
+            let suffix = if hit.line is .Some(line) { ":$line" } else { "" }
+            let trap = hit.trap ?? false
+            if trap { warn = true }
+            let what = if hit.key is .Some(name) {
+                let label = if trap { "the trap " } else { "" }
+                "$label${hit.vault}/$name"
+            } else if trap { "an earlier value of a trap in ${hit.vault}" }
+            else { "a replaced or deleted value of ${hit.vault}" }
+            out.push("✗ ${escaped_file(hit.file)}$suffix  holds $what\n")
+        }
+        for file in report.notSearched { out.push("⚠ ${escaped_file(file)}  could not be searched\n") }
+        if !report.skippedDirectories.is_empty() {
+            out.push("Left out: ${escaped_file(std.text.join(report.skippedDirectories, ", "))}\n")
+        }
+        if report.found.is_empty() { out.push("✓ No stored value in the ${report.filesSearched} files searched.\n") }
+        else {
+            out.push("\nRemove the value from the file. If the file was ever committed or shared, get a new credential from the provider too.\n")
+            if warn {
+                out.push("⚠ The value of a trap opens nothing, but no agent gets it from Vaultly. Unless you put it there, something read it in another way. Treat the other credentials of that vault as read too.\n")
+            }
+        }
+        if !quiet {
+            out.push("This finds values that Vaultly holds and that have 8 characters or more, in the files as they are now. The Git history is not searched.\n")
+        }
+        result.out = out
+    }
+    if !report.found.is_empty() { result.code = 1 }
+    result
+}

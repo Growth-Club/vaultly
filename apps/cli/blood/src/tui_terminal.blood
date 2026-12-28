@@ -1,0 +1,108 @@
+namespace vaultly
+
+priv struct Terminal {
+    saved: std.sys.TtyMode
+    fullscreen: bool
+}
+
+priv fn leave_terminal(t: Terminal) needs { std.sys.Tty, std.sys.Stdio } {
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    std.sys.Tty.restore(input, t.saved) ?? ()
+    std.sys.Stdio.write_out("\u{1b}[?2004l\u{1b}[?25h") ?? ()
+    if t.fullscreen { std.sys.Stdio.write_out("\u{1b}[?1049l") ?? () }
+}
+
+priv fn enter_terminal(fullscreen: bool) -> Terminal needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    let saved = std.sys.Tty.raw_mode(input)?
+    let t = Terminal { saved, fullscreen }
+    errdefer leave_terminal(t)
+    if fullscreen { std.sys.Stdio.write_out("\u{1b}[?1049h")? }
+    std.sys.Stdio.write_out("\u{1b}[?2004h\u{1b}[?25l")?
+    t
+}
+
+@derive(Copy, Eq)
+priv struct Window {
+    width: u64
+    height: u64
+}
+
+priv fn tui_size() -> Window needs { std.sys.Tty } fails { std.sys.IoError } {
+    let output = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move output) }
+    let dims = std.sys.Tty.winsize(output)?
+    Window { width: if dims.cols > 0 { dims.cols.to_u64() } else { 80 },
+             height: if dims.rows > 0 { dims.rows.to_u64() } else { 24 } }
+}
+
+priv fn erase_prompt(rows: u64) -> str {
+    if rows > 1 { return "\u{1b}[${rows - 1}A\r\u{1b}[J" }
+    "\r\u{1b}[J"
+}
+
+priv fn tui_prompt(mut composer: Composer, menu_open: bool, color: bool) -> TuiAction
+    needs { std.sys.Tty, std.sys.Stdio, std.os.Libc, Desktop } fails { std.sys.IoError } {
+    let t = enter_terminal(false)?
+    defer leave_terminal(t)
+    let state = Prompt { recalled: composer.history.len() }
+    if menu_open { state.draft = draft_text("/") }
+    let rows: u64 = 0
+    defer std.sys.Stdio.write_out(erase_prompt(rows)) ?? ()
+    loop {
+        let dims = tui_size()?
+        let menu = draft_menu(composer.catalog, state.draft, state.recalled < composer.history.len())
+        let lines = prompt_rows(state, menu, dims.width, dims.height, color)
+        let block = std.text.join(lines, "\r\n")
+        std.sys.Stdio.write_out("${erase_prompt(rows)}\u{1b}[?7l$block\u{1b}[?7h")?
+        rows = lines.len()
+        let resize = false
+        while !key_ready(250)? {
+            if tui_size()? != dims { resize = true; break }
+        }
+        if resize { continue }
+        if prompt_input(mut composer, mut state, menu, tui_key()?) is .Some(action) { return action }
+    }
+}
+
+priv fn tui_banner(owner: bool, color: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = std.path.resolve(".")?
+    let workspace = fit_width(fs_name(cwd) ?? cwd, std.u64.MAX)
+    let mode = if owner { "owner" } else { "agent" }
+    let a = paint("▜▙   ▟▛", "1;36", color)
+    let b = paint(" ▜▙ ▟▛ ", "1;36", color)
+    let c = paint("  ▜█▛  ", "1;36", color)
+    std.sys.Stdio.write_out("\n  $a   Vaultly  $VERSION\n  $b   $workspace · $mode mode\n  $c\n\n")?
+}
+
+priv fn tui_command(args: Vec<str>, no_color: bool) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.RawCommand { argv: [], cwd: "" }
+    defer { for i in 0..cmd.argv.len() { std.bytes.Bytes.zeroize(mut cmd.argv[i]) } }
+    let program = std.bytes.Bytes.new()
+    program.push_str(std.sys.Process.self_path()?)
+    cmd.argv.push(move program)
+    if no_color {
+        let flag = std.bytes.Bytes.new()
+        flag.push_str("--no-color")
+        cmd.argv.push(move flag)
+    }
+    let mcp = !args.is_empty() && args[0] == "mcp"
+    for i in 0..args.len() {
+        if i != 0 && args[i] != "-q" && args[i] != "--quiet" { mcp = false }
+        let word = std.bytes.Bytes.new()
+        word.push_str(args[i])
+        cmd.argv.push(move word)
+    }
+    if mcp { std.sys.Stdio.write_out("MCP stdio session · Press Ctrl-D on an empty line to return.\n")? }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let status: Option<std.sys.Exit> = try std.sys.run_raw_inherit(cmd, opts)
+    match status {
+        .Some(.Code { code: 0 }) => (),
+        .Some(.Code { code }) => std.sys.Stdio.eprintln("Vaultly command finished with exit status: $code."),
+        .Some(.Signal { number }) => std.sys.Stdio.eprintln("Vaultly command finished with signal: $number."),
+        _ => std.sys.Stdio.eprintln("Could not start Vaultly."),
+    }
+    std.sys.Stdio.write_out("\n")?
+}

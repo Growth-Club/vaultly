@@ -1,0 +1,184 @@
+namespace vaultly
+
+priv struct VaultRows {
+    name: str
+    keys: Vec<Metadata> = []
+    trash: Vec<TrashMeta> = []
+}
+
+priv struct VaultScan {
+    rows: Vec<VaultRows> = []
+    errors: Vec<std.json.Value> = []
+    hidden: u64 = 0
+}
+
+priv fn scan_problem(mut scan: VaultScan, vault: str, message: str) {
+    scan.errors.push(jobject([("vault", jstr(vault)), ("error", jstr(message))]))
+}
+
+priv fn scan_vaults(mut e: Engine, vaults: Vec<str>, mode: str, now: Now) -> VaultScan
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } {
+    let scan = VaultScan {}
+    for name in vaults {
+        let row = VaultRows { name: name.clone() }
+        try {
+            if mode == "trash" { row.trash = read_trash(mut e, name, now)? }
+            else { row.keys = read_keys(mut e, name, .None, mode == "names", now)? }
+            scan.rows.push(row)
+        } catch {
+            Fault { code: "policy_denied", .. } => { scan.hidden += 1 },
+            Fault { message, .. } => scan_problem(mut scan, name, message),
+            std.sys.IoError { .. } => scan_problem(mut scan, name, io_fault().message),
+        }
+    }
+    scan
+}
+
+priv fn scan_output(scan: VaultScan, out: str, color: bool) -> Output {
+    let err = ""
+    for issue in scan.errors {
+        err.push("${red("✗", color)} ${field(issue, "vault")}: could not be checked (${field(issue, "error")})\n")
+    }
+    if scan.hidden > 0 { err.push("${cyan("ℹ", color)} ${scan.hidden} vault(s) not shown (hidden by the agent policy).\n") }
+    Output { out: out.clone(), err, code: if scan.errors.is_empty() { 0 } else { 1 } }
+}
+
+priv fn scan_document(scan: VaultScan, fields: Vec<(str, std.json.Value)>) -> Output {
+    let doc = changed_field(jobject(fields), "hiddenVaults", .Some(jnum(scan.hidden)))
+    doc = changed_field(doc, "errors", .Some(values_json(scan.errors)))
+    let result = print_doc(doc)
+    if !scan.errors.is_empty() { result.code = 1 }
+    result
+}
+
+priv fn cli_stats(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vaults = list_vaults(mut e, now.time, now.tick)?
+    let scan = scan_vaults(mut e, vaults, "names", now)
+    let total: u64 = 0
+    let counts: Vec<std.json.Value> = []
+    for v in scan.rows {
+        total += v.keys.len()
+        counts.push(jobject([("vault", jstr(v.name)), ("keys", jnum(v.keys.len()))]))
+    }
+    if has(cmd, "json") {
+        return scan_document(scan, [("vaults", values_json(counts)), ("vaultCount", jnum(vaults.len())), ("keyCount", jnum(total))])
+    }
+    let c = cmd.color
+    if vaults.is_empty() { return print_out("${yellow("⚠", c)} No vaults.") }
+    let out = if has(cmd, "quiet") { "" } else { "${bold("\n📊 Vaultly Stats\n", c)}\n" }
+    out.push("  ${cyan(padded("Vault", 22), c)} ${cyan("Keys", c)}\n")
+    for v in scan.rows { out.push("  ${padded(v.name, 20)} ${v.keys.len()}\n") }
+    for issue in scan.errors { out.push("  ${padded(field(issue, "vault"), 20)} ${red("unreadable", c)}\n") }
+    out.push("  ${dim("  --------", c)}\n  ${bold(padded("TOTAL", 20), c)} $total\n  Vaults: ${vaults.len()}\n\n")
+    scan_output(scan, out, c)
+}
+
+priv fn days_left(end: Instant, start: Instant) -> i64 {
+    let seconds = end.seconds - start.seconds
+    if seconds > 0 && end.nanos < start.nanos { seconds -= 1 }
+    else if seconds < 0 && end.nanos > start.nanos { seconds += 1 }
+    seconds / 86400
+}
+
+priv fn cli_expire(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let days = num(cmd, "days")
+    let vaults = list_vaults(mut e, now.time, now.tick)?
+    let scan = scan_vaults(mut e, vaults, "meta", now)
+    let rows: Vec<std.json.Value> = []
+    let lines = ""
+    let start = instant(now.time)
+    let cutoff = Instant { seconds: start.seconds + days.to_i64() * 86400, nanos: start.nanos }
+    let issues: Vec<(str, str)> = []
+    for vault in scan.rows {
+        for item in vault.keys {
+            let .Some(expires) = item.expiresAt else { continue }
+            let .Some(expiry) = parse_instant(expires) else {
+                issues.push((vault.name.clone(), item.key.clone()))
+                continue
+            }
+            if !item.expired && before(cutoff, expiry) { continue }
+            let left = days_left(expiry, start)
+            rows.push(jobject([("vault", jstr(vault.name)), ("key", jstr(item.key)), ("expiresAt", jstr(expires)),
+                               ("expired", jbool(item.expired)), ("daysLeft", json_value("$left"))]))
+            let label = if item.expired { red("EXPIRED", cmd.color) } else { "$left day(s) left" }
+            lines.push("  ${vault.name} ${item.key}: $expires ($label)\n")
+        }
+    }
+    for issue in issues {
+        let (vault, key) = issue
+        scan_problem(mut scan, vault, "$key has an expiry that is not a valid RFC 3339 timestamp")
+    }
+    if has(cmd, "json") { return scan_document(scan, [("credentials", values_json(rows))]) }
+    if rows.is_empty() {
+        let text = if scan.errors.is_empty() { "${green("✓", cmd.color)} No credentials expired or expiring within $days day(s).\n" }
+                   else { "${yellow("⚠", cmd.color)} No expired or expiring credentials in the vaults that could be checked.\n" }
+        return scan_output(scan, text, cmd.color)
+    }
+    let out = "${yellow("⚠", cmd.color)} credential(s) expired or expiring within $days day(s):\n$lines"
+    if !has(cmd, "quiet") { out.push("\n${dim("Rotate with: vaultly rotate <vault> --expired", cmd.color)}\n") }
+    scan_output(scan, out, cmd.color)
+}
+
+priv fn auto_state(root: str) -> str needs { VaultFiles, std.sys.Env, Desktop } {
+    if Desktop.host() != 1 && Desktop.host() != 3 { return "enabled" }
+    let scope = keychain_scope(root) ?? ""
+    if !scope.is_empty() {
+        if marker_matches(root, scope) { return "enabled (owner opted in; same-user processes can read the keyring item)" }
+    }
+    "disabled (owner opt-in required: VAULTLY_HUMAN_MODE=1 vaultly keychain store)"
+}
+
+priv fn credential_backend(root: str) -> (bool, bool) needs { std.sys.Fs, std.sys.Env, Desktop } {
+    let scope = keychain_scope(root) catch { Fault { .. } => return (false, false) }
+    let available = keychain_action(scope, .Master, 0, false, "") == 1
+    (available, available && keychain_action(scope, .Master, 1, false, "") == 1)
+}
+
+priv fn cli_status(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let initialized = std.sys.Fs.exists(config_path(e.root))?
+    let locked_down = killed(e.root)?
+    let unlocked = e.session.unlocked
+    let agent = e.caller.agent.is_some()
+    let names = list_vaults(mut e, now.time, now.tick)?
+    let scan = if unlocked { scan_vaults(mut e, names, "meta", now) } else { VaultScan {} }
+    let expired: u64 = 0
+    for vault in scan.rows { for entry in vault.keys { if entry.expired { expired += 1 } } }
+    let (available, stored) = credential_backend(e.root)
+    let paused = pauses(e.root, e.caller, now.time) catch { std.sys.IoError { .. } => [] }
+    let alarm = trap_report(mut e)
+    if has(cmd, "json") {
+        let backend = jobject([("backend", jstr(keychain_name())), ("available", jbool(available)), ("stored", jbool(stored))])
+        let fields: Vec<(str, std.json.Value)> = [
+            ("version", jstr(VERSION)), ("initialized", jbool(initialized)), ("unlocked", jbool(unlocked)),
+            ("killswitch", jbool(locked_down)), ("directory", jstr(e.root)), ("vaults", strings(names)),
+            ("credentialStore", backend), ("platform", jstr(system_name())), ("agentMode", jbool(agent)),
+            ("expiredSecrets", if unlocked { jnum(expired) } else { .Null }),
+            ("pausedAgents", json_value(std.json.encode(paused))),
+        ]
+        if !agent { fields.push(("trapsUsed", alarm.data)) }
+        return scan_document(scan, fields)
+    }
+    let c = cmd.color
+    let init = if initialized { green("yes", c) } else { yellow("no. Run: VAULTLY_HUMAN_MODE=1 vaultly init", c) }
+    let listing = if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+    let out = "${bold("\n🔐 Vaultly Status\n", c)}\n  Version:     $VERSION\n  Initialized: $init\n  Directory:   ${e.root}\n"
+    out.push("  Vaults:      ${names.len()} ($listing)\n")
+    if initialized {
+        let lock = if locked_down { red("killswitch active. Re-open: VAULTLY_HUMAN_MODE=1 vaultly unlock", c) }
+                   else if unlocked { green("yes, without asking for the password", c) }
+                   else { yellow("no. Agents cannot work until you run: VAULTLY_HUMAN_MODE=1 vaultly keychain store", c) }
+        out.push("  Unlocks:     $lock\n")
+    }
+    let kc = if !available { dim("not available", c) } else if stored { green("stored ✓", c) } else { dim("not stored", c) }
+    let mode = if agent { yellow("ON (get/env blocked)", c) } else { "off" }
+    out.push("  Keychain:    $kc (${keychain_name()})\n  Auto-unlock: ${auto_state(e.root)}\n")
+    out.push("  Platform:    ${system_name()}\n  Agent mode:  $mode\n\n")
+    if expired > 0 { out.push("⚠ $expired secret(s) expired — consider rotating\n") }
+    if initialized && !locked_down { out.push(alarm.warning) }
+    out.push("\n")
+    out.push(pause_text(paused, c))
+    scan_output(scan, out, c)
+}

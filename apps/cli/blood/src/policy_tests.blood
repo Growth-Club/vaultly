@@ -1,0 +1,129 @@
+namespace vaultly
+
+test "strict policy reader, wildcard and explicit per-vault operations" {
+    let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let actor = cli_agent()
+    let p = Policies { base: baseline(false, 60, at) }
+    assert decide(p, actor, "delete", "test", .None, at).basis == "built_in_default"
+    p.entries = [baseline(true, 60, at)]
+    assert !decide(p, actor, "delete", "test", .None, at).allowed
+    assert !decide(p, actor, "read_value", "test", .None, at).allowed
+    let doc = "{\"cli-agent\":{\"vault_operations\":{\"test\":[\"write\"]}},\"*\":{\"allowed_operations\":\"*\"}}"
+    let (entries, warnings) = parse_policies(doc, 60, at, true)?
+    assert warnings.len() == 1
+    p.entries = entries
+    assert decide(p, actor, "write", "test", .None, at).basis == "vault_grant"
+    assert !decide(p, actor, "write", "test2", .None, at).allowed
+    assert decide(p, actor, "delete", "test", .None, at).basis == "vault_not_allowed"
+    let back = std.json.encode(policy_summaries(p))
+    let (rows, missing) = parse_policies(back, 20, at, true)?
+    assert rows.len() == 2 && missing.is_empty()
+    for invalid in ["null", "{\"a\":{\"unsafe\":true}}", "{\"*\":{\"allowed_operations\":[\"typo\"]}}",
+                    "{\"a\":{\"allowed_vaults\":[\"bad/\"]}}", "[{\"name\":\"a\"},{\"name\":\"a\"}]",
+                    "{\"*\":{\"blocked\":true,\"blocked\":false}}", "{\"a\":{\"vault_roles\":{\"app\":\"unknown\"}}}"] {
+        assert (try parse_policies(invalid, 60, at, true)).is_err()
+    }
+}
+
+test "sealed grants, wildcard denials, targeted grants, expiries and narrowing layers" {
+    provide { Crypto } {
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let end = std.time.parse_rfc3339("2026-01-05T00:00:00Z")?
+        let actor = cli_agent()
+        let p = Policies { base: baseline(false, 60, at) }
+        let raw = "{\"*\":{\"denied_operations\":{\"prod\":[\"deploy\"]}},\"cli-agent\":{\"allowed_vaults\":\"*\",\"allowed_operations\":[\"deploy\",\"provider_rotate\"],\"scoped_grants\":[{\"operation\":\"provider_rotate\",\"vault\":\"prod\",\"targets\":[\"role\"],\"expires_at\":\"2026-01-05T00:00:00Z\"}]}}"
+        let key: [u8; 32] = [8; 32]
+        let mac = owner_mac(key, "agent-policy", raw)?
+        assert (try owner_policies(mut p, "fixture", "$raw ", .Some(mac.clone()), key, at)).is_err()
+        owner_policies(mut p, "fixture", raw, .Some(mac), key, at)?
+        assert decide(p, actor, "deploy", "dev", .None, at).allowed
+        let blocked = decide(p, actor, "deploy", "prod", .None, at)
+        assert blocked.basis == "deny_rule" && !blocked.approvalCanHelp
+        assert decision_error(blocked).message.starts_with("Permission denied:")
+        let missing = decide(p, actor, "provider_rotate", "prod", .None, at)
+        assert missing.basis == "target_not_covered" && missing.approvalCanHelp
+        assert decide(p, actor, "provider_rotate", "prod", .Some("role"), at).allowed
+        assert decide(p, actor, "provider_rotate", "prod", .Some("role"), end).basis == "grant_expired"
+        let other = Policies { base: p.base.clone() }
+        owner_policies(mut other, "fixture", raw, .None, key, at)?
+        assert !decide(other, actor, "deploy", "dev", .None, at).allowed
+        assert decide(other, actor, "write", "dev", .None, at).basis == "unsealed_policy"
+        let (layer, _) = parse_policies("{\"*\":{\"allowed_operations\":[],\"max_ops_per_minute\":2}}", 60, at, false)?
+        p.layers.push(Restrictions { kind: .Environment, entries: layer })
+        assert limits_for(p, actor).max_ops == 2
+        assert decide(p, actor, "deploy", "dev", .None, at).basis == "environment_restriction"
+        assert !decide(p, actor, "provider_rotate", "prod", .None, at).approvalCanHelp
+    }
+}
+
+test "rate limits and refusal pauses persist independently per agent across contexts" {
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-counts")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let one = cli_agent()
+        let two = Caller { agent: .Some(MCP_AGENT) }
+        let p = Policies { base: baseline(false, 1, at) }
+        charge(root, p, one, at)?
+        charge(root, p, two, at)?
+        assert (try charge(root, p, one, at_ms(millis(at) + 59999))).is_err()
+        charge(root, p, one, at_ms(millis(at) + 60000))?
+        for i in 1..REFUSALS { assert count_refusal(root, p, one, at)?.is_none() }
+        assert count_refusal(root, p, one, at)?.is_some()
+        refresh_pauses(mut p, root, one, at)
+        assert decide(p, one, "write", "app", .None, at).basis == "paused"
+        assert count_refusal(root, p, one, at)?.is_none()
+        refresh_pauses(mut p, root, two, at)
+        assert decide(p, two, "write", "app", .None, at).allowed
+        let later = at_ms(millis(at) + PAUSE_MS)
+        refresh_pauses(mut p, root, one, later)
+        assert decide(p, one, "write", "app", .None, later).allowed
+        assert pauses(root, one, later)?.len() == 1
+        assert pauses(root, one, at_ms(millis(later) + REMEMBER_MS))?.is_empty()
+    }
+}
+
+test "dry grant models preserve missing scopes, renew distinct targets and leave wildcard vetoes intact" {
+    provide { VaultHost } {
+        let at = std.time.parse_rfc3339("2026-03-01T12:00:00Z")?
+        let raw = r#"{"*":{"blocked":true,"denied_operations":{"*":["write"]}},"limited":{"allowed_operations":["list"]}}"#
+        let doc = policy_document(raw, "fixture", at)?
+        let body = draft_policy_entry(doc, "limited", at)
+        let row = read_agent("limited", body, 60, at, true)?
+        assert !row.vaults.all && row.vaults.list.is_empty()
+        let inherited = draft_policy_entry(doc, "another", at)
+        assert !flag(inherited, "blocked") && inherited.get_view("denied_operations").is_none()
+        assert flag(doc.original.get("*")?, "blocked")
+        let time = "2026-03-02T12:00:00Z"
+        let first = Grant { operation: "deploy", vault: "web", targets: ["site"] }
+        let second = Grant { operation: "deploy", vault: "web", targets: ["api"] }
+        grant_op(mut row, "deploy", GrantPlan { vaults: ["web"], scoped: [first.clone(), second] })
+        let renewal = first.clone()
+        renewal.expires_at = .Some(time.clone())
+        grant_op(mut row, "deploy", GrantPlan { vaults: ["web"], scoped: [renewal] })
+        assert row.grants.len() == 2 && row.grants[1].expires_at == .Some(time)
+        assert revoke_op(mut row, "deploy") && row.grants.is_empty()
+        assert !revoke_op(mut row, "deploy") && covers(row.ops, "list")
+        assert row.vaults.list.is_empty() && !row.vaults.all
+        let all = Allowed { all: true }
+        assert change_allowed(mut all, "delete", true) && !covers(all, "delete")
+        assert covers(all, "write") && !all.all
+    }
+}
+
+test "policy review keeps warnings before notes and checks exact copy and target scopes" {
+    provide { VaultHost } {
+        let at = std.time.parse_rfc3339("2026-04-01T12:00:00Z")?
+        let raw = r#"[{"name":"cli-agent","blocked":true,"allowed_vaults":"*","allowed_operations":["run","github_sync"],"scoped_grants":[{"operation":"deploy","vault":"lab","targets":["old"],"expires_at":"2026-01-01T00:00:00Z"}]},{"name":"worker","allowed_vaults":[]}]"#
+        let doc = policy_document(raw, "fixture", at)?
+        let issues = review_policy(doc, [], [], [], at)
+        assert issues.len() == 7
+        assert issues[0].message.contains("no vault") && issues[1].message.contains("no deployment target")
+        assert issues[3].message.contains("without a sync rule") && issues[4].message.contains("no caller")
+        assert issues[5].severity == "note" && issues[6].message.contains("ended on")
+        let cleaned = prune_grants(doc.original, at)
+        assert cleaned.get("cli-agent")?.get_view("scoped_grants").is_none()
+        assert cleaned.get("worker")?.get_view("allowed_vaults").is_some()
+    }
+}

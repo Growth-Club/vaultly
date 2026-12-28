@@ -1,0 +1,206 @@
+namespace vaultly
+
+priv fn cf_health(mut e: Engine, vault: str, now: Now) -> (bool, str)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    gate(mut e, "cf_api", vault, now.time, now.tick)?
+    let m = material(mut e, vault, cf_keys(), now)?
+    defer clear_material(move m)
+    let token = has_credential(m, CF_TOKEN)
+    if !token && !(has_credential(m, CF_EMAIL) && has_credential(m, CF_GLOBAL)) {
+        return (false, "No Cloudflare credentials in '$vault'. Need CLOUDFLARE_API_TOKEN or CLOUDFLARE_EMAIL + CLOUDFLARE_API_KEY.")
+    }
+    let paths: Vec<str> = []
+    if has_credential(m, CF_ACCOUNT) {
+        let id = cf_account(m)?
+        paths.push("/accounts/$id")
+    }
+    paths.push("/zones?per_page=1")
+    paths.push(if token { "/user/tokens/verify" } else { "/user" })
+    let errors: Vec<str> = []
+    for path in paths {
+        let res = cf_read(mut e, vault, path)?
+        if !success_status(res.status) { errors.push(cf_failure(path, res)); continue }
+        if get_text(res.data.get("result") ?? .Null, "status") is .Some(status) {
+            if status != "active" { errors.push("Token status: $status"); continue }
+        }
+        return (true, "Credential is valid ✓ (verified via GET $path)")
+    }
+    (false, "Credential is not usable: ${std.text.join(errors, "; ")}")
+}
+
+priv fn health_json(vault: str, ok: bool, message: str) -> std.json.Value {
+    jobject([("vault", jstr(vault)), ("ok", jbool(ok)), ("message", jstr(message))])
+}
+
+priv fn cf_account_scope(a: AccountInfo) -> str {
+    if a.cfApi && !a.cfWrite && !a.deploy { return "cf-api (read-only)" }
+    let names: Vec<str> = []
+    if a.cfApi { names.push("cf-api") }
+    if a.cfWrite { names.push("cf-write") }
+    if a.deploy { names.push("deploy") }
+    if names.is_empty() { return "no access" }
+    std.text.join(names, "+")
+}
+
+priv fn accounts_reply(mut e: Engine, health: bool, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let all = accounts(mut e, now)?
+    let rows: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for a in all {
+        if health {
+            let status = if !a.cfApi { (false, "not permitted for this agent") } else {
+                cf_health(mut e, a.vault, clock_now()) catch {
+                    Fault { message, .. } => (false, message),
+                    std.sys.IoError { .. } => (false, io_fault().message),
+                }
+            }
+            let (ok, message) = status
+            let icon = if ok { "✓" } else { "✗" }
+            lines.push("${a.vault} $icon: $message")
+            rows.push(health_json(a.vault, ok, message))
+        } else {
+            let id = if a.hasAccountId { "account-id ✓" } else { "no account-id" }
+            let label = if a.label is .Some(s) { " [$s]" } else { "" }
+            lines.push("${a.vault}$label (auth: ${a.auth}, $id, scope: ${cf_account_scope(a)})")
+            rows.push(std.json.Value.parse(std.json.encode(a)) ?? .Null)
+        }
+    }
+    let title = if health { "Cloudflare accounts health" } else { "Cloudflare accounts" }
+    let text = if lines.is_empty() {
+        "No Cloudflare accounts found. Store CLOUDFLARE_API_TOKEN (or CLOUDFLARE_EMAIL + CLOUDFLARE_API_KEY) in a vault to register it."
+    } else { listing(title, false, lines) }
+    reply(text, [("accounts", values_json(rows))])
+}
+
+priv fn shown(v: std.json.Value, key: str) -> str { get_text(v, key) ?? "?" }
+
+priv fn zones_reply(page: Paged) -> Reply {
+    let rows: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for z in page.rows {
+        let id = shown(z, "id")
+        let name = shown(z, "name")
+        let status = shown(z, "status")
+        rows.push(jobject([("id", jstr(id)), ("name", jstr(name)), ("status", jstr(status))]))
+        lines.push("$name (id: $id, status: $status)")
+    }
+    reply(listing("Zones", page.truncated, lines), [("zones", values_json(rows)), ("truncated", jbool(page.truncated))])
+}
+
+priv fn dns_reply(page: Paged) -> Reply {
+    let rows: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for r in page.rows {
+        let id = shown(r, "id")
+        let kind = shown(r, "type")
+        let name = shown(r, "name")
+        let content = field(r, "content")
+        let proxied = flag(r, "proxied")
+        rows.push(jobject([("id", jstr(id)), ("type", jstr(kind)), ("name", jstr(name)),
+                           ("content", jstr(content)), ("proxied", jbool(proxied))]))
+        let suffix = if proxied { " [proxied]" } else { "" }
+        lines.push("$id ${padded(kind, 6)} $name -> $content$suffix")
+    }
+    let text = if lines.is_empty() { "No DNS records in that zone." } else { listing("DNS records", page.truncated, lines) }
+    reply(text, [("records", values_json(rows)), ("truncated", jbool(page.truncated))])
+}
+
+priv fn cf_storage(mut e: Engine, vault: str, label: str, route: str, now: Now) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let path = account_path(mut e, vault, route, now)?
+    audit(e, "CF_$label", "list $label resources (vault=$vault)", now.time)?
+    let page = cf_pages(mut e, vault, path, 100, label)?
+    let rows: Vec<std.json.Value> = []
+    for r in page.rows {
+        let name = r.get("name") ?? (r.get("title") ?? .Null)
+        let .Some(text) = name.as_str() else { continue }
+        let id = get_text(r, "uuid") ?? (get_text(r, "id") ?? field(r, "namespace_id"))
+        if id.is_empty() { rows.push(jobject([("name", jstr(text))])) }
+        else { rows.push(jobject([("name", jstr(text)), ("id", jstr(id))])) }
+    }
+    rows
+}
+
+priv fn storage_reply(title: str, rows: Vec<std.json.Value>) -> Reply {
+    let lines: Vec<str> = []
+    for row in rows {
+        let name = field(row, "name")
+        if get_text(row, "id") is .Some(id) { lines.push("$name (id: $id)") }
+        else { lines.push(name) }
+    }
+    reply(listing(title, false, lines), [("items", values_json(rows))])
+}
+
+priv fn cf_workers(mut e: Engine, vault: str, now: Now) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let path = account_path(mut e, vault, "/workers/scripts", now)?
+    audit(e, "CF_WORKERS", "list workers (vault=$vault)", now.time)?
+    let res = cf_read(mut e, vault, path)?
+    if !success_status(res.status) { fail cf_error("Worker discovery failed: ${cf_failure(path, res)}") }
+    let names: Vec<str> = []
+    for row in response_items(res.data.get("result") ?? .Null) {
+        if get_text(row, "id") is .Some(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn cf_versions(mut e: Engine, vault: str, worker: str, now: Now) -> Vec<std.json.Value>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    check_worker(worker)?
+    let path = account_path(mut e, vault, "/workers/scripts/$worker/versions?per_page=50", now)?
+    audit(e, "CF_WORKERS", "list versions of '$worker' (vault=$vault)", now.time)?
+    let res = cf_read(mut e, vault, path)?
+    if !success_status(res.status) { fail cf_error("Worker version listing failed: ${cf_failure(path, res)}") }
+    let result = res.data.get("result") ?? .Null
+    response_items(result.get("items") ?? result)
+}
+
+priv fn versions_reply(worker: str, versions: Vec<std.json.Value>) -> Reply {
+    let lines: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    for v in versions {
+        let id = shown(v, "id")
+        let created = get_text(v, "created_on") ?? (get_text(v, "createdOn") ?? "-")
+        let author = get_text(v, "author_email") ?? (get_text(v, "authorEmail") ?? "-")
+        lines.push("$id  $created  $author")
+        rows.push(jobject([("id", jstr(id)), ("createdAt", jstr(created)), ("author", jstr(author))]))
+    }
+    let text = if lines.is_empty() { "No versions returned for that Worker." }
+               else { listing("Worker '$worker' versions", false, lines) }
+    reply(text, [("worker", jstr(worker)), ("versions", values_json(rows))])
+}
+
+priv fn cloudflare_reply(mut e: Engine, tool: str, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if tool == "cf_accounts" { return accounts_reply(mut e, arg_flag(args, "health")?, now)? }
+    let vault = required(args, "vaultName")?
+    if tool == "cf_health" {
+        let (ok, message) = cf_health(mut e, vault, now)?
+        if !ok { fail fault("cf_credentials", message) }
+        return Reply { text: "✓ $message", data: health_json(vault, true, message) }
+    }
+    let zone = if tool == "cf_dns_list" { resource_id(required(args, "zoneId")?, "zone id")? } else { "" }
+    let worker = if tool == "cf_worker_versions" { required(args, "scriptName")? } else { "" }
+    gate(mut e, "cf_api", vault, now.time, now.tick)?
+    match tool {
+        "cf_zones" => zones_reply(cf_pages(mut e, vault, "/zones", 50)?),
+        "cf_dns_list" => dns_reply(cf_pages(mut e, vault, "/zones/$zone/dns_records", 100)?),
+        "cf_pages_projects" => {
+            let route = account_path(mut e, vault, "/pages/projects", now)?
+            let page = cf_pages(mut e, vault, route, 10)?
+            let names: Vec<str> = []
+            for item in page.rows { names.push(shown(item, "name")) }
+            reply(listing("Pages projects", page.truncated, names), [("projects", strings(names)), ("truncated", jbool(page.truncated))])
+        },
+        "cf_workers_list" => {
+            let names = cf_workers(mut e, vault, now)?
+            reply(listing("Workers", false, names), [("workers", strings(names))])
+        },
+        "cf_worker_versions" => versions_reply(worker, cf_versions(mut e, vault, worker, now)?),
+        "cf_d1_list" => storage_reply("D1 databases", cf_storage(mut e, vault, "D1", "/d1/database", now)?),
+        "cf_r2_list" => storage_reply("R2 buckets", cf_storage(mut e, vault, "R2", "/r2/buckets", now)?),
+        "cf_kv_list" => storage_reply("KV namespaces", cf_storage(mut e, vault, "KV", "/storage/kv/namespaces", now)?),
+        _ => fail unavailable_tool(tool),
+    }
+}

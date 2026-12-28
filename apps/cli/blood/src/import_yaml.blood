@@ -1,0 +1,101 @@
+namespace vaultly
+
+@repr(transparent)
+priv linear struct YamlBuffer { priv raw: u64 }
+
+priv fn yaml_literal(bytes: [u8], word: str) -> bool {
+    if !header_text(bytes, word) { return false }
+    if bytes.len == 0 { return true }
+    let upper = bytes[0] < 'a'
+    let title = true
+    for i in 1..bytes.len {
+        if bytes[i] < 'a' { title = false } else { upper = false }
+    }
+    upper || title
+}
+
+priv fn yaml_integer(data: [u8]) -> Option<u64> {
+    if data.len == 0 || data.len > 66 { return .None }
+    let pos: u64 = if data[0] == '-' || data[0] == '+' { 1 } else { 0 }
+    let base: u64 = 10
+    if pos + 1 < data.len && data[pos] == '0' {
+        base = match data[pos + 1] { 'x' => 16, 'b' => 2, 'o' => 8, _ => return .None }
+        pos += 2
+    }
+    if pos >= data.len { return .None }
+    let n: u64 = 0
+    while pos < data.len {
+        let digit = (nibble(data[pos]) ?? 255).to_u64()
+        if digit >= base || n > (std.u64.MAX - digit) / base { return .None }
+        n = n * base + digit
+        pos += 1
+    }
+    .Some(n)
+}
+
+priv fn yaml_plain(mut rows: ImportRows, key: [u8], bytes: [u8]) fails { Fault } {
+    if yaml_literal(bytes, "null") || std.bytes.eq(bytes, "~") { return add_import(mut rows, key, "", 0)? }
+    if yaml_literal(bytes, "true") { return add_import(mut rows, key, "true", 0)? }
+    if yaml_literal(bytes, "false") { return add_import(mut rows, key, "false", 0)? }
+    if yaml_integer(bytes) is .Some(number) {
+        let n = number
+        let digits: [u8; 21] = [0; 21]
+        defer std.mem.volatile_zero(mut digits)
+        let i: u64 = 21
+        let negative = bytes[0] == '-' && n != 0
+        loop {
+            i -= 1
+            digits[i] = 48 + (n % 10).to_u8()
+            n = n / 10
+            if n == 0 { break }
+        }
+        if negative { i -= 1; digits[i] = '-' }
+        return add_import(mut rows, key, digits[i..], 0)?
+    }
+    add_import(mut rows, key, bytes, 0)?
+}
+
+priv fn import_yaml(mut rows: ImportRows, src: [u8]) needs { Desktop } fails { Fault } {
+    let info: [u64; 3] = [0; 3]
+    let .Some(doc) = Desktop.yaml_open(src, mut info) else {
+        if info[0] == std.u64.MAX { fail fault("cli", "YAML must be a key/value mapping") }
+        if info[1] > 0 { fail fault("cli", "Invalid YAML (line ${info[1]}, column ${info[2]})") }
+        fail fault("cli", "Invalid YAML")
+    }
+    defer close_yaml(move doc)
+    let count = info[0]
+    let first = std.bytes.Bytes.with_capacity(MAX_VALUE_BYTES)
+    let second = std.bytes.Bytes.with_capacity(MAX_VALUE_BYTES)
+    first.resize(MAX_VALUE_BYTES, 0)
+    second.resize(MAX_VALUE_BYTES, 0)
+    defer std.bytes.Bytes.zeroize(mut first)
+    defer std.bytes.Bytes.zeroize(mut second)
+    for i in 0..count {
+        let kn = Desktop.yaml_field(doc, i, 1, mut first.slice_mut(0, MAX_VALUE_BYTES), mut info)
+        if kn < 0 || kn.to_u64() > MAX_VALUE_BYTES { fail fault("cli", "YAML keys must be strings") }
+        let key = first.view_of()[0..kn.to_u64()]
+        if info[0] == 1 && (yaml_literal(key, "null") || yaml_literal(key, "true") ||
+            yaml_literal(key, "false") || yaml_integer(key).is_some() || std.bytes.eq(key, "~")) {
+            fail fault("cli", "YAML keys must be strings")
+        }
+        let span = trimmed_range(key, 0, key.len, false)
+        let n = Desktop.yaml_field(doc, i, 0, mut second.slice_mut(0, MAX_VALUE_BYTES), mut info)
+        if n < 0 || n.to_u64() > MAX_VALUE_BYTES { fail fault("cli", "Invalid or oversized YAML value") }
+        let value = second.view_of()[0..n.to_u64()]
+        if info[0] == 1 { yaml_plain(mut rows, key[span.start..span.end], value)? }
+        else { add_import(mut rows, key[span.start..span.end], value, 0)? }
+    }
+}
+
+priv fn load_import_rows(mut rows: ImportRows, path: str, src: [u8]) needs { Desktop } fails { Fault } {
+    if !std.bytes.is_valid_utf8_range(src, 0, src.len) { fail fault("cli", "Failed to read file: invalid UTF-8") }
+    match std.text.ascii_lower_str(extension(path)) {
+        "json" => import_json(mut rows, src)?,
+        "csv" => import_csv(mut rows, src)?,
+        "yml" | "yaml" => import_yaml(mut rows, src)?,
+        _ => import_dotenv(mut rows, src)?,
+    }
+    reserve_private(mut rows.data, 1)
+    rows.data.push_str("}")
+    rows.names.sort()
+}

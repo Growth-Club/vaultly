@@ -1,0 +1,54 @@
+namespace vaultly
+
+priv fn bench_run(setup: BenchSetup) -> u8
+    needs { VaultFiles, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError } {
+    let report = bench_report()
+    let failed = false
+    for id in bench_ids() {
+        if !setup.only.is_empty() && !has_name(setup.only, id) { continue }
+        let start = std.sys.Clock.now()
+        let s = match id {
+            "B03" => bench_permissions()?,
+            "B10" => bench_platform(setup)?,
+            "B01" => bench_startup(setup)?,
+            "B08" => bench_clients(setup)?,
+            "B02" => bench_interface(setup)?,
+            "B04" => bench_approvals()?,
+            "B06" => bench_deployments()?,
+            "B07" => bench_copies()?,
+            "B05" => bench_lifecycle()?,
+            "B09" => bench_scale(setup)?,
+            _ => fail usage_error("Unknown scenario."),
+        }
+        if id == "B09" && report.optimized != .Some(true) {
+            bench_note(mut s, "Use the release builder to verify optimization before comparing timings.")
+        }
+        s.seconds = std.f64.round(bench_ms(start) / 100.0) / 10.0
+        let n = s.checks.len()
+        let missed = n - hits(s)
+        std.sys.Stdio.eprintln("${s.id} ${s.title}: $n checks, $missed differ, ${bench_seconds(s.seconds)} s")
+        for c in s.checks {
+            if !c.holds {
+                std.sys.Stdio.eprintln("  ${c.what}: expected ${c.expected}, got ${c.actual}")
+                failed = true
+            }
+        }
+        report.scenarios.push(move s)
+        if setup.out is .Some(dir) { bench_save(report, dir)? }
+    }
+    if setup.out.is_none() { std.sys.Stdio.write_out(bench_markdown(report))? }
+    if failed { 1 } else { 0 }
+}
+
+pub fn benchmark.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto, std.tasks.PoolTasks } {
+        let setup = bench_args(std.os.args()) catch {
+            Fault { message, .. } => { std.sys.Stdio.eprintln(message); return 2 },
+        }
+        bench_run(setup) catch {
+            Fault { code, .. } => { std.sys.Stdio.eprintln("Benchmark failed ($code)"); return 1 },
+            _ => { std.sys.Stdio.eprintln("Benchmark I/O failed."); return 1 },
+        }
+    }
+}

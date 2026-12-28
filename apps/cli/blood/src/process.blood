@@ -1,0 +1,145 @@
+namespace vaultly
+
+priv const CAPTURE_BYTES: u64 = 5242880
+priv const SCRIPT_TIMEOUT: u64 = 300000
+
+priv struct RunResult {
+    stdout: str
+    stderr: str
+    code: i32
+    injected: Vec<str> = []
+    scrubbed: bool = false
+}
+
+priv fn output_tail(text: str, count: u64) -> str {
+    let s = text.trim()
+    let i = s.len()
+    let left = count
+    while i > 0 && left > 0 {
+        i -= 1
+        if (s.byte(i) & 192) != 128 { left -= 1 }
+    }
+    s[i..].clone()
+}
+
+priv fn failure_detail(r: RunResult) -> str {
+    let parts: Vec<str> = []
+    let err = output_tail(r.stderr, 2000)
+    let out = output_tail(r.stdout, 2000)
+    if !err.is_empty() { parts.push("stderr: $err") }
+    if !out.is_empty() { parts.push("stdout: $out") }
+    if parts.is_empty() { return "No output returned" }
+    std.text.join(parts, "\n")
+}
+
+priv fn command_failed(what: str, result: RunResult) -> Fault {
+    fault("command_failed", "$what failed with exit code ${result.code}: ${failure_detail(result)}")
+}
+
+priv fn check_cstring(command: str, value: [u8]) fails { Fault } {
+    if std.bytes.find_byte(value, 0, value.len, 0) != value.len { fail spawn_error(command, "nul byte found in provided data") }
+}
+
+priv fn push_argument(mut words: std.bytes.Bytes, command: str, arg: str) fails { Fault } {
+    check_cstring(command, arg)?
+    words.push_str(arg)
+    words.push_byte(0)
+}
+
+priv fn child_variable(mut env: std.bytes.Bytes, name: str, raw: [u8]) fails { Fault } {
+    if name.is_empty() || name.contains("=") { fail bad_request("invalid child environment name") }
+    check_cstring("environment", name)?
+    check_cstring("environment", raw)?
+    reserve_private(mut env, name.len() + raw.len + 2)
+    env.push_str(name)
+    env.push_byte('=')
+    env.push_bytes(raw)
+    env.push_byte(0)
+}
+
+priv fn script_shell() -> str needs { Desktop } {
+    if Desktop.host() != 3 { return "/bin/sh" }
+    fs_join(system_path(4, "") ?? "C:\\Windows\\System32", "cmd.exe")
+}
+
+priv fn base_environment(mut env: std.bytes.Bytes, remote: Providers, program: str) needs { Desktop } fails { Fault } {
+    let dirs = child_dirs(remote, program)
+    let separator = path_separator()
+    let unsafe = false
+    for path in dirs { if path.contains(separator) { unsafe = true } }
+    let path = if unsafe { "/usr/bin:/bin" } else { std.text.join(dirs, separator) }
+    child_variable(mut env, "PATH", path)?
+    if Desktop.host() != 3 { return }
+    child_variable(mut env, "OS", "Windows_NT")?
+    child_variable(mut env, "PATHEXT", ".COM;.EXE;.BAT;.CMD")?
+    child_variable(mut env, "NoDefaultCurrentDirectoryInExePath", "1")?
+    child_variable(mut env, "ComSpec", script_shell())?
+    if system_path(5, "") is .Some(windows) {
+        if windows.len() > 2 && windows.byte(1) == ':' { child_variable(mut env, "SystemDrive", windows[..2])? }
+        child_variable(mut env, "SystemRoot", windows)?
+        child_variable(mut env, "windir", windows)?
+    }
+    if system_path(1, "") is .Some(home) { child_variable(mut env, "USERPROFILE", home)? }
+    if system_path(6, "") is .Some(roaming) { child_variable(mut env, "APPDATA", roaming)? }
+    if system_path(7, "") is .Some(local) {
+        child_variable(mut env, "TEMP", fs_join(local, "Temp"))?
+        child_variable(mut env, "TMP", fs_join(local, "Temp"))?
+        child_variable(mut env, "LOCALAPPDATA", local)?
+    }
+}
+
+priv fn captured_output(set: PatternSet, raw: [u8], flags: u64, mut scrubbed: bool) -> str {
+    let text = scrub_output(set, raw)
+    if !std.bytes.eq(raw, text) { scrubbed = true }
+    if (flags & 1) != 0 { text.push("\n...(output truncated at 5MB)") }
+    if (flags & 2) != 0 { text.push("\n...(output incomplete: a descendant still holds the pipe)") }
+    text
+}
+
+priv fn launch(remote: Providers, chain: Vec<Program>, args: Vec<str>, variables: [u8], cwd: str,
+               input: [u8], timeout: u64, set: PatternSet) -> RunResult needs { std.sys.Fs, Desktop } fails { Fault } {
+    if chain.is_empty() { fail spawn_error("child", "missing executable") }
+    let program = chain[0]
+    if remote.demo is .Some(site) {
+        if site.scenario.is_some() && program.name == "gh" {
+            if args.len() < 5 || args[0] != "secret" || args[1] != "set" || input.len == 0 { fail bad_request("Unexpected benchmark invocation.") }
+            fixture_event(site.root, "github")?
+            return RunResult { stdout: "", stderr: "", code: 0 }
+        }
+        return demo_program(program.name, args)?
+    }
+    let words = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut words)
+    if Desktop.host() == 3 && chain.len() > 1 {
+        push_argument(mut words, program.name, chain[1].path)?
+    }
+    push_argument(mut words, program.name, program.path)?
+    for a in args { push_argument(mut words, program.name, a)? }
+    check_cstring(program.name, cwd)?
+    let env = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut env)
+    base_environment(mut env, remote, program.path)?
+    reserve_private(mut env, variables.len)
+    env.push_bytes(variables)
+    let out = std.bytes.Bytes.with_capacity(CAPTURE_BYTES)
+    defer std.bytes.Bytes.zeroize(mut out)
+    let err = std.bytes.Bytes.with_capacity(CAPTURE_BYTES)
+    defer std.bytes.Bytes.zeroize(mut err)
+    out.resize(CAPTURE_BYTES, 0)
+    err.resize(CAPTURE_BYTES, 0)
+    let stats: [u64; 5] = [0; 5]
+    let code = Desktop.launch(words.view_of(), env.view_of(), cwd, input, timeout,
+                              mut out.slice_mut(0, CAPTURE_BYTES), mut err.slice_mut(0, CAPTURE_BYTES), mut stats)
+    if code < 0 {
+        let detail = match code {
+            -2 => "No such file or directory", -8 => "Exec format error", -13 => "Permission denied",
+            -32 => "Broken pipe", _ => "Could not execute program",
+        }
+        fail spawn_error(program.name, "$detail (os error ${-code})")
+    }
+    let scrubbed = false
+    let stdout = captured_output(set, out.view_of()[..stats[0]], stats[2], mut scrubbed)
+    let stderr = captured_output(set, err.view_of()[..stats[1]], stats[3], mut scrubbed)
+    if stats[4] != 0 { stderr.push("\n⏱ Command timed out after ${timeout / 1000}s and was killed.\n") }
+    RunResult { stdout, stderr, code, scrubbed }
+}

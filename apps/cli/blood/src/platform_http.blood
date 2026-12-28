@@ -1,0 +1,86 @@
+namespace vaultly
+
+priv const PLATFORM_RECEIPTS: str = "/v1/admin/receipts"
+
+priv struct PlatformResponse {
+    status: i32
+    data: std.json.Value = .Null
+}
+
+priv fn http_label(status: i32) -> str {
+    let why = match status {
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 413 => "Payload Too Large",
+        429 => "Too Many Requests", 500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", _ => return "$status",
+    }
+    "$status $why"
+}
+
+priv fn platform_refusal(base: str, route: str, status: i32) -> Fault {
+    let http = http_label(status)
+    let login = "VAULTLY_HUMAN_MODE=1 vaultly platform login --url $base"
+    if status < 1 { return fault("cli", "Platform unreachable: error sending request for url ($base$route)") }
+    if route == "/v1/me" { return fault("cli", "Platform rejected the token (HTTP $http).") }
+    if route == "/v1/status" { return fault("cli", "Platform authentication or status check failed (HTTP $http).") }
+    let message = match status {
+        401 => "The Platform does not accept the saved token. Sign in again: $login",
+        403 => "The saved token is a viewer token. This needs the admin token (PLATFORM_ADMIN_TOKEN): $login",
+        404 => "This Platform is older than this version of Vaultly and does not take activity. Update it first.",
+        _ => "The Platform answered HTTP $http.",
+    }
+    fault("cli", message)
+}
+
+priv fn platform_request(base: str, token: [u8], route: str, body: str = "") -> PlatformResponse
+    needs { Desktop } fails { Fault } {
+    if platform_url(base)? != base || (!route.starts_with("/v1/admin/events?limit=1000&after=") &&
+       !has_name(["/v1/me", "/v1/status", PLATFORM_RECEIPTS], route)) {
+        fail bad_request("Invalid Platform request.")
+    }
+    validate_platform_token(token)?
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    header(mut headers, "Authorization: Bearer ", token)?
+    let method = if route == PLATFORM_RECEIPTS { Method.Post } else { Method.Get }
+    if method == .Post { json_header(mut headers)? }
+    let local: i32 = if base.starts_with("http://") { 1 } else { 0 }
+    let .Some(buffer) = Desktop.send(method_id(method), "$base$route", headers.view_of(), body, local, 5) else {
+        fail platform_refusal(base, route, 0)
+    }
+    defer close_http(move buffer)
+    let status = Desktop.response_status(buffer)
+    if !success_status(status) { fail platform_refusal(base, route, status) }
+    if route == "/v1/me" { return PlatformResponse { status } }
+    let problem = if route == "/v1/status" { "Platform returned invalid JSON." } else { "The Platform's answer could not be read." }
+    let n = Desktop.response_size(buffer)
+    let data = std.bytes.Bytes.with_capacity(n)
+    defer std.bytes.Bytes.zeroize(mut data)
+    data.resize(n, 0)
+    if Desktop.read_response(buffer, mut data.slice_mut(0, n)) != 1 { fail fault("cli", problem) }
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    absorb(mut set, token)
+    if set.failed { fail fault("redaction_unavailable", "Platform response withheld.") }
+    let parsed = std.json.Value.parse_bytes(data.view_of()) catch { _ => fail fault("cli", problem) }
+    let protected = scrub_data(set, parsed)
+    // Object keys as well as values can be controlled by the remote service.
+    let encoded = protected.encode()
+    if scrub_output(set, encoded) != encoded { fail fault("redaction_unavailable", "Platform response withheld.") }
+    PlatformResponse { status, data: protected }
+}
+
+priv fn platform_exchange(mut e: Engine, base: str, token: [u8], route: str, body: str = "") -> PlatformResponse
+    needs { std.sys.Fs, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    check_kill(mut e)?
+    let _ = require_store(mut e)?
+    pause_transaction(mut e)?
+    let result = platform_request(base, token, route, body) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+    }
+    resume_transaction(mut e)?
+    check_kill(mut e)?
+    let _ = require_store(mut e)?
+    result
+}

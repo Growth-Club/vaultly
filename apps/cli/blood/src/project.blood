@@ -1,0 +1,190 @@
+namespace vaultly
+
+priv const MANIFEST: str = "vaultly.json"
+priv const MANIFEST_MAX: u64 = 262144
+
+@derive(std.Json)
+priv struct ProjectEnv {
+    vault: str
+    @std.Json(omit_empty)
+    required: Vec<str> = []
+    @std.Json(omit_empty)
+    targets: Vec<str> = []
+}
+
+priv struct Environment {
+    name: str
+    details: ProjectEnv
+}
+
+priv struct Manifest {
+    project: str
+    required: Vec<str> = []
+    environments: Vec<Environment> = []
+}
+
+priv fn unique_names(names: Vec<str>) -> Vec<str> {
+    let seen = std.Set.new<str>()
+    let out: Vec<str> = []
+    for name in names { if seen.insert(name.clone()) { out.push(name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn invalid_manifest(why: str) -> Fault { bad_request("$MANIFEST is not a valid manifest: $why") }
+
+priv fn project_name(what: str, value: str, signs: str) fails { Fault } {
+    if !ascii_name(value, 128, signs) {
+        fail invalid_manifest("a $what may hold only ASCII letters, digits and \"${signs}\", at most 128")
+    }
+}
+
+priv fn validate_project(m: Manifest) fails { Fault } {
+    project_name("project name", m.project, "-_. ")?
+    if m.environments.is_empty() { fail invalid_manifest("it names no environment") }
+    let count = m.required.len()
+    for env in m.environments {
+        project_name("environment name", env.name, "-_.")?
+        project_name("vault name", env.details.vault, "-_")?
+        for target in env.details.targets { project_name("target id", target, "-_.:")? }
+        count += 1 + env.details.required.len() + env.details.targets.len()
+    }
+    for key in m.required { project_name("credential name", key, "-_.")? }
+    for env in m.environments {
+        for key in env.details.required { project_name("credential name", key, "-_.")? }
+    }
+    if count > 1000 { fail invalid_manifest("it holds more than 1000 names") }
+}
+
+priv fn parse_project(text: str) -> Manifest fails { Fault } {
+    let error = invalid_manifest("expected a project name, required credential names and environments")
+    if !wire.valid_unicode(text) { fail error }
+    let v = std.json.Value.parse(text) catch { _ => fail error }
+    if !fields_valid(v, ["project", "required", "environments"]) { fail error }
+    let .Some(name) = get_text(v, "project") else { fail error }
+    let m = Manifest { project: name }
+    if v.get_view("required") is .Some(keys) {
+        m.required = to_strings(keys) catch { Invalid {} => fail error }
+    }
+    let envs = v.get("environments") ?? .Null
+    if !envs.is_object() { fail error }
+    let seen = std.Set.new<str>()
+    for env in keys_of(envs) {
+        let obj = envs.get(env) ?? .Null
+        if !seen.insert(env.clone()) || !fields_valid(obj, ["vault", "required", "targets"]) { fail error }
+        let details = std.json.decode<ProjectEnv>(obj.encode()) catch { std.json.Bad { .. } => fail error }
+        m.environments.push(Environment { name: env.clone(), details })
+    }
+    validate_project(m)?
+    m
+}
+
+priv fn project_json(m: Manifest) -> std.json.Value {
+    let v = std.json.object()
+    v.push("project", jstr(m.project))
+    if !m.required.is_empty() { v.push("required", strings(m.required)) }
+    let envs = std.json.object()
+    for env in m.environments { envs.push(env.name, std.json.Value.parse(std.json.encode(env.details)) ?? .Null) }
+    v.push("environments", envs.finish())
+    v.finish()
+}
+
+// A parent manifest applies only when it belongs to the same repository.
+priv fn locate_manifest(start: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = start.clone()
+    let candidate: Option<str> = .None
+    loop {
+        if candidate.is_none() {
+            let file = fs_join(dir, MANIFEST)
+            if (try std.sys.Fs.lstat(file)).is_ok() {
+                if dir == start { return .Some(file) }
+                candidate = .Some(file)
+            }
+        }
+        if std.sys.Fs.exists(fs_join(dir, ".git")) ?? false { return candidate }
+        let next = fs_parent(dir) catch { std.NotFound {} => return .None }
+        if next == dir || next.is_empty() { return .None }
+        dir = next
+    }
+}
+
+priv fn load_project(file: str) -> Manifest needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let stat = std.sys.Fs.lstat(file)?
+    if stat.kind != .File { fail invalid_manifest("it is not a regular file") }
+    if stat.len > MANIFEST_MAX { fail invalid_manifest("it is too large") }
+    parse_project(read_text(file, MANIFEST_MAX)?)?
+}
+
+priv fn project_manifest(start: str) -> Manifest needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let .Some(file) = locate_manifest(start) else {
+        fail bad_request("this repository has no $MANIFEST; create one with `vaultly project init`")
+    }
+    load_project(file)?
+}
+
+priv fn project_environment(m: Manifest, name: str) -> Environment fails { Fault } {
+    let known: Vec<str> = []
+    for env in m.environments {
+        if env.name == name { return env.clone() }
+        known.push(env.name.clone())
+    }
+    let choices = std.text.join(known, ", ")
+    fail bad_request("$MANIFEST has no environment ${printable(name)}; it has: $choices")
+}
+
+priv fn target_environment(m: Manifest, target: str, vault: str) -> Option<Environment> {
+    let matches: Vec<Environment> = []
+    for env in m.environments {
+        if env.details.vault != vault { continue }
+        if has_name(env.details.targets, target) { return .Some(env.clone()) }
+        matches.push(env.clone())
+    }
+    if matches.len() == 1 { return .Some(matches[0].clone()) }
+    .None
+}
+
+priv fn required_names(m: Manifest, env: Environment) -> Vec<str> {
+    let keys = m.required.clone()
+    for name in env.details.required { keys.push(name.clone()) }
+    unique_names(keys)
+}
+
+priv fn shared_vaults(m: Manifest) -> Vec<str> {
+    let vaults: Vec<str> = []
+    for env in m.environments { vaults.push(env.details.vault.clone()) }
+    let notes: Vec<str> = []
+    for vault in unique_names(vaults) {
+        let names: Vec<str> = []
+        for env in m.environments { if env.details.vault == vault { names.push(env.name.clone()) } }
+        if names.len() < 2 { continue }
+        let list = std.text.join(names, ", ")
+        notes.push("$list share the vault '$vault', so whoever may use one may use the others; give each its own vault")
+    }
+    notes
+}
+
+priv fn example_names(dir: str) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    for file in [".env.example", ".env.sample", ".env.template"] {
+        let path = fs_join(dir, file)
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if info.kind != .File || info.len > MANIFEST_MAX { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, MANIFEST_MAX) catch { std.sys.IoError { .. } => continue }
+        defer std.bytes.Bytes.zeroize(mut data)
+        let src = data.view_of()
+        if !std.bytes.is_valid_utf8_range(src, 0, src.len) { continue }
+        let keys: Vec<str> = []
+        let i: u64 = 0
+        while i < src.len {
+            let end = std.bytes.find_byte(src, i, src.len, 10)
+            let equals = std.bytes.find_byte(src, i, end, 61)
+            let label = src[i..equals]
+            i = end + 1
+            if equals == end { continue }
+            let name = (std.text.from_utf8_slice(label) ?? "").trim()
+            if name.starts_with("export ") { name = name[7..].trim().clone() }
+            if ascii_name(name, MANIFEST_MAX, "_") { keys.push(name.clone()) }
+        }
+        return .Some((file.clone(), unique_names(keys)))
+    }
+    .None
+}

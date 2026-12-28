@@ -1,106 +1,85 @@
 # Architecture
 
-The Rust workspace in `rust/`: one binary, `vaultly`, that is a CLI, a terminal
-interface and an MCP server over the same engine.
+The [Blood CLI package](blood/package.blood) builds the published program's
+entry point, `vaultly.main`. It dispatches commands, the Unix terminal
+interface and the MCP server. A private test build also exposes the server
+as `mcp.main` so that the two entry points can be compared directly.
 
-```mermaid
-flowchart LR
-    agent["MCP client<br/>(agent)"] -- "JSON-RPC over stdio" --> mcp["vaultly-mcp"]
-    owner["Owner at a terminal"] --> cli["vaultly: CLI and TUI"]
-    cliagent["Agent in a shell"] --> cli
-    mcp --> engine["vaultly-core: engine"]
-    cli --> engine
-    engine --> policy["Policy, approvals"]
-    engine --> store["Encrypted store"]
-    engine --> audit["Audit log, receipts"]
-    engine -- "credential" --> provider["Cloudflare, Vercel"]
-    engine -- "scoped credential" --> child["npm run deploy, gh"]
+```text
+CLI and terminal ──┐
+                   ├── caller, session and authorization ── operation ── receipt
+MCP over stdio ────┘                  │                        │
+                            encrypted store and audit      providers
 ```
 
-## Crates and modules
+## Packages and modules
 
-| Crate | Module | Job |
-|---|---|---|
-| `vaultly-core` | `engine` | Every operation: checks the caller, decrypts, acts, audits |
-| | `engine/operations` | One id, one authorization and one receipt for each consequential operation; the approval workflow |
-| | `engine/handover` | Deploys a build that another OS user made, for the broker |
-| | `engine/preflight`, `engine/pages`, `engine/health`, `engine/project` | Preflight, Pages publishing, credential health, `vaultly.json` |
-| | `capability` | The contract of every agent tool. `tools/list`, `vaultly capabilities` and the documentation tables come from it |
-| | `policy`, `approval`, `review` | Grants and deny rules, one-time approvals, `policy validate` |
-| | `vault`, `crypto` | Files, locks, history, trash, backup, rekey; AES-256-GCM and key derivation |
-| | `deploy`, `exec_pins` | Deployment targets, Wrangler configs, maintenance scripts, pinned programs |
-| | `receipt` | What an operation did, in metadata only |
-| | `scrubber`, `output_guard` | Remove stored values from subprocess and CLI output |
-| | `pattern_index` | Finds any of many stored values in one pass over a text |
-| | `keychain`, `keychain_linux`, `keychain_windows`, `master_password` | macOS Keychain, Linux Secret Service, Windows Credential Manager, the unlock password |
-| | `platform` | What differs between Unix and Windows: private files, locks, children, trusted programs, the terminal |
-| | `sandbox`, `test_support` | A fictional project and a loopback provider for the demo, tests and benchmarks |
-| `vaultly` | `main` | The commands |
-| | `access`, `reports`, `projects`, `clients`, `demo` | Agents and approvals, read-only reports, manifests, client setup, `vaultly demo` |
-| | `tui` | The interactive terminal, not on Windows |
-| | `docs` (tests only) | Compares the documentation with the code |
-| `vaultly-mcp` | `lib` | JSON-RPC, protocol versions, sessions |
-| | `tools` | One function for each tool |
-| | `redact` | The last check of every answer |
-| | `broker`, `handover` | Experimental, not on Windows: serves agents that run as other OS users, and takes their finished builds |
-| `vaultly-bench` | | Ten scenarios with made-up data. Never released |
+All paths in the following table start at [blood/src](blood/src).
 
-There is no HTTP server. The optional team service is a separate program in
-[`apps/platform`](../platform/README.md).
+| Area | Main files |
+|---|---|
+| Command grammar, parsing and dispatch | `cli_data.blood`, `cli_options.blood`, `main.blood` |
+| Interactive terminal | `tui_session.blood`, `tui_input.blood`, `tui_terminal.blood` |
+| JSON-RPC, sessions and tools | `server.blood`, `rpc_tools.blood`, `contract.blood` |
+| Caller identity and permissions | `load_policy.blood`, `session.blood`, `gate.blood`, `policy.blood` |
+| Approvals, audit entries and receipts | `approvals.blood`, `audit.blood`, `receipt.blood` |
+| Encrypted files and recovery | `private_files.blood`, `storage.blood`, `restore.blood` |
+| Scope of decrypted data and response checks | `material.blood`, `redactor.blood`, `scrubber.blood` |
+| Deployment and scripts | `adoption.blood`, `preflight.blood`, `deploy.blood`, `target_exec.blood` |
+| Approval web service and experimental Unix broker | `phone_http.blood`, `broker_server.blood` |
+| Offline measurements | `bench_main.blood` |
+
+The [phone UI](phone) and [wire package](../../packages/wire) are shared
+workspace members. [C adapters](blood/package.blood) handle operating-system
+services, authenticated file encryption, passkey verification, HTTP transport,
+YAML parsing and compression. The [Platform](../platform/README.md) runs
+as a separate optional service.
 
 ## What happens in a call
 
-1. `vaultly-mcp` reads one JSON-RPC message, checks the arguments against the
-   tool's schema and refuses unknown ones.
-2. The tool function calls the engine with a `CallerContext`: the agent's
-   identity, set by the owner when the server started.
-3. The engine asks the policy: blocked, denied, granted, or approved for exactly
-   this operation. Each call also counts against the agent's rate limit.
-4. A consequential operation gets an id. Its audit entry is written first; when
-   that fails, nothing runs.
-5. The engine decrypts what it needs, uses it and drops it.
-6. The outcome becomes a receipt in the audit log, and the structured result.
-7. `redact` checks the finished answer for stored values. When it cannot read a
-   vault to compare with, it withholds the answer.
-
-The CLI without owner mode does the same as the identity `cli-agent`. In owner
-mode the caller is the owner and the policy does not apply.
+1. The MCP server parses one JSON-RPC message and validates the arguments.
+2. The server passes the configured identity to the shared engine. The
+   command line uses `cli-agent` for agent operations.
+3. The engine checks the rate limit, policy, target and any approval for
+   the requested operation.
+4. Before a consequential action it records the operation and intent.
+   If the record cannot be written, the action stops.
+5. The operation uses only the material it needs. The engine records the
+   outcome and returns a structured result.
+6. The redactor checks the response for stored values. If it cannot
+   complete the check, the server withholds the answer.
 
 ## Rules the code keeps
 
-- **One registry.** A tool exists only if `capability.rs` describes it. Tests
-  call every tool and compare permission, audit events and output with its
-  entry.
-- **Authorization in the engine.** Front ends never decide. A new front end gets
-  the same answers.
-- **Fail closed.** An unreadable policy, a bad seal, an audit log that cannot be
-  written or a vault that cannot be checked means refusal.
-- **Audit before change.** The intent is recorded before the change and the
-  outcome after it.
-- **Values stay in `Zeroizing` buffers** and are never part of an error, a log
-  entry or a `Debug` output.
-- **Approvals describe the operation.** The engine builds the scope again from
-  the real request and the target's current state, and compares. Changing
-  anything that matters makes it a different operation.
+- The [contract](blood/src/contract.blood) names each tool, its schema,
+  permission and effects. Generated data is checked against the pinned
+  reference before release.
+- The shared engine enforces authorization for both front ends. It refuses
+  an unreadable policy, an invalid seal or an unverifiable store.
+- Approvals bind the operation to its arguments and current target state.
+  The engine reconstructs the scope before accepting an approval.
+- [Session keys](blood/src/session.blood) and [operation data](blood/src/material.blood)
+  use `std.crypto.Secret`. Cleanup consumes the buffers and wipes them.
+  Logs and responses must never contain credential values.
 
 ## Storage
 
-Files and settings are described in [docs/config.md](docs/config.md). In short:
-one encrypted file for each vault, written atomically under a file lock; store
-format 4 binds each file's name, label and generation to its content; a seal
+Files and settings are described in [docs/config.md](docs/config.md). Each vault
+has one encrypted file written atomically under a file lock. Store format 4
+binds the file name, label and generation to its content. A seal
 over the whole set detects files that were rolled back. The policy, approvals,
 program pins and audit head are authenticated with keys derived from the vault
 key, so only someone with the master password can write them.
 
 ## Deployment
 
-A `DeploymentTarget` names one project in one account, with the digests of its
+A [target](blood/src/targets.blood) names one project in one account, with the digests of its
 Wrangler config and package files. For **Pages**, Vaultly runs the build without
 credentials, scans the output, uploads it and polls the deployment. For
 **Workers** it runs the repository's `npm run deploy` with the target's scoped
 credentials, then compares the live Worker with the config.
 [docs/cloudflare.md](docs/cloudflare.md) has the details. A **Netlify** site is
-handled like Pages, by `engine/netlify.rs` ([docs/netlify.md](docs/netlify.md)).
+handled like Pages, by [the Netlify publisher](blood/src/netlify_publish.blood) ([docs/netlify.md](docs/netlify.md)).
 
 ## Trust
 
@@ -109,34 +88,28 @@ Vaultly does not isolate programs of the same OS user from each other. The
 
 ## Tests
 
+From the repository root with the [build prerequisites](blood/README.md)
+installed and the package cache populated, run the fast workspace checks.
+
 ```bash
-cd rust
-cargo +stable test --locked --workspace                       # what a release build does
-cargo +stable test --locked -p vaultly --features test-hooks  # adds the command-line suites
+blood check --frozen
+blood lint --frozen
+blood test --frozen --release
 ```
 
-| Suite | Covers |
-|---|---|
-| Unit tests in `vaultly-core` | Storage, crypto, policy, approvals, deployment, providers (simulated) |
-| `vaultly-mcp/src/contract_tests.rs`, `tests/mcp_e2e.rs` | Every tool against its contract; the protocol through the real binary |
-| `vaultly/tests/agent_gate.rs` | Owner commands stay closed to agents in a release build |
-| `vaultly/tests/owner_terminal.rs` | Owner commands on a pseudo-terminal, with typed passwords |
-| `vaultly/tests/cli.rs`, `access.rs` | The commands, approvals and deployments, against a loopback provider |
-| `vaultly/tests/secret_boundary.rs` | Stored values stay out of every output |
-| `vaultly/tests/broker.rs` | The experimental broker |
-| `vaultly/src/docs.rs` | Tables, tool names, counts and commands in the documentation |
-
-No default test touches a real credential store, account or network.
-
-`vaultly-bench` compares the finished program with what it should do, in ten
-scenarios from the first use to the Platform, and measures time and size. The
-[results](../../docs/engineering/08-benchmark-results.md) say how to run it.
+The [release verifier](blood/release/verify.py) installs a private archive
+and runs the same cases against the installed CLI and the unmodified reference.
+Separate executables support provider, browser and broker simulations.
+The test suite uses temporary stores and loopback providers. The ten
+[benchmark scenarios](../../scripts/blood/benchmarks.py) exercise the finished
+programs with synthetic data. Neither the benchmark nor the simulators ship
+in the CLI archive.
 
 ## Releases
 
-`.github/workflows/release.yml` builds `x86_64-unknown-linux-gnu`,
-`aarch64-apple-darwin` and `x86_64-apple-darwin`, each with a SHA-256 file and a
-signed build-provenance attestation. There is no Windows or Linux ARM64 build.
-`scripts/build-linux-release.sh` builds the Linux binary in a Debian 12 container
-to keep the requirement at glibc 2.34; `package-release.sh` checks it.
-`Formula/vaultly.rb` is maintained by hand.
+The [native verification matrix](../../.github/workflows/blood-parity.yml)
+covers x86-64 and ARM64 Linux, Apple Silicon and Intel Mac. Published packages
+stay in place until [the exact source commit passes](../../docs/engineering/15-blood-port.md#release-evidence).
+The release job repeats the comparisons and checks the archive contents,
+checksums, tool catalog and CycloneDX inventories before publication.
+Windows has a separate experimental test build.

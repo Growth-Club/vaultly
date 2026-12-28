@@ -1,0 +1,71 @@
+namespace phone_ui
+
+priv fn field(value: std.json.Value, name: str) -> str {
+    let .Some(item) = value.get_view(name) else { return "" }
+    item.as_str() ?? ""
+}
+
+priv fn fact(mut nodes: Vec<Element>, parent: u64, label: str, value: str) {
+    if value.is_empty() { return }
+    nodes.push(Element { tag: "dt", parent, text: label.clone() })
+    nodes.push(Element { tag: "dd", parent, text: value.clone() })
+}
+
+priv fn request_card(r: std.json.Value) -> Vec<Element> {
+    let agent = field(r, "agent")
+    let vault = field(r, "vault")
+    let target = field(r, "target")
+    let operation = field(r, "operation")
+    let details = r.get("details") ?? .Null
+    let destination = field(details, "destination")
+    let subject = if !target.is_empty() { target } else if !destination.is_empty() { destination } else { vault }
+    let nodes: Vec<Element> = [
+        Element { tag: "section", style: "card" },
+        Element { tag: "h2", parent: 1, text: "$agent wants $operation on $subject" },
+        Element { tag: "h3", parent: 1, text: "What it does" },
+        Element { tag: "ul", parent: 1 },
+    ]
+    if (r.get("sideEffects") ?? .Null) is .List { items } {
+        for i in 0..items.len() {
+            nodes.push(Element { tag: "li", parent: 4, text: items.get(i).as_str() ?? "" })
+        }
+    }
+    let reason = field(r, "reason")
+    if !reason.is_empty() {
+        nodes.push(Element { tag: "h3", parent: 1, text: "The agent's reason (not checked)" })
+        nodes.push(Element { tag: "blockquote", parent: 1, text: reason.clone() })
+    }
+    nodes.push(Element { tag: "dl", parent: 1 })
+    let dl = nodes.len()
+    fact(mut nodes, dl, "Agent", agent)
+    fact(mut nodes, dl, "Vault", vault)
+    fact(mut nodes, dl, "Target", target)
+    if details is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            if !(v is .Null) && v.as_bool() != .Some(false) {
+                fact(mut nodes, dl, keys.get(i), v.as_str() ?? v.encode())
+            }
+        }
+    }
+    nodes.push(Element { tag: "dt", parent: dl, text: "Asked" })
+    nodes.push(Element { tag: "dd", parent: dl, date: field(r, "requestedAt") })
+    if field(r, "status") == "approved" {
+        nodes.push(Element { tag: "p", parent: 1, style: "until" })
+        let until = nodes.len()
+        nodes.push(Element { tag: "strong", parent: until, text: "Approved until ", date: field(r, "expiresAt") })
+        nodes.push(Element { tag: "button", parent: 1, style: "second", text: "Take back", action: "revoke" })
+    } else {
+        let id = "for-${field(r, "id")}"
+        nodes.push(Element { tag: "label", parent: 1, labelFor: id.clone(), text: "Allow this" })
+        nodes.push(Element { tag: "select", parent: 1, id })
+        let choice = nodes.len()
+        nodes.push(Element { tag: "option", parent: choice, text: "Once, within 60 minutes" })
+        for minutes in ["15", "60"] {
+            nodes.push(Element { tag: "option", parent: choice, text: "Any number of times for $minutes minutes", value: minutes.clone() })
+        }
+        nodes.push(Element { tag: "button", parent: 1, text: "Approve", action: "approve" })
+        nodes.push(Element { tag: "button", parent: 1, style: "second", text: "Deny", action: "deny" })
+    }
+    nodes
+}

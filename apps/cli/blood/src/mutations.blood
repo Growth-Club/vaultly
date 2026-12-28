@@ -1,0 +1,148 @@
+namespace vaultly
+
+priv fn missing_vault(vault: str) -> Fault {
+    fault("vault_not_found", "Vault '$vault' not found. Create it with: vaultly add $vault KEY")
+}
+
+priv fn missing_item(vault: str, name: str) -> Fault {
+    fault("secret_not_found", "Secret '$name' not found in vault '$vault'.")
+}
+
+priv fn validate_name(name: str) fails { Fault } {
+    if !key_name_ok(name) {
+        fail fault("invalid_key_name", "Secret key '$name' is invalid. Control characters are not allowed.")
+    }
+}
+
+priv fn entry_dates(vault: str, raw: [u8]) -> Dates fails { Fault } {
+    dates(std.json.Cursor.new(raw)) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+}
+
+priv fn entry_bytes(vault: str, raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    secret_at(std.json.Cursor.new(raw)) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+}
+
+priv fn entry_ranges(vault: str, src: [u8]) -> Vec<NamedChunk> fails { Fault } {
+    let ranges = index_object(src) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+    for entry in ranges { let _ = entry_dates(vault, src[entry.range.start..entry.range.end])? }
+    ranges
+}
+
+priv fn locate(ranges: Vec<NamedChunk>, name: str) -> Option<Chunk> {
+    for entry in ranges {
+        if entry.name == name { return .Some(entry.range) }
+    }
+    .None
+}
+
+priv fn amendment(vault: str, src: [u8], name: str, raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    amend_object(src, name, raw) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+}
+
+priv fn trap_date(created: str, trap: bool) -> str {
+    if !created.ends_with("Z") && !created.ends_with("z") { return created.clone() }
+    let suffix = if trap { "z" } else { "Z" }
+    "${created[..created.len() - 1]}$suffix"
+}
+
+priv fn remember(mut s: Store, key: [u8], vault: str, name: str, raw: [u8],
+                 dates: Dates, deleted: bool, now: std.time.Timestamp)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    // Normalize legacy scalar entries before retaining them in a sidecar.
+    let bytes = entry_bytes(vault, raw)?
+    defer std.crypto.Secret.wipe(move bytes)
+    let entry = make_entry(bytes.expose_bytes(), dates)?
+    defer std.crypto.Secret.wipe(move entry)
+    append_side(mut s, key, .History, vault, name, entry.expose_bytes(), dates.updated, now)?
+    if deleted {
+        let item = trash_item(name, entry.expose_bytes(), iso(now))
+        defer std.crypto.Secret.wipe(move item)
+        append_side(mut s, key, .Trash, vault, name, item.expose_bytes(), iso(now), now)?
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Change { Set, Rotate, Delete }
+
+priv struct Mutation {
+    change: Change = .Set
+    expiry: Option<str> = .None
+    carry: bool = false
+    trap: bool = false
+}
+
+priv struct Written {
+    changed: bool
+    expiry: Option<str> = .None
+}
+
+// Read and validate the whole original before publishing recovery records.
+// A failed history, trash or audit write must leave the original available.
+priv fn mutate(mut s: Store, key: [u8], vault: str, name: str, value: [u8],
+               request: Mutation, now: std.time.Timestamp) -> Written
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    validate_name(name)?
+    checked_value(value)?
+    let file = load_file(s, .Vault, vault)?
+    if request.change == .Rotate && file.is_none() { fail missing_vault(vault) }
+    let label: Option<str> = if file is .Some(f) { f.label.clone() } else { .None }
+    let data = if file is .Some(f) { open_file(s, .Vault, vault, key, f)? }
+               else { std.crypto.Secret.new(std.bytes.of_str("{}")) }
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let previous = locate(entry_ranges(vault, src)?, name)
+    if previous.is_none() {
+        if request.change == .Delete { return Written { changed: false } }
+        if request.change == .Rotate { fail missing_item(vault, name) }
+    }
+    let d = Dates { created: iso(now), updated: iso(now), expires: request.expiry.clone() }
+    let target = "$vault/$name"
+    if previous is .Some(range) {
+        let earlier = entry_dates(vault, src[range.start..range.end])?
+        d.created = earlier.created.clone()
+        if request.change == .Rotate && request.carry { d.expires = carried_expiry(target, earlier, now)? }
+    }
+    if request.trap { d.created = trap_date(d.created, true) }
+    let entry = if request.change == .Delete { std.crypto.Secret.new(Vec.new<u8>()) }
+                else { make_entry(value, d)? }
+    defer std.crypto.Secret.wipe(move entry)
+    let updated = amendment(vault, src, name, entry.expose_bytes())?
+    defer std.crypto.Secret.wipe(move updated)
+    if previous is .Some(range) {
+        let old = src[range.start..range.end]
+        remember(mut s, key, vault, name, old, entry_dates(vault, old)?, request.change == .Delete, now)?
+    }
+    let action = match request.change { .Delete => "DELETE", .Rotate => "ROTATE", .Set => "SET" }
+    audit_simple(s.root, action, target, now)?
+    save_entries(mut s, .Vault, vault, key, updated.expose_bytes(), label, now)?
+    Written { changed: true, expiry: d.expires }
+}
+
+priv fn delete_vault(mut s: Store, key: [u8], vault: str, now: std.time.Timestamp) -> bool
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if load_file(s, .Vault, vault)?.is_none() { return false }
+    let kinds: Vec<Kind> = [.Vault]
+    let purged = ""
+    for kind in [Kind.History, Kind.Trash] {
+        if load_file(s, kind, vault)?.is_some() {
+            kinds.push(kind)
+            if !purged.is_empty() { purged.push(",") }
+            purged.push(kind_name(kind))
+        }
+    }
+    audit_simple(s.root, "DELETE_VAULT", "$vault (sidecars purged: $purged)", now)?
+    for kind in kinds { let _ = remove_entries(mut s, kind, vault, key)? }
+    true
+}

@@ -1,0 +1,180 @@
+namespace vaultly
+
+priv const MAX_ASSET_BYTES: u64 = 26214400
+priv const MAX_ASSETS: u64 = 20000
+priv const MAX_BUILD_BYTES: u64 = 2147483648
+priv const MAX_EXPANDED: u64 = 67108864
+
+priv struct DeployFile {
+    relative: str
+    path: str
+    size: u64
+    hash: str = ""
+    sha1: str = ""
+}
+
+priv struct Upload {
+    files: Vec<DeployFile> = []
+    rules: Vec<DeployFile> = []
+    worker: Option<DeployFile> = .None
+    skipped: u64 = 0
+    size: u64 = 0
+}
+
+priv fn output_dir(t: Target) -> str needs { Desktop, std.sys.Fs } fails { Fault } {
+    let dir = canonical_path(t.project_dir)?
+    if !relative_output(std.path.host_flavor(), t.output_dir) { fail denied("deployment target output_dir must stay inside project_dir") }
+    let output = if Desktop.host() == 3 { t.output_dir.replace("\\", "/") } else { t.output_dir.clone() }
+    for part in std.text.split(output, "/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { fail denied("deployment target output_dir must stay inside project_dir") }
+        dir = fs_join(dir, part)
+        let info = std.sys.Fs.lstat(dir) catch {
+            _ => fail fault("io", "IO error: Build output directory '$dir': No such file or directory (os error 2)"),
+        }
+        if info.kind == .Symlink { fail denied("Build output directory component '$dir' is a symlink") }
+        if info.kind != .Dir { fail denied("Build output directory component '$dir' is not a directory") }
+    }
+    dir
+}
+
+priv fn source_map(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    name.ends_with(".map") || name.ends_with(".map.br") || name.ends_with(".map.gz")
+}
+
+priv fn never_publish(component: str) -> bool {
+    let name = std.text.ascii_lower_str(component)
+    has_name([".git", "node_modules", ".ds_store", ".env", ".dev.vars", ".npmrc"], name) ||
+        name.starts_with(".env.") || name.starts_with(".dev.vars.") || name.starts_with(".npmrc.")
+}
+
+priv fn ignored_asset(path: str, pages: bool) -> bool {
+    let parts = std.text.split(path, "/")
+    if pages {
+        if has_name(["_worker.js", "_headers", "_redirects", "_routes.json", "functions"], path) ||
+           path.starts_with("_worker.js/") || path.starts_with("functions/") { return true }
+        if !parts.is_empty() && std.text.ascii_lower_str(parts[0]) == ".wrangler" { return true }
+    }
+    for part in parts { if never_publish(part) { return true } }
+    false
+}
+
+priv fn extension(path: str) -> str {
+    let name = fs_name(path) ?? ""
+    let i = name.len()
+    while i > 1 {
+        if name.byte(i - 1) == '.' { return name[i..].clone() }
+        i -= 1
+    }
+    ""
+}
+
+priv fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    let n = std.enc.base64_encoded_len(data.len, .Standard)
+    let pos = out.len()
+    reserve_private(mut out, n)
+    out.resize(pos + n, 0)
+    let _ = std.enc.base64_encode_into(data, .Standard, mut out.slice_mut(pos, pos + n))
+}
+
+priv fn asset_hash(path: str, data: [u8]) -> str {
+    let ext = extension(path)
+    let input = std.bytes.Bytes.with_capacity(std.enc.base64_encoded_len(data.len, .Standard) + ext.len())
+    defer std.bytes.Bytes.zeroize(mut input)
+    push_base64(mut input, data)
+    input.push_str(ext)
+    let full = hex(std.hash.blake3(input.view_of()))
+    full[..32].clone()
+}
+
+priv fn asset_bytes(path: str) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind == .Symlink { fail denied("Build output contains unsupported symlink '$path'") }
+    if info.kind != .File { fail denied("Build output '$path' is not a regular file") }
+    if info.len > MAX_ASSET_BYTES { fail bad_request("File '$path' exceeds the 25 MiB file limit") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ASSET_BYTES)?
+    std.crypto.Secret.new(bytes.into_vec())
+}
+
+priv fn scanned_bytes(file: DeployFile) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let data = asset_bytes(file.path)?
+    errdefer std.crypto.Secret.wipe(move data)
+    if asset_hash(file.relative, data.expose_bytes()) != file.hash {
+        fail bad_request("'${file.relative}' changed during the deploy")
+    }
+    move data
+}
+
+priv fn optional_asset(dir: str, name: str) -> Option<DeployFile>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = fs_join(dir, name)
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        other => fail other,
+    }
+    if info.kind == .Symlink { fail denied("Build output contains unsupported symlink '$path'") }
+    if info.kind != .File { return .None }
+    let data = asset_bytes(path)?
+    defer std.crypto.Secret.wipe(move data)
+    .Some(DeployFile { relative: name.clone(), path, size: info.len, hash: asset_hash(name, data.expose_bytes()) })
+}
+
+priv fn collect_worker(dir: str) -> Option<DeployFile>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = fs_join(dir, "_worker.js")
+    let meta = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        other => fail other,
+    }
+    if meta.kind == .Symlink { fail denied("Build output contains unsupported symlink '$path'") }
+    if meta.kind == .Dir {
+        let bundle = optional_asset(dir, "worker.bundle.js")?
+        if bundle.is_none() {
+            fail bad_request("Pages output contains a _worker.js/ directory but no dist/worker.bundle.js. Add a build step that bundles the Nitro worker into a single ESM file.")
+        }
+        return bundle
+    }
+    if (try std.sys.Fs.lstat(fs_join(dir, "worker.bundle.js"))).is_ok() {
+        fail bad_request("Pages output contains both a _worker.js file and worker.bundle.js; remove one so the deployed worker is unambiguous")
+    }
+    optional_asset(dir, "_worker.js")?
+}
+
+priv fn collect_files(dir: str, pages: bool, bundle: bool, no_maps: bool, mut upload: Upload, hash: bool = true)
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind == .Symlink { fail denied("Build output directory must not be a symlink") }
+    let dirs: Vec<(str, str)> = [(dir.clone(), "")]
+    let cursor: u64 = 0
+    while cursor < dirs.len() {
+        let (current, prefix) = dirs[cursor].clone()
+        cursor += 1
+        for item in std.sys.Fs.list(current)? {
+            let path = fs_join(current, item.name)
+            let rel = "$prefix${item.name}"
+            let meta = std.sys.Fs.lstat(path)?
+            if meta.kind == .Symlink { fail denied("Build output contains unsupported symlink '$path'") }
+            if ignored_asset(rel, pages) { continue }
+            if meta.kind == .Dir { dirs.push((path, "$rel/")); continue }
+            if meta.kind != .File || (bundle && rel == "worker.bundle.js") { continue }
+            if no_maps && source_map(rel) { upload.skipped += 1; continue }
+            if upload.files.len() >= MAX_ASSETS { fail bad_request("The build output exceeds 20,000 files") }
+            upload.files.push(DeployFile { relative: rel, path, size: meta.len })
+        }
+    }
+    upload.files.sort_by { a, b => a.relative.cmp(b.relative) }
+    for file in upload.files {
+        if file.size > MAX_ASSET_BYTES { fail bad_request("File '${file.relative}' exceeds the 25 MiB file limit") }
+        upload.size += file.size
+        if upload.size > MAX_BUILD_BYTES { fail bad_request("The build output exceeds the 2 GiB total size Vaultly uploads") }
+    }
+    if !hash { return }
+    for i in 0..upload.files.len() {
+        let data = asset_bytes(upload.files[i].path)?
+        defer std.crypto.Secret.wipe(move data)
+        let digest = asset_hash(upload.files[i].relative, data.expose_bytes())
+        upload.files[i].hash = digest
+    }
+}

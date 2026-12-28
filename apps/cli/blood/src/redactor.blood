@@ -1,0 +1,199 @@
+namespace vaultly
+
+@derive(Eq)
+priv struct SnapshotFile {
+    path: str
+    stat: std.sys.Stat
+}
+
+priv linear struct Redactor {
+    files: Option<Vec<SnapshotFile>> = .None
+    known: PatternSet
+    unavailable: bool = false
+}
+
+priv fn redactor() -> Redactor { Redactor { known: patterns(.Mcp) } }
+
+priv fn close_redactor(move r: Redactor) {
+    let Redactor { known, .. } = r
+    clear_patterns(move known)
+}
+
+priv fn wipe_redactor(mut r: Redactor) {
+    clear_patterns(std.mem.replace(mut r.known, patterns(.Mcp)))
+    r.files = .None
+    r.unavailable = false
+}
+
+priv fn snapshot_files(root: str) -> Vec<SnapshotFile> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let config = config_path(root)
+    let out: Vec<SnapshotFile> = [SnapshotFile { path: config.clone(), stat: std.sys.Fs.lstat(config)? }]
+    for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+        for name in file_names(root, kind)? {
+            let path = kind_path(root, kind, name)?
+            out.push(SnapshotFile { path: path.clone(), stat: std.sys.Fs.lstat(path)? })
+        }
+    }
+    out
+}
+
+// Walk only value-bearing parts. Dates, names and deletion metadata are
+// public. Do not put the decrypted JSON document in an immutable DOM.
+priv fn collect_values(mut set: PatternSet, input: std.json.Cursor, depth: u64)
+    fails { Invalid, std.json.Bad } {
+    if depth > 64 { fail Invalid {} }
+    let cursor = input
+    match cursor.kind()? {
+        .Str => {
+            let data = decode_secret(cursor.as_str_raw()?)?
+            defer std.crypto.Secret.wipe(move data)
+            absorb(mut set, data.expose_bytes())
+        },
+        .Array => loop {
+            let .Some(item) = cursor.next_elem()? else { break }
+            collect_values(mut set, item, depth + 1)?
+        },
+        .Object => loop {
+            let .Some(item) = cursor.next_field()? else { break }
+            let field_name = item.key_str()?
+            if depth == 0 || field_name == "value" || field_name == "entry" {
+                collect_values(mut set, item.value, depth + 1)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn absorb_store(mut set: PatternSet, s: Store, key: [u8], password: [u8])
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let seen = std.Set.new<str>()
+    for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+        for name in file_names(s.root, kind)? {
+            let raw = read_entries(s, kind, name, key)?
+            defer std.crypto.Secret.wipe(move raw)
+            collect_values(mut set, std.json.Cursor.new(raw.expose_bytes()), 0) catch {
+                _ => fail corrupt_file(name)
+            }
+            let _ = seen.insert(record_name(kind, name))
+        }
+    }
+    for entry in s.records {
+        if !entry.deleted && !seen.contains(entry.path) { fail integrity("${entry.path} is missing") }
+    }
+    if password.len > 0 { absorb(mut set, password) }
+    if set.failed { fail fault("redaction_unavailable", "Could not compile credential patterns.") }
+}
+
+priv fn refresh_snapshot(mut r: Redactor, mut e: Engine)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let files = snapshot_files(e.root)?
+    if !r.unavailable {
+        if r.files is .Some(prior) { if prior == files { return } }
+    }
+    let s = require_store(mut e)?
+    absorb_store(mut r.known, s, session_key(e.session), e.session.password.expose_bytes())?
+    if files != snapshot_files(e.root)? { fail fault("redaction_unavailable", "The store changed during the redaction check.") }
+    r.files = .Some(files)
+    r.unavailable = false
+}
+
+priv fn refresh_redactor(mut r: Redactor, mut e: Engine, now: Now)
+    needs { std.sys.Fs, Crypto } {
+    if !e.session.unlocked || expire(mut e.session, now.tick) {
+        wipe_redactor(mut r)
+        return
+    }
+    refresh_snapshot(mut r, mut e) catch {
+        Fault { .. } | std.sys.IoError { .. } => { r.unavailable = true },
+    }
+}
+
+// Input echoes are indexed from the original request bytes. A client may
+// recognize its own arguments, including keys and nested JSON strings, but
+// gets no indication of whether they matched anything in the store.
+priv fn echo_string(mut out: PatternSet, raw: [u8], nested: bool, depth: u64, inner: u64)
+    fails { Invalid, std.json.Bad } {
+    if raw.len < 16 { return }
+    let data = decode_secret(raw)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let count: u64 = 0
+    for b in src { if (b & 192) != 128 { count += 1 } }
+    if count < 16 { return }
+    insert_pattern(mut out, src, ORIGINAL)
+    if nested && inner < 2 && wire.valid_unicode(src) {
+        let docs = std.json.Cursor.new(src)
+        let .Some(first) = docs.next_doc() ?? .None else { return }
+        if (docs.next_doc() catch { std.json.Bad { .. } => return }).is_some() { return }
+        if first.kind()? == .Object || first.kind()? == .Array {
+            collect_echoes(mut out, first, depth + 1, inner + 1)?
+        }
+    }
+}
+
+priv fn collect_echoes(mut out: PatternSet, input: std.json.Cursor, depth: u64, inner: u64)
+    fails { Invalid, std.json.Bad } {
+    if depth > 64 { return }
+    let cursor = input
+    match cursor.kind()? {
+        .Str => echo_string(mut out, cursor.as_str_raw()?, true, depth, inner)?,
+        .Array => loop {
+            let .Some(child) = cursor.next_elem()? else { break }
+            collect_echoes(mut out, child, depth + 1, inner)?
+        },
+        .Object => loop {
+            let .Some(item) = cursor.next_field()? else { break }
+            echo_string(mut out, item.key_raw, false, depth, inner)?
+            collect_echoes(mut out, item.value, depth + 1, inner)?
+        },
+        _ => (),
+    }
+}
+
+priv fn request_echoes(raw: [u8]) -> PatternSet {
+    let set = patterns(.Mcp)
+    collect_echoes(mut set, std.json.Cursor.new(raw), 0, 0) catch {
+        Invalid {} | std.json.Bad { .. } => { set.failed = true },
+    }
+    move set
+}
+
+priv fn withheld_result() -> std.json.Value {
+    let text = "✗ Response withheld: Vaultly could not read every vault to check this response for credentials (a vault file is unreadable, undecryptable or locked by another process). Retry shortly; if it persists, the owner should check the vault store."
+    jobject([("content", values_json([jobject([("type", jstr("text")), ("text", jstr(text))])])),
+             ("isError", jbool(true)), ("code", jstr("redaction_unavailable"))])
+}
+
+priv fn finalize_result(e: Engine, r: Redactor, tool: str, result: std.json.Value, echoes: PatternSet, now: Now)
+    -> std.json.Value needs { std.sys.Fs, std.os.Libc, Crypto } {
+    if r.unavailable || echoes.failed { return withheld_result() }
+    if r.files.is_none() || r.known.rows.is_empty() { return result.clone() }
+    let out = std.json.object()
+    let hits: u64 = 0
+    for key in keys_of(result) {
+        let value = result.get(key) ?? .Null
+        if key == "isError" || key == "code" { out.push(key, value); continue }
+        if key == "content" {
+            let items_out: Vec<std.json.Value> = []
+            if value is .List { items } {
+                for i in 0..items.len() {
+                    let entry = items.get(i)
+                    let obj = std.json.object()
+                    for k in keys_of(entry) {
+                        let v = entry.get(k) ?? .Null
+                        if k == "type" { obj.push(k, v) }
+                        else { obj.push(k, redact_value(r.known, echoes, v, mut hits)) }
+                    }
+                    items_out.push(obj.finish())
+                }
+            }
+            out.push(key, values_json(items_out))
+        } else { out.push(key, redact_value(r.known, echoes, value, mut hits)) }
+    }
+    if hits > 0 {
+        audit(e, "MCP_REDACT", "$hits credential occurrence(s) redacted from a $tool response", now.time) catch {
+            Fault { .. } | std.sys.IoError { .. } => return withheld_result(),
+        }
+    }
+    out.finish()
+}

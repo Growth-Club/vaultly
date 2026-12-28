@@ -1,0 +1,134 @@
+namespace vaultly
+
+priv fn bench_receipt(e: Engine) -> str needs { std.sys.Fs, Crypto } fails { std.sys.IoError } {
+    let log = receipt_log(e, .None, ReceiptFilter {}, 1)?
+    if !log.chainIntact { return "audit verification failed" }
+    if log.entries.is_empty() { return "none" }
+    let entry = log.entries[0]
+    let text = entry.state.clone()
+    if entry.receipt is .Some(r) {
+        if r.verification is .Some(result) { text.push(", $result") }
+        if r.retry is .Some(retry) { text.push(", retry $retry") }
+    }
+    text
+}
+
+priv fn bench_preflight(mut e: Engine, api: Target) -> Preflight
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    preflight(mut e, api, Repository {}, clock_now())?
+}
+
+priv fn bench_migrate(mut e: Engine, api: Target, confirm: Option<str>) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let _ = exec_target(mut e, api, "migrate:apply", confirm, clock_now()) catch { Fault { code, .. } => return code, _ => ? }
+    "ok"
+}
+
+// Stop the operation at the upload boundary, before the outer deploy handler
+// can persist a terminal receipt. The log reader must keep it as unknown.
+priv fn bench_cutoff(mut e: Engine, root: str) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.remote.demo.is_none() || e.root != fs_join(root, "store") { fail io_fault() }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let t = bench_target(e, "acme-web")?
+    let now = clock_now()
+    let scope = deploy_scope(mut e, t, Repository {}, now)?
+    let op = begin_operation(mut e, scope, false, now)?
+    let before = fixture_count(root, "deploy")
+    let _ = deploy_local(mut e, mut op, t, false, now) catch {
+        Fault { code, .. } => {
+            e.operation = .None
+            if fixture_count(root, "deploy") > before { return "interrupted" }
+            return code
+        },
+        _ => ?,
+    }
+    "finished"
+}
+
+priv fn bench_migrations(mut s: Scenario, mut e: Engine, mut site: DemoSite, actor: AgentPolicy)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let api = bench_target(e, "acme-api")?
+    let report = bench_preflight(mut e, api)?
+    if report.databases.is_empty() { fail fault("bench_preflight", "D1 database missing in test project.") }
+    expect(mut s, "Worker with a pending migration: pending", "0002_order_status.sql", std.text.join(report.databases[0].pending, " "))
+    expect(mut s, "Its readiness", "needs_attention", report.readiness)
+    expect(mut s, "Migrating without the confirm word", "invalid_request", bench_migrate(mut e, api, .None)?)
+    let result = bench_migrate(mut e, api, .Some("APPLY"))?
+    expect(mut s, "Migrating with it", "ok", result)
+    site.migrated = result == "ok"
+    bench_set(mut e, mut site, actor)?
+    let after = bench_preflight(mut e, api)?
+    if after.databases.is_empty() { fail fault("bench_preflight", "D1 database missing after migration.") }
+    expect(mut s, "Pending afterwards", "0", "${after.databases[0].pending.len()}")
+    expect(mut s, "Worker: deploy", "ok", bench_deploy(mut e, "acme-api", clock_now())?)
+    expect(mut s, "Its receipt", "succeeded, confirmed", bench_receipt(e)?)
+}
+
+priv fn bench_deployments() -> Scenario
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B06", title: "Deployments and their receipts",
+        fixture: "An agent deploys a Pages site and a Worker with D1 against the offline Cloudflare simulator. Provider behavior changes across success, refusal, loss of connection, failed build and incomplete status cases."
+    }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-deploy")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let now = clock_now()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let actor = bench_actor(["list", "read_keys", "cf_api", "deploy", "run"], now)
+    let site = bench_workspace(mut e, mut private, root, actor)?
+    let start = std.sys.Clock.now()
+    expect(mut s, "Pages: a normal deploy", "ok", bench_deploy(mut e, "acme-web", clock_now())?)
+    measure(mut s, "Pages deploy, without network and build time", bench_ms(start), "ms")
+    expect(mut s, "Its receipt", "succeeded, confirmed", bench_receipt(e)?)
+    bench_migrations(mut s, mut e, mut site, actor)?
+    bench_set(mut e, mut site, bench_actor(["list", "read_keys", "cf_api"], now))?
+    let count = fixture_count(root, "deploy")
+    let asked = bench_request(e, "acme-web", now)?
+    if bench_approve(mut e, asked, now)? != "ok" { fail fault("bench_deploy", "Cannot prepare a one-use approval.") }
+    let first = bench_deploy(mut e, "acme-web", clock_now())?
+    let second = bench_deploy(mut e, "acme-web", clock_now())?
+    expect(mut s, "The same call twice with a one-time approval", "ok policy_denied", "$first $second")
+    expect(mut s, "New deployments", "1", "${fixture_count(root, "deploy") - count}")
+    let cases: Vec<(str, FixtureBehavior, str, str)> = [
+        ("Cloudflare refuses the token", .RefuseToken, "cloudflare_error", "failed, retry safe"),
+        ("The upload is refused", .RefuseUpload, "cloudflare_error", "failed, retry check_first"),
+        ("The connection breaks during the upload", .DropUpload, "cloudflare_error", "failed, retry check_first"),
+        ("The build fails at Cloudflare", .BuildFailed, "cloudflare_error", "failed, retry check_first"),
+        ("Cloudflare is still building when Vaultly stops asking", .Pending, "ok", "submitted, pending, retry check_first"),
+        ("The status cannot be read after the upload", .NoStatus, "ok", "submitted, pending, retry check_first"),
+    ]
+    for row in cases {
+        let (what, mode, answer, receipt) = row
+        bench_set(mut e, mut site, actor, mode)?
+        expect(mut s, what, answer, bench_deploy(mut e, "acme-web", clock_now())?)
+        expect(mut s, "Its receipt", receipt, bench_receipt(e)?)
+    }
+    bench_set(mut e, mut site, actor, .HiddenWorker)?
+    expect(mut s, "Worker: Cloudflare does not show the result", "ok", bench_deploy(mut e, "acme-api", clock_now())?)
+    expect(mut s, "Its receipt", "unverified, partial, retry check_first", bench_receipt(e)?)
+    bench_set(mut e, mut site, actor, .DropUpload)?
+    expect(mut s, "A deploy that is cut off after the upload", "interrupted", bench_cutoff(mut e, root)?)
+    expect(mut s, "What the log says about it", "unknown", bench_receipt(e)?)
+    bench_set(mut e, mut site, actor)?
+    let before = fixture_count(root, "deploy")
+    remove_durable(fs_join(root, "project/web/wrangler.jsonc"))?
+    expect(mut s, "The Wrangler config is gone", "policy_denied", bench_deploy(mut e, "acme-web", clock_now())?)
+    expect(mut s, "Deployments", "0", "${fixture_count(root, "deploy") - before}")
+    bench_note(mut s, "The in-process provider skips polling delays. The interruption case stops after the provider receives the upload and before the caller writes a final receipt.")
+    s
+}

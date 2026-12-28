@@ -1,0 +1,86 @@
+namespace vaultly
+
+priv fn key_ready(milliseconds: i32) -> bool needs { std.os.Libc } fails { std.sys.IoError } {
+    let ready = std.os.term_poll(0, std.os.POLLIN, milliseconds)
+    if ready < 0 && ready != -std.os.EINTR { fail file_error("terminal") }
+    ready > 0
+}
+
+priv fn tui_byte() -> Option<u8> needs { Desktop } fails { std.sys.IoError } {
+    let b: [u8; 1] = [0]
+    let count = Desktop.input(mut b)
+    if count < 0 { fail file_error("terminal") }
+    if count == 1 { .Some(b[0]) } else { .None }
+}
+
+priv fn paste_text(raw: [u8]) -> str {
+    let text = ""
+    for c in std.text.from_utf8_lossy(raw).chars() {
+        if white(c) { text.push(" ") }
+        else if !tui_control(c) { std.text.push_scalar(mut text, c) }
+    }
+    text
+}
+
+priv fn paste_input() -> Stroke needs { Desktop } fails { std.sys.IoError } {
+    let delimiter = "\u{1b}[201~"
+    let buffer = std.bytes.Bytes.with_capacity(65542)
+    defer std.bytes.Bytes.zeroize(mut buffer)
+    let total: u64 = 0
+    let matched: u64 = 0
+    loop {
+        let .Some(b) = tui_byte()? else { return Stroke { key: .End } }
+        total += 1
+        if total <= 65542 { buffer.push_byte(b) }
+        if b == delimiter.byte(matched) { matched += 1 }
+        else { matched = if b == 27 { 1 } else { 0 } }
+        if matched != delimiter.len { continue }
+        if total > 65542 { return Stroke { key: .Other } }
+        return Stroke { key: .Paste, text: paste_text(buffer.view_of()[..total - delimiter.len]) }
+    }
+}
+
+priv fn escape_key() -> Stroke needs { std.os.Libc, Desktop } fails { std.sys.IoError } {
+    if !key_ready(40)? { return Stroke { key: .Cancel } }
+    let .Some(intro) = tui_byte()? else { return Stroke { key: .Cancel } }
+    if intro != 91 && intro != 79 { return Stroke { key: .Other } }
+    let arg: u64 = 0
+    while key_ready(40)? {
+        let .Some(b) = tui_byte()? else { break }
+        if b >= 48 && b <= 57 {
+            if arg < 1000000 { arg = arg * 10 + (b - 48).to_u64() }
+            continue
+        }
+        if b >= 32 && b <= 63 { continue }
+        if b == 126 && arg == 200 { return paste_input()? }
+        let key: TuiKey = match b {
+            65 => .Up, 66 => .Down, 67 => .Right, 68 => .Left, 72 => .Home, 70 => .Last,
+            126 => match arg { 3 => .Delete, 1 | 7 => .Home, 4 | 8 => .Last, _ => .Other },
+            _ => .Other,
+        }
+        return Stroke { key }
+    }
+    Stroke { key: .Other }
+}
+
+priv fn tui_key() -> Stroke needs { std.os.Libc, Desktop } fails { std.sys.IoError } {
+    let .Some(b) = tui_byte()? else { return Stroke { key: .End } }
+    if b == 27 { return escape_key()? }
+    if (b >= 32 && b <= 126) || (b >= 194 && b <= 244) {
+        let bytes: [u8; 4] = [0; 4]
+        bytes[0] = b
+        let length: u64 = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        for i in 1..length {
+            let .Some(next) = tui_byte()? else { return Stroke { key: .End } }
+            bytes[i] = next
+        }
+        let ch = std.text.from_utf8_slice(bytes[..length]) catch { std.Malformed { .. } => return Stroke { key: .Other } }
+        if tui_control(tui_char(ch, 0)) { return Stroke { key: .Other } }
+        return Stroke { key: .Char, text: ch.clone() }
+    }
+    let key: TuiKey = match b {
+        4 => .End, 3 => .Interrupt, 8 | 127 => .Backspace, 23 => .EraseWord, 21 => .EraseLeft,
+        11 => .EraseRight, 1 => .Home, 5 => .Last, 9 => .Tab, 10 | 13 => .Enter, _ => .Other,
+    }
+    Stroke { key }
+}

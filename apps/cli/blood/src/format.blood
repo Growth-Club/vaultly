@@ -1,0 +1,119 @@
+// Format compatibility with vaultly-core/src/crypto.rs. This module only
+// handles an individual file. A store must also authenticate the vault set.
+namespace vaultly
+
+// The adapter requires a threaded OpenSSL build. Every call owns its
+// contexts and writes to caller-provided buffers, including HMAC output.
+priv shareable extern service Crypto {
+    fn passkey_valid(point: [u8]) -> i32 = "vaultly_passkey_valid"
+    fn verify_passkey(point: [u8], data: [u8], signature: [u8]) -> i32 = "vaultly_verify_passkey"
+    fn mac(key: [u8], purpose: [u8], body: [u8], mut tag: [u8]) -> i32 = "vaultly_mac"
+    fn equal(a: [u8], b: [u8]) -> i32 = "vaultly_equal"
+    fn derive(password: [u8], salt: [u8], rounds: u32, mut key: [u8]) -> i32 = "vaultly_derive"
+    fn seal(key: [u8], aad: [u8], plain: [u8], mut wire: [u8]) -> i32 = "vaultly_seal"
+    fn open(key: [u8], aad: [u8], wire: [u8], mut plain: [u8]) -> i32 = "vaultly_open"
+}
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for b in data {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        s.push(digits[hi..hi + 1])
+        s.push(digits[lo..lo + 1])
+    }
+    s
+}
+
+priv fn nibble(c: u8) -> u8 fails { Invalid } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail Invalid {}
+}
+
+priv fn unhex(text: str) -> Vec<u8> fails { Invalid } {
+    if text.len() % 2 != 0 { fail Invalid {} }
+    let data = Vec.with_capacity<u8>(text.len() / 2)
+    for i in 0..(text.len() / 2) {
+        let hi = nibble(text.byte(2 * i))?
+        let lo = nibble(text.byte(2 * i + 1))?
+        data.push((hi << 4) | lo)
+    }
+    data
+}
+
+priv fn derive_key(password: [u8], salt: str, algorithm: str, rounds: u32)
+    -> std.crypto.Secret<[u8; 32]> needs { Crypto } fails { Invalid } {
+    if algorithm != "pbkdf2-sha256" || rounds < 600000 || rounds > 50000000 || salt.len() != 64 {
+        fail Invalid {}
+    }
+    let bytes = unhex(salt)?
+    let key: [u8; 32] = [0; 32]
+    if Crypto.derive(password, bytes, rounds, mut key) != 1 { fail Invalid {} }
+    std.crypto.Secret.from_mut(mut key)
+}
+
+@derive(std.Json)
+priv struct VaultFile {
+    version: u32
+    iv: str
+    authTag: str
+    data: str
+    updatedAt: str
+    @std.Json(omit_empty)
+    label: Option<str>
+    @std.Json(omit_empty)
+    generation: Option<u64>
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Vault, History, Trash }
+
+priv fn aad(file: VaultFile, kind: Kind, name: str, store_version: u32) -> str fails { Invalid } {
+    let domain = kind_name(kind)
+    if store_version > 4 { fail Invalid {} }
+    if file.version == 4 {
+        let .Some(gen) = file.generation else { fail Invalid {} }
+        let parts: Vec<str> = ["\"vaultly/v4\"", std.json.encode(domain), std.json.encode(name),
+                     std.json.encode(file.label), std.json.encode(file.updatedAt), std.json.encode(gen)]
+        let joined = std.text.join(parts, ",")
+        return "[$joined]"
+    }
+    if file.version == 3 && store_version < 4 { return "vaultly/v3/$domain/$name" }
+    if (file.version == 1 || file.version == 2) && store_version < 3 { return "" }
+    fail Invalid {}
+}
+
+priv fn encrypt_file(key: [u8], kind: Kind, name: str, label: Option<str>,
+                     updated: str, generation: u64, plain: [u8])
+    -> VaultFile needs { Crypto } fails { Invalid } {
+    let file = VaultFile { version: 4, iv: "", authTag: "", data: "", updatedAt: updated.clone(),
+                           label: label.clone(), generation: .Some(generation) }
+    let context = aad(file, kind, name, 4)?
+    if plain.len > 2147483647 { fail Invalid {} }
+    let n = plain.len + 32
+    let wire = Vec.filled<u8>(n, 0)
+    if Crypto.seal(key, context, plain, mut wire.items.slice_mut(0, n)) != 1 { fail Invalid {} }
+    file.iv = hex(wire.view_of()[0..16])
+    file.data = hex(wire.view_of()[16..n - 16])
+    file.authTag = hex(wire.view_of()[n - 16..])
+    file
+}
+
+priv fn decrypt_file(key: [u8], kind: Kind, name: str, store_version: u32, file: VaultFile)
+    -> std.crypto.Secret<Vec<u8>> needs { Crypto } fails { Invalid } {
+    let context = aad(file, kind, name, store_version)?
+    if file.iv.len() != 32 || file.authTag.len() != 32 || file.data.len() > 4294967294 {
+        fail Invalid {}
+    }
+    let wire = unhex("${file.iv}${file.data}${file.authTag}")?
+    let n = wire.len() - 32
+    let plain = Vec.filled<u8>(n, 0)
+    if Crypto.open(key, context, wire, mut plain.items.slice_mut(0, n)) != 1 { fail Invalid {} }
+    std.crypto.Secret.new(move plain)
+}

@@ -1,0 +1,244 @@
+namespace vaultly
+
+priv struct Decision {
+    allowed: bool
+    basis: str
+    reason: str
+    expiresAt: Option<str> = .None
+    ownerCommand: Option<str> = .None
+    approvalCanHelp: bool = false
+    only_missing: bool = false
+}
+
+priv fn missing_grant(basis: str) -> bool {
+    match basis {
+        "not_granted" | "vault_not_allowed" | "grant_expired" | "target_not_covered" | "no_sync_rule" => true,
+        _ => false,
+    }
+}
+
+priv fn refuse(basis: str, op: str, reason: str, command: Option<str>) -> Decision {
+    Decision { allowed: false, basis: basis.clone(), reason: reason.clone(), ownerCommand: command.clone(),
+               only_missing: missing_grant(basis), approvalCanHelp: missing_grant(basis) && approvable(op) }
+}
+
+priv fn owner_decision() -> Decision {
+    Decision { allowed: true, basis: "owner", reason: "The vault owner is not subject to agent policy." }
+}
+
+priv fn decision_error(d: Decision) -> Fault {
+    if d.reason.starts_with("🚫 ") { return fault("policy_denied", d.reason[5..].clone()) }
+    denied(d.reason)
+}
+
+priv fn denied_by(entry: AgentPolicy, vault: str, op: str) -> bool {
+    if assigned(entry.denied_ops, vault) is .Some(ops) { return covers(ops, op) }
+    false
+}
+
+priv fn veto(p: Policies, agent: str, op: str, vault: str) -> Option<Decision> {
+    if p.disabled is .Some(reason) { return .Some(refuse("agents_disabled", op, reason, .None)) }
+    for name in [agent.clone(), "*"] {
+        let .Some(i) = policy_index(p.entries, name) else { continue }
+        if p.entries[i].blocked {
+            let who = if name == "*" { "every agent" } else { "agent '$agent'" }
+            return .Some(refuse("blocked", op,
+                "🚫 Permission denied: the owner blocked $who. No operation is possible until the owner unblocks it.",
+                .Some("VAULTLY_HUMAN_MODE=1 vaultly agent unblock '$name'")))
+        }
+    }
+    if p.paused is .Some(reason) {
+        return .Some(refuse("paused", op, "🚫 Permission denied: $reason",
+            .Some("VAULTLY_HUMAN_MODE=1 vaultly agent unblock '$agent'")))
+    }
+    for name in [agent.clone(), "*"] {
+        let .Some(i) = policy_index(p.entries, name) else { continue }
+        let specified = denied_by(p.entries[i], vault, op)
+        if specified || denied_by(p.entries[i], "*", op) {
+            let scope = if specified { " --vault $vault" } else { "" }
+            return .Some(refuse("deny_rule", op,
+                "🚫 Permission denied: an owner deny rule (entry '$name') forbids agent '$agent' to perform '$op' on vault '$vault'. Grants and approvals do not override it.",
+                .Some("VAULTLY_HUMAN_MODE=1 vaultly policy deny '$name' --op $op$scope --remove")))
+        }
+    }
+    for layer in p.layers {
+        for name in [agent.clone(), "*"] {
+            let .Some(i) = policy_index(layer.entries, name) else { continue }
+            let entry = layer.entries[i]
+            if entry.blocked || denied_by(entry, vault, op) || denied_by(entry, "*", op) {
+                return .Some(refuse("deny_rule", op,
+                    "🚫 Permission denied: a deny rule in a narrowing policy layer forbids agent '$agent' to perform '$op' on vault '$vault'.", .None))
+            }
+        }
+    }
+    .None
+}
+
+priv fn role_denial(p: AgentPolicy, agent: str, op: str, vault: str) -> Option<str> {
+    let role: Option<str> = .None
+    for pair in p.vault_roles {
+        let (name, value) = pair
+        if name == vault { role = .Some(value.clone()); break }
+        if role.is_none() && std.text.ascii_lower_str(name) == std.text.ascii_lower_str(vault) { role = .Some(value.clone()) }
+    }
+    let .Some(name) = role else { return .None }
+    let .Some(ops) = assigned(p.roles, name) else {
+        return .Some("🚫 Agent '$agent' has role '$name' assigned to vault '$vault' but no such role is defined.")
+    }
+    if covers(ops, op) { return .None }
+    .Some("🚫 Permission denied: agent '$agent' role '$name' cannot perform '$op' on vault '$vault'. Allowed: ${describe_allowed(ops)}")
+}
+
+priv fn hint(kind: Layer, what: str, op: str, cmd: str) -> str {
+    match kind {
+        .Owner => if approvable(op) { " The owner can grant it with: $cmd" }
+                  else { " An approval cannot allow '$op'; the owner can grant it with: $cmd" },
+        .Environment => " The $what is narrowed by the VAULTLY_AGENT_POLICY file in this process's environment.",
+        .Unsigned => " The $what is limited by an unsealed agent-policy.json, which can only narrow the built-in default; the owner must run: VAULTLY_HUMAN_MODE=1 vaultly policy seal",
+    }
+}
+
+priv fn evaluate(p: AgentPolicy, kind: Layer, agent: str, op: str, vault: str, target: Option<str>,
+                 now: std.time.Timestamp) -> Decision {
+    let command = "VAULTLY_HUMAN_MODE=1 vaultly policy grant $agent --op $op --vault $vault"
+    if op == "provider_rotate" {
+        let named = target ?? "neon:<project>/<branch>/<role>"
+        command.push(" --target $named")
+    }
+    let named_only = kind == .Owner && op == "provider_rotate"
+    let role = role_denial(p, agent, op, vault)
+    let global = covers(p.ops, op)
+    let explicit = assigned(p.by_vault, vault)
+    let per_vault = if explicit is .Some(ops) { covers(ops, op) } else { false }
+    let basis = ""
+    let expiry: Option<str> = .None
+    if global && covers(p.vaults, vault) && !named_only { basis = "agent_grant" }
+    else if per_vault && !named_only { basis = "vault_grant" }
+    else {
+        let expired = ""
+        let other: Vec<str> = []
+        for grant in p.grants {
+            if grant.operation != op || grant.vault != vault { continue }
+            let about = grant.targets.is_empty() || (if target is .Some(t) { has_name(grant.targets, t) } else { false })
+            if active(grant, now) {
+                for t in grant.targets { other.push(t.clone()) }
+                if !about || (named_only && grant.targets.is_empty()) { continue }
+                if !basis.is_empty() {
+                    let .Some(current) = expiry else { continue }
+                    if grant.expires_at is .Some(end) { if end <= current { continue } }
+                }
+                basis = "scoped_grant"
+                expiry = grant.expires_at.clone()
+            } else if about {
+                if grant.expires_at is .Some(end) { if end > expired { expired = end.clone() } }
+            }
+        }
+        if basis.is_empty() {
+            let help = hint(kind, "operation", op, command)
+            let who = "🚫 Permission denied: agent '$agent'"
+            let reason = ""
+            if !expired.is_empty() {
+                basis = "grant_expired"
+                reason = "🚫 Permission denied: the grant that let agent '$agent' perform '$op' on vault '$vault' expired at $expired.$help"
+            } else if !other.is_empty() {
+                basis = "target_not_covered"
+                let extra = if target is .Some(t) { "; '$t' is not covered" } else { "" }
+                let names = std.text.join(other, ", ")
+                reason = "$who may perform '$op' on vault '$vault' only for: $names$extra.$help"
+            } else if named_only {
+                basis = "target_not_covered"
+                let named = if target is .Some(t) { "'$t'" } else { "one" }
+                reason = "$who may perform '$op' only for roles that a grant names, and none names $named on vault '$vault'.$help"
+            } else if !global {
+                basis = "not_granted"
+                let note = if explicit is .Some(ops) { " (plus on '$vault': ${describe_allowed(ops)})" } else { "" }
+                reason = "$who cannot perform '$op' on vault '$vault'. Allowed: ${describe_allowed(p.ops)}$note.$help"
+            } else {
+                basis = "vault_not_allowed"
+                let extra = hint(kind, "vault", op, command)
+                reason = "$who cannot access vault '$vault'. Allowed: ${describe_allowed(p.vaults)}.$extra"
+            }
+            if kind == .Environment { return refuse("environment_restriction", op, reason, .None) }
+            if kind == .Unsigned { return refuse("unsealed_policy", op, reason, .Some("VAULTLY_HUMAN_MODE=1 vaultly policy seal")) }
+            let denial = refuse(basis, op, reason, .Some(command))
+            if role.is_some() { denial.approvalCanHelp = false; denial.only_missing = false }
+            return denial
+        }
+    }
+    if role is .Some(reason) { return refuse("role", op, reason, .None) }
+    Decision { allowed: true, basis, reason: "", expiresAt: expiry }
+}
+
+priv fn decide(p: Policies, caller: Caller, op: str, vault: str, target: Option<str>,
+               now: std.time.Timestamp) -> Decision {
+    let .Some(agent) = caller.agent else { return owner_decision() }
+    if veto(p, agent, op, vault) is .Some(d) { return d }
+    if !has_name(operations(), op) { return refuse("deny_rule", op, "Unknown operation", .None) }
+    let base = effective(p, agent)
+    let d = evaluate(base, .Owner, agent, op, vault, target, now)
+    if d.basis == "agent_grant" && policy_index(p.entries, base.name).is_none() { d.basis = "built_in_default" }
+    for layer in p.layers {
+        let .Some(i) = applicable(layer.entries, agent) else { continue }
+        let narrower = evaluate(layer.entries[i], layer.kind, agent, op, vault, target, now)
+        if !narrower.allowed {
+            if d.allowed { return narrower }
+            d.approvalCanHelp = false
+            d.only_missing = false
+            return d
+        }
+    }
+    if !d.allowed { return d }
+    let text = match d.basis {
+        "built_in_default" => "built-in default",
+        "vault_grant" => "granted on this vault",
+        "scoped_grant" => if d.expiresAt is .Some(end) { "limited grant, until $end" } else { "limited grant" },
+        _ => "granted agent-wide",
+    }
+    let extra = if target is .Some(t) { " for target '$t'" } else { "" }
+    d.reason = "Agent '$agent' may perform '$op' on vault '$vault'$extra ($text)."
+    d
+}
+
+priv fn can_list(p: AgentPolicy, now: std.time.Timestamp) -> bool {
+    if covers(p.ops, "list") { return true }
+    for binding in p.by_vault { if covers(binding.ops, "list") { return true } }
+    for grant in p.grants { if grant.operation == "list" && active(grant, now) { return true } }
+    false
+}
+
+priv fn authorize_listing(p: Policies, caller: Caller, now: std.time.Timestamp) fails { Fault } {
+    let .Some(agent) = caller.agent else { return }
+    if veto(p, agent, "list", "*") is .Some(d) { fail decision_error(d) }
+    let ok = can_list(effective(p, agent), now)
+    for layer in p.layers {
+        let .Some(i) = applicable(layer.entries, agent) else { continue }
+        if !can_list(layer.entries[i], now) { ok = false }
+    }
+    if !ok {
+        fail fault("policy_denied", "Permission denied: agent '$agent' cannot perform 'list'. The owner can grant it with: VAULTLY_HUMAN_MODE=1 vaultly policy grant $agent --op list")
+    }
+}
+
+@derive(Copy)
+priv struct Limits {
+    max_ops: u64 = 4294967295
+    scoped: bool = false
+    forbid_global: bool = false
+}
+
+priv fn narrow(mut limits: Limits, entry: AgentPolicy) {
+    if entry.limit < limits.max_ops { limits.max_ops = entry.limit }
+    if !entry.vaults.all || !entry.vault_roles.is_empty() { limits.scoped = true }
+    if entry.forbid_global { limits.forbid_global = true }
+}
+
+priv fn limits_for(p: Policies, caller: Caller) -> Limits {
+    let result = Limits {}
+    let .Some(agent) = caller.agent else { return result }
+    narrow(mut result, effective(p, agent))
+    for layer in p.layers {
+        let .Some(i) = applicable(layer.entries, agent) else { continue }
+        narrow(mut result, layer.entries[i])
+    }
+    result
+}

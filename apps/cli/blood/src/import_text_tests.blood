@@ -1,0 +1,42 @@
+namespace vaultly
+
+test "dotenv and CSV quoting never convert the file into a list of immutable values" {
+    provide { Desktop } {
+        let rows = import_rows()
+        defer std.bytes.Bytes.zeroize(mut rows.data)
+        load_import_rows(mut rows, ".env", "# ignored\nexport Z: 'z\r\nx' # end\nA=\"a\\n\\$\\\"\"\nB=x#y # trimmed\n")?
+        assert rows.names.len() == 3 && rows.names[0] == "A"
+        assert std.bytes.eq(rows.data.view_of(), r#"{"Z":"z\nx","A":"a\n$\"","B":"x#y"}"#)
+        let csv = import_rows()
+        defer std.bytes.Bytes.zeroize(mut csv.data)
+        load_import_rows(mut csv, "fixture.CSV", "Name,Secret\n\"FIRST\",\"a,\"\"b\"\nSECOND,\n")?
+        assert csv.names.len() == 2 && csv.notes.len() == 1
+        assert std.bytes.eq(csv.data.view_of(), r#"{"FIRST":"a,\"b","SECOND":""}"#)
+    }
+}
+
+test "structured imports preserve null conventions, typed fields, order and YAML blocks" {
+    provide { Desktop } {
+        let json = import_rows()
+        defer std.bytes.Bytes.zeroize(mut json.data)
+        load_import_rows(mut json, "in.json", r#"{"A":{"b":[2, 3], "a":false}, "B":null, "C":"\u0024"}"#)?
+        assert std.bytes.eq(json.data.view_of(), r#"{"A":"{\"a\":false,\"b\":[2,3]}","B":"null","C":"$"}"#)
+        let yaml = import_rows()
+        defer std.bytes.Bytes.zeroize(mut yaml.data)
+        load_import_rows(mut yaml, "in.yml", "FIRST: |\n  first\n  line\nB: null\nC: TRUE\nD: 'TRUE'\nE: 0x12\nF:\n  - one\n  - two\n")?
+        assert std.bytes.eq(yaml.data.view_of(), r#"{"FIRST":"first\nline\n","B":"","C":"true","D":"TRUE","E":"18","F":"- one\n- two\n"}"#)
+    }
+}
+
+test "invalid imports fail without copying the failing input into error messages" {
+    provide { Desktop } {
+        for item in [("input", "A=1\nA=2"), ("input", "A=\"x"), ("input", "bad-name=x"), ("input", "A='x' extra"),
+                     ("a.csv", "A,\"x\"extra"), ("a.json", "{\"D\":1,\"D\":2}"), ("a.yaml", "A: 1\nA: 2"),
+                     ("a.yml", "A: ["), ("a.yaml", "true: a"), ("a.yml", "A: &a [*a]"), ("a.yml", "A: x\n---\nB: y")] {
+            let (file, src) = item
+            let rows = import_rows()
+            defer std.bytes.Bytes.zeroize(mut rows.data)
+            assert (try load_import_rows(mut rows, file, src)).is_err()
+        }
+    }
+}

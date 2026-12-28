@@ -1,0 +1,109 @@
+namespace vaultly
+
+// This module is reachable only through the typed owner gate. Keep plaintext
+// out of Output, the log, error details, and all agent-facing responses.
+priv fn selected_keys(cmd: Cli) -> Option<Vec<str>> {
+    let .Some(raw) = opt(cmd, "keys") else { return .None }
+    let keys: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        if !part.trim().is_empty() { keys.push(part.trim().clone()) }
+    }
+    .Some(keys)
+}
+
+priv fn withheld(name: str, named: bool) -> Option<str> needs { std.sys.Env } {
+    if !identifier(name) { return .Some("not a shell identifier") }
+    if !named && sensitive_name(name, std.sys.host_is_windows()) { return .Some("security-sensitive variable name") }
+    .None
+}
+
+priv fn shell_assignment(mut data: std.bytes.Bytes, name: str, value: [u8], export: bool) {
+    reserve_private(mut data, name.len() + value.len * 4 + 16)
+    if export { data.push_str("export ") }
+    data.push_str(name)
+    data.push_str("='")
+    for byte in value {
+        if byte == 39 { data.push_str("'\\''") }
+        else { data.push_byte(byte) }
+    }
+    data.push_str("'\n")
+}
+
+priv fn cli_save_export(file: str, bytes: [u8], force: bool) -> str
+    needs { std.sys.Fs, Desktop } fails { Fault } {
+    publish(file, bytes, !force) catch {
+        std.sys.IoError { kind: .Exists, .. } => fail fault("cli", "'$file' already exists. Choose a new path, or pass --force to replace it."),
+        _ => fail fault("cli", "Failed to write '$file'."),
+    }
+    if Desktop.host() == 3 { "only you have access" } else { "mode 0600" }
+}
+
+priv fn cli_owner_output(mut e: Engine, cmd: Cli) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() || !e.session.unlocked || !owner_present(cmd) { fail denied("Owner required.") }
+    let vault = arg(cmd, "vault_name")
+    let file = arg(cmd, "file")
+    let writing = cmd.path == "export"
+    let force = has(cmd, "force")
+    if writing && has(cmd, "encrypted") {
+        let blob = protected_export(mut e, vault, clock_now())?
+        let text = std.json.format_pretty(std.json.encode(blob)) catch { _ => fail fault("cli", "Failed to serialize export.") }
+        let protection = cli_save_export(file, text, force)?
+        return print_out("✓ Encrypted export of '$vault' → '$file' ($protection, portable)")
+    }
+    if writing && !owner_confirm(mut e, "Export all secrets from '$vault' to '$file' in PLAINTEXT?")? {
+        return print_out("Cancelled.")
+    }
+    let now = clock_now()
+    gate(mut e, "read_value", vault, now.time, now.tick)?
+    let m = material(mut e, vault, [], now)?
+    defer clear_material(move m)
+    let data = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut data)
+    if cmd.path == "get" {
+        let key = arg(cmd, "secret_key")
+        let value = credential(m, key)?
+        defer std.crypto.Secret.wipe(move value)
+        audit(e, "GET", "$vault/$key", now.time)?
+        if has(cmd, "export") {
+            if withheld(key, true) is .Some(reason) { return print_error("'$key' cannot be exported as a shell variable ($reason).") }
+            shell_assignment(mut data, key, value.expose_bytes(), true)
+        } else {
+            reserve_private(mut data, value.expose_bytes().len + 1)
+            data.push_bytes(value.expose_bytes())
+            data.push_byte(10)
+        }
+        std.sys.Stdio.write_out_no_sigpipe(data.view_of())?
+        return Output {}
+    }
+    if !writing && cmd.path != "env" { fail denied("Unexpected output mode.") }
+    let count = m.index.len()
+    audit(e, "READ_ALL", "$vault: $count keys", now.time)?
+    if count == 0 { return print_error(if writing { "Vault '$vault' has no secrets." } else { "Vault '$vault' is empty or doesn't exist." }) }
+    if writing { audit(e, "EXPORT_PLAINTEXT", "$vault: $count keys -> $file", now.time)? }
+    let chosen = selected_keys(cmd)
+    let skipped: Vec<str> = []
+    let result = Output {}
+    for item in m.index {
+        if chosen is .Some(names) { if !has_name(names, item.name) { continue } }
+        if withheld(item.name, writing || chosen.is_some()) is .Some(reason) {
+            if writing { result.err.push("⚠ Skipped '${item.name}' ($reason); it is not written to the export file.\n") }
+            else { skipped.push("${item.name} ($reason)") }
+            continue
+        }
+        let value = entry_bytes(vault, m.data.expose_bytes()[item.range.start..item.range.end])?
+        defer std.crypto.Secret.wipe(move value)
+        shell_assignment(mut data, item.name, value.expose_bytes(), !writing)
+    }
+    if writing {
+        let protection = cli_save_export(file, data.view_of(), force)?
+        result.out = "✓ Exported $count secrets from '$vault' to '$file' ($protection)\n"
+    } else {
+        std.sys.Stdio.write_out_no_sigpipe(data.view_of())?
+        if !skipped.is_empty() {
+            result.err.push("⚠ Skipped ${skipped.len()} key(s) that are unsafe to export: ${std.text.join(skipped, ", ")}. Name a sensitive identifier with --keys to export it anyway.\n")
+        }
+    }
+    result
+}

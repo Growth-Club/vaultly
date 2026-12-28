@@ -1,0 +1,253 @@
+namespace vaultly
+
+priv fn base64_letter(c: u8) -> bool {
+    alphanumeric(c) || c == '+' || c == '/' || c == '_' || c == '-'
+}
+
+priv fn within_gap(raw: [u8]) -> bool {
+    if raw.len <= 1000 { return true }
+    if raw.len > 4000 { return false }
+    let total: u64 = 0
+    for b in raw { if (b & 192) != 128 { total += 1 } }
+    total <= 1000
+}
+
+priv fn span_at(spans: Vec<Chunk>, start: u64, end: u64) -> Chunk {
+    if spans.is_empty() { return Chunk { start, end } }
+    Chunk { start: spans[start].start, end: spans[end - 1].end }
+}
+
+priv fn shielded(range: Chunk, shields: Vec<Chunk>) -> bool {
+    for shield in shields {
+        if range.start >= shield.start && range.end <= shield.end { return true }
+    }
+    false
+}
+
+// Match the first occurrence of each possible ending within 1000 Unicode
+// scalars. All matches start at the same position, so only the longest
+// resulting range is needed. A single ending uses the byte search fast path.
+priv fn gap_end(set: PatternSet, first: u64, text: [u8], start: u64) -> u64 {
+    let entry = set.endings[first - 1]
+    let arena = set.arena.view_of()
+    if !entry.multiple {
+        let until = start + 4000 + entry.length
+        if until > text.len { until = text.len }
+        let pos = std.bytes.find(text, start, until, arena[entry.start..entry.start + entry.length])
+        if pos >= until || !within_gap(text[start..pos]) { return 0 }
+        return pos + entry.length
+    }
+    let seen = std.Set.new<u64>()
+    let at = start
+    let best: u64 = 0
+    let chars: u64 = 0
+    while at + 8 <= text.len && at <= start + 4000 && chars <= 1000 {
+        let id = suffix_bucket(entry.row, text[at..], set.suffixes.len())
+        let pos = set.suffixes[id]
+        while pos != 0 {
+            let item = set.endings[pos - 1]
+            let end = at + item.length
+            if item.row == entry.row && end <= text.len &&
+               std.bytes.eq(text[at..end], arena[item.start..item.start + item.length]) &&
+               seen.insert(pos) && end > best { best = end }
+            pos = item.next
+        }
+        if (text[at] & 192) != 128 { chars += 1 }
+        at += 1
+    }
+    best
+}
+
+// Find overlapping matches. Short needles are confined to subprocess output.
+// Other modes use the eight-byte ending index even when the input is binary.
+priv fn scan_patterns(set: PatternSet, view: [u8], original: [u8], map: Vec<Chunk>, flags: u8,
+                      shields: Vec<Chunk>, mut hits: Vec<Chunk>, detect: bool) -> bool {
+    if set.failed { return true }
+    if set.rows.is_empty() || view.len == 0 { return false }
+    let storage = set.arena.view_of()
+    let end: u64 = 0
+    let covered_to: u64 = 0
+    let covered_start: u64 = 0
+    while end < view.len {
+        end += 1
+        let long = end >= 8
+        let pos = if long { set.buckets[ending_bucket(view, end, set.buckets.len())] } else { set.short }
+        loop {
+            if pos == 0 {
+                if !long || set.short == 0 { break }
+                pos = set.short
+                long = false
+            }
+            let p = set.rows[pos - 1]
+            pos = p.next
+            if p.length > end || (p.flags & flags) == 0 { continue }
+            let start = end - p.length
+            let limit = p.start + p.length
+            if !std.bytes.eq(view[start..end], storage[p.start..limit]) { continue }
+            if detect { return true }
+            let range = span_at(map, start, end)
+            if p.suffix > 0 {
+                let stop = gap_end(set, p.suffix, view, end)
+                if stop == 0 { continue }
+                range.end = stop
+            }
+            if (p.flags & INNER) != 0 && set.mode == .Output {
+                if range.end <= covered_to && range.start >= covered_start { continue }
+                while range.start > 0 && base64_letter(original[range.start - 1]) { range.start -= 1 }
+                while range.end < original.len && base64_letter(original[range.end]) { range.end += 1 }
+                while range.end < original.len && original[range.end] == '=' { range.end += 1 }
+                covered_to = range.end
+                covered_start = range.start
+            }
+            if !shielded(range, shields) { hits.push(range) }
+        }
+    }
+    false
+}
+
+priv fn artifact_contains(set: PatternSet, data: [u8]) -> bool {
+    let hits: Vec<Chunk> = []
+    scan_patterns(set, data, data, [], ORIGINAL, [], mut hits, true)
+}
+
+priv fn squeeze(raw: [u8], mut dest: std.bytes.Bytes, mut map: Vec<Chunk>) {
+    let pos: u64 = 0
+    while pos < raw.len {
+        let start = pos
+        if white(read_scalar(raw, mut pos)) { continue }
+        dest.push_bytes(raw[start..pos])
+        for _ in start..pos { map.push(Chunk { start, end: pos }) }
+    }
+}
+
+priv fn percent_decode(raw: [u8], map: Vec<Chunk>, mut dest: std.bytes.Bytes, mut offsets: Vec<Chunk>) -> bool {
+    if std.bytes.find_byte(raw, 0, raw.len, 37) == raw.len { return false }
+    let i: u64 = 0
+    let changed = false
+    while i < raw.len {
+        if raw[i] == '%' && i + 2 < raw.len {
+            let hi: Option<u8> = try nibble(raw[i + 1])
+            let lo: Option<u8> = try nibble(raw[i + 2])
+            if hi.is_some() && lo.is_some() {
+                dest.push_byte(((hi ?? 0) << 4) | (lo ?? 0))
+                offsets.push(span_at(map, i, i + 3))
+                i += 3
+                changed = true
+                continue
+            }
+        }
+        dest.push_byte(raw[i])
+        offsets.push(span_at(map, i, i + 1))
+        i += 1
+    }
+    changed
+}
+
+priv fn derived_matches(set: PatternSet, text: [u8], mut hits: Vec<Chunk>) {
+    let buffer = std.bytes.Bytes.with_capacity(text.len)
+    defer std.bytes.Bytes.zeroize(mut buffer)
+    let map: Vec<Chunk> = []
+    squeeze(text, mut buffer, mut map)
+    if buffer.len() < text.len {
+        let _ = scan_patterns(set, buffer.view_of(), text, map, STRIPPED, [], mut hits, false)
+    }
+    map.clear()
+    buffer.clear()
+    if !percent_decode(text, [], mut buffer, mut map) { return }
+    let _ = scan_patterns(set, buffer.view_of(), text, map, DECODED, [], mut hits, false)
+    let next = std.bytes.Bytes.with_capacity(buffer.len())
+    defer std.bytes.Bytes.zeroize(mut next)
+    let offsets: Vec<Chunk> = []
+    if percent_decode(buffer.view_of(), map, mut next, mut offsets) {
+        let _ = scan_patterns(set, next.view_of(), text, offsets, DECODED, [], mut hits, false)
+    }
+}
+
+priv struct Scrubbed {
+    text: str
+    count: u64
+}
+
+priv fn replace_ranges(raw: [u8], mut hits: Vec<Chunk>, mark: str) -> Scrubbed {
+    hits.sort_by { a, b => a.start.cmp(b.start) }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let index: u64 = 0
+    let count: u64 = 0
+    for span in hits {
+        let start = span.start
+        let end = span.end
+        while start > 0 && start < raw.len && (raw[start] & 192) == 128 { start -= 1 }
+        while end < raw.len && (raw[end] & 192) == 128 { end += 1 }
+        if end <= index { continue }
+        if start > index || count == 0 {
+            out.push_bytes(raw[index..start])
+            out.push_str(mark)
+            count += 1
+        }
+        index = end
+    }
+    out.push_bytes(raw[index..])
+    Scrubbed { text: out.into_str_lossy(), count }
+}
+
+priv fn scrub_output(set: PatternSet, raw: [u8]) -> str {
+    if raw.len == 0 { return "" }
+    if set.failed { return marker(set) }
+    if set.rows.is_empty() { return std.text.from_utf8_lossy(raw) }
+    let hits: Vec<Chunk> = []
+    let _ = scan_patterns(set, raw, raw, [], ORIGINAL, [], mut hits, false)
+    derived_matches(set, raw, mut hits)
+    replace_ranges(raw, mut hits, marker(set)).text
+}
+
+priv fn echo_ranges(echoes: PatternSet, text: str) -> Vec<Chunk> {
+    let shields: Vec<Chunk> = []
+    let _ = scan_patterns(echoes, text, text, [], ORIGINAL, [], mut shields, false)
+    shields
+}
+
+priv fn redact_text(set: PatternSet, echoes: PatternSet, text: str) -> Scrubbed {
+    let out = Scrubbed { text: text.clone(), count: 0 }
+    if set.failed { return Scrubbed { text: REDACTED, count: 1 } }
+    if set.rows.is_empty() { return out }
+    for pass in 0..4 {
+        let hits: Vec<Chunk> = []
+        let _ = scan_patterns(set, out.text, out.text, [], ORIGINAL, [], mut hits, false)
+        if hits.is_empty() { return out }
+        let shields = echo_ranges(echoes, out.text)
+        if !shields.is_empty() {
+            let filtered: Vec<Chunk> = []
+            for span in hits { if !shielded(span, shields) { filtered.push(span) } }
+            hits = move filtered
+        }
+        if hits.is_empty() { return out }
+        if pass == 3 { return Scrubbed { text: REDACTED, count: out.count + 1 } }
+        let next = replace_ranges(out.text, mut hits, REDACTED)
+        out.count += next.count
+        out.text = next.text
+    }
+    out
+}
+
+priv fn redact_value(set: PatternSet, echoes: PatternSet, v: std.json.Value, mut hits: u64) -> std.json.Value {
+    match v {
+        .Str { value } => {
+            let result = redact_text(set, echoes, value)
+            hits += result.count
+            jstr(result.text)
+        },
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                obj.push(keys.get(i), redact_value(set, echoes, values.get(i), mut hits))
+            }
+            obj.finish()
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(redact_value(set, echoes, items.get(i), mut hits)) }
+            values_json(out)
+        },
+        _ => v.clone(),
+    }
+}

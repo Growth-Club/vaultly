@@ -1,0 +1,92 @@
+namespace vaultly
+
+priv fn pages_lookup(mut e: Engine, t: Target) -> ApiResult
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let suffix = "/pages/projects/${path_segment(t.project)?}"
+    let path = account_path(mut e, t.vault, suffix, clock_now())?
+    cf_read(mut e, t.vault, path)?
+}
+
+priv fn report_pages(mut e: Engine, t: Target, mut r: Preflight)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    let res = pages_lookup(mut e, t) catch {
+        Fault { message, .. } => { unknown_check(mut r, "project", "Pages project lookup: $message"); return },
+        std.sys.IoError { .. } => { unknown_check(mut r, "project", "Pages project lookup: ${io_fault().message}"); return },
+    }
+    if success_status(res.status) {
+        let env = pages_environment(t.branch, get_text(res.data.get("result") ?? .Null, "production_branch"))
+        r.projectFound = .Some(true)
+        r.environment = .Some(env.clone())
+        report_ok(mut r, "project", "Pages project '${t.project}' exists; this deploy goes to $env")
+    } else if res.status == 404 {
+        r.projectFound = .Some(false)
+        r.environment = .Some("production")
+        attention(mut r, "project", "Pages project '${t.project}' does not exist; this deploy creates it")
+    } else { unknown_check(mut r, "project", "Pages project lookup: ${cf_failure("Pages project", res)}") }
+}
+
+priv fn list_worker_names(mut e: Engine, t: Target) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    check_worker(t.project)?
+    let path = account_path(mut e, t.vault, "/workers/scripts/${t.project}/secrets", clock_now())?
+    let changed = false
+    let req = WorkerSecret { vault: t.vault.clone(), worker: t.project.clone(), action: "list", name: .None }
+    let res = worker_send(mut e, req, path, "", mut changed)?
+    if !success_status(res.status) { fail fault("cloudflare_error", cf_failure("worker secrets", res)) }
+    let names: Vec<str> = []
+    for item in response_items(res.data.get("result") ?? .Null) {
+        if get_text(item, "name") is .Some(name) { names.push(name) }
+    }
+    unique_names(names)
+}
+
+priv fn worker_requirements(t: Target) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let .Some(config) = target_config(t) else { return [] }
+    required_secrets(wrangler(config)?)?
+}
+
+priv fn report_worker(mut e: Engine, t: Target, unchanged: bool, mut r: Preflight)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    let workers = cf_workers(mut e, t.vault, clock_now()) catch {
+        Fault { message, .. } => { unknown_check(mut r, "project", "worker lookup: $message"); return },
+        std.sys.IoError { .. } => { unknown_check(mut r, "project", "worker lookup: ${io_fault().message}"); return },
+    }
+    let exists = has_name(workers, t.project)
+    r.workerFound = .Some(exists)
+    if exists {
+        report_ok(mut r, "project", "Worker '${t.project}' exists")
+        let names = list_worker_names(mut e, t) catch {
+            Fault { message, .. } => { unknown_check(mut r, "secrets", "worker secrets: $message"); return },
+            std.sys.IoError { .. } => { unknown_check(mut r, "secrets", "worker secrets: ${io_fault().message}"); return },
+        }
+        r.workerSecretNames = names
+    } else {
+        attention(mut r, "project", "Worker '${t.project}' does not exist; this deploy creates it")
+    }
+    if !unchanged { return }
+    let required = worker_requirements(t) catch {
+        Fault { message, .. } => { unknown_check(mut r, "secrets", "required secrets: ${short_reason(message)}"); return },
+    }
+    let missing: Vec<str> = []
+    for name in required { if !has_name(r.workerSecretNames, name) { missing.push(name.clone()) } }
+    if !missing.is_empty() {
+        blocked(mut r, "secrets", "Worker '${t.project}' lacks secrets its config requires: ${std.text.join(missing, ", ")}",
+                "Set each one: cf_secrets with action set, or `vaultly cf secrets`. Vaultly cannot supply a value that is not stored",
+                .MissingConfiguration)
+    } else if !required.is_empty() { report_ok(mut r, "secrets", "Every secret the config requires is set") }
+}
+
+priv fn report_cloudflare(mut e: Engine, op: Operation, t: Target, unchanged: bool, root: Option<str>, mut r: Preflight)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    if t.provider == "pages" { report_pages(mut e, t, mut r) }
+    else { report_worker(mut e, t, unchanged, mut r) }
+    if !unchanged {
+        unknown_check(mut r, "migrations", "D1 migrations: not checked, because the Wrangler config changed since adoption")
+        return
+    }
+    if t.provider == "pages" && target_config(t).is_none() { return }
+    let databases = check_databases(mut e, op, t, root) catch {
+        Fault { message, .. } => { unknown_check(mut r, "migrations", "D1 migrations: $message"); return },
+    }
+    report_migrations(mut r, t, databases)
+}

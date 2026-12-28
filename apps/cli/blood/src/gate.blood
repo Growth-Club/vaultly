@@ -1,0 +1,115 @@
+namespace vaultly
+
+priv fn invalid_vault(name: str) -> Fault {
+    fault("invalid_vault_name", "Vault name '$name' is invalid. Use letters, numbers, hyphens, and underscores.")
+}
+
+priv fn prefix_chars(text: str, max: u64) -> str {
+    let offset: u64 = 0
+    let count: u64 = 0
+    while offset < text.len() {
+        if (text.byte(offset) & 192) != 128 {
+            if count == max { break }
+            count += 1
+        }
+        offset += 1
+    }
+    text[..offset].clone()
+}
+
+priv fn record_denial(mut e: Engine, op: str, vault: str, error: Fault, now: std.time.Timestamp, tick: u64)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    if e.caller.agent.is_none() { return }
+    if error.code == "policy_denied" {
+        if count_refusal(e.root, e.policy, e.caller, now)? is .Some(until) {
+            refresh_pauses(mut e.policy, e.root, e.caller, now)
+            e.vault = .None
+            audit(e, "AGENT_PAUSED", "refusals=$REFUSALS until=${until[..19]}Z", now)?
+        }
+    }
+    let next: Vec<DeniedAt> = []
+    let repeated = false
+    for row in e.denials {
+        if elapsed(tick, row.tick) >= NS_MINUTE { continue }
+        if row.operation == op && row.vault == vault { repeated = true }
+        next.push(row.clone())
+    }
+    e.denials = move next
+    if repeated || e.denials.len() >= 30 {
+        e.suppressed += 1
+        return
+    }
+    let reason = prefix_chars(error.message, 300)
+    e.vault = if canonical_name(vault) { .Some(vault.clone()) } else { .None }
+    audit(e, "DENY", "op=$op vault=$vault kind=${error.code} suppressed_since_last=${e.suppressed} reason=$reason", now)?
+    e.denials.push(DeniedAt { operation: op.clone(), vault: vault.clone(), tick })
+    e.suppressed = 0
+}
+
+priv fn enter(mut e: Engine, vault: Option<str>, now: std.time.Timestamp, tick: u64)
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    e.vault = .None
+    e.last_denial = .None
+    check_kill(mut e)?
+    if vault is .Some(name) { if !canonical_name(name) { fail invalid_vault(name) } }
+    let expired = expire(mut e.session, tick)
+    e.session.last = tick
+    if e.session.unlocked {
+        let cfg = load_config(e.root)?
+        if !current_key(cfg, session_key(e.session)) {
+            clear_session(mut e.session)
+            fail fault("stale_key", "The vault store was re-keyed (master password changed) after this session unlocked. Unlock again.")
+        }
+    }
+    refresh_policy(mut e, now)?
+    if expired { fail session_expired() }
+}
+
+priv fn charge_call(mut e: Engine, op: str, vault: str, now: std.time.Timestamp, tick: u64)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    charge_agent(mut e, Now { time: now, tick }) catch {
+        Fault { code, message } => {
+            let error = Fault { code, message }
+            record_denial(mut e, op, vault, error, now, tick)?
+            fail error
+        },
+    }
+}
+
+priv fn require_decision(mut e: Engine, op: str, vault: str, d: Decision, now: std.time.Timestamp, tick: u64)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    if !d.allowed {
+        let error = decision_error(d)
+        e.last_denial = .Some(denial_for(op, vault, .None, d))
+        record_denial(mut e, op, vault, error, now, tick)?
+        fail error
+    }
+    e.vault = .Some(vault.clone())
+    charge_call(mut e, op, vault, now, tick)?
+}
+
+priv fn gate(mut e: Engine, op: str, vault: str, now: std.time.Timestamp, tick: u64)
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    enter(mut e, .Some(vault.clone()), now, tick)?
+    let d = decide(e.policy, e.caller, op, vault, .None, now)
+    require_decision(mut e, op, vault, d, now, tick)?
+}
+
+priv fn list_vaults(mut e: Engine, now: std.time.Timestamp, tick: u64) -> Vec<str>
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    enter(mut e, .None, now, tick)?
+    authorize_listing(e.policy, e.caller, now) catch {
+        Fault { code, message } => {
+            let error = Fault { code, message }
+            record_denial(mut e, "list", "*", error, now, tick)?
+            fail error
+        },
+    }
+    charge_call(mut e, "list", "*", now, tick)?
+    let visible: Vec<str> = []
+    for name in file_names(e.root, .Vault)? {
+        if decide(e.policy, e.caller, "list", name, .None, now).allowed { visible.push(name.clone()) }
+    }
+    audit(e, "LIST_VAULTS", "${visible.len()} vaults", now)?
+    visible
+}

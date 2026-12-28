@@ -1,0 +1,110 @@
+namespace vaultly
+
+priv fn handover_base(t: Target) -> str {
+    if t.config_path is .Some(path) { return fs_parent(path) ?? t.project_dir.clone() }
+    t.project_dir.clone()
+}
+
+priv fn beneath(path: str, root: str) -> Option<str> needs { Desktop } {
+    if !under_dir(path, root) { return .None }
+    if path.len() == root.len() { return .Some("") }
+    let rest = path[root.len()..].clone()
+    if Desktop.host() == 3 { rest = rest.replace("\\", "/") }
+    let names: Vec<str> = []
+    for name in std.text.split(rest, "/") {
+        if name == ".." { return .None }
+        if name != "" && name != "." { names.push(name.clone()) }
+    }
+    .Some(std.text.join(names, "/"))
+}
+
+priv fn received_target(t: Target, repo: Repository) -> Target
+    needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    if !repo.broker { return t.clone() }
+    let .Some(root) = repo.root else {
+        fail bad_request(repo.issue ?? "a broker does not run repository code, and no finished build came with this call. `vaultly broker connect` of the same version builds and sends it")
+    }
+    let base = handover_base(t)
+    let error = denied("the project directory of target '${t.id}' is not below its config")
+    let .Some(relative) = beneath(t.project_dir, base) else { fail error }
+    let target = t.clone()
+    target.project_dir = if relative.is_empty() { root.clone() } else { fs_join(root, relative) }
+    private_dir(target.project_dir)?
+    if t.config_path is .Some(path) {
+        let .Some(file) = beneath(path, base) else { fail error }
+        target.config_path = .Some(fs_join(root, file))
+    }
+    target
+}
+
+priv fn deploy_scope(mut e: Engine, t: Target, repo: Repository, now: Now) -> Scope
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    validate_target(t)?
+    if repo.broker && t.provider == "worker" {
+        let error = denied("'${t.id}' is a Worker. Its deploy step is repository code that needs the Cloudflare credentials, and a broker does not run that as the user that owns the store. Ask the owner to deploy it")
+        record_denial(mut e, "deploy", t.vault, error, now.time, now.tick)?
+        fail error
+    }
+    target_scope(t, .None, repo.broker, repo.revision)
+}
+
+priv fn check_preflight(mut e: Engine, op: Operation, t: Target, repo: Repository, now: Now) -> Preflight
+    needs { std.sys.Env, VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let netlify = t.provider == "netlify"
+    if !netlify { authorize_step(e, op, "cf_api", t.vault, now)? }
+    if !repo.broker { validate_agent_target(e, t)? }
+    audit_result(mut e, "TARGET_PREFLIGHT", "target=${t.id} project=${t.project}", now.time)
+    let r = report_for(t, op)
+    report_ok(mut r, "permission", authorized_by(op))
+    let unchanged = check_repository(e, t, op.scope, repo.broker, mut r)
+    check_requirements(mut e, t, mut r, now)?
+    if netlify { report_netlify(mut e, t, unchanged, mut r, now)? }
+    else if report_credential(mut e, t, mut r, now)? { report_cloudflare(mut e, op, t, unchanged, repo.root, mut r) }
+    else { unknown_check(mut r, "project", "The account was not read; see 'credential'") }
+    if r.readiness == "ready" { r.nextActions.push("Deploy it: deploy_target, or `vaultly deploy ${t.id}`") }
+    r
+}
+
+priv fn original_report(mut r: Preflight, here: str, there: str) {
+    for i in 0..r.checks.len() { r.checks[i].detail = r.checks[i].detail.replace(here, there) }
+    for i in 0..r.errors.len() { r.errors[i] = r.errors[i].replace(here, there) }
+    for i in 0..r.nextActions.len() { r.nextActions[i] = r.nextActions[i].replace(here, there) }
+    for i in 0..r.databases.len() {
+        if r.databases[i].error is .Some(detail) {
+            let text = detail.replace(here, there)
+            r.databases[i].error = .Some(text)
+        }
+    }
+}
+
+priv fn preflight(mut e: Engine, target: Target, repo: Repository, now: Now) -> Preflight
+    needs { std.sys.Env, VaultFiles, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let scope = deploy_scope(mut e, target, repo, now)?
+    let op = begin_operation(mut e, scope, true, now)?
+    defer { e.operation = .None }
+    if repo.broker && repo.root.is_some() { check_registered(e, target)? }
+    let t = received_target(target, repo)?
+    let r = check_preflight(mut e, op, t, repo, now) catch {
+        Fault { code, message } => {
+            if repo.root is .Some(here) { fail fault(code, message.replace(here, handover_base(target))) }
+            fail fault(code, message)
+        },
+        _ => ?,
+    }
+    if repo.root is .Some(here) { original_report(mut r, here, handover_base(target)) }
+    r
+}
+
+priv fn preflight_reply(mut e: Engine, args: std.json.Value, repo: Repository, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let target = tool_target(e, required(args, "targetId")?, now)?
+    let report = preflight(mut e, target, repo, now)?
+    let doc = std.json.Value.parse(std.json.encode(report)) ?? .Null
+    let text = canonical(doc, false) ?? "null"
+    if !report.complete {
+        e.failure_fields.push(("preflight", doc))
+        let readiness = report.readiness.replace("_", " ")
+        fail fault("preflight_incomplete", "Preflight inconclusive ($readiness): ${std.text.join(report.errors, "; ")}\n$text")
+    }
+    Reply { text, data: jobject([("preflight", doc.clone())]), legacy: [("preflight", doc)] }
+}

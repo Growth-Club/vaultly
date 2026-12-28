@@ -1,5 +1,9 @@
 # 13. Release readiness
 
+> These verdicts apply to the December 23 snapshot. The Blood port requires
+> [verification of the exact release commit](15-blood-port.md#release-evidence)
+> on each supported platform.
+
 What could be released from this tree, what is missing, and which decisions belong to the
 owner. State: 23 December 2026. Nothing was published, tagged, pushed or deployed.
 
@@ -86,14 +90,10 @@ GitHub retires that image on 17 April 2027
 container (glibc 2.36), pinned by digest, and `release.yml` uses it for Linux. The tests still
 run on the runner itself. `package-release.sh` then refuses a Linux binary that names a glibc
 newer than 2.34, optional functions included, so a newer requirement stops the release instead
-of reaching users. Try it without a release:
+of reaching users.
 
-```bash
-apps/cli/scripts/build-linux-release.sh x86_64-unknown-linux-gnu /tmp/vaultly
-```
-
-The workflow itself has not run with this change yet. The compiler version now stands in two
-places, the script and `release.yml`; change them together.
+The container script went away with the Rust release path. The Blood build uses the
+[locked sysroot](../../apps/cli/blood/release/sysroot.py) and keeps the same 2.34 limit.
 
 **Linux ARM64** (built after 1.3.0): an `ubuntu-24.04-arm` entry in the matrix uses the same script
 and image, and `install-release.sh` knows `Linux/aarch64`. The CI runs the tests on the same

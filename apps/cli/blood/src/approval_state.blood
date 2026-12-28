@@ -1,0 +1,184 @@
+namespace vaultly
+
+priv fn prepare_approval(shown: Approval, current: Approval, mode: str, minutes: u64, now: std.time.Timestamp)
+    -> Approval fails { Fault } {
+    if minutes < 1 || minutes > 1440 { fail bad_request("an approval lasts between 1 and 1440 minutes") }
+    if mode != "once" && mode != "until" { fail bad_request("an approval must be once or until") }
+    let status = approval_status(current, now)
+    if status != "pending" {
+        fail bad_request("approval request '${current.id}' is $status, not pending; the agent must file a new one")
+    }
+    if shown.id != current.id || shown.agent != current.agent || shown.scope != current.scope {
+        fail bad_request("request '${shown.id}' changed after it was shown; look at it again")
+    }
+    let next = current.clone()
+    next.status = "approved"
+    next.mode = .Some(mode.clone())
+    next.decidedAt = .Some(iso(now))
+    next.expiresAt = ttl_expiry(now, minutes * 60)?
+    next.mac = .None
+    next.signature = .None
+    next
+}
+
+priv fn approve_request(root: str, key: [u8], shown: Approval, mode: str, minutes: u64, now: std.time.Timestamp)
+    -> Approval needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if key.len != 32 { fail locked() }
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = load_approvals(root)?
+    let i = approval_position(rows, shown.id)?
+    let next = prepare_approval(shown, rows[i], mode, minutes, now)?
+    let mac = owner_mac(key, "operation-approval", approval_signed(next)) catch {
+        Invalid {} => fail fault("crypto", "Cannot sign this approval.")
+    }
+    next.mac = .Some(mac)
+    rows[i] = next.clone()
+    save_approvals(root, rows)?
+    next
+}
+
+// A locked relay can record a verified assertion. Both matching and spending
+// verify the owner seal on phones.json before granting the operation.
+priv fn approve_on_phone(root: str, approved: Approval, by: PhoneSignature, now: std.time.Timestamp)
+    -> Approval needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = load_approvals(root)?
+    let i = approval_position(rows, approved.id)?
+    if approval_status(rows[i], now) != "pending" || rows[i].scope != approved.scope || rows[i].agent != approved.agent {
+        fail bad_request("request '${approved.id}' changed after it was shown; look at it again")
+    }
+    let result = approved.clone()
+    result.mac = .None
+    result.signature = .Some(by.clone())
+    if approval_status(result, now) != "approved" || result.mode.is_none() ||
+       !approval_signed_by(result, load_phones(root, "", false)?) {
+        fail denied("the phone did not sign this approval")
+    }
+    rows[i] = result.clone()
+    save_approvals(root, rows)?
+    result
+}
+
+priv fn end_request(root: str, id: str, agent: Option<str>, action: str, note: Option<str>, now: std.time.Timestamp)
+    -> Approval needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = load_approvals(root)?
+    let i = approval_position(rows, id)?
+    if agent is .Some(name) { if rows[i].agent != name { fail unknown_approval(id) } }
+    let status = approval_status(rows[i], now)
+    if action == "revoke" {
+        if rows[i].status != "approved" && rows[i].status != "used" {
+            fail bad_request("approval '$id' is $status, so there is nothing to revoke")
+        }
+        rows[i].status = "revoked"
+        rows[i].mac = .None
+        rows[i].signature = .None
+    } else {
+        if status != "pending" { fail bad_request("approval request '$id' is $status, not pending") }
+        if action == "cancel" { rows[i].status = "cancelled" }
+        else if action == "deny" && agent.is_none() {
+            rows[i].status = "denied"
+            rows[i].decidedAt = .Some(iso(now))
+            rows[i].note = clean_note(note ?? "")
+        } else { fail bad_request("invalid approval action") }
+    }
+    save_approvals(root, rows)?
+    rows[i].clone()
+}
+
+priv fn void_approvals(root: str, now: std.time.Timestamp) -> u64
+    needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    if !std.sys.Fs.exists(fs_join(root, "approvals.json"))? { return 0 }
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = load_approvals(root)?
+    let n: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].status == "pending" { rows[i].status = "cancelled" }
+        else if rows[i].status == "approved" { rows[i].status = "revoked" }
+        else if rows[i].status == "used" {
+            let .Some(end) = parse_instant(rows[i].expiresAt) else { continue }
+            if !before(instant(now), end) { continue }
+            rows[i].status = "revoked"
+        } else { continue }
+        rows[i].mac = .None
+        rows[i].signature = .None
+        n += 1
+    }
+    save_approvals(root, rows)?
+    n
+}
+
+priv fn logged_end(root: str, approval: Approval) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end: Option<str> = .None
+    let marker = "approval=${approval.id}"
+    for line in read_logs(root, true)? {
+        if !line.contains("APPROVAL_") && !line.contains("KILL") && !line.contains("PHONE_REMOVE") { continue }
+        let entry = std.json.decode<AuditEntry>(line) catch { std.json.Bad { .. } => continue }
+        let about = has_name(std.text.split_whitespace(entry.detail), marker)
+        if entry.action == "APPROVAL_GRANT" && about { end = .None }
+        if entry.action == "APPROVAL_USED" && about && approval.mode == .Some("once") {
+            end = .Some("was already used once")
+        }
+        if (entry.action == "APPROVAL_REVOKE" && about) ||
+           ((entry.action == "APPROVAL_REVOKE_ALL" || entry.action == "KILL") && end.is_none()) {
+            end = .Some("was revoked")
+        }
+        if entry.action == "PHONE_REMOVE" {
+            if approval.signature is .Some(by) {
+                if by.phone == entry.detail { return .Some("came from a phone that was removed") }
+            }
+        }
+    }
+    end
+}
+
+priv struct ApprovalMatch {
+    record: Option<Approval> = .None
+    hint: Option<str> = .None
+}
+
+priv fn find_approval(root: str, key: [u8], agent: str, scope: Scope, now: std.time.Timestamp) -> ApprovalMatch
+    needs { VaultFiles, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = load_approvals(root)?
+    let phones: Option<Vec<Phone>> = try load_phones(root, key, true)
+    let paired = phones ?? []
+    let found = ApprovalMatch {}
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let row = rows[i]
+        if row.agent != agent || !subject_equal(scope, row.scope) { continue }
+        let why = approval_refusal(row, agent, scope, key, paired, now)
+        if why.is_none() { why = logged_end(root, row)? }
+        if why is .Some(message) {
+            if found.hint.is_none() {
+                found.hint = .Some(" (approval request '${row.id}' does not allow it: it $message)")
+            }
+        } else { return ApprovalMatch { record: .Some(row.clone()) } }
+    }
+    found
+}
+
+priv fn consume_approval(root: str, key: [u8], agent: str, scope: Scope, id: str,
+                         operation: str, now: std.time.Timestamp) -> Approval
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let guard = locked_state(fs_join(root, "approvals.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let rows = load_approvals(root)?
+    let i = approval_position(rows, id)?
+    let phones: Option<Vec<Phone>> = try load_phones(root, key, true)
+    if approval_refusal(rows[i], agent, scope, key, phones ?? [], now) is .Some(why) {
+        fail denied("approval '$id' $why")
+    }
+    if logged_end(root, rows[i])? is .Some(why) { fail denied("approval '$id' $why") }
+    if rows[i].mode == .Some("once") { rows[i].status = "used" }
+    else if rows[i].mode != .Some("until") { fail denied("approval '$id' has no mode") }
+    rows[i].usedBy = .Some(operation.clone())
+    rows[i].usedAt = .Some(iso(now))
+    save_approvals(root, rows)?
+    rows[i].clone()
+}

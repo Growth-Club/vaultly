@@ -1,0 +1,130 @@
+namespace vaultly
+
+priv fn relay_failure(raw: [u8], error: Fault) -> str {
+    let doc = std.json.Cursor.new(raw)
+    let .Some(token) = rpc_field(doc, "id") else { return "" }
+    let id = rpc_id(token) ?? "null"
+    let params = rpc_field(doc, "params") ?? std.json.Cursor.new("{}")
+    let stateless = request_stateless(id, "tools/call", params) catch {
+        RpcError { code, message, .. } => return rpc_error(id, code, message),
+    }
+    complete(id, stateless, failure_result(error, .None, .None, []), .None)
+}
+
+priv fn write_frame(fd: std.os.Fd, name: str, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = jobject([("file", jobject([("path", jstr(name)), ("size", jnum(data.len))]))])
+    std.sys.Net.send(fd, "${frame.encode()}\n")?
+    if data.len != 0 { std.sys.Net.send(fd, data)? }
+}
+
+priv fn send_entries(fd: std.os.Fd, t: Target, kind: Sending, revision: Option<str>, remote: Providers)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, Desktop } fails { Fault, std.sys.IoError } {
+    let entries = connector_entries(t, kind, remote) catch {
+        Fault { code, message } => fail fault(code, message),
+        _ => fail io_fault(),
+    }
+    if repository_revision(t.project_dir) != revision {
+        fail bad_request("another commit was checked out during the build; deploy again")
+    }
+    for name in entries.names {
+        let source = entries.paths.get(name) ?? ""
+        if source.is_empty() { write_frame(fd, name, "")?; continue }
+        let data = asset_bytes(source) catch {
+            Fault { code, message } => fail fault(code, message),
+            _ => fail bad_request("'$source' is not a regular file"),
+        }
+        defer std.crypto.Secret.wipe(move data)
+        write_frame(fd, name, data.expose_bytes())?
+    }
+    std.sys.Net.send(fd, "\"done\"\n")?
+}
+
+@derive(Copy, Eq)
+priv enum Awaiting { None, Target, Permission }
+
+priv struct Forward {
+    original: std.bytes.Bytes
+    kind: Sending = .Commit
+    phase: Awaiting = .None
+    target: Option<Target> = .None
+    revision: Option<str> = .None
+}
+
+priv fn clear_forward(mut f: Forward) {
+    std.bytes.Bytes.zeroize(mut f.original)
+    f.phase = .None
+    f.target = .None
+    f.revision = .None
+}
+
+priv fn forward_request(mut f: Forward, mut tx: std.bytes.Bytes, raw: [u8]) {
+    let message = trimmed_message(raw)
+    if message.len < MCP_MAX && std.bytes.find(message, 0, message.len, "tools/call") < message.len {
+        if handed_subject(message) is .Some(sub) {
+            let prefix = "{\"jsonrpc\":\"2.0\",\"id\":\"$HANDOVER_ID\",\"method\":\"$HANDOVER_METHOD\",\"params\":{\"message\":"
+            if prefix.len + message.len + 2 < MCP_MAX {
+                f.kind = sub.kind
+                f.phase = .Target
+                f.original.push_bytes(message)
+                tx.push_str(prefix)
+                tx.push_bytes(message)
+                tx.push_str("}}\n")
+                return
+            }
+        }
+    }
+    reserve_private(mut tx, raw.len + 1)
+    tx.push_bytes(raw)
+    tx.push_byte(10)
+}
+
+priv fn transfer_reply(fd: std.os.Fd, mut f: Forward, mut tx: std.bytes.Bytes, reply: std.json.Value, remote: Providers)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if f.phase == .Target {
+        if reply.get_view("target").is_none() {
+            // An older broker answered the extension with method-not-found.
+            tx.push_bytes(f.original.view_of())
+            tx.push_byte(10)
+            clear_forward(mut f)
+            return
+        }
+        let target = reply.get("target") ?? .Null
+        if target is .Null { clear_forward(mut f); return }
+        let t = std.json.decode<Target>(target.encode()) catch { _ => fail bad_request("invalid deployment target") }
+        validate_target(t)?
+        f.revision = repository_revision(t.project_dir)
+        f.target = .Some(move t)
+        f.phase = .Permission
+        tx.push_str("{\"revision\":${std.json.encode(f.revision)}}\n")
+        return
+    }
+    defer clear_forward(mut f)
+    if !flag(reply, "send") { return }
+    let .Some(t) = f.target else { fail bad_request("invalid build transfer") }
+    // During a handover the broker consumes a stream of complete frames
+    // and sends no further responses until the final marker.
+    std.sys.Net.set_nonblocking(fd, false)?
+    send_entries(fd, t, f.kind, f.revision, remote) catch {
+        Fault { code, message } => {
+            std.sys.Net.send(fd, "\"abort\"\n")?
+            let failure = relay_failure(f.original.view_of(), fault(code, message))
+            std.sys.Stdio.write_out("$failure\n")?
+        },
+        _ => ?,
+    }
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+priv fn relay_response(fd: std.os.Fd, mut f: Forward, mut tx: std.bytes.Bytes, line: [u8], remote: Providers)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if f.phase != .None && std.bytes.find(line, 0, line.len, HANDOVER_ID) < line.len {
+        let cursor = std.json.Cursor.new(line)
+        if rpc_text(cursor, "id") == .Some(HANDOVER_ID) {
+            let value = std.json.Value.parse_bytes(line) catch { _ => fail bad_request("invalid handover response") }
+            transfer_reply(fd, mut f, mut tx, value.get("result") ?? .Null, remote)?
+            return
+        }
+    }
+    std.sys.Stdio.write_out(line)?
+    std.sys.Stdio.write_out("\n")?
+}

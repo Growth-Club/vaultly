@@ -1,0 +1,198 @@
+namespace vaultly
+
+priv fn bench_elapsed(start: u64) -> u64 needs { std.sys.Clock } { elapsed(std.sys.Clock.now(), start) }
+
+priv fn bench_percentiles(times: Vec<u64>) -> Vec<f64> {
+    if times.is_empty() { return [0.0, 0.0, 0.0] }
+    let ordered = times.clone()
+    ordered.sort()
+    let out: Vec<f64> = []
+    for p in [50u64, 95, 99] {
+        let i = (ordered.len() * p + 99) / 100
+        out.push(ordered[i - 1].to_f64() / 1000000.0)
+    }
+    out
+}
+
+priv fn bench_process_ms(pid: str, children: bool, hz: u64) -> f64 needs { std.sys.Fs } {
+    if hz == 0 { return 0.0 }
+    let data = std.sys.Fs.read_text("/proc/$pid/stat") catch { std.Malformed { .. } | std.sys.IoError { .. } => return 0.0 }
+    let parts = std.text.split(data, ")")
+    if parts.len() < 2 { return 0.0 }
+    let args = std.text.split_whitespace(parts[parts.len() - 1])
+    let at: u64 = if children { 13 } else { 11 }
+    if args.len() <= at + 1 { return 0.0 }
+    let user = std.num.parse_u64(args[at]) ?? 0
+    let kernel = std.num.parse_u64(args[at + 1]) ?? 0
+    (user + kernel).to_f64() * 1000.0 / hz.to_f64()
+}
+
+priv fn bench_memory(c: BenchClient, name: str) -> f64 needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text("/proc/${c.child.pid()}/status") catch { std.Malformed { .. } | std.sys.IoError { .. } => return 0.0 }
+    for line in std.text.split(data, "\n") {
+        if !line.starts_with("$name:") { continue }
+        let fields = std.text.split_whitespace(line)
+        if fields.len() > 1 { return (std.num.parse_u64(fields[1]) ?? 0).to_f64() / 1000.0 }
+    }
+    0.0
+}
+
+priv struct BenchTimings {
+    hz: u64
+    times: BenchTable
+    cpu: BenchTable
+    sizes: BenchTable
+}
+
+priv fn bench_tables(hz: u64) -> BenchTimings {
+    let rows: Vec<Vec<str>> = [["Engine: list names"], ["Engine: replace one"], ["`vaultly list`, a new process"],
+                               ["MCP: `vault_keys`"], ["MCP: `vault_add`"]]
+    BenchTimings {
+        hz,
+        times: BenchTable { title: "Time of one call in ms (median / 95th / 99th percentile)", columns: ["Call"], rows: rows.clone() },
+        cpu: BenchTable { title: "Processor time of one call in ms", columns: ["Call"], rows: rows.clone() },
+        sizes: BenchTable { title: "Size", columns: [""], rows: [["Vault file, kB"], ["Memory of the MCP server, MB"], ["Import, ms"]] }
+    }
+}
+
+priv fn bench_add_timing(mut data: BenchTimings, row: u64, times: Vec<u64>, used: f64) {
+    let stats = bench_percentiles(times)
+    let text: Vec<str> = []
+    for ms in stats { text.push(bench_number(std.f64.round(ms))) }
+    data.times.rows[row].push(std.text.join(text, " / "))
+    data.cpu.rows[row].push(if data.hz == 0 { "—" } else { bench_seconds(used / times.len().to_f64()) })
+}
+
+priv fn bench_import_data(count: u64) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Random } fails { Fault } {
+    let raw = std.bytes.Bytes.with_capacity(80 * count + 2)
+    errdefer std.bytes.Bytes.zeroize(mut raw)
+    raw.push_byte('{')
+    for i in 1..count {
+        let name = "$i"
+        while name.len < 5 { name = "0$name" }
+        if i > 1 { raw.push_byte(',') }
+        raw.push_str("\"KEY_$name\":\"")
+        if i % 2 == 0 { raw.push_str("fake_live_") }
+        let value = generate(40, false) catch { _ => fail io_fault() }
+        defer std.crypto.Secret.wipe(move value)
+        raw.push_bytes(value.expose_bytes())
+        raw.push_byte('"')
+    }
+    raw.push_byte('}')
+    std.crypto.Secret.new(raw.into_vec())
+}
+
+priv fn bench_many(mut e: Engine, n: u64, password: [u8], value: [u8])
+    needs { std.sys.Clock, std.sys.Env, VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    initialize_files(e.root, password, now)?
+    unlock_session(mut e, password, now.time, now.tick)?
+    for i in 0..n {
+        let vault = if i == 0 { "app" } else { "app-$i" }
+        let _ = write_credential(mut e, vault, "FIRST", value, Mutation {}, clock_now())?
+    }
+}
+
+priv fn bench_size_engine(mut s: Scenario, mut data: BenchTimings, mut e: Engine, count: u64)
+    needs { std.sys.Clock, std.sys.Env, VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let values = bench_import_data(count)?
+    defer std.crypto.Secret.wipe(move values)
+    let start = std.sys.Clock.now()
+    {
+        start_transaction(mut e)?
+        defer end_transaction(mut e)
+        let store = require_store(mut e)?
+        let _ = import_values(mut store, session_key(e.session), "app", values.expose_bytes(), false, false, std.sys.Clock.wall())?
+    }
+    data.sizes.rows[2].push(bench_number(std.f64.round(bench_ms(start))))
+    let rounds: u64 = if count > 1000 { 40 } else { 200 }
+    for row in 0..2 {
+        let cpu = bench_process_ms("self", false, data.hz)
+        let times: Vec<u64> = []
+        for i in 0..rounds {
+            let t = std.sys.Clock.now()
+            start_transaction(mut e)?
+            {
+                defer end_transaction(mut e)
+                if row == 0 {
+                    let names = read_keys(mut e, "app", .None, true, clock_now())?
+                    if i == 0 { expect(mut s, "Names listed of $count", "$count", "${names.len()}") }
+                } else {
+                    let replacement = bench_secret()?
+                    defer std.crypto.Secret.wipe(move replacement)
+                    let _ = write_credential(mut e, "app", "FIRST", replacement.expose_bytes(), Mutation {}, clock_now())?
+                }
+            }
+            times.push(bench_elapsed(t))
+        }
+        let used = bench_process_ms("self", false, data.hz) - cpu
+        bench_add_timing(mut data, row, times, used)
+    }
+}
+
+priv fn bench_size_program(mut data: BenchTimings, path: str, home: str, password: [u8], count: u64)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Fault, std.sys.IoError } {
+    let cpu = bench_process_ms("self", true, data.hz)
+    let times: Vec<u64> = []
+    for _ in 0..10 {
+        let t = std.sys.Clock.now()
+        let cmd = bench_program(path, home, ["list", "app", "--json"], password)
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is .Code { code: 0 }) { fail fault("bench_list", "Listing names failed.") }
+        times.push(bench_elapsed(t))
+    }
+    let used = bench_process_ms("self", true, data.hz) - cpu
+    bench_add_timing(mut data, 2, times, used)
+    let c = bench_connect(path, home, ["mcp"], password)?
+    defer bench_abort(move c)
+    let _ = bench_hello(mut c)?
+    let pid = "${c.child.pid()}"
+    let rounds: u64 = if count > 1000 { 10 } else { 25 }
+    for row in 3..5 {
+        let start = bench_process_ms(pid, false, data.hz)
+        let samples: Vec<u64> = []
+        for _ in 0..rounds {
+            let t = std.sys.Clock.now()
+            let answer = if row == 3 { bench_outcome(mut c, "vault_keys", bench_app())? } else {
+                let replacement = bench_secret()?
+                defer std.crypto.Secret.wipe(move replacement)
+                bench_outcome(mut c, "vault_add", bench_add("FIRST", replacement.expose_bytes()))?
+            }
+            if answer != "ok" { fail fault("bench_$answer", "MCP size benchmark failed.") }
+            samples.push(bench_elapsed(t))
+        }
+        let time = bench_process_ms(pid, false, data.hz) - start
+        bench_add_timing(mut data, row, samples, time)
+    }
+    data.sizes.rows[1].push(bench_number(std.f64.round(bench_memory(c, "VmRSS"))))
+    if bench_close(mut c)? != "0" { fail fault("bench_exit", "Unexpected MCP exit.") }
+}
+
+priv fn bench_size(mut s: Scenario, mut data: BenchTimings, program: Option<str>, count: u64)
+    needs { std.sys.Clock, std.sys.Env, VaultFiles, std.sys.Random, std.sys.Process, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-scale")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let home = temp.path()
+    let e = new_engine(fs_join(home, "store"), Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let password = bench_secret()?
+    defer std.crypto.Secret.wipe(move password)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    bench_many(mut e, 1, password.expose_bytes(), value.expose_bytes())?
+    let label = "$count credentials"
+    data.times.columns.push(label.clone())
+    data.cpu.columns.push(label.clone())
+    data.sizes.columns.push(label.clone())
+    bench_size_engine(mut s, mut data, mut e, count)?
+    if program is .Some(path) {
+        bench_size_program(mut data, path, home, password.expose_bytes(), count)?
+    } else {
+        for i in 2..5 { data.times.rows[i].push("—"); data.cpu.rows[i].push("—") }
+        data.sizes.rows[1].push("—")
+    }
+    let bytes = std.sys.Fs.lstat(kind_path(e.root, .Vault, "app")?)?.len
+    data.sizes.rows[0].push(bench_number(std.f64.round(bytes.to_f64() / 1000.0)))
+}

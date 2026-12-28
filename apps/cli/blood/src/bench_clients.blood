@@ -1,0 +1,184 @@
+namespace vaultly
+
+// Read the snippets independently of the code that writes them. Only start
+// the exact selected binary with the expected MCP arguments and test store.
+priv fn bench_entry(out: std.sys.Output, path: str, home: str, name: str) -> Option<Vec<str>> {
+    let text = out.stdout
+    let entry = json_value(text)
+    let env = jobject([])
+    if text.trim().starts_with("[") {
+        let fields = std.json.object()
+        let vars = std.json.object()
+        let section = ""
+        for line in std.text.split(text, "\n") {
+            if line.starts_with("[") { section = line.clone(); continue }
+            if line.trim().is_empty() { continue }
+            let pair = std.text.split_once(line, " = ") catch { std.NotFound {} => return .None }
+            let value = json_value(pair.after)
+            if section == "[mcp_servers.vaultly]" { fields.push(pair.before, value) }
+            else if section == "[mcp_servers.vaultly.env]" { vars.push(pair.before, value) }
+            else { return .None }
+        }
+        entry = fields.finish()
+        env = vars.finish()
+    } else {
+        for _ in 0..4 {
+            if entry.get_view("command").is_some() { break }
+            let keys = keys_of(entry)
+            if keys.len() != 1 { return .None }
+            entry = entry.get(keys[0]) ?? .Null
+        }
+        env = entry.get("env") ?? (entry.get("environment") ?? .Null)
+    }
+    if keys_of(env).len() != 1 || field(env, "VAULTLY_DIR") != fs_join(home, "store") { return .None }
+    let command: Vec<str> = []
+    for key in ["command", "args"] {
+        let v = entry.get(key) ?? .Null
+        if v.as_str() is .Some(word) { command.push(word.clone()); continue }
+        for item in response_items(v) {
+            let .Some(word) = item.as_str() else { return .None }
+            command.push(word.clone())
+        }
+    }
+    if command != [path.clone(), "mcp", "--agent", name.clone()] { return .None }
+    let _ = command.try_remove(0)
+    .Some(command)
+}
+
+priv fn bench_identity(path: str, home: str, name: str, password: [u8]) -> str
+    needs { std.sys.Process } fails { Fault, std.sys.IoError } {
+    let args: Vec<str> = ["mcp", "install", "--client", name.clone(), "--agent", name.clone()]
+    let out = std.sys.Process.run_status(bench_program(path, home, args, ""))?
+    if !(out.status is .Code { code: 0 }) { return "install failed" }
+    let .Some(words) = bench_entry(out, path, home, name) else { return "unexpected configuration" }
+    let c = bench_connect(path, home, words, password)?
+    defer bench_abort(move c)
+    let _ = bench_hello(mut c)?
+    let result = bench_tool(mut c, "policy_info", jobject([]))?
+    let info = result.get("structuredContent") ?? .Null
+    let who = info.get("identity") ?? .Null
+    let actor = who.as_str() ?? field(who, "name")
+    let code = bench_close(mut c)?
+    if actor != name { return "unexpected identity, $code" }
+    "$name, $code"
+}
+
+priv fn bench_definition_sizes(mut s: Scenario, tools: std.json.Value) {
+    measure(mut s, "Tool definitions (`tools/list`)", tools.encode().len.to_f64(), "bytes")
+    let model: Vec<std.json.Value> = []
+    let largest: u64 = 0
+    let name = ""
+    for tool in response_items(tools) {
+        let size = tool.encode().len
+        if size > largest { largest = size; name = field(tool, "name").clone() }
+        model.push(jobject([("name", tool.get("name") ?? .Null), ("description", tool.get("description") ?? .Null),
+                            ("inputSchema", tool.get("inputSchema") ?? .Null)]))
+    }
+    let bytes = values_json(model).encode().len.to_f64()
+    measure(mut s, "Names, descriptions and arguments passed to the model", bytes, "bytes")
+    measure(mut s, "Estimated tokens at four bytes each", std.f64.round(bytes / 4.0), "tokens")
+    measure(mut s, "Largest single definition: \"$name\"", largest.to_f64(), "bytes")
+}
+
+priv fn bench_add(name: str, value: [u8]) -> std.json.Value {
+    jobject([("vaultName", jstr("app")), ("key", jstr(name)), ("value", jstr(std.text.from_utf8_slice(value) ?? ""))])
+}
+
+priv fn bench_revision(mut s: Scenario, path: str, home: str, version: str, password: [u8])
+    needs { std.sys.Process, std.sys.Random } fails { Fault, std.sys.IoError } {
+    let c = bench_connect(path, home, ["mcp"], password)?
+    defer bench_abort(move c)
+    let agreed = bench_hello(mut c, version)?
+    let tools_response = bench_rpc(mut c, "tools/list", jobject([]))?
+    let tools = (tools_response.get("result") ?? .Null).get("tools") ?? .Null
+    let resources_response = bench_rpc(mut c, "resources/list", jobject([]))?
+    let resources = (resources_response.get("result") ?? .Null).get("resources") ?? .Null
+    let steps: Vec<str> = [agreed, "${response_items(tools).len()} tools", "${response_items(resources).len()} resources"]
+    steps.push(bench_outcome(mut c, "vault_keys", bench_app())?)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    steps.push(bench_outcome(mut c, "vault_add", bench_add("NEW", value.expose_bytes()))?)
+    let args = changed_field(bench_app(), "file", .Some(jstr("app.vaultly")))
+    steps.push(bench_outcome(mut c, "vault_export_encrypted", args)?)
+    steps.push(bench_outcome(mut c, "vault_keys", jobject([("vault", jstr("app"))]))?)
+    steps.push(bench_outcome(mut c, "vault_run", bench_app())?)
+    let err = bench_rpc(mut c, "tools/call", bench_params("no_such_tool", jobject([])))?
+    steps.push(((err.get("error") ?? .Null).get("code") ?? .Null).encode())
+    steps.push(bench_outcome(mut c, "vault_lock", jobject([]))?)
+    steps.push(bench_outcome(mut c, "vault_keys", bench_app())?)
+    steps.push(bench_outcome(mut c, "vault_unlock", jobject([]))?)
+    steps.push(bench_close(mut c)?)
+    let expected = "$version, ${definition_rows().len()} tools, 2 resources, ok, ok, policy_denied, invalid_request, policy_denied, -32602, ok, locked, locked, 0"
+    expect(mut s, "Conversation with revision $version", expected, std.text.join(steps, ", "))
+    if version == MCP_LATEST { bench_definition_sizes(mut s, tools) }
+}
+
+priv fn bench_message(tool: str, args: std.json.Value, id: u64) -> str {
+    jobject([("jsonrpc", jstr("2.0")), ("id", jnum(id)), ("method", jstr("tools/call")),
+             ("params", bench_params(tool, args))]).encode()
+}
+
+priv fn bench_conversation(mut s: Scenario)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-talk")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let _ = demo_setup(mut e, mut private, root)?
+    let until = ttl_expiry(std.sys.Clock.wall(), 1800)?
+    e.remote.demo = .Some(DemoSite { root: root.clone(), until: .Some(until) })
+    e.caller = Caller { agent: .Some(DEMO_AGENT) }
+    let r = redactor()
+    defer close_redactor(move r)
+    let tools = mcp_tool_list(false) catch { _ => fail io_fault() }
+    let target = jobject([("targetId", jstr("acme-web-staging"))])
+    let rows = [
+        ("policy_info", changed_field(target, "tool", .Some(jstr("deploy_target")))),
+        ("deploy_target_preflight", target.clone()), ("deploy_target", target.clone()),
+        ("receipt_list", jobject([("limit", jnum(1))])),
+    ]
+    let size: u64 = 0
+    let id: u64 = 0
+    for pair in rows {
+        let (tool, args) = pair
+        id += 1
+        let raw = answer(mut e, mut r, bench_message(tool, args, id), false, tools, Repository {})
+        let result = json_value(raw).get("result") ?? .Null
+        if bench_result(result) != "ok" || artifact_contains(private, raw) { fail fault("bench_conversation", "Deployment conversation failed.") }
+        size += raw.len
+    }
+    measure(mut s, "Calls from \"may I?\" to the receipt of a deploy", id.to_f64())
+    measure(mut s, "Their answers together", size.to_f64(), "bytes")
+}
+
+priv fn bench_clients(setup: BenchSetup) -> Scenario
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B08", title: "MCP clients and context size",
+        fixture: "Start the server from each printed client configuration, validate its identity and run a conversation for every supported protocol revision."
+    }
+    bench_conversation(mut s)?
+    let .Some(path) = setup.vaultly else { bench_note(mut s, BENCH_NO_PROGRAM); return s }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-clients")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let password = bench_secret()?
+    defer std.crypto.Secret.wipe(move password)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    let home = temp.path()
+    bench_seed(home, password.expose_bytes(), value.expose_bytes())?
+    for name in ["claude-code", "claude", "codex", "cursor", "gemini", "opencode", "vscode", "zed"] {
+        let result = bench_identity(path, home, name, password.expose_bytes())?
+        expect(mut s, "Configuration for $name: identity, exit code", "$name, 0", result)
+    }
+    for v in ["2024-11-05", "2025-06-18", MCP_LATEST, MCP_STATELESS] {
+        bench_revision(mut s, path, home, v, password.expose_bytes())?
+    }
+    bench_note(mut s, "The tests start configured servers through a local client. No desktop client or OS credential store is required. Unlock is expected to fail after lock.")
+    s
+}

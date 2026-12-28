@@ -1,14 +1,15 @@
-// Validate the artifact that the Pages release job uploads. A successful Next
-// compilation alone does not guarantee that every public asset made the export.
+// Validate the artifact that the Blood exporter stages for the Pages release
+// job. A successful render alone does not guarantee that every public asset
+// made the export.
 import { strict as assert } from "node:assert";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
-import { ROUTES, SITE_URL } from "../src/lib/site.ts";
-import { THEME_KEY, THEME_SCRIPT } from "../src/lib/theme.ts";
+import { ROUTES, SITE_URL, THEME_KEY, THEME_SCRIPT } from "../blood/export-contract.mjs";
 
-const root = fileURLToPath(new URL("../out/", import.meta.url));
+const root = process.env.VAULTLY_SITE_STAGE ?? fileURLToPath(new URL("../build/blood/site/", import.meta.url));
+const assets = /(?:href|src)="(\/assets\/[^"]+)"/g;
 function requireFile(relative) {
   const path = join(root, relative);
   const info = statSync(path);
@@ -23,7 +24,7 @@ const publicFiles = [
   "llms.txt", "logo.svg", "og.png", "vault-assembly.webp",
 ];
 for (const name of publicFiles) {
-  const original = readFileSync(new URL(`../public/${name}`, import.meta.url));
+  const original = readFileSync(new URL(`../blood/public/${name}`, import.meta.url));
   assert(original.equals(readFileSync(requireFile(name))), `Pages asset changed: ${name}`);
 }
 requireFile("404.html");
@@ -58,19 +59,26 @@ for (const saved of ["dark", "light", null, "unknown", new Error("Storage denied
 for (const page of pages) {
   assert(page.pathname.endsWith("/"), `Expected a static directory route: ${page.pathname}`);
   const html = readFileSync(requireFile(join(page.pathname, "index.html")), "utf8");
+  if (html.includes('class="command"')) {
+    for (const id of ["copy-success", "copy-manual"]) {
+      assert.equal(html.split(`<template id="${id}">`).length, 2, `Missing or duplicate ${id} on ${page.pathname}`);
+    }
+  }
   if (["/docs/", "/self-hosted/", "/self-hosted/cloudflare/"].includes(page.pathname)) {
-    const progress = html.match(/<div class="guide-progress">([\s\S]*?)<\/ol>/)?.[1];
-    assert(progress, `Missing guide checklist on ${page.pathname}`);
+    const checklist = html.match(/<div class="guide-progress" data-progress-key="([^"]+)">([\s\S]*?)<\/ol>/);
+    assert(checklist, `Missing guide checklist on ${page.pathname}`);
+    const [, key, progress] = checklist;
     const steps = [...html.matchAll(/<li id="([^"]+)">/g)].map(match => match[1]);
     assert(steps.length > 0);
     assert.equal(new Set(steps).size, steps.length, `Duplicate step on ${page.pathname}`);
     assert(steps.every(id => /^[a-z0-9-]+$/.test(id)), `Invalid checklist step ID on ${page.pathname}`);
-    const key = steps.join("/");
+    assert.equal(key, "vaultly-guide:v1:" + steps.join("/"), `Wrong checklist storage key on ${page.pathname}`);
     assert(!guideKeys.has(key), `Shared checklist storage key on ${page.pathname}`);
     guideKeys.add(key);
     assert.deepEqual([...progress.matchAll(/href="#([^"]+)"/g)].map(match => match[1]), steps);
     assert.equal(progress.match(/type="checkbox"/g)?.length, steps.length);
-    assert(html.includes('aria-label="Guide progress"'));
+    assert(html.includes(`<span data-count>0</span> of <!-- -->${steps.length}<!-- --> complete`));
+    assert(html.includes(`aria-label="Guide progress" value="0" max="${steps.length}"`));
   }
   const head = html.split("</head>")[0];
   assert(head.includes(`<script>${THEME_SCRIPT}</script>`), `Missing theme initialization in ${page.pathname}`);
@@ -85,7 +93,7 @@ for (const page of pages) {
     const target = new URL(href, page);
     if (target.origin === page.origin) links.push({ page, target });
   }
-  for (const [, asset] of html.matchAll(/(?:href|src)="(\/_next\/static\/[^"]+)"/g)) {
+  for (const [, asset] of html.matchAll(assets)) {
     const path = new URL(asset, page).pathname;
     if (!checked.has(path)) requireFile(path);
     checked.add(path);
@@ -101,5 +109,7 @@ for (const { page, target } of links) {
   }
 }
 assert.equal(guideKeys.size, 3, "Expected three independent setup guides");
-assert(checked.size > 0, "No Next static assets found");
+assert(checked.size > 0, "No static assets found");
+requireFile("assets/controls.mjs");
+requireFile("assets/albert-sans.woff2");
 console.log(`Verified ${pages.length} Pages routes, ${checked.size} referenced assets and ${links.length} local links`);

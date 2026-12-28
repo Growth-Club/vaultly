@@ -1,0 +1,83 @@
+namespace vaultly
+
+priv fn commit_id(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if (text.len() != 40 && text.len() != 64) || (try unhex(text)).is_err() { return .None }
+    .Some(std.text.ascii_lower_str(text))
+}
+
+// Read Git's metadata directly. Never run repository helpers, hooks, or
+// external commands to discover the revision attached to an approval.
+priv fn repository_revision(directory: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.resolve(directory) catch { std.sys.IoError { .. } => return .None }
+    let git = ""
+    for i in 0..16 {
+        let dot = fs_join(dir, ".git")
+        if std.sys.Fs.exists(dot) ?? false {
+            let meta = std.sys.Fs.lstat(dot) catch { std.sys.IoError { .. } => return .None }
+            if meta.kind == .Dir { git = dot.clone() }
+            else {
+                let pointer = (read_text(dot, 16777216) ?? "").trim()
+                if !pointer.starts_with("gitdir:") { return .None }
+                git = fs_join(dir, pointer[7..].trim())
+            }
+            break
+        }
+        let parent = fs_parent(dir) catch { std.NotFound {} => return .None }
+        if dir == parent { break }
+        dir = parent
+    }
+    if git.is_empty() { return .None }
+    let head = (read_text(fs_join(git, "HEAD"), 16777216) ?? "").trim()
+    if !head.starts_with("ref:") { return commit_id(head) }
+    let name = head[4..].trim()
+    if !name.starts_with("refs/") { return .None }
+    for part in std.text.split(name, "/") {
+        if part == "" || part == "." || part == ".." { return .None }
+    }
+    let pointer = read_text(fs_join(git, "commondir"), 16777216) ?? ""
+    let common = fs_join(git, pointer.trim())
+    for root in [git.clone(), common.clone()] {
+        let raw = read_text(fs_join(root, name), 16777216) ?? ""
+        if commit_id(raw) is .Some(id) { return .Some(id) }
+    }
+    let packed = read_text(fs_join(common, "packed-refs"), 16777216) ?? ""
+    for line in std.text.lines(packed) {
+        let ref = std.text.split_once(line, " ") catch { std.NotFound {} => continue }
+        if ref.after.trim() == name {
+            if commit_id(ref.before) is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+test "approval revision reads branch, packed ref, linked worktree and detached HEAD" {
+    provide { VaultHost } {
+        let temp = std.test.TempDir.with_prefix("vaultly-revision")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let git = fs_join(root, ".git")
+        let refs = fs_join(git, "refs/heads")
+        let linked = fs_join(root, "linked")
+        let work = fs_join(git, "worktrees/linked")
+        private_dir(refs)?
+        private_dir(linked)?
+        private_dir(work)?
+        let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+        let hash = std.text.ascii_lower_str(upper)
+        publish(fs_join(git, "HEAD"), "ref: refs/heads/test\n", true)?
+        publish(fs_join(refs, "test"), "$upper\n", true)?
+        assert repository_revision(root) == .Some(hash.clone())
+        remove_durable(fs_join(refs, "test"))?
+        publish(fs_join(git, "packed-refs"), "$upper refs/heads/test\n", true)?
+        assert repository_revision(root) == .Some(hash.clone())
+        publish(fs_join(linked, ".git"), "gitdir: $work\n", true)?
+        publish(fs_join(work, "commondir"), "../..\n", true)?
+        publish(fs_join(work, "HEAD"), "ref: refs/heads/test\n", true)?
+        assert repository_revision(linked) == .Some(hash.clone())
+        publish(fs_join(work, "HEAD"), upper, false)?
+        assert repository_revision(linked) == .Some(hash.clone())
+        publish(fs_join(work, "HEAD"), "ref: refs/../other", false)?
+        assert repository_revision(linked).is_none()
+    }
+}

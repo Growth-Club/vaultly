@@ -1,0 +1,146 @@
+namespace vaultly
+
+priv fn system_path(action: i32, name: str) -> Option<str> needs { Desktop } {
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    buf.resize(65536, 0)
+    let n = Desktop.system_path(action, name, mut buf.slice_mut(0, 65536))
+    if n <= 0 || n > 65536 { return .None }
+    buf.truncate(n.to_u64())
+    let value: Option<str> = try buf.to_str()
+    value
+}
+
+priv fn canonical_path(path: str) -> str needs { Desktop } fails { Fault } {
+    let .Some(resolved) = system_path(0, path) else { fail fault("io", "IO error: cannot resolve '$path'") }
+    resolved
+}
+
+priv fn trusted_program(path: str) -> bool needs { Desktop } {
+    let scratch: [u8; 1] = [0; 1]
+    Desktop.system_path(2, path, mut scratch) == 1
+}
+
+priv fn path_separator() -> str needs { Desktop } { if Desktop.host() == 3 { ";" } else { ":" } }
+
+priv fn trust_rule() -> str needs { Desktop } {
+    if Desktop.host() == 3 {
+        return "must be an .exe, or a script with a #! line, that only you, the system and administrators can change, in a directory for which the same is true; .cmd and .bat files are not run"
+    }
+    "must be a regular executable owned by root or you, not group/world-writable"
+}
+
+priv fn local_programs() -> Providers needs { Desktop, std.sys.Env } {
+    let remote = Providers {}
+    if std.sys.Env.var("VAULTLY_TRUSTED_PATH") is .Some(extra) {
+        remote.extra_dirs = std.text.split(extra, path_separator())
+    }
+    remote
+}
+
+priv fn program_dirs(remote: Providers) -> Vec<str> needs { Desktop } {
+    let dirs: Vec<str> = []
+    if remote.demo is .Some(site) { return [fs_join(site.root, "bin")] }
+    if remote.loopback_port.is_some() {
+        let .Some(path) = remote.programs else { return dirs }
+        dirs.push(path.clone())
+        if Desktop.host() == 3 {
+            if system_path(3, "") is .Some(files) { dirs.push(fs_join(files, "Git\\usr\\bin")) }
+        } else { dirs.push("/usr/bin"); dirs.push("/bin") }
+        return dirs
+    }
+    if Desktop.host() == 3 {
+        if system_path(3, "") is .Some(files) {
+            for path in ["nodejs", "GitHub CLI", "Git\\cmd"] { dirs.push(fs_join(files, path)) }
+        }
+        if system_path(4, "") is .Some(dir) { dirs.push(dir) }
+    } else {
+        dirs.push("/usr/local/sbin")
+        dirs.push("/usr/local/bin")
+        if Desktop.host() == 2 { dirs.push("/opt/homebrew/bin") }
+        for path in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] { dirs.push(path.clone()) }
+    }
+    for path in remote.extra_dirs { if fs_absolute(path) { dirs.push(path.clone()) } }
+    dirs
+}
+
+priv fn child_dirs(remote: Providers, path: str) -> Vec<str> needs { Desktop } {
+    let dirs = program_dirs(remote)
+    if (try fs_parent(path)) is .Ok(dir) { dirs.push(dir) }
+    dirs
+}
+
+priv fn program_candidates(dir: str, name: str) -> Vec<str> needs { Desktop } {
+    let result: Vec<str> = []
+    if Desktop.host() == 3 {
+        result.push(fs_join(dir, "$name.exe"))
+        if name == "npm" || name == "npx" { result.push(fs_join(dir, "node_modules\\npm\\bin\\${name}-cli.js")) }
+    }
+    result.push(fs_join(dir, name))
+    result
+}
+
+priv fn spawn_error(command: str, reason: str) -> Fault {
+    fault("command_spawn", "Command '$command' failed to start: $reason")
+}
+
+priv fn find_program(command: str, dirs: Vec<str>, first: bool = false) -> str
+    needs { Desktop, std.sys.Fs } fails { Fault } {
+    if command.contains("/") || command.contains("\\") {
+        if trusted_program(command) { return canonical_path(command)? }
+        fail spawn_error(command, "executable not found or not trusted (${trust_rule()})")
+    }
+    for dir in dirs {
+        for path in program_candidates(dir, command) {
+            if trusted_program(path) { return path.clone() }
+            if first {
+                let regular = (std.sys.Fs.stat(path)?.kind == .File) catch { std.sys.IoError { .. } => false }
+                if regular {
+                    fail spawn_error(command, "the first '$command' on the child PATH, $path, is not trusted (${trust_rule()}); the child would run it, so fix its permissions or remove it")
+                }
+            }
+        }
+    }
+    let paths = std.text.join(dirs, path_separator())
+    fail spawn_error(command, "executable '$command' was not found in the trusted PATH ($paths). If it is installed elsewhere (for example nvm, volta or fnm), set VAULTLY_TRUSTED_PATH to its directory in the environment of the human CLI or of the MCP server process (agent-mode CLI runs ignore it); it ${trust_rule()}.")
+}
+
+priv struct Program {
+    name: str
+    path: str
+}
+
+priv fn shebang(raw: [u8]) -> Option<(str, bool)> {
+    if raw.len < 2 || raw[0] != '#' || raw[1] != '!' { return .None }
+    let line = std.text.from_utf8_slice(raw[2..std.bytes.find_byte(raw, 2, raw.len, 10)]) ?? ""
+    let words = std.text.split_whitespace(line)
+    if words.is_empty() { return .None }
+    if (fs_name(words[0]) ?? "") != "env" { return .Some((words[0].clone(), false)) }
+    for i in 1..words.len() {
+        if !words[i].starts_with("-") && !words[i].contains("=") { return .Some((words[i].clone(), true)) }
+    }
+    .None
+}
+
+priv fn program_chain(remote: Providers, command: str) -> Vec<Program>
+    needs { Desktop, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = find_program(command, program_dirs(remote))?
+    let label = fs_name(command) ?? command.clone()
+    let chain: Vec<Program> = [Program { name: label, path: path.clone() }]
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let _ = std.sys.Fs.read_some_max(fd, mut bytes, 256)?
+    let .Some(pair) = shebang(bytes.view_of()) else { return chain }
+    let (program, env) = pair
+    let name = if env { program.clone() } else { fs_name(program) ?? "interpreter" }
+    if !env && Desktop.host() != 3 {
+        if !trusted_program(program) {
+            fail spawn_error(name, "interpreter $program is not trusted (${trust_rule()})")
+        }
+        chain.push(Program { name, path: program })
+    } else {
+        let interpreter = find_program(name, child_dirs(remote, path), true)?
+        chain.push(Program { name, path: interpreter })
+    }
+    chain
+}

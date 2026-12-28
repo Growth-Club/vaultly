@@ -1,0 +1,319 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct CliOption {
+    id: str
+    kind: str
+    display: str
+    required: bool = false
+    repeat: bool = false
+    trailing: bool = false
+    hyphens: bool = false
+    shared: bool = false
+    position: u64 = 0
+    long: str = ""
+    short: str = ""
+    choices: Vec<str> = []
+    conflicts: Vec<str> = []
+    fallback: str = ""
+    unless: str = ""
+    needed: str = ""
+}
+
+@derive(std.Json)
+priv struct CliGroup {
+    required: bool
+    multiple: bool
+    members: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Grammar {
+    usage: str
+    children: Vec<str> = []
+    required: bool = false
+    groups: Vec<CliGroup> = []
+    args: Vec<CliOption>
+}
+
+priv struct CliValue {
+    id: str
+    scope: u64 = 0
+    value: str = ""
+    fallback: bool = false
+    detached: bool = false
+    source: Option<u64> = .None
+    offset: u64 = 0
+}
+
+priv struct Cli {
+    path: str = ""
+    args: Vec<CliValue> = []
+    display: str = ""
+    color: bool = false
+}
+
+priv fn arg(cmd: Cli, key: str) -> str {
+    for item in cmd.args { if item.id == key { return item.value.clone() } }
+    ""
+}
+
+priv fn opt(cmd: Cli, key: str) -> Option<str> {
+    for item in cmd.args { if item.id == key { return .Some(item.value.clone()) } }
+    .None
+}
+
+priv fn opts(cmd: Cli, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in cmd.args { if item.id == key { out.push(item.value.clone()) } }
+    out
+}
+
+priv fn has(cmd: Cli, key: str) -> bool {
+    for item in cmd.args { if item.id == key && !item.fallback { return true } }
+    false
+}
+
+priv fn num(cmd: Cli, key: str) -> u64 { std.num.parse_u64(arg(cmd, key)) ?? 0 }
+
+priv fn opt_num(cmd: Cli, key: str) -> Option<u64> {
+    if opt(cmd, key).is_some() { return .Some(num(cmd, key)) }
+    .None
+}
+
+priv fn cli_data(data: str) -> str needs { Desktop } fails { Fault } {
+    let fail_data = fault("cli", "Cannot load the built-in CLI resources.")
+    let raw = std.enc.base64_decode_vec(data, .Standard) catch { _ => fail fail_data }
+    let text = std.bytes.Bytes.new()
+    if !unpack_asset("gzip", raw.view_of(), 2097152, mut text).is_empty() { fail fail_data }
+    text.to_str() catch { _ => fail fail_data }
+}
+
+// Clap derives its usage prefix from the executable filename. Change only
+// the synopsis in generated help, leaving examples and completions intact.
+priv fn cli_program() -> str {
+    if std.os.target() is .Windows { "vaultly.exe" } else { "vaultly" }
+}
+
+priv fn cli_program_text(text: str) -> str {
+    if std.os.target() is .Windows {
+        return text.replace("$CLI_USAGE_LABEL \u{1b}[1mvaultly", "$CLI_USAGE_LABEL \u{1b}[1mvaultly.exe")
+    }
+    text.clone()
+}
+
+priv fn cli_schema(path: str) -> Grammar fails { Fault } {
+    let schema = std.json.decode<Grammar>(cli_grammar(path)) catch { _ => fail fault("cli", "Missing command definition for 'vaultly $path'.") }
+    if std.os.target() is .Windows { schema.usage = cli_program_text(schema.usage) }
+    schema
+}
+
+priv fn cli_help(path: str, long: bool, color: bool = false) -> str needs { Desktop } fails { Fault } {
+    let key = if long { "help $path" } else { "short $path" }
+    let text = cli_program_text(cli_data(cli_help_data(key))?)
+    if color { text } else { cli_plain(text) }
+}
+
+priv fn usage_error(text: str) -> Fault { fault("usage", "✗ $text") }
+
+priv fn cli_error(message: str) -> Fault {
+    fault("usage", "$CLI_ERROR_LABEL $message\n\nFor more information, try '${cli_bold("--help")}'.")
+}
+
+priv fn cli_unsigned(s: str) -> Option<u64> {
+    if s.starts_with("+") { return try std.num.parse_u64(s[1..]) }
+    try std.num.parse_u64(s)
+}
+
+priv fn cli_value_error(context: str, reason: str) -> Fault {
+    if context.is_empty() { return fault("usage", cli_plain(cli_error(reason).message)) }
+    cli_error("$context: $reason")
+}
+
+priv fn as_minutes(s: str, context: str = "") -> u64 fails { Fault } {
+    let error = cli_value_error(context, "'$s' is not a duration; use for example 30m, 8h or 7d")
+    if s.len() < 2 { fail error }
+    let unit = s.byte(s.len() - 1)
+    let factor: u64 = match unit { 'm' => 1, 'h' => 60, 'd' => 1440, _ => fail error }
+    let prefix = s[..s.len() - 1]
+    for ch in prefix.chars() { if ch < '0' || ch > '9' { fail error } }
+    let n = std.num.parse_u64(prefix) ?? 0
+    if n < 1 || n > 527040 / factor { fail cli_value_error(context, "the duration must be between 1 minute and 366 days") }
+    n * factor
+}
+
+priv fn required_pair(s: str, help: str, context: str = "") -> (str, str) fails { Fault } {
+    let i = std.bytes.find(s, 0, s.len(), "=")
+    if i == 0 || i + 1 >= s.len() { fail cli_value_error(context, help) }
+    (s[..i].clone(), s[i + 1..].clone())
+}
+
+priv fn require_identity(name: str, context: str = "") fails { Fault } {
+    if !valid_identity(name) {
+        fail cli_value_error(context, "invalid agent identity '$name': use 1-64 characters from [A-Za-z0-9_.-], starting with a letter or digit")
+    }
+}
+
+priv fn agent_uid(s: str, context: str = "") -> (str, u64) fails { Fault } {
+    let (name, uid) = required_pair(s, "use NAME=UID, for example claude-code=1001 (`id -u USER` prints the number)", context)?
+    require_identity(name, context)?
+    let n = cli_unsigned(uid) ?? 4294967296
+    if n > 4294967295 { fail cli_value_error(context, "'$uid' is not a user id; `id -u USER` prints it") }
+    (name, n)
+}
+
+priv fn cli_number(kind: str, s: str, context: str = "") -> str from {} fails { Fault } {
+    if s.is_empty() { fail cli_value_error(context, "cannot parse integer from empty string") }
+    // Clap parses u16 and u32 through its signed range parser, as
+    // it does for the i64 day count. This also accepts negative zero.
+    let ranged = kind == "days" || kind == "u16" || kind == "u32"
+    let negative = ranged && s.starts_with("-")
+    let start: u64 = if negative || s.starts_with("+") { 1 } else { 0 }
+    let invalid = cli_value_error(context, "invalid digit found in string")
+    if start == s.len() { fail invalid }
+    let limit: u64 = if !ranged { 18446744073709551615 } else if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let n: u64 = 0
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { fail invalid }
+        let digit = (c - '0').to_u64()
+        if n > (limit - digit) / 10 {
+            if negative { fail cli_value_error(context, "number too small to fit in target type") }
+            fail cli_value_error(context, "number too large to fit in target type")
+        }
+        n = n * 10 + digit
+    }
+    if ranged {
+        let high: u64 = match kind { "u16" => 65535, "u32" => 4294967295, _ => 36500 }
+        if negative && n > 0 { fail cli_value_error(context, "-$n is not in 0..=$high") }
+        if n > high { fail cli_value_error(context, "$n is not in 0..=$high") }
+    }
+    if kind == "ttl" && (n < 1 || n > 3162240000) { fail cli_value_error(context, "$n is not in 1..=3162240000") }
+    "$n"
+}
+
+priv fn cli_parse_typed(kind: str, s: str, context: str = "") -> str from {} fails { Fault } {
+    if kind == "minutes" { return "${as_minutes(s, context)?}" }
+    if has_name(["u64", "u16", "u32", "days", "ttl"], kind) { return cli_number(kind, s, context)? }
+    if kind == "agent" { require_identity(s, context)? }
+    if kind == "uid" { let _ = agent_uid(s, context)? }
+    if kind == "environment" { let _ = required_pair(s, "use ENVIRONMENT=VAULT, e.g. staging=acme-staging", context)? }
+    if kind == "time" && parse_instant(s).is_none() { fail cli_value_error(context, "use an RFC 3339 timestamp such as 2026-12-31T00:00:00Z") }
+    if kind == "retry" && !has_name(["safe", "check_first", "no_advice"], s) {
+        fail cli_value_error(context, "retry must be one of safe, check_first, no_advice.")
+    }
+    s.clone()
+}
+
+priv fn cli_missing_value(spec: CliOption) -> Fault {
+    let text = "a value is required for '${cli_invalid(spec.display)}' but none was supplied"
+    if !spec.choices.is_empty() { text.push("\n  [possible values: ${cli_valid_list(spec.choices, ", ")}]") }
+    cli_error(text)
+}
+
+priv fn cli_validate(spec: CliOption, s: str) -> str from {} fails { Fault } {
+    if s.is_empty() && (spec.kind == "path" || !spec.choices.is_empty()) { fail cli_missing_value(spec) }
+    if spec.kind == "text" && spec.choices.is_empty() { return s.clone() }
+    let invalid = "invalid value for '${cli_bold(spec.display)}'"
+    let show = !sensitive_option(spec.id) && s.len() <= 128 && !has_controls(s, false)
+    if show { invalid = "invalid value '${cli_invalid(s)}' for '${cli_bold(spec.display)}'" }
+    if !spec.choices.is_empty() && !has_name(spec.choices, s) {
+        let hint = ""
+        let best = 0.7
+        for option in spec.choices {
+            let score = cli_similarity(s, option)
+            if score > 0.7 && score >= best { best = score; hint = "\n\n  $CLI_TIP a similar value exists: '${cli_valid(option)}'" }
+        }
+        fail cli_error("$invalid\n  [possible values: ${cli_valid_list(spec.choices, ", ")}]$hint")
+    }
+    if show { return cli_parse_typed(spec.kind, s, invalid)? }
+    cli_parse_typed(spec.kind, s) catch { Fault { .. } => fail cli_error(invalid) }
+}
+
+priv fn cli_label(schema: Grammar, id: str) -> str {
+    for spec in schema.args { if spec.id == id { return spec.display.clone() } }
+    id.clone()
+}
+
+// Follow declared dependencies even when an intermediate option is missing.
+// For example, --also needs --at-provider, which in turn needs the key.
+priv fn cli_dependencies(schema: Grammar, explicit: Vec<str>) -> Vec<str> {
+    let required: Vec<str> = []
+    for id in explicit {
+        let key = id.clone()
+        loop {
+            let next = ""
+            for spec in schema.args {
+                if spec.id == key { next = spec.needed.clone(); break }
+            }
+            if next.is_empty() || has_name(required, next) { break }
+            required.push(next.clone())
+            key = next
+        }
+    }
+    required
+}
+
+priv fn cli_finish(mut cmd: Cli, schema: Grammar) fails { Fault } {
+    let missing: Vec<str> = []
+    let positional: Vec<str> = []
+    let required: Vec<str> = []
+    let absent_group: Vec<str> = []
+    for group in schema.groups {
+        if group.multiple && !group.required { continue }
+        let present: Vec<str> = []
+        for id in group.members { if has(cmd, id) { present.push(id.clone()) } }
+        if !group.multiple && present.len() > 1 { fail cli_group_conflict(cmd, schema, present) }
+        if group.required && present.is_empty() {
+            missing.push(cli_group_label(schema, group))
+            for id in group.members { absent_group.push(id.clone()) }
+        }
+    }
+    // Resolve the first conflict in argument order, including conflicts
+    // declared on just one member of a pair.
+    let explicit = cli_usage_args(cmd)
+    for i in 0..explicit.len() {
+        let first = explicit[i]
+        for j in i + 1..explicit.len() {
+            let second = explicit[j]
+            for option in schema.args {
+                if (option.id == first && has_name(option.conflicts, second)) ||
+                   (option.id == second && has_name(option.conflicts, first)) {
+                    fail cli_conflict(cmd, schema, first, second)
+                }
+            }
+        }
+    }
+    let dependencies = cli_dependencies(schema, explicit)
+    for spec in schema.args {
+        if has(cmd, spec.id) { continue }
+        if spec.required || has_name(dependencies, spec.id) || (!spec.unless.is_empty() && !has(cmd, spec.unless)) {
+            if !has_name(absent_group, spec.id) {
+                if spec.position == 0 { missing.push(cli_required_label(spec.display)) }
+                else { positional.push(cli_required_label(spec.display)) }
+            }
+            required.push(spec.id.clone())
+        } else if !spec.fallback.is_empty() {
+            cmd.args.push(CliValue { id: spec.id.clone(), value: spec.fallback.clone(), fallback: true })
+        }
+    }
+    // The diagnostic lists missing options before positional arguments.
+    for label in positional { missing.push(label.clone()) }
+    if !missing.is_empty() {
+        // Dependencies belong to the required group. Conditional requirements
+        // such as --vault unless --all-vaults follow the explicit options.
+        let used = dependencies
+        for id in explicit { used.push(id.clone()) }
+        for id in required { used.push(id.clone()) }
+        let synopsis = cli_synopsis(cmd, schema, used)
+        fail cli_error("the following required arguments were not provided:\n  ${cli_valid_list(missing, "\n  ")}\n\n$synopsis")
+    }
+    if schema.required {
+        if !cli_usage_args(cmd).is_empty() {
+            let names = cli_valid_list(schema.children, ", ")
+            let program = cli_invalid("${cli_program()} ${cmd.path}")
+            fail cli_error("'$program' requires a subcommand but one was not provided\n  [subcommands: $names, ${cli_valid("help")}]\n\n${schema.usage}")
+        }
+        cmd.display = "missing"
+    }
+}

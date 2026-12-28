@@ -1,0 +1,65 @@
+namespace vaultly
+
+priv fn seed_test_store(root: str, key: [u8]) -> Store
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError, std.json.Bad, Invalid } {
+    prepare_store(root)?
+    let cfg = new_config(SALT, key, "2026-01-01T00:00:00.000Z", .None)?
+    save_config(root, cfg, true)?
+    open_store(root, key)?
+}
+
+test "reopen authentic files, detect omissions, stale copies and reappearing deletions" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-blood-store")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [1; 32]
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let s = seed_test_store(root, key)?
+        save_entries(mut s, .Vault, "app", key, "{}", .Some("demo"), at)?
+        let path = kind_path(root, .Vault, "app")?
+        let previous = read_text(path)?
+        let reopened = open_store(root, key)?
+        verify_files(reopened, key)?
+        let file = load_file(reopened, .Vault, "app")?
+        assert file.is_some()
+        if file is .Some(f) {
+            assert f.label == .Some("demo")
+            assert f.updatedAt == "2026-01-01T00:00:00.000Z"
+            assert f.generation == .Some(millis(at))
+        }
+        save_entries(mut reopened, .Vault, "app", key, "{}", .None, at)?
+        let newer = read_text(path)?
+        let again = open_store(root, key)?
+        assert again.records[0].generation == millis(at) + 1
+        publish(path, previous, false)?
+        let stale: Option<()> = try verify_files(again, key)
+        assert stale.is_none()
+        remove_durable(path)?
+        let missing: Option<()> = try verify_files(again, key)
+        assert missing.is_none()
+        publish(path, newer, true)?
+        assert remove_entries(mut again, .Vault, "app", key)?
+        let deleted = open_store(root, key)?
+        verify_files(deleted, key)?
+        publish(path, newer, true)?
+        let unexpected: Option<()> = try verify_files(deleted, key)
+        assert unexpected.is_none()
+        remove_durable(path)?
+        save_entries(mut deleted, .Vault, "app", key, "{}", .None, at)?
+        verify_files(open_store(root, key)?, key)?
+        let wrong: [u8; 32] = [2; 32]
+        let changed: Option<Store> = try open_store(root, wrong)
+        assert changed.is_none()
+    }
+}
+
+test "decrypted documents must contain exactly one complete JSON object" {
+    assert object_bytes("  {}\n")
+    assert !object_bytes("{}{}")
+    assert !object_bytes("[]")
+    assert !object_bytes("{} trailing")
+    assert !object_bytes(r#"{"name":"\udc00"}"#)
+}

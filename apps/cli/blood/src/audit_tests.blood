@@ -1,0 +1,40 @@
+namespace vaultly
+
+test "repair a torn record, verify anchored audit across rotation and rekey" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-audit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [9; 32]
+        let other: [u8; 32] = [3; 32]
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let log = audit_path(root, 0)
+        audit_simple(root, "SET", "test/item", at)?
+        let first = read_text(log)?
+        publish(log, "${first}part", false)?
+        append_audit(root, AuditEntry {
+            ts: iso(at), action: "WRITE", detail: "test/item", caller: "agent", agent: .Some("test")
+        }, key, at)?
+        assert read_text(fs_join(root, "audit.log.torn-${millis(at)}"))? == "part"
+        let full = read_text(log)?
+        assert full.contains("AUDIT_REPAIR")
+        assert verify_audit(root, key)?.is_empty()
+        assert verify_audit(root, other)?.len() == 1
+        reanchor(root, other)?
+        assert verify_audit(root, other)?.is_empty()
+        publish(log, first, false)?
+        assert verify_audit(root, "")?.len() == 1
+        publish(log, full.replace("SET", "OTHER"), false)?
+        assert verify_audit(root, other)?.len() == 1
+        let pad = " "
+        while pad.len() <= AUDIT_LIMIT { pad = "$pad$pad" }
+        publish(log, "$full$pad\n", false)?
+        audit_simple(root, "ROTATE", "test/item", at)?
+        assert std.sys.Fs.exists(audit_path(root, 1))?
+        assert verify_audit(root, other)?.is_empty()
+        remove_durable(fs_join(root, "audit.anchor"))?
+        assert verify_audit(root, "")?.len() == 1
+    }
+}

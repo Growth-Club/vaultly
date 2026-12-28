@@ -1,0 +1,38 @@
+namespace website
+
+priv fn tool_groups() -> Vec<ToolGroup> {
+    [
+        ToolGroup {
+            title: "Look", grant: false,
+            tools: ["vault_list", "vault_keys", "vault_meta", "vault_status", "vault_audit", "vault_history", "vault_trash_list", "deploy_targets", "receipt_list", "project_check", "policy_info"],
+        },
+        ToolGroup {
+            title: "Store and replace", grant: false,
+            tools: ["vault_add", "vault_generate", "vault_rotate", "vault_import"],
+        },
+        ToolGroup {
+            title: "Undo", grant: false,
+            tools: ["vault_delete", "vault_trash_restore", "vault_rollback", "vault_import_encrypted"],
+        },
+        ToolGroup {
+            title: "Read Cloudflare", grant: false,
+            tools: ["cf_health", "cf_accounts", "cf_account_label", "cf_zones", "cf_pages_projects", "cf_workers_list", "cf_worker_versions", "cf_d1_list", "cf_r2_list", "cf_kv_list", "cf_dns_list"],
+        },
+        ToolGroup {
+            title: "Ask the owner", grant: false,
+            tools: ["approval_request", "approval_list", "approval_cancel"],
+        },
+        ToolGroup {
+            title: "Deploy", grant: true,
+            tools: ["deploy_target_adopt", "deploy_target_preflight", "deploy_target", "deploy_target_exec"],
+        },
+        ToolGroup {
+            title: "Change or copy outside", grant: true,
+            tools: ["cf_secrets", "github_secret_sync", "vercel_env_sync", "vault_export_encrypted"],
+        },
+        ToolGroup {
+            title: "Session", grant: false,
+            tools: ["vault_unlock", "vault_lock"],
+        },
+    ]
+}

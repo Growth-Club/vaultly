@@ -1,0 +1,143 @@
+namespace vaultly
+
+priv struct AuditQuery {
+    limit: u64 = 20
+    vault: Option<str> = .None
+    caller: Option<str> = .None
+    after: Option<Instant> = .None
+    all: bool = false
+    withhold_locked: bool = true
+}
+
+priv fn read_logs(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let generation = if all { AUDIT_GENERATIONS + 1 } else { 1 }
+    let lines: Vec<str> = []
+    while generation > 0 {
+        generation -= 1
+        let file = audit_path(root, generation)
+        if !std.sys.Fs.exists(file)? { continue }
+        let part = std.text.lines(read_text(file)?)
+        let start = if !all && part.len() > 10000 { part.len() - 10000 } else { 0 }
+        for i in start..part.len() { lines.push(part[i].clone()) }
+    }
+    lines
+}
+
+priv fn visible_entry(obj: std.json.Value, query: AuditQuery, visible: Vec<str>, agent: bool, scoped: bool) -> bool {
+    let vault = get_text(obj, "vault")
+    if agent {
+        if vault is .Some(v) { if !has_name(visible, v) { return false } }
+        else if scoped { return false }
+    }
+    if query.vault.is_some() && vault != query.vault { return false }
+    if query.caller.is_some() && get_text(obj, "caller") != query.caller { return false }
+    if query.after is .Some(at) {
+        let .Some(timestamp) = parse_instant(field(obj, "ts")) else { return false }
+        if before(timestamp, at) { return false }
+    }
+    true
+}
+
+priv fn audit_entries(mut e: Engine, query: AuditQuery, now: Now) -> Vec<std.json.Value>
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let agent = e.caller.agent.is_some()
+    let visible: Vec<str> = if agent { list_vaults(mut e, now.time, now.tick)? } else { [] }
+    if agent {
+        if query.vault is .Some(v) {
+            if !has_name(visible, v) { fail denied("The vault filter must be the exact name of a vault you may list.") }
+        }
+    }
+    let scoped = limits_for(e.policy, e.caller).scoped
+    let lines = read_logs(e.root, query.all)?
+    let result: Vec<std.json.Value> = []
+    let i = lines.len()
+    while i > 0 && result.len() < query.limit {
+        i -= 1
+        let obj = std.json.Value.parse(lines[i]) catch { std.json.Bad { .. } => continue }
+        if !visible_entry(obj, query, visible, agent, scoped) { continue }
+        if query.withhold_locked && !e.session.unlocked { obj = changed_field(obj, "detail", .Some(jstr("(withheld while locked)"))) }
+        result.push(move obj)
+    }
+    result.reverse()
+    result
+}
+
+priv fn expiry_counts(s: Store, e: Engine, vaults: Vec<str>, now: Now) -> (u64, u64)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let expired: u64 = 0
+    let soon: u64 = 0
+    let at = instant(now.time)
+    let horizon = instant(now.time)
+    horizon.seconds += 14 * 86400
+    for vault in vaults {
+        if !decide(e.policy, e.caller, "read_keys", vault, .None, now.time).allowed { continue }
+        let metadata = vault_metadata(s, session_key(e.session), vault, now)?
+        for item in metadata {
+            if item.expired { expired += 1; continue }
+            let .Some(date) = item.expiresAt else { continue }
+            let .Some(t) = parse_instant(date) else { expired += 1; continue }
+            if !before(at, t) { expired += 1 }
+            else if !before(horizon, t) { soon += 1 }
+        }
+    }
+    (expired, soon)
+}
+
+@derive(std.Json)
+priv struct AccountInfo {
+    vault: str
+    auth: str
+    hasAccountId: bool
+    @std.Json(omit_empty)
+    label: Option<str>
+    cfApi: bool
+    cfWrite: bool
+    deploy: bool
+}
+
+priv fn accounts(mut e: Engine, now: Now) -> Vec<AccountInfo>
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vaults = list_vaults(mut e, now.time, now.tick)?
+    let result: Vec<AccountInfo> = []
+    for vault in vaults {
+        if !decide(e.policy, e.caller, "read_keys", vault, .None, now.time).allowed { continue }
+        let store: Option<Store> = try require_store(mut e)
+        let .Some(s) = store else { continue }
+        let data: Option<Vec<Metadata>> = try vault_metadata(s, session_key(e.session), vault, now)
+        let .Some(rows) = data else { continue }
+        let keys: Vec<str> = []
+        for row in rows { keys.push(row.key.clone()) }
+        let token = has_name(keys, "CLOUDFLARE_API_TOKEN")
+        let email = has_name(keys, "CLOUDFLARE_EMAIL")
+        let global = has_name(keys, "CLOUDFLARE_API_KEY")
+        let id = has_name(keys, "CLOUDFLARE_ACCOUNT_ID")
+        if !token && !email && !global && !id { continue }
+        let auth = if token { "token" } else if email && global { "email+key" } else { "partial" }
+        let .Some(file) = load_file(s, .Vault, vault)? else { continue }
+        result.push(AccountInfo {
+            vault: vault.clone(), auth, hasAccountId: id, label: file.label,
+            cfApi: decide(e.policy, e.caller, "cf_api", vault, .None, now.time).allowed,
+            cfWrite: decide(e.policy, e.caller, "cf_write", vault, .None, now.time).allowed,
+            deploy: decide(e.policy, e.caller, "deploy", vault, .None, now.time).allowed
+        })
+    }
+    e.vault = .None
+    audit(e, "CF_ACCOUNTS", "${result.len()} Cloudflare accounts", now.time)?
+    result
+}
+
+priv fn account_label(mut e: Engine, vault: str, label: Option<str>, now: Now)
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    enter(mut e, .Some(vault.clone()), now.time, now.tick)?
+    let can_read = decide(e.policy, e.caller, "read_keys", vault, .None, now.time)
+    if !can_read.allowed { require_decision(mut e, "read_keys", vault, can_read, now.time, now.tick)? }
+    gate(mut e, "write", vault, now.time, now.tick)?
+    let s = require_store(mut e)?
+    let key = session_key(e.session)
+    let display = label ?? "(cleared)"
+    audit(e, "CF_ACCOUNT_LABEL", "$vault/$display", now.time)?
+    let .Some(file) = load_file(s, .Vault, vault)? else { fail missing_vault(vault) }
+    let data = open_file(s, .Vault, vault, key, file)?
+    defer std.crypto.Secret.wipe(move data)
+    save_entries(mut s, .Vault, vault, key, data.expose_bytes(), label, now.time)?
+}

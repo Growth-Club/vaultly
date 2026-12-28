@@ -3,7 +3,7 @@
 All notable changes to Vaultly are documented here, grouped by release.
 Format follows [Keep a Changelog](https://keepachangelog.com/) and
 [Conventional Commits](https://www.conventionalcommits.org/). The source
-version lives in `rust/Cargo.toml` (`[workspace.package].version`).
+version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ## [Unreleased]
 
@@ -18,6 +18,10 @@ version lives in `rust/Cargo.toml` (`[workspace.package].version`).
 
 ### Changed
 
+- The [Blood workspace](../../docs/engineering/15-blood-port.md) builds the CLI,
+  MCP server, Platform, website and D1 registry. The source installer builds
+  from this checkout. Published installers continue to use the last release
+  until the native parity checks pass.
 - `vaultly receipts` and `receipt_list` support fixed time ranges, paging
   and a count of visible matches. Agents can filter by caller and operation
   and see the earliest visible audit entry. A denial with no operation ID

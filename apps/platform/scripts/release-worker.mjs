@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { workerEntry } from "./worker-entry.mjs";
 
+const entry = workerEntry(process.argv.slice(2));
 const { PLATFORM_TOKEN: viewer, PLATFORM_ADMIN_TOKEN: admin, ...deployEnv } = process.env;
 // Same rules as the Worker: visible ASCII and never a published placeholder.
 const unusable = value => /[^\x21-\x7e]/.test(value) || /^replace-with-|^change[-_]?me$/i.test(value);
@@ -60,7 +62,7 @@ try {
   if (admin) bindings.PLATFORM_ADMIN_TOKEN = admin;
   writeFileSync(secrets, JSON.stringify(bindings), { mode: 0o600 });
   // npm puts the repository's locked Wrangler on PATH for this script.
-  execFileSync("wrangler", ["deploy", "--secrets-file", secrets], {
+  execFileSync("wrangler", ["deploy", ...entry, "--secrets-file", secrets], {
     stdio: "inherit",
     env: { ...deployEnv, WRANGLER_OUTPUT_FILE_PATH: output },
   });

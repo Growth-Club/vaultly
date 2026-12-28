@@ -1,0 +1,127 @@
+namespace vaultly
+
+priv fn import_items(src: [u8], encrypted: bool, agent: bool, vault: str)
+    -> Vec<NamedChunk> needs { std.sys.Env, Crypto } fails { Fault } {
+    let input = index_map(src, encrypted) catch {
+        Invalid {} => fail bad_request("Expected an object with unique, valid keys."),
+        std.json.Bad { .. } => fail bad_request("Expected a JSON object of string values."),
+    }
+    let items: Vec<NamedChunk> = []
+    let matched = false
+    for item in input {
+        let raw = src[item.range.start..item.range.end]
+        if encrypted && item.name == SOURCE_ENTRY {
+            let marker = entry_bytes("export", raw)?
+            defer std.crypto.Secret.wipe(move marker)
+            matched = Crypto.equal(marker.expose_bytes(), vault) == 1
+            continue
+        }
+        check_write_name(item.name, agent)?
+        if !encrypted && raw[0] != '"' {
+            fail bad_request("Every entriesJson value must be a string (numbers, objects, arrays and null are rejected).")
+        }
+        items.push(item.clone())
+    }
+    if encrypted && agent && !matched {
+        fail fault("policy_denied", "Permission denied: agents may only import an encrypted export back into its source vault, not '$vault'")
+    }
+    if encrypted && items.is_empty() { fail vault_empty("export") }
+    items
+}
+
+priv fn push_member(mut out: std.bytes.Bytes, name: str, bytes: [u8]) {
+    if out.len() > 1 { out.push_str(",") }
+    std.json.push_str(mut out, name)
+    out.push_str(":")
+    out.push_bytes(bytes)
+}
+
+priv fn imported_value(mut out: std.bytes.Bytes, vault: str, name: str, input: [u8], existing: [u8],
+                       encrypted: bool, agent: bool, at: str) -> bool needs { Crypto } fails { Fault } {
+    let d = Dates { created: at.clone(), updated: at.clone() }
+    if encrypted {
+        let imported = entry_dates("export", input)?
+        if imported.expires is .Some(text) { d.expires = .Some(normalize_expiry(text)?) }
+        if imported.created.ends_with("z") { d.created = trap_date(at, true) }
+    }
+    let value = entry_bytes("import", input)?
+    defer std.crypto.Secret.wipe(move value)
+    let changed = false
+    if existing.len > 0 {
+        let prior = entry_dates(vault, existing)?
+        if !encrypted && !agent && prior.created.ends_with("z") {
+            fail bad_request("'$name' in vault '$vault' is a trap. Remove it before you store a real credential under this name: VAULTLY_HUMAN_MODE=1 vaultly trap remove $vault $name")
+        }
+        d.created = prior.created.clone()
+        d.expires = earlier_expiry(prior.expires, d.expires)
+        let old = entry_bytes(vault, existing)?
+        defer std.crypto.Secret.wipe(move old)
+        changed = Crypto.equal(value.expose_bytes(), old.expose_bytes()) != 1
+    }
+    let entry = make_entry(value.expose_bytes(), d)?
+    defer std.crypto.Secret.wipe(move entry)
+    push_member(mut out, name, entry.expose_bytes())
+    changed
+}
+
+// Merge two sorted indices. Finish validating the complete input before
+// appending any history. Offsets here refer to the original wipeable buffers.
+priv fn merge_import(mut out: std.bytes.Bytes, vault: str, src: [u8], input: [u8], items: Vec<NamedChunk>,
+                     encrypted: bool, agent: bool, at: str) -> Vec<NamedChunk> needs { Crypto } fails { Fault } {
+    let old = entry_ranges(vault, src)?
+    let changed: Vec<NamedChunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    out.push_str("{")
+    while i < old.len() || j < items.len() {
+        if j == items.len() || (i < old.len() && old[i].name < items[j].name) {
+            let range = old[i].range
+            push_member(mut out, old[i].name, src[range.start..range.end])
+            i += 1
+        } else {
+            let item = items[j]
+            let raw = input[item.range.start..item.range.end]
+            if i < old.len() && old[i].name == item.name {
+                let range = old[i].range
+                if imported_value(mut out, vault, item.name, raw, src[range.start..range.end], encrypted, agent, at)? {
+                    changed.push(old[i].clone())
+                }
+                i += 1
+            } else { let _ = imported_value(mut out, vault, item.name, raw, "", encrypted, agent, at)? }
+            j += 1
+        }
+    }
+    out.push_str("}")
+    changed
+}
+
+priv fn import_values(mut s: Store, key: [u8], vault: str, input: [u8], encrypted: bool, agent: bool,
+                      now: std.time.Timestamp) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    let items = import_items(input, encrypted, agent, vault)?
+    let count = items.len()
+    let file = load_file(s, .Vault, vault)?
+    let label: Option<str> = if file is .Some(f) { f.label.clone() } else { .None }
+    let data = if file is .Some(f) { open_file(s, .Vault, vault, key, f)? }
+               else { std.crypto.Secret.new(std.bytes.of_str("{}")) }
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let out = std.bytes.Bytes.with_capacity(6 * (input.len + src.len) + 512 * count + 32)
+    defer std.bytes.Bytes.zeroize(mut out)
+    let changed = merge_import(mut out, vault, src, input, items, encrypted, agent, iso(now))?
+    for previous in changed {
+        let old = src[previous.range.start..previous.range.end]
+        remember(mut s, key, vault, previous.name, old, entry_dates(vault, old)?, false, now)?
+    }
+    audit_simple(s.root, "IMPORT", "$vault ($count secrets, ${changed.len()} overwritten)", now)?
+    save_entries(mut s, .Vault, vault, key, out.view_of(), label, now)?
+    count
+}
+
+priv fn import_encrypted(mut s: Store, key: [u8], vault: str, blob: EncryptedExport, password: [u8],
+                         agent: bool, now: std.time.Timestamp) -> u64
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    let data = read_export(s, blob, key, password)?
+    defer std.crypto.Secret.wipe(move data)
+    import_values(mut s, key, vault, data.expose_bytes(), true, agent, now)?
+}

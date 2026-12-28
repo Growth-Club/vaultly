@@ -1,0 +1,195 @@
+namespace vaultly
+
+priv fn vercel_warning(cmd: Cli, color: bool) -> str {
+    if cmd.path != "cf sync-vercel-env" || has(cmd, "target") { return "" }
+    "${yellow("⚠", color)} No --target, so this is for production. Say so with --target production: a later version will require it.\n"
+}
+
+priv fn approval_description(r: Approval) -> str {
+    let destination = r.scope.target ?? (param(r.scope, "destination") ?? r.scope.vault)
+    "${r.agent} wants ${r.scope.operation} on $destination"
+}
+
+priv fn approval_description_full(r: Approval, now: Now, color: bool = false) -> str {
+    let status = approval_status(r, now.time)
+    let info = "${bold("Request", color)} ${bold(r.id, color)} ${dim("($status)", color)}\n"
+    let rows: Vec<(str, str)> = [("agent", r.agent.clone()), ("operation", r.scope.operation.clone()), ("vault", r.scope.vault.clone())]
+    if r.scope.target is .Some(id) { rows.push(("target", id.clone())) }
+    for name in keys_of(r.scope.params ?? .Null) {
+        if name != "targetMetadata" { rows.push((name.clone(), param(r.scope, name) ?? "")) }
+    }
+    rows.push(("asked", r.requestedAt.clone()))
+    rows.push((if status == "approved" { "valid until" } else { "expires" }, r.expiresAt.clone()))
+    if r.mode is .Some(mode) {
+        rows.push(("allows", if mode == "once" { "one use" } else { "repeated use until it expires" }))
+    }
+    if r.signature is .Some(sig) { rows.push(("approved on", "phone ${sig.phone}")) }
+    if r.note is .Some(note) { rows.push(("owner's note", note.clone())) }
+    for row in rows {
+        let (name, value) = row
+        info.push("  ${padded(name, 20)} $value\n")
+    }
+    info.push("  ${bold("What it does", color)}\n")
+    for effect in scope_effects(r.scope) { info.push("    - $effect\n") }
+    if r.reason is .Some(reason) { info.push("  ${dim("Reason given by the agent (not checked):", color)} $reason\n") }
+    info
+}
+
+priv fn cli_approval_row(mut e: Engine, id: str, now: Now) -> Approval
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    for row in list_approvals(mut e, now)? { if row.id == id { return row.clone() } }
+    fail bad_request("there is no approval request '${printable(id)}'")
+}
+
+priv fn cli_approval_list(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let all = has(cmd, "all")
+    let rows = list_approvals(mut e, now)?
+    let views: Vec<std.json.Value> = []
+    let out = ""
+    for row in rows {
+        if !all && !approval_open(row, now.time) { continue }
+        if has(cmd, "json") { views.push(approval_view(row, now)); continue }
+        let status = approval_status(row, now.time)
+        let text = padded(status, 9)
+        let label = match status {
+            "pending" => yellow(text, cmd.color),
+            "approved" => green(text, cmd.color),
+            _ => dim(text, cmd.color),
+        }
+        out.push("  ${row.id}  $label  ${approval_description(row)}\n")
+        if row.reason is .Some(reason) { out.push("    ${dim("says: $reason", cmd.color)}\n") }
+    }
+    if has(cmd, "json") { return print_doc(jobject([("requests", json_value(std.json.encode(views)))])) }
+    if out.is_empty() {
+        out.push("No open approval requests.\n")
+        if !all && !has(cmd, "quiet") { out.push("${dim("Finished ones: vaultly approvals list --all", cmd.color)}\n") }
+    } else if e.caller.agent.is_none() && !has(cmd, "quiet") {
+        out.push("\n${dim("Look first:  vaultly approvals show <ID>", cmd.color)}\n")
+        out.push("${dim("Then decide: vaultly approvals approve <ID> [--for 30m], or deny <ID>", cmd.color)}\n")
+    }
+    Output { out }
+}
+
+// Only metadata from the six approvable commands may enter a request. Never
+// include input values, confirmations or other unparsed arguments in it.
+priv fn cli_request_scope(e: Engine, cmd: Cli, now: Now) -> Scope
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let vault = arg(cmd, "from_vault")
+    let key = arg(cmd, "from_key")
+    let env = opt(cmd, "env")
+    let unsupported = usage_error("an owner can approve these commands one by one: deploy, exec, rotate --at-provider, sync copy, cf sync-github-secret, cf sync-vercel-env")
+    if !cmd.display.is_empty() { fail unsupported }
+    match cmd.path {
+        "deploy" | "exec" => {
+            let t = deployment_target(e, arg(cmd, "target"), now)?
+            if cmd.path == "deploy" { return target_scope(t, .None, false, .None) }
+            let script = target_script(t, arg(cmd, "script"))?
+            target_scope(t, .Some(script.name), false, .None)
+        },
+        "cf sync-github-secret" => github_scope(credential_ref(vault, key), arg(cmd, "repo"), arg(cmd, "secret"), env)?,
+        "cf sync-vercel-env" => vercel_scope(credential_ref(vault, key), arg(cmd, "project"), env ?? key, opt(cmd, "target") ?? "production", opt(cmd, "team"))?,
+        "sync copy" => service_scope(credential_ref(vault, key), arg(cmd, "to"), opt(cmd, "name") ?? key, env)?,
+        "rotate" => {
+            if !has(cmd, "secret_key") || !has(cmd, "at_provider") { fail unsupported }
+            let keys: Vec<str> = [arg(cmd, "secret_key")]
+            for name in opts(cmd, "also") { keys.push(name.clone()) }
+            provider_scope(arg(cmd, "vault_name"), arg(cmd, "at_provider"), keys)?
+        },
+        _ => fail unsupported,
+    }
+}
+
+priv fn cli_approval_request(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_none() { fail usage_error("requests are for agents; as the owner you can run the command itself") }
+    let words = opts(cmd, "command")
+    let inner = parse_cli(words) catch { _ => fail usage_error("invalid command for an approval request") }
+    let warning = vercel_warning(inner, cmd.color)
+    let scope = cli_request_scope(e, inner, now)?
+    let filed = request_approval(mut e, scope, opt(cmd, "reason"), now)?
+    let doc = if filed.record is .Some(r) {
+        let next = "The owner decides on a paired phone or at a terminal: VAULTLY_HUMAN_MODE=1 vaultly approvals approve ${r.id}"
+        changed_field(approval_view(r, now), "next", .Some(jstr(next)))
+    } else {
+        let next = "Run it: vaultly ${std.text.join(words, " ")}"
+        jobject([("status", jstr("not_needed")), ("reason", jstr(filed.note)), ("next", jstr(next))])
+    }
+    let result = print_doc(doc)
+    result.err = warning
+    result
+}
+
+priv fn approve_shown(mut e: Engine, shown: Approval, minutes: u64, many: bool, now: Now) -> Approval
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    check_kill(mut e)?
+    if scope_changes(e.root, shown.scope, many)? is .Some(changes) {
+        fail bad_request("the target changed since '${shown.id}' was requested ($changes); the agent must file a new request")
+    }
+    let mode = if many { "until" } else { "once" }
+    let extra = " target=${shown.scope.target ?? "-"} mode=$mode minutes=$minutes"
+    audit_approval(mut e, "APPROVAL_GRANT", shown, extra, now)?
+    approve_request(e.root, session_key(e.session), shown, mode, minutes, now.time) catch {
+        Fault { code, message } => {
+            audit_approval(mut e, "APPROVAL_GRANT_FAILED", shown, "$extra error=$message", now)?
+            fail fault(code, message)
+        },
+        _ => {
+            audit_approval(mut e, "APPROVAL_GRANT_FAILED", shown, "$extra error=I/O error", now)?
+            fail io_fault()
+        },
+    }
+}
+
+priv fn cli_approval_grant(mut e: Engine, cmd: Cli, shown: Approval, now: Now) -> Output
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let many = has(cmd, "minutes")
+    let minutes = opt_num(cmd, "minutes") ?? 60
+    let what = if many { "any number of times for $minutes minute(s)" } else { "once, within $minutes minutes" }
+    std.sys.Stdio.write_out("${approval_description_full(shown, now, cmd.color)}\nApproving allows this $what.\n")?
+    typed_unlock(mut e)?
+    let r = approve_shown(mut e, shown, minutes, many, clock_now())?
+    let out = "${green("✓", cmd.color)} Approved '${r.id}' for ${r.agent}, until ${r.expiresAt}\n"
+    if !has(cmd, "quiet") { out.push("  ${dim("Take it back: vaultly approvals revoke ${r.id}", cmd.color)}\n") }
+    Output { out }
+}
+
+priv fn cli_approvals(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let id = arg(cmd, "id")
+    match cmd.path {
+        "approvals" | "approvals list" => return cli_approval_list(mut e, cmd, now)?,
+        "approvals request" => return cli_approval_request(mut e, cmd, now)?,
+        "approvals show" => {
+            let r = cli_approval_row(mut e, id, now)?
+            if has(cmd, "json") { return print_doc(approval_view(r, now)) }
+            return Output { out: approval_description_full(r, now, cmd.color) }
+        },
+        "approvals approve" => {
+            let shown = cli_approval_row(mut e, id, now)?
+            return cli_approval_grant(mut e, cmd, shown, now)?
+        },
+        "approvals cancel" => {
+            if e.caller.agent.is_some() { check_kill(mut e)?; charge_agent(mut e, now)? }
+        },
+        _ => if e.caller.agent.is_some() { fail denied("Owner required.") },
+    }
+    if cmd.path == "approvals revoke" && has(cmd, "all") {
+        let count = void_approvals(e.root, now.time)?
+        e.vault = .None
+        audit(e, "APPROVAL_REVOKE_ALL", "count=$count", now.time)?
+        return print_out("${green("✓", cmd.color)} Ended $count approval(s) and open request(s).")
+    }
+    let (action, label, event) = match cmd.path {
+        "approvals deny" => ("deny", "Denied", "APPROVAL_DENY"),
+        "approvals revoke" => ("revoke", "Revoked", "APPROVAL_REVOKE"),
+        "approvals cancel" => ("cancel", "Withdrew", "APPROVAL_CANCEL"),
+        _ => fail usage_error("Unrecognized approval operation."),
+    }
+    let record = end_request(e.root, id, e.caller.agent, action, opt(cmd, "reason"), now.time)?
+    audit_approval(mut e, event, record, "", now)?
+    print_out("${green("✓", cmd.color)} $label '${record.id}': ${record.scope.operation} for ${record.agent}")
+}

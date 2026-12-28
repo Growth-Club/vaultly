@@ -1,0 +1,202 @@
+namespace vaultly
+
+// Rust peers lock the actual state file. Keep the inode stable across
+// updates so concurrent clients serialize on the same advisory lock.
+priv fn locked_state(path: str) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = lock_file(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .Exclusive)?
+    move fd
+}
+
+priv fn read_state(fd: std.os.Fd) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } {
+    let length = std.sys.Fs.size(fd)?
+    if length > 67108864 { fail file_error("state too large") }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, length)?
+    if raw.is_empty() { return std.json.object().finish() }
+    let state = std.json.Value.parse_bytes(raw) ?? .Null
+    if !state.is_object() { return std.json.object().finish() }
+    state
+}
+
+priv fn write_state(fd: std.os.Fd, value: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = value.encode()
+    let bytes: [u8] = text
+    let written: u64 = 0
+    while written < bytes.len {
+        let n = std.sys.Fs.write_at(fd, written, bytes[written..])?
+        if n == 0 { fail file_error("state write") }
+        written += n
+    }
+    std.sys.Fs.truncate(fd, written)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn recent(values: std.json.Value, now_ms: u64, window: u64) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    if values is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i).as_u64() is .Some(t) {
+                if t <= now_ms && now_ms - t < window { hits.push(t) }
+            }
+        }
+    }
+    hits
+}
+
+priv fn rate_error(reason: str) -> Fault { fault("rate_limit", "Rate limit exceeded: $reason") }
+
+priv fn check_rate(agent: str, limit: u64, count: u64) fails { Fault } {
+    if limit == 0 { fail rate_error("🚫 Rate limit: agent '$agent' has max_ops_per_minute 0 and may not perform operations.") }
+    if count >= limit {
+        fail rate_error("🚫 Rate limit exceeded: agent '$agent' has made $count operations in the last minute (max: $limit). Slow down.")
+    }
+}
+
+// The CLI uses the store across invocations. An MCP server or broker owns
+// one monotonic window per agent for its entire lifetime, including across
+// reconnects and policy reloads. Refusal pauses always stay on disk.
+@derive(Copy, Eq)
+priv enum RateScope { Store, Process }
+
+priv struct RateWindow {
+    agent: str
+    hits: Vec<u64> = []
+}
+
+priv fn charge_window(mut window: RateWindow, limit: u64, tick: u64) fails { Fault } {
+    let hits: Vec<u64> = []
+    for t in window.hits {
+        if elapsed(tick, t) < NS_MINUTE { hits.push(t) }
+    }
+    check_rate(window.agent, limit, hits.len())?
+    hits.push(tick)
+    window.hits = move hits
+}
+
+priv fn charge_agent(mut e: Engine, now: Now) needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    if e.rate_scope == .Store { return charge(e.root, e.policy, e.caller, now.time)? }
+    let .Some(name) = e.caller.agent else { return }
+    let limit = limits_for(e.policy, e.caller).max_ops
+    for i in 0..e.rates.len() {
+        if e.rates[i].agent == name { return charge_window(mut e.rates[i], limit, now.tick)? }
+    }
+    let window = RateWindow { agent: name.clone() }
+    charge_window(mut window, limit, now.tick)?
+    e.rates.push(move window)
+}
+
+priv fn charge(root: str, policies: Policies, caller: Caller, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    let .Some(agent) = caller.agent else { return }
+    let limit = limits_for(policies, caller).max_ops
+    check_rate(agent, limit, 0)?
+    let fd = locked_state(fs_join(root, "rate-limit.json")) catch {
+        std.sys.IoError { .. } => fail rate_error("rate-limit state unavailable"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = read_state(fd) catch { std.sys.IoError { .. } => fail rate_error("rate-limit state unavailable") }
+    let hits = recent(state.get(agent) ?? .Null, millis(now), 60000)
+    check_rate(agent, limit, hits.len())?
+    hits.push(millis(now))
+    let list = std.json.Value.parse(std.json.encode(hits)) ?? .Null
+    write_state(fd, changed_field(state, agent, .Some(list))) catch {
+        std.sys.IoError { .. } => fail rate_error("rate-limit state unavailable"),
+    }
+}
+
+priv const PAUSE_MS: u64 = 1800000
+priv const REFUSAL_WINDOW_MS: u64 = 600000
+priv const REFUSALS: u64 = 20
+priv const REMEMBER_MS: u64 = 604800000
+
+@derive(std.Json)
+priv struct Pause {
+    agent: str
+    until: str
+    active: bool
+}
+
+priv fn paused_until(entry: std.json.Value, now: u64) -> Option<u64> {
+    let .Some(end) = number(entry, "pausedUntil") else { return .None }
+    if end > now + PAUSE_MS || (now >= end && now - end >= REMEMBER_MS) { return .None }
+    .Some(end)
+}
+
+priv fn at_ms(ms: u64) -> std.time.Timestamp { std.time.Timestamp { ns: (ms * 1000000).to_i64() } }
+
+priv fn pauses(root: str, caller: Caller, now: std.time.Timestamp) -> Vec<Pause>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = fs_join(root, "refusals.json")
+    if !std.sys.Fs.exists(path)? { return [] }
+    let fd = locked_state(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = read_state(fd)?
+    let rows: Vec<Pause> = []
+    for name in keys_of(state) {
+        if caller.agent is .Some(who) { if who != name { continue } }
+        let .Some(end) = paused_until(state.get(name) ?? .Null, millis(now)) else { continue }
+        rows.push(Pause { agent: name.clone(), until: iso(at_ms(end)), active: end > millis(now) })
+    }
+    rows
+}
+
+priv fn refresh_pauses(mut p: Policies, root: str, caller: Caller, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc } {
+    p.paused = .None
+    if caller.agent.is_none() { return }
+    let rows = pauses(root, caller, now) catch {
+        std.sys.IoError { .. } => { p.paused = .Some("the record of refused calls cannot be read"); return },
+    }
+    for row in rows {
+        if row.active {
+            let time = row.until[11..16]
+            p.paused = .Some("agent '${row.agent}' is paused until $time UTC: $REFUSALS of its calls were refused within 10 minutes. Stop, and tell the owner, who can end the pause.")
+        }
+    }
+}
+
+priv fn count_refusal(root: str, p: Policies, caller: Caller, at: std.time.Timestamp) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(agent) = caller.agent else { return .None }
+    if veto(p, agent, "list", "*") is .Some(d) {
+        if d.basis == "blocked" || d.basis == "paused" || d.basis == "agents_disabled" { return .None }
+    }
+    let fd = locked_state(fs_join(root, "refusals.json"))?
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = read_state(fd)?
+    let now = millis(at)
+    let entry = state.get(agent) ?? std.json.object().finish()
+    if paused_until(entry, now) is .Some(end) { if end > now { return .None } }
+    let hits = recent(entry.get("refused") ?? .Null, now, REFUSAL_WINDOW_MS)
+    hits.push(now)
+    let started: Option<str> = .None
+    if hits.len() >= REFUSALS {
+        hits = []
+        started = .Some(iso(at_ms(now + PAUSE_MS)))
+        entry = changed_field(entry, "pausedUntil", .Some(jnum(now + PAUSE_MS)))
+    }
+    entry = changed_field(entry, "refused", .Some(std.json.Value.parse(std.json.encode(hits)) ?? .Null))
+    write_state(fd, changed_field(state, agent, .Some(entry)))?
+    started
+}
+
+priv fn end_pause(root: str, agent: str, at: std.time.Timestamp) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let path = fs_join(root, "refusals.json")
+    if !std.sys.Fs.exists(path)? { return false }
+    let fd = locked_state(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = read_state(fd)?
+    let result = std.json.object()
+    let cleared = false
+    for name in keys_of(state) {
+        let value = state.get(name) ?? .Null
+        if name == agent || agent == "*" {
+            if paused_until(value, millis(at)).is_some() { cleared = true }
+        } else { result.push(name, value) }
+    }
+    write_state(fd, result.finish())?
+    cleared
+}

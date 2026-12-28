@@ -1,0 +1,166 @@
+namespace vaultly
+
+@derive(Copy, Eq)
+priv enum KeySlot { Master, Platform, HumanApproval }
+
+priv fn slot_id(slot: KeySlot) -> i32 {
+    match slot { .Master => 0, .Platform => 1, .HumanApproval => 2 }
+}
+
+priv fn keychain_inert() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var_strict("VAULTLY_DIR") ?? .Some("")).is_some() &&
+        (std.sys.Env.var("VAULTLY_ALLOW_KEYCHAIN") ?? "") != "1"
+}
+
+priv fn keychain_name() -> str needs { Desktop } {
+    match Desktop.host() {
+        1 => "Linux Secret Service", 2 => "macOS Keychain", 3 => "Windows Credential Manager", _ => "OS credential store",
+    }
+}
+
+priv fn unlock_hint() -> str needs { std.sys.Env, Desktop } {
+    if keychain_inert() {
+        return "This custom vault store has OS auto-unlock disabled. The owner can configure its credential store with VAULTLY_ALLOW_KEYCHAIN=1, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
+    }
+    match Desktop.host() {
+        1 => "Linux Secret Service auto-unlock is an explicit owner opt-in: run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in the desktop session and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        2 => "Configure macOS Keychain with `vaultly keychain store` as the owner, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        3 => "Unlocking from Windows Credential Manager is an explicit owner opt-in: run `vaultly keychain store` at a console with VAULTLY_HUMAN_MODE=1 set and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        _ => "Supply VAULTLY_MASTER_PASSWORD only to the Vaultly process; no OS credential-store backend is available on this platform.",
+    }
+}
+
+priv fn keychain_error(n: i64) -> Fault {
+    match n {
+        -1 => fault("keychain_absent", "No credential-store entry was found."),
+        -2 => fault("keychain_unavailable", "No OS credential-store backend is available."),
+        -3 => fault("keychain", "The credential entry is locked."),
+        -4 => fault("keychain", "Multiple credential entries match this vault store."),
+        _ => fault("keychain", "The OS credential-store operation failed."),
+    }
+}
+
+priv fn keychain_scope(root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if keychain_inert() { fail keychain_error(-2) }
+    let path = std.path.resolve(root) catch { std.sys.IoError { .. } => fail keychain_error(-2) }
+    hex(std.hash.blake3(path))
+}
+
+priv fn default_store(root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return false }
+    let base = std.path.resolve(fs_join(home, ".vaultly")) catch { std.sys.IoError { .. } => return false }
+    (std.path.resolve(root) ?? "") == base
+}
+
+priv fn marker_matches(root: str, scope: str) -> bool needs { VaultFiles } {
+    let file = fs_join(root, "keychain-auto-unlock.json")
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+    if stat.kind != .File || !trusted_file_permissions(file, stat) { return false }
+    let raw = read_text(file, 1048576) ?? ""
+    let doc = std.json.Value.parse(raw) ?? .Null
+    field(doc, "store") == scope
+}
+
+priv fn auto_allowed(root: str, scope: str) -> bool needs { VaultFiles, Desktop } {
+    if Desktop.host() == 2 { return true }
+    if Desktop.host() != 1 && Desktop.host() != 3 { return false }
+    marker_matches(root, scope)
+}
+
+priv fn keychain_action(scope: str, slot: KeySlot, action: i32, legacy: bool, value: [u8]) -> i64
+    needs { Desktop, std.sys.Env } {
+    if keychain_inert() { return -2 }
+    let empty: [u8; 1] = [0; 1]
+    Desktop.item(action, slot_id(slot), scope, if legacy { 1 } else { 0 }, value, mut empty)
+}
+
+priv fn auto_unlock_enabled(root: str) -> bool needs { std.sys.Env, VaultFiles, Desktop } {
+    let scope = keychain_scope(root) catch { Fault { .. } => return false }
+    auto_allowed(root, scope) && keychain_action(scope, .Master, 0, false, "") == 1
+}
+
+priv fn keychain_read(scope: str, slot: KeySlot, legacy: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Env, Desktop } fails { Fault } {
+    if keychain_inert() { fail keychain_error(-2) }
+    let out = std.bytes.Bytes.new()
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    let cap: u64 = 4096
+    loop {
+        out.resize(cap, 0)
+        let n = Desktop.item(2, slot_id(slot), scope, if legacy { 1 } else { 0 }, "", mut out.slice_mut(0, cap))
+        if n <= 0 { fail keychain_error(n) }
+        let size = n.to_u64()
+        if size > cap {
+            std.bytes.Bytes.zeroize(mut out)
+            if size > MAX_VALUE_BYTES { fail keychain_error(-5) }
+            cap = size
+            continue
+        }
+        out.truncate(size)
+        if !std.bytes.is_valid_utf8_range(out.view_of(), 0, size) { fail keychain_error(-5) }
+        return std.crypto.Secret.new(out.into_vec())
+    }
+}
+
+priv fn keychain_write(scope: str, slot: KeySlot, value: [u8])
+    needs { std.sys.Env, Desktop, Crypto } fails { Fault } {
+    let rc = keychain_action(scope, slot, 3, false, value)
+    if rc != 1 { fail keychain_error(rc) }
+    let check = keychain_read(scope, slot, false)?
+    defer std.crypto.Secret.wipe(move check)
+    if Crypto.equal(value, check.expose_bytes()) != 1 { fail keychain_error(-5) }
+}
+
+priv fn password_matches(config: StoreConfig, value: [u8]) -> bool needs { Crypto } {
+    let key = config_key(config, value) catch { Invalid {} => return false }
+    std.crypto.Secret.wipe(move key)
+    true
+}
+
+priv fn auto_password(root: str) -> std.crypto.Secret<Vec<u8>>
+    needs { VaultFiles, std.sys.Env, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let scope = keychain_scope(root)?
+    if !auto_allowed(root, scope) { fail keychain_error(-2) }
+    let scoped = keychain_read(scope, .Master, false) catch {
+        Fault { code, message } => {
+            if code != "keychain_absent" || Desktop.host() != 2 || !default_store(root) {
+                fail Fault { code, message }
+            }
+            // Migrate only a verified legacy macOS item in the default store.
+            let legacy = keychain_read(scope, .Master, true)?
+            defer std.crypto.Secret.wipe(move legacy)
+            let raw = legacy.expose_bytes()
+            let cfg = load_config(root)?
+            let n = raw.len
+            if !password_matches(cfg, raw) {
+                if n == 0 || raw[n - 1] != 10 || !password_matches(cfg, raw[..n - 1]) { fail keychain_error(-1) }
+                n -= 1
+            }
+            keychain_write(scope, .Master, raw[..n])?
+            if keychain_action(scope, .Master, 4, true, "") != 1 { fail keychain_error(-5) }
+            return std.crypto.Secret.new(raw[..n].to_vec())
+        },
+    }
+    move scoped
+}
+
+priv fn unlock_reply(mut e: Engine, now: Now) -> Reply
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    if killed(e.root)? {
+        clear_session(mut e.session)
+        fail fault("policy_denied", "🚨 Killswitch active — agents cannot unlock. The owner must re-open the vault with: VAULTLY_HUMAN_MODE=1 vaultly unlock")
+    }
+    if !auto_unlock_enabled(e.root) { fail fault("locked", unlock_hint()) }
+    let password = auto_password(e.root) catch {
+        _ => fail fault("locked", "No unique unlocked credential-store entry is available. The owner must check the desktop keyring and run `vaultly keychain store` if needed.")
+    }
+    defer std.crypto.Secret.wipe(move password)
+    unlock_session(mut e, password.expose_bytes(), now.time, now.tick) catch {
+        Fault { code, message } => {
+            if code == "wrong_password" { fail fault(code, "The saved OS credential-store password was rejected for this vault.") }
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+    reply("✓ Vault unlocked.", [("unlocked", jbool(true))])
+}

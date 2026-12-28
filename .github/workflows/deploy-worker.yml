@@ -10,8 +10,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # Build the module on a runner without access to the production environment.
+  module:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verified: ${{ steps.source.outputs.verified }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: source
+        name: Check parity for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verified=$(python3 scripts/blood/release.py "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          [[ "$verified" = true || "$verified" = false ]]
+          echo "verified=$verified" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/blood-wasm
+        if: steps.source.outputs.verified == 'true'
+      - id: build
+        name: Compile the verified Worker and registry
+        if: steps.source.outputs.verified == 'true'
+        run: |
+          mkdir -p apps/platform/target/blood
+          module=apps/platform/target/blood/worker.wasm
+          blood build worker --frozen --target wasm32-unknown-unknown --emit cdylib --opt z -o "$module"
+          echo "digest=$(sha256sum "$module" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.source.outputs.verified == 'true'
+        with:
+          name: worker-module
+          path: apps/platform/target/blood/worker.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: module
+    if: github.ref == 'refs/heads/main' && needs.module.outputs.verified == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -30,9 +72,26 @@ jobs:
       - run: npm ci
       - run: npm ci && npm test
         working-directory: packages/db
-      - run: npm run test:worker && npm run check:worker
-      - run: npm run release:worker
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.module.outputs.verified == 'true'
+        with:
+          name: worker-module
+          path: apps/platform/target/blood
+      - name: Check the exact Worker module with local storage
+        if: needs.module.outputs.verified == 'true'
         env:
+          DIGEST: ${{ needs.module.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  target/blood/worker.wasm\n' "$DIGEST" | sha256sum -c -
+          npm run test:worker -- --blood
+          npm run test:contract -- worker blood
+      - name: Release the tested Worker
+        run: |
+          [[ "$VERIFIED" = true ]]
+          npm run release:worker -- --blood
+        env:
+          VERIFIED: ${{ needs.module.outputs.verified }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}

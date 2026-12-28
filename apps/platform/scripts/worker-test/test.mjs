@@ -80,7 +80,7 @@ export default {
     // Authorization header parsing.
     for (const authorization of [undefined, "", "Basic " + btoa(viewer), "Bearer", "Bearer ", viewer]) {
       const response = await raw("/v1/me", authorization);
-      check(response.status === 401 && response.headers.get("WWW-Authenticate") === "Bearer", "rejected authorization " + authorization);
+      check(response.status === 401 && response.headers.get("WWW-Authenticate") === "Bearer", "rejected authorization");
     }
     for (const scheme of ["bearer", "BEARER", "BeArEr"]) {
       check((await raw("/v1/me", scheme + " " + viewer)).status === 200, "case-insensitive scheme " + scheme);
@@ -220,6 +220,14 @@ export default {
     };
     check((await send("op_00000001", "op_00000002")) === '{"recorded":2,"known":0}', "new receipts");
     check((await send("op_00000002", "op_00000003", "op_00000003")) === '{"recorded":1,"known":2}', "repeated receipts");
+    for (const body of [
+      '{"events":[],"events":[{"id":"op_00000001","ts":1,"label":"one","label":"two"}]}',
+      '{"events":[{"id":"op_00000001","ts":1e2,"label":"valid integer"}]}',
+      '{"events":[{"id":"op_00000001","ts":10.0,"label":"valid integer"}]}',
+    ]) {
+      const replay = await call("/v1/admin/receipts", admin, { method: "POST", body }, withDb);
+      check(replay.status === 200 && (await replay.json()).known === 1, "JSON receipt replay");
+    }
     const rows = await indexed();
     check(rows.length === 4 && rows[3].ts === 1_700_000_000, "only new receipts mirrored to D1");
     const batch = Array.from({ length: 100 }, (_, i) => "bulk_test_" + i);

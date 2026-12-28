@@ -1,0 +1,174 @@
+namespace vaultly
+
+priv fn broker_excludes(tool: str) -> bool {
+    has_name(["vault_lock", "vault_unlock", "vault_import", "vault_export_encrypted", "vault_import_encrypted",
+              "project_check", "deploy_target_adopt", "deploy_target_exec"], tool)
+}
+
+priv fn approval_view(r: Approval, now: Now) -> std.json.Value {
+    let s = r.scope
+    let doc = jobject([
+        ("id", jstr(r.id)), ("agent", jstr(r.agent)), ("status", jstr(approval_status(r, now.time))),
+        ("operation", jstr(s.operation)), ("vault", jstr(s.vault)),
+        ("details", changed_field(s.params ?? .Null, "targetMetadata", .None)),
+        ("sideEffects", strings(scope_effects(s))),
+        ("requestedAt", jstr(r.requestedAt)), ("expiresAt", jstr(r.expiresAt))
+    ])
+    let fields = [("target", s.target.clone()), ("reason", r.reason.clone()), ("decidedAt", r.decidedAt.clone()),
+                  ("ownerNote", r.note.clone()), ("usedBy", r.usedBy.clone()), ("mode", r.mode.clone())]
+    for pair in fields {
+        let (name, value) = pair
+        if value is .Some(v) { doc = changed_field(doc, name, .Some(jstr(v))) }
+    }
+    if r.signature is .Some(by) { doc = changed_field(doc, "approvedOnPhone", .Some(jstr(by.phone))) }
+    doc
+}
+
+priv struct Requested {
+    record: Option<Approval> = .None
+    created: bool = false
+    note: str = ""
+}
+
+priv fn request_gate(mut e: Engine, s: Scope, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault } {
+    let d = decide(e.policy, e.caller, "list", s.vault, .None, now.time)
+    if !d.allowed { fail decision_error(d) }
+    charge_agent(mut e, now)?
+}
+
+priv fn note_requested(mut e: Engine, s: Scope, allowed: bool, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if param(s, "key") is .Some(keys) {
+        if s.operation == "provider_rotate" {
+            for name in std.text.split(keys, ", ") {
+                note_credential(mut e, "approval_request", s.vault, name, allowed, now)?
+            }
+        } else { note_credential(mut e, "approval_request", s.vault, keys, allowed, now)? }
+    }
+}
+
+priv fn request_approval(mut e: Engine, s: Scope, reason: Option<str>, now: Now) -> Requested
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let .Some(agent) = e.caller.agent.clone() else {
+        fail bad_request("approval requests are for agents; the owner can run the operation directly")
+    }
+    enter(mut e, .Some(s.vault.clone()), now.time, now.tick)?
+    request_gate(mut e, s, now) catch {
+        Fault { code, message } => {
+            let error = Fault { code, message }
+            note_requested(mut e, s, false, now)?
+            record_denial(mut e, s.operation, s.vault, error, now.time, now.tick)?
+            fail error
+        },
+    }
+    note_requested(mut e, s, true, now)?
+    let _ = require_store(mut e)?
+    let d = decide_scope(e, s, now)
+    if d.allowed { return Requested { note: d.reason } }
+    if !d.approvalCanHelp {
+        let error = decision_error(d)
+        record_denial(mut e, s.operation, s.vault, error, now.time, now.tick)?
+        fail error
+    }
+    if find_approval(e.root, session_key(e.session), agent, s, now.time)?.record is .Some(existing) {
+        return Requested { note: "The owner approved this operation (approval '${existing.id}')." }
+    }
+    let (record, created) = add_request(e.root, agent, s, reason, now.time)?
+    e.vault = .Some(s.vault.clone())
+    if created {
+        let target = s.target ?? "-"
+        audit(e, "APPROVAL_REQUEST", "approval=${record.id} op=${s.operation} target=$target", now.time)?
+    }
+    Requested { record: .Some(record), created }
+}
+
+priv fn nested_call(tool: str, raw: [u8]) -> std.json.Value fails { Fault } {
+    let bad = invalid_argument("arguments must be an object: the arguments you would pass to the tool.")
+    let arg = std.json.Cursor.new(raw).field("arguments") catch { std.json.Bad { .. } => fail bad }
+    let data = arg.raw() catch { std.json.Bad { .. } => fail bad }
+    if data.len == 0 || data[0] != '{' { fail bad }
+    let known: Option<std.json.Value> = try definition(tool)
+    let call = if known.is_some() { arguments(tool, data)? } else { jobject([]) }
+    let fields = index_object(data) catch { _ => fail bad }
+    for item in fields {
+        if item.name == "value" {
+            fail bad_request("leave 'value' out: an approval request never carries a credential value")
+        }
+    }
+    call
+}
+
+priv fn request_reply(mut e: Engine, args: std.json.Value, raw: [u8], broker: bool, revision: Option<str>, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let tool = required(args, "tool")?
+    let call = nested_call(tool, raw)?
+    if broker && broker_excludes(tool) {
+        fail invalid_argument("A broker does not offer $tool, so an approval would not help. Ask the owner to do it.")
+    }
+    refresh_policy(mut e, now.time)?
+    let s = if broker && tool == "deploy_target" {
+        let target = deployment_target(e, required(call, "targetId")?, now)?
+        deploy_scope(mut e, target, Repository { broker: true, revision: revision.clone() }, now)?
+    } else { call_scope(e, tool, call, now)? }
+    let result = request_approval(mut e, s, arg_text(args, "reason")?, now)?
+    let .Some(r) = result.record else {
+        return reply("No approval needed: ${result.note} Call $tool now.",
+                     [("status", jstr("not_needed")), ("note", jstr(result.note))])
+    }
+    let command = "VAULTLY_HUMAN_MODE=1 vaultly approvals approve ${r.id}"
+    let start = if result.created { "✓ Request" } else { "This was already requested:" }
+    let text = "$start ${r.id} waits for the owner until ${r.expiresAt}.\nIt would:\n${bullets(scope_effects(s))}\nTell the owner to run: $command\nThen call $tool with the same arguments. approval_list shows the decision."
+    reply(text, [("status", jstr("pending")), ("request", approval_view(r, now)), ("ownerCommand", jstr(command))])
+}
+
+priv fn list_approvals(mut e: Engine, now: Now) -> Vec<Approval>
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = load_approvals(e.root)?
+    if e.caller.agent.is_some() {
+        check_kill(mut e)?
+        refresh_policy(mut e, now.time)?
+        charge_agent(mut e, now)?
+    }
+    let result: Vec<Approval> = []
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if e.caller.agent is .Some(agent) { if rows[i].agent != agent { continue } }
+        result.push(rows[i].clone())
+    }
+    result
+}
+
+priv fn approvals_reply(mut e: Engine, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = list_approvals(mut e, now)?
+    let lines: Vec<str> = []
+    let views: Vec<std.json.Value> = []
+    for r in rows {
+        let subject = r.scope.target ?? r.scope.vault
+        let note = if r.note is .Some(v) { " — owner: $v" } else { "" }
+        lines.push("${r.id}: ${approval_status(r, now.time)} ${r.scope.operation} $subject (until ${r.expiresAt})$note")
+        views.push(approval_view(r, now))
+    }
+    let text = if lines.is_empty() { "You have made no approval requests." } else { std.text.join(lines, "\n") }
+    reply(text, [("requests", std.json.Value.parse(std.json.encode(views)) ?? .Null)])
+}
+
+priv fn audit_approval(mut e: Engine, action: str, r: Approval, extra: str, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    e.vault = .Some(r.scope.vault.clone())
+    audit(e, action, "approval=${r.id} agent=${r.agent} op=${r.scope.operation}$extra", now.time)?
+}
+
+priv fn cancel_reply(mut e: Engine, id: str, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() {
+        check_kill(mut e)?
+        refresh_policy(mut e, now.time)?
+        charge_agent(mut e, now)?
+    }
+    let r = end_request(e.root, id, e.caller.agent, "cancel", .None, now.time)?
+    audit_approval(mut e, "APPROVAL_CANCEL", r, "", now)?
+    reply("✓ ${r.id} is ${r.status}.", [("id", jstr(r.id)), ("status", jstr(r.status))])
+}

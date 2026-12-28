@@ -6,12 +6,14 @@
 # Release pipeline, CI and supply chain
 /.github/                                   @Patel230
 /Formula/                                   @Patel230
-/deny.toml                                  @Patel230
 /apps/cli/install.sh                        @Patel230
 /apps/cli/setup.sh                          @Patel230
 /apps/cli/scripts/                          @Patel230
-/apps/cli/rust/Cargo.toml                   @Patel230
-/apps/cli/rust/Cargo.lock                   @Patel230
+/workspace.blood                            @Patel230
+/package.lock                               @Patel230
+/.dockerignore                              @Patel230
+/.githooks/                                 @Patel230
+/scripts/blood/                             @Patel230
 
 # Agent contract and security policy
 /AGENTS.md                                  @Patel230
@@ -19,20 +21,13 @@
 /apps/cli/docs/threat-model.md              @Patel230
 
 # Credential boundary: crypto, policy, scrubbing, keychain, vault, engine
-/apps/cli/rust/crates/vaultly-core/src/crypto.rs          @Patel230
-/apps/cli/rust/crates/vaultly-core/src/policy.rs          @Patel230
-/apps/cli/rust/crates/vaultly-core/src/scrubber.rs        @Patel230
-/apps/cli/rust/crates/vaultly-core/src/keychain*.rs       @Patel230
-/apps/cli/rust/crates/vaultly-core/src/vault.rs           @Patel230
-/apps/cli/rust/crates/vaultly-core/src/engine.rs          @Patel230
-/apps/cli/rust/crates/vaultly-core/src/engine/            @Patel230
-/apps/cli/rust/crates/vaultly-core/src/approval.rs        @Patel230
-/apps/cli/rust/crates/vaultly-core/src/capability.rs      @Patel230
-/apps/cli/rust/crates/vaultly-core/src/receipt.rs         @Patel230
-/apps/cli/rust/crates/vaultly-core/src/review.rs          @Patel230
-/apps/cli/rust/crates/vaultly-core/src/deploy.rs          @Patel230
-/apps/cli/rust/crates/vaultly-mcp/src/                    @Patel230
-/apps/cli/rust/crates/vaultly/src/access.rs               @Patel230
+/apps/cli/blood/                            @Patel230
+/apps/cli/phone/                            @Patel230
+/packages/wire/                             @Patel230
 
 # Platform service
 /apps/platform/                             @Patel230
+/packages/db/                               @Patel230
+/packages/wasm/                             @Patel230
+/apps/web/blood/                            @Patel230
+/apps/web/controls/                         @Patel230

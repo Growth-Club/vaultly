@@ -1,0 +1,93 @@
+namespace vaultly
+
+// QR byte mode for the phone's HTTPS link. Based on qrcodegen 1.8.0,
+// Copyright (c) Project Nayuki, MIT license in qr-NOTICE.txt.
+priv fn qr_word_count(version: u64) -> u64 {
+    let count = (16 * version + 128) * version + 64
+    if version >= 2 {
+        let align = version / 7 + 2
+        count -= (25 * align - 10) * align - 55
+        if version >= 7 { count -= 36 }
+    }
+    count / 8
+}
+
+priv fn qr_capacity(version: u64, level: u64) -> u64 {
+    qr_word_count(version) - qr_check_length(version, level) * qr_blocks(version, level)
+}
+
+// Multiply in the binary field used by QR Reed-Solomon error correction.
+priv fn qr_product(x: u8, y: u8) -> u8 {
+    let z: u8 = 0
+    for i in 0..8 {
+        z = ((z << 1) ^ ((z >> 7) * 0x1d)) ^ (((y >> (7 - i).to_u8()) & 1) * x)
+    }
+    z
+}
+
+priv fn qr_divisor(degree: u64) -> Vec<u8> {
+    let result: Vec<u8> = []
+    result.resize_u8(degree, 0)
+    result[degree - 1] = 1
+    let root: u8 = 1
+    for _ in 0..degree {
+        for j in 0..degree {
+            let next: u8 = if j + 1 < degree { result[j + 1] } else { 0 }
+            result[j] = qr_product(result[j], root) ^ next
+        }
+        root = qr_product(root, 2)
+    }
+    result
+}
+
+priv fn qr_check(data: [u8], divisor: [u8]) -> Vec<u8> {
+    let result: Vec<u8> = []
+    result.resize_u8(divisor.len, 0)
+    for b in data {
+        let factor = b ^ result[0]
+        for i in 0..divisor.len {
+            let next: u8 = if i + 1 < divisor.len { result[i + 1] } else { 0 }
+            result[i] = next ^ qr_product(divisor[i], factor)
+        }
+    }
+    result
+}
+
+// Interleave the short and long blocks, followed by their check bytes.
+priv fn qr_words(text: [u8], version: u64, level: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    defer std.Vec.zeroize(mut data)
+    let capacity = qr_capacity(version, level)
+    if version < 10 {
+        data.push(0x40 | (text.len >> 4).to_u8())
+    } else {
+        data.push(0x40 | (text.len >> 12).to_u8())
+        data.push(((text.len >> 4) & 255).to_u8())
+    }
+    let nibble = ((text.len & 15) << 4).to_u8()
+    for b in text {
+        data.push(nibble | (b >> 4))
+        nibble = b << 4
+    }
+    data.push(nibble)
+    let pad: u8 = 0xec
+    while data.len() < capacity { data.push(pad); pad = pad ^ 0xfd }
+
+    let count = qr_blocks(version, level)
+    let length = capacity / count
+    let short = count - capacity % count
+    let divisor = qr_divisor(qr_check_length(version, level))
+    let words: Vec<u8> = []
+    words.resize_u8(qr_word_count(version), 0)
+    let at: u64 = 0
+    for i in 0..count {
+        let n = if i < short { length } else { length + 1 }
+        let check = qr_check(data[at..at + n], divisor)
+        defer std.Vec.zeroize(mut check)
+        for j in 0..length { words[j * count + i] = data[at + j] }
+        if n > length { words[length * count + i - short] = data[at + length] }
+        for j in 0..check.len() { words[capacity + j * count + i] = check[j] }
+        at += n
+    }
+    words
+}

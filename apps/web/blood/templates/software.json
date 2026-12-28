@@ -1,0 +1,24 @@
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Vaultly",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS, Linux",
+  "description": "Vaultly lets AI coding agents deploy and manage services with your credentials and never returns a stored value to them. Encrypted vaults on your computer, permissions you set. Free and open source (MIT).",
+  "url": "https://usevaultly.dev",
+  "sameAs": [
+    "https://github.com/Growth-Club/vaultly"
+  ],
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "featureList": [
+    "MCP server with 43 agent tools",
+    "AES-256-GCM local vaults",
+    "Policy-scoped operations",
+    "Cloudflare Pages and Workers deployment",
+    "Hash-chained audit log"
+  ]
+}

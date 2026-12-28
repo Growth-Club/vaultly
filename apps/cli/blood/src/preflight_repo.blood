@@ -1,0 +1,127 @@
+namespace vaultly
+
+priv fn check_programs(e: Engine, mut r: Preflight) needs { std.sys.Fs, Crypto, Desktop } {
+    let hint = "Owner: check that npm is installed in a trusted location, then run `VAULTLY_HUMAN_MODE=1 vaultly target pin`"
+    let statuses = check_pins(e, "npm") catch {
+        Fault { message, .. } => { blocked(mut r, "programs", short_reason(message), hint); return },
+        std.sys.IoError { .. } => { blocked(mut r, "programs", io_fault().message, hint); return },
+    }
+    let pinned = true
+    for p in statuses {
+        if p.expected.is_none() { pinned = false; continue }
+        if !pin_valid(p) {
+            blocked(mut r, "programs", "'${p.program.name}' (${p.current.path}) is not the program the owner pinned",
+                    "Owner: if the program was updated on purpose, run `VAULTLY_HUMAN_MODE=1 vaultly target pin`")
+            return
+        }
+    }
+    if pinned { report_ok(mut r, "programs", "npm is the program the owner pinned") }
+    else { report_ok(mut r, "programs", "npm is not pinned; the owner can pin it with `VAULTLY_HUMAN_MODE=1 vaultly target pin`") }
+}
+
+priv fn has_functions(t: Target) -> bool needs { std.sys.Fs } {
+    is_dir(fs_join(t.project_dir, "functions"))
+}
+
+priv fn check_storage(t: Target) needs { std.sys.Fs } fails { Fault } {
+    if t.provider != "pages" { return }
+    let .Some(path) = target_config(t) else { return }
+    for b in d1_bindings(wrangler(path)?)? {
+        if b.env.is_none() && placeholder_id(b.id) {
+            fail bad_request("D1 binding '${b.binding}' has a placeholder id. A broker does not create databases, because their id must be written to the repository")
+        }
+    }
+}
+
+priv fn build_script(command: str) -> Option<str> {
+    if !command.starts_with("npm run ") { return .None }
+    let name = command[8..].clone()
+    for c in name.chars() { if white(c) { return .None } }
+    .Some(name)
+}
+
+priv fn check_repository(e: Engine, t: Target, scope: Scope, handed: bool, mut r: Preflight) -> bool
+    needs { std.sys.Fs, Crypto, Desktop } {
+    let unchanged = true
+    verify_config(t) catch {
+        Fault { message, .. } => {
+            let path = t.config_path ?? "<config>"
+            blocked(mut r, "config", short_reason(message),
+                    "Review the config change, then adopt the target again: deploy_target_adopt, or `vaultly target adopt --vault ${t.vault} --config $path`")
+            unchanged = false
+        },
+    }
+    if unchanged && t.config_digest.is_some() { report_ok(mut r, "config", "The ${config_name(t.provider)} has not changed since adoption") }
+    if t.provider == "pages" && has_functions(t) {
+        let output = fs_join(t.project_dir, t.output_dir)
+        if !(std.sys.Fs.exists(fs_join(output, "_worker.js")) ?? false) {
+            let next = if handed { "Let the build write _worker.js; a broker runs no maintenance scripts" }
+                       else { "Publish it with the script wrangler:pages-deploy (deploy_target_exec)" }
+            attention(mut r, "functions", "The project has Pages Functions (functions/), which Vaultly cannot build; a deploy is refused unless the build writes _worker.js", next)
+        }
+    }
+    if handed {
+        check_storage(t) catch {
+            Fault { message, .. } => blocked(mut r, "storage", short_reason(message),
+                "Owner: deploy it once without the broker, or put the id of an existing database in the config, then adopt the target again",
+                .MissingConfiguration),
+        }
+        let claim = if param(scope, "claimedRevision") is .Some(commit) {
+            "The agent builds it and says that it is commit $commit; Vaultly cannot check that"
+        } else { "The agent builds it and named no commit; Vaultly cannot check what it is built from" }
+        report_ok(mut r, "build", claim)
+        return unchanged
+    }
+    let names: Vec<str> = []
+    if build_script(t.build_command) is .Some(script) { names.push(script) }
+    if t.worker_package_deploy { names.push("deploy") }
+    for script in names {
+        let detail = "package.json has no '$script' script"
+        let scripts = package_scripts(t.project_dir, false) catch {
+            Fault { message, .. } => { detail = short_reason(message); .Null },
+        }
+        if get_text(scripts, script).is_some() { continue }
+        blocked(mut r, "scripts", detail, "Add the '$script' script to ${t.project_dir}/package.json; the owner must then adopt the target again", .MissingConfiguration)
+    }
+    if !t.worker_package_deploy && t.provider != "netlify" { return unchanged }
+    let valid = true
+    verify_package(e, t) catch {
+        Fault { message, .. } => {
+            valid = false
+            let reason = short_reason(message)
+            if (try std.text.split_once(reason, ". ")) is .Ok(split) {
+                blocked(mut r, "packages", split.before, split.after)
+            } else { blocked(mut r, "packages", reason, reason) }
+        },
+    }
+    if valid { report_ok(mut r, "packages", "package.json, .npmrc and the lockfile match what the owner pinned") }
+    if e.caller.agent.is_some() && t.provider != "netlify" { check_programs(e, mut r) }
+    unchanged
+}
+
+priv fn check_requirements(mut e: Engine, t: Target, mut r: Preflight, now: Now)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if !decide(e.policy, e.caller, "read_keys", t.vault, .None, now.time).allowed { return }
+    let .Some(file) = locate_manifest(t.project_dir) else { return }
+    let m = load_project(file) catch {
+        Fault { code, message } => {
+            if code == "invalid_request" { attention(mut r, "keys", short_reason(message)); return }
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+    let .Some(env) = target_environment(m, t.id, t.vault) else { return }
+    let required = required_names(m, env)
+    let status = EnvironmentStatus { vault: t.vault.clone(), environment: env.name.clone(), required: required.len() }
+    let store = require_store(mut e)?
+    compare_required(store, session_key(e.session), required, mut status, now)?
+    if status.complete {
+        report_ok(mut r, "keys", "'${t.vault}' has all ${required.len()} credentials $MANIFEST asks for in ${env.name}")
+        return
+    }
+    let gaps: Vec<str> = []
+    if !status.missing.is_empty() { gaps.push("missing: ${first_names(status.missing)}") }
+    if !status.expired.is_empty() { gaps.push("expired: ${first_names(status.expired)}") }
+    attention(mut r, "keys", "$MANIFEST asks for credentials that '${t.vault}' lacks (${std.text.join(gaps, "; ")})",
+              "Store the missing credentials in '${t.vault}': the owner with `VAULTLY_HUMAN_MODE=1 vaultly add`, or an agent with vault_add")
+}

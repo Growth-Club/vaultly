@@ -1,0 +1,179 @@
+namespace vaultly
+
+priv fn rewrite_config(path: str, content: str) needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path)?
+    if meta.kind != .File { fail denied("refusing to rewrite '$path': it is not a regular file (symlink?); update it manually") }
+    let file = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+    try {
+        file.write_all(content)?
+        if std.os.target() is .Windows {
+            let copied = std.os.with_win32_handle(file.borrow_fd(), { h => WinAccess.copy_permissions(path, h) })
+            if copied != .Some(1) { fail file_error(path) }
+        } else {
+            std.os.fchmod(file.borrow_fd().raw_fd(), meta.mode.to_u32() & 511) catch { _ => fail file_error(path) }
+        }
+    } catch {
+        std.sys.IoError { kind, path: file_path } => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.IoError { kind, path: file_path }
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
+}
+
+priv fn provision_lock(mut e: Engine) -> std.os.Fd from {}
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let fd = lock_file(fs_join(e.root, ".provision.lock"))?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let start = std.sys.Clock.now()
+    loop {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if elapsed(std.sys.Clock.now(), start) >= 120 * NS_SECOND {
+                    fail fault("io", "IO error: provisioning busy: another Vaultly process is creating D1/R2 storage; retry later")
+                }
+                pause_transaction(mut e)?
+                std.sys.Clock.sleep(std.time.millis(100))
+                resume_transaction(mut e)?
+                continue
+            },
+            other => fail other,
+        }
+        return move fd
+    }
+}
+
+priv fn refresh_digest(mut e: Engine, t: Target, content: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if t.config_digest.is_none() { return .None }
+    let digest = hex(std.hash.blake3(content))
+    let targets = load_targets(e.root)?
+    let changed = false
+    for i in 0..targets.len() {
+        if targets[i].id == t.id && targets[i].config_path == t.config_path && targets[i].config_digest == t.config_digest {
+            targets[i].config_digest = .Some(digest.clone())
+            changed = true
+        }
+    }
+    if changed {
+        save_targets(e.root, targets)?
+        audit_result(mut e, "TARGET_CONFIG_DIGEST", "target=${t.id} reason=d1_provisioning_patch", std.sys.Clock.wall())
+    }
+    .Some(digest)
+}
+
+priv fn lookup_database(mut e: Engine, t: Target, name: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let path = "/accounts/${url_encode(t.account_id)}/d1/database?name=${url_encode(name)}"
+    let found = cf_pages(mut e, t.vault, path, 100)?
+    if found.truncated { fail cf_error("D1 discovery returned more pages than Vaultly reads; refusing to create a possibly existing database") }
+    for row in found.rows {
+        if field(row, "name") == name { if get_text(row, "uuid") is .Some(id) { return .Some(id) } }
+    }
+    .None
+}
+
+priv fn check_existing_database(mut e: Engine, t: Target, b: D1Binding)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let route = "/d1/database/${path_segment(b.id)?}"
+    let found = cf_read(mut e, t.vault, "/accounts/${url_encode(t.account_id)}$route")?
+    if success_status(found.status) {
+        let name = field(found.data.get("result") ?? .Null, "name")
+        if name != b.name {
+            fail denied("D1 binding '${b.binding}': database_id belongs to database '$name', not '${b.name}'; refusing to deploy until the config is corrected")
+        }
+    } else if found.status == 404 {
+        fail denied("D1 binding '${b.binding}': database_id for '${b.name}' does not exist in the target account; refusing to create a replacement (only placeholder ids are provisioned)")
+    } else { fail cf_error("D1 lookup failed: ${cf_failure(route, found)}") }
+}
+
+priv fn ensure_database(mut e: Engine, mut op: Operation, t: Target, b: D1Binding) -> (str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if !t.allow_create {
+        fail denied("D1 binding '${b.binding}' has a placeholder database_id, but target '${t.id}' was not adopted with allowCreate; re-adopt with --create (MCP: allowCreate) or set the real id")
+    }
+    if lookup_database(mut e, t, b.name)? is .Some(id) { return (id, "D1_REUSED") }
+    let path = "/accounts/${url_encode(t.account_id)}/d1/database"
+    let body = jobject([("name", jstr(b.name))]).encode()
+    let res = cf_send(mut e, t.vault, .Post, path, body, mut op.provider_change)?
+    if !success_status(res.status) { fail cf_error("D1 creation failed: ${cf_failure("/d1/database", res)}") }
+    let .Some(id) = get_text(res.data.get("result") ?? .Null, "uuid") else {
+        fail cf_error("D1 '${b.name}' creation returned no database id; create it manually and set database_id")
+    }
+    (id, "D1_CREATED")
+}
+
+priv fn wanted_buckets(config: std.json.Value) -> Vec<(str, str)> fails { Fault } {
+    let wanted: Vec<(str, str)> = []
+    for bucket in r2_bindings(config)? {
+        if bucket.remote || bucket.bucket.is_empty() { continue }
+        let jurisdiction = bucket.jurisdiction ?? "default"
+        if !has_name(["default", "eu", "fedramp"], jurisdiction) {
+            fail denied("R2 binding '${bucket.binding}' uses unrecognized jurisdiction '$jurisdiction'")
+        }
+        let names: Vec<str> = [bucket.bucket.clone()]
+        if bucket.preview is .Some(name) { names.push(name.clone()) }
+        for name in names {
+            let known = for pair in wanted {
+                let (existing, label) = pair
+                if existing == name && label == jurisdiction { break true }
+            } else { false }
+            if !known { wanted.push((name.clone(), jurisdiction.clone())) }
+        }
+    }
+    wanted
+}
+
+priv fn ensure_bucket(mut e: Engine, mut op: Operation, t: Target, name: str, jurisdiction: str)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let headers: Vec<(str, str)> = []
+    if jurisdiction != "default" { headers.push(("cf-r2-jurisdiction", jurisdiction.clone())) }
+    let base = "/accounts/${url_encode(t.account_id)}/r2/buckets"
+    let path = "$base/${path_segment(name)?}"
+    let found = cf_send(mut e, t.vault, .Get, path, "", mut op.provider_change, headers)?
+    if success_status(found.status) { return }
+    if found.status != 404 { fail cf_error("R2 lookup failed: ${cf_failure(path, found)}") }
+    if !t.allow_create {
+        fail denied("R2 bucket '$name' does not exist and target '${t.id}' was not adopted with allowCreate; create it or re-adopt with --create (MCP: allowCreate)")
+    }
+    let body = jobject([("name", jstr(name))]).encode()
+    let res = cf_send(mut e, t.vault, .Post, base, body, mut op.provider_change, headers)?
+    if !success_status(res.status) { fail cf_error("R2 bucket creation failed: ${cf_failure(base, res)}") }
+    audit_result(mut e, "R2_CREATED", "bucket=$name jurisdiction=$jurisdiction target=${t.id}", std.sys.Clock.wall())
+}
+
+priv fn bootstrap_storage(mut e: Engine, mut op: Operation, t: Target) -> Option<str>
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let .Some(path) = target_config(t) else { return .None }
+    let config = wrangler(path)?
+    let dbs: Vec<D1Binding> = []
+    for db in d1_bindings(config)? {
+        if db.env.is_none() && !db.id.is_empty() && !db.name.is_empty() { dbs.push(db.clone()) }
+    }
+    let buckets = wanted_buckets(config)?
+    if dbs.is_empty() && buckets.is_empty() { return .None }
+    let guard = provision_lock(mut e)?
+    defer std.sys.Fs.close_quiet(move guard)
+    check_kill(mut e)?
+    verify_config(t)?
+    authorize_step(e, op, "cf_api", t.vault, clock_now())?
+    let raw: Option<str> = .None
+    for db in dbs {
+        if !placeholder_id(db.id) { check_existing_database(mut e, t, db)?; continue }
+        let (id, action) = ensure_database(mut e, mut op, t, db)?
+        let text = if raw is .Some(s) { s.clone() } else { repo_text(path, "Wrangler config ")? }
+        raw = .Some(patch_d1(text, path.ends_with(".toml"), db.name, id)?)
+        audit_result(mut e, action, "database=${db.name} target=${t.id}", std.sys.Clock.wall())
+    }
+    let digest: Option<str> = .None
+    if raw is .Some(text) {
+        verify_config(t)?
+        rewrite_config(path, text)?
+        digest = refresh_digest(mut e, t, text)?
+    }
+    for pair in buckets {
+        let (name, jurisdiction) = pair
+        ensure_bucket(mut e, mut op, t, name, jurisdiction)?
+    }
+    digest
+}

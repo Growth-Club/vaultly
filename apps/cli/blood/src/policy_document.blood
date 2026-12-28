@@ -1,0 +1,131 @@
+namespace vaultly
+
+priv struct PolicyDocument {
+    entries: Vec<AgentPolicy>
+    original: std.json.Value
+    unscoped: Vec<str> = []
+}
+
+priv fn policy_document(raw: str, path: str, at: std.time.Timestamp) -> PolicyDocument needs { std.sys.Env } fails { Fault } {
+    let (entries, _) = parse_policies(raw, default_limit(), at, false) catch {
+        Invalid {} => fail fault("config_corrupt", "Config file is corrupt: policy file '$path' is invalid"),
+    }
+    let source = json_value(raw)
+    let obj = std.json.object()
+    let missing: Vec<str> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        let fields = if source is .List { items } { items.get(i).clone() } else { source.get(name) ?? .Null }
+        if name != "*" && fields.get_view("allowed_vaults").is_none() { missing.push(name.clone()) }
+        obj.push(name, fields)
+    }
+    PolicyDocument { entries, original: obj.finish(), unscoped: missing }
+}
+
+priv fn load_policy_document(path: str, key: [u8], verify: bool, at: std.time.Timestamp) -> PolicyDocument
+    needs { std.sys.Env, VaultFiles, Crypto } fails { Fault, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return policy_document("{}", path, at)?,
+        error => fail error,
+    }
+    verify_controlled_file(path, info)?
+    let raw = read_text(path)?
+    let doc = policy_document(raw, path, at)?
+    if verify {
+        let mac = read_text("$path.mac", 4096) ?? ""
+        if key.len != 32 || !valid_owner_mac(key, "agent-policy", raw, mac) {
+            fail denied("'$path' was edited outside Vaultly, so nothing was changed. Read it (`vaultly policy list`), correct it, and accept it with `VAULTLY_HUMAN_MODE=1 vaultly policy seal`; then run this again")
+        }
+    }
+    doc
+}
+
+// Preserve implicit defaults on unrelated entries. A named entry already
+// missing allowed_vaults is limited to explicit, per-vault permissions.
+priv fn draft_policy_entry(doc: PolicyDocument, name: str, at: std.time.Timestamp) -> std.json.Value {
+    let existing = doc.original.get_view(name).is_some()
+    let entry = if existing { doc.original.get(name) ?? .Null } else { doc.original.get("*") ?? jobject([]) }
+    if !existing {
+        entry = changed_field(entry, "name", .Some(jstr(name)))
+        entry = changed_field(entry, "blocked", .None)
+        entry = changed_field(entry, "denied_operations", .None)
+        entry = changed_field(entry, "created_at", .Some(jstr(iso(at))))
+    }
+    if name != "*" && entry.get_view("allowed_vaults").is_none() {
+        entry = changed_field(entry, "allowed_vaults", .Some(if existing { strings([]) } else { jstr("*") }))
+    }
+    if entry.get_view("allowed_operations").is_none() {
+        entry = changed_field(entry, "allowed_operations", .Some(strings(defaults(false))))
+    }
+    entry
+}
+
+priv fn save_policy_document(mut e: Engine, path: str, doc: std.json.Value, now: Now)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let _ = require_store(mut e)?
+    let bytes = "${format_doc(doc)}\n"
+    let _ = policy_document(bytes, path, now.time)?
+    let mac = owner_mac(session_key(e.session), "agent-policy", bytes) catch {
+        Invalid {} => fail fault("crypto", "Cannot seal the policy."),
+    }
+    publish(path, bytes, false)?
+    publish("$path.mac", mac, false)?
+    refresh_policy(mut e, now.time)?
+    if e.policy.status != "sealed" { fail denied("The policy could not be verified after writing.") }
+}
+
+priv fn known_identity(names: Vec<str>, name: str) -> bool {
+    name == "*" || name == CLI_AGENT || name == MCP_AGENT || has_name(names, name)
+}
+
+priv fn profile_details(profile: str) -> (Vec<str>, str) fails { Fault } {
+    match profile {
+        "developer" => (defaults(false), "Also store, rotate and delete credentials"),
+        "deployer" => (["list", "read_keys", "cf_api", "deploy"], "Read-only, plus deploy registered targets"),
+        "ci" => (["list", "read_keys", "cf_api", "deploy", "run"], "Deployer, plus the approved maintenance scripts"),
+        "read-only" => (["list", "read_keys", "cf_api"], "See names, expiry dates and cloud resources; change nothing"),
+        _ => fail usage_error("unknown profile"),
+    }
+}
+
+priv fn change_allowed(mut set: Allowed, op: str, remove: bool) -> bool {
+    if covers(set, op) != remove { return false }
+    if remove {
+        let remaining: Vec<str> = []
+        let each = if set.all { operations() } else { set.list.clone() }
+        for name in each { if name != op { remaining.push(name.clone()) } }
+        set.list = remaining
+        set.all = false
+    } else { set.list.push(op.clone()) }
+    true
+}
+
+priv fn change_assignment(mut rows: Vec<Assigned>, vault: str, op: str, remove: bool) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].name != vault { continue }
+        let changed = change_allowed(mut rows[i].ops, op, remove)
+        if remove && !rows[i].ops.all && rows[i].ops.list.is_empty() { let _ = rows.try_remove(i) }
+        return changed
+    }
+    if remove { return false }
+    rows.push(Assigned { name: vault.clone(), ops: Allowed { list: [op.clone()] } })
+    true
+}
+
+priv fn revoke_op(mut p: AgentPolicy, op: str) -> bool {
+    let changed = change_allowed(mut p.ops, op, true)
+    let rows: Vec<Assigned> = []
+    for item in p.by_vault {
+        let row = item.clone()
+        if change_allowed(mut row.ops, op, true) { changed = true }
+        if row.ops.all || !row.ops.list.is_empty() { rows.push(row) }
+    }
+    p.by_vault = rows
+    let keep: Vec<Grant> = []
+    for grant in p.grants {
+        if grant.operation == op { changed = true } else { keep.push(grant.clone()) }
+    }
+    p.grants = keep
+    changed
+}

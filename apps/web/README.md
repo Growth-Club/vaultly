@@ -1,9 +1,9 @@
 # Vaultly website
 
-Source for <https://usevaultly.dev>: the landing page, the CLI and
-Platform quickstarts, and the security, compare, pricing and changelog pages.
-It is a Next.js App Router site built as a static export (`output: "export"`)
-and served by Cloudflare Pages.
+Source for <https://usevaultly.dev>: the landing page, CLI and Platform
+quickstarts, and the security, compare, pricing and changelog pages. The site
+is a native Blood package that exports static HTML, CSS and browser assets to
+`build/blood/site` for Cloudflare Pages.
 
 ## Guide progress
 
@@ -14,59 +14,71 @@ If storage is blocked, progress lasts until the page closes or reloads.
 Changing the ordered step IDs starts a new checklist. Checking a step does
 not run a command or verify a deployment.
 
-## Develop
+## Build and verify
 
-Use Node.js 22.19 or newer and the committed lockfile.
+Install the pinned Blood SDK with the repository helper and put it on PATH,
+together with LLVM 21 and Binaryen for the browser controls:
 
 ```bash
-npm ci
-npm run dev      # http://localhost:3000
-npm run lint
-npm run typecheck
-npm run build    # writes and verifies the static site in out/
+work=$(mktemp -d)
+python3 ../../scripts/blood/sdk.py "$work/sdk"
+export PATH="$work/sdk:/usr/lib/llvm-21/bin:$PATH"
+export BLOOD_CC="$(command -v clang-21)"
+export BLOOD_WASM_LD="$(command -v wasm-ld)"
+bash blood/build.sh
 ```
 
-For a local Pages preview, install the pinned Wrangler once with
-`npm ci --prefix ../platform`. Run `npm start` here after building. The
-preview loads the same export and routing files that Cloudflare serves.
-The postbuild check matches the sitemap and canonical URLs against the public
-routes, verifies local links, fragment targets and Next assets, and checks the
-Pages rewrite for `/.well-known/security.txt`. It also compares the security
-files and installer with their sources and exercises the inline theme script
-with saved, absent, invalid and inaccessible preferences. Run
-`npm run postbuild` to check an existing export.
+`blood/build.sh` builds the controls state machine to WebAssembly, compiles it
+to `assets/controls.mjs` with `wasm2js` (the Pages CSP does not permit runtime
+WebAssembly compilation), builds the website exporter, and validates the
+staged export with `scripts/check-export.mjs`. The validated site is placed in
+`build/blood/site`. Set `VAULTLY_RELEASE_TAG=vX.Y.Z` to render the released
+installer guide instead of the source-build guide.
 
-`docs/page.tsx` shows the release installer when `VAULTLY_RELEASE_TAG` is set
-to a `vX.Y.Z` tag at build time, and the build-from-source steps otherwise.
+Run the exported site in Chrome with the browser test package:
+
+```bash
+npm ci --prefix scripts/browser
+CHROME_BIN=/usr/bin/google-chrome npm --prefix scripts/browser test -- \
+  "$PWD/build/blood/site"
+```
+
+The browser test checks route renders, the security headers, theme persistence,
+clipboard fallback, guide progress sync and the homepage demo.
+
+For a local Pages preview, install the pinned Wrangler once with
+`npm ci --prefix ../platform`. Run `npm --prefix ../platform exec -- wrangler
+pages dev build/blood/site` after building. The preview loads the same export
+and routing files that Cloudflare serves. The export check matches the sitemap
+and canonical URLs against the public routes, verifies local links, fragment
+targets and static assets, and checks the Pages rewrite for
+`/.well-known/security.txt`. It also verifies the security files and installer
+against their Blood-owned sources and exercises the inline theme script with
+saved, absent, invalid and inaccessible preferences.
 
 ## Layout
 
-- `src/app/layout.tsx`: shared metadata, skip link, navigation and footer.
-- `src/app/**/page.tsx`: one file per route. Add new routes to `ROUTES` in
-  `src/lib/site.ts` so they appear in the sitemap, and export metadata with
-  `pageMetadata()` so each page gets its own canonical URL and social tags.
-- `src/app/robots.ts`, `src/app/sitemap.ts`: generated as static files.
-- `src/app/not-found.tsx`: exported as `out/404.html`, which Pages serves for
-  unknown paths.
-- `src/app/launch.css`: all site styles. `globals.css` only loads Tailwind's
-  reset and the font stacks. Every colour is a token with a light and a dark
-  value (`light-dark()`); check both themes when you add one.
-- `src/lib/theme.ts`, `src/components/ThemeToggle.tsx`: the page follows the
-  system theme. The button saves a choice in the browser, and a script in
-  `<head>` applies it before the first paint.
-- `src/components/Tiles.tsx`: the key-and-lock pattern. The homepage shows it
-  large, and every other page only as a strip. `Logo.tsx` and
-  `public/logo.svg` are the same drawing.
-- `public/_headers`: Cloudflare Pages response headers (CSP, HSTS, frame and
-  permissions policy, and `noindex` for the `pages.dev` aliases). The CSP allows
-  inline scripts and styles because the static export inlines its hydration
-  data, and the script with which Cloudflare Web Analytics counts visits. Keep
-  every other source on `'self'`.
-- `public/og.png`: the 1200×630 social preview image.
+- `blood/main.blood`: export entry point, metadata, routing and asset copy.
+- `blood/layout.blood`, `blood/components.blood`, `blood/tiles.blood`,
+  `blood/icons.blood`: shared page structure and markup.
+- `blood/content.blood`, `blood/guides.blood`, `blood/demo.blood`,
+  `blood/tools.blood`: page content and interactive data.
+- `blood/templates/`: HTML partials, structured data and vendored licenses.
+- `blood/public/`: Cloudflare Pages headers, redirects, installer, security.txt,
+  llms.txt, logo, Open Graph image and hero asset.
+- `blood/vendor/`: font, license texts, Tailwind preflight and the compiled
+  controls output.
+- `blood/base.css`, `blood/launch.css`: site styles. Every colour is a token
+  with a light and a dark value; check both themes when adding one.
+- `blood/export-contract.mjs`: shared route table, canonical host, theme key
+  and inline theme boot script used by export and browser checks.
+- `blood/browser.mjs`: browser-side theme, demo, clipboard and guide logic.
+- `controls/`: Blood package for the interactive site state machine.
+- `scripts/check-export.mjs`: Blood export validator.
+- `scripts/browser/site.mjs`: Playwright test for the exported site.
 
 ## Deploy
 
-The `deploy-web` GitHub workflow builds this directory and uploads `out/` to
-the `vaultly-web` Pages project. The site must describe only behaviour the
-released CLI has; check the repository `AGENTS.md` and `apps/cli/docs/`
-before changing the agent contract or security copy.
+The `deploy-web` GitHub workflow builds the Blood package and uploads
+`build/blood/site` to the `vaultly-web` Pages project. `website-ci.yml` builds
+and verifies the same export on every change.

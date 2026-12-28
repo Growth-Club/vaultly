@@ -1,0 +1,157 @@
+namespace vaultly
+
+priv fn cli_profile(mut e: Engine, cmd: Cli, doc: PolicyDocument, path: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let name = arg(cmd, "name")
+    require_identity(name)?
+    let profile = arg(cmd, "profile")
+    let (ops, description) = profile_details(profile)?
+    let names = opts(cmd, "vault")
+    let all = has(cmd, "all_vaults")
+    if !all {
+        let visible = list_vaults(mut e, now.time, now.tick)?
+        for vault in names {
+            scope_name(vault)?
+            if !has_name(visible, vault) { fail usage_error("there is no vault '$vault'") }
+        }
+    }
+    if doc.original.get_view(name).is_some() {
+        fail bad_request("'$name' already has permissions; change them with `vaultly policy grant` and `vaultly policy revoke`")
+    }
+    let entry = jobject([("name", jstr(name)), ("created_at", jstr(iso(now.time))), ("allowed_operations", strings(ops)),
+                         ("allowed_vaults", if all { jstr("*") } else { strings(names) })])
+    save_policy_document(mut e, path, changed_field(doc.original, name, .Some(entry)), now)?
+    let scope = if all { "*" } else { std.text.join(names, ",") }
+    audit(e, "POLICY_AGENT_ADD", "agent=$name profile=$profile vaults=$scope", now.time)?
+    let out = "✓ Added '$name' with the $profile profile: $description\n"
+    if !has(cmd, "quiet") {
+        out.push("  Give a client this identity: vaultly mcp install --client claude --agent $name\n  Check it: vaultly agent inspect $name\n")
+    }
+    Output { out }
+}
+
+priv fn cli_block(mut e: Engine, cmd: Cli, doc: PolicyDocument, path: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let name = arg(cmd, "name")
+    let blocked = cmd.path == "agent block"
+    let state = flag(doc.original.get(name) ?? .Null, "blocked")
+    let changed = blocked != state
+    if changed {
+        let draft = draft_policy_entry(doc, name, now.time)
+        let next = changed_field(draft, "blocked", if blocked { .Some(jbool(true)) } else { .None })
+        save_policy_document(mut e, path, changed_field(doc.original, name, .Some(next)), now)?
+    }
+    let resumed = !blocked && end_pause(e.root, name, now.time)?
+    if !changed && !resumed {
+        let status = if blocked { "already" } else { "not" }
+        return print_out("'$name' is $status blocked.")
+    }
+    let who = if name == "*" { "Every agent" } else { "'$name'" }
+    audit(e, if blocked { "POLICY_BLOCK" } else { "POLICY_UNBLOCK" }, "agent=$name", now.time)?
+    if blocked {
+        return print_out("✓ $who is blocked. Running servers follow at once.\n  Undo: VAULTLY_HUMAN_MODE=1 vaultly agent unblock '$name'")
+    }
+    print_out("✓ $who has its earlier permissions again.")
+}
+
+priv fn cli_deny(mut e: Engine, cmd: Cli, doc: PolicyDocument, path: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let op = arg(cmd, "op").trim()
+    let name = arg(cmd, "agent")
+    if !has_name(operations(), op) { fail usage_error("unknown operation '$op'") }
+    let vault = opt(cmd, "vault") ?? "*"
+    let remove = has(cmd, "remove")
+    if has(cmd, "vault") && !remove { scope_name(vault)? }
+    let place = if vault == "*" { "every vault" } else { "'$vault'" }
+    let entry = draft_policy_entry(doc, name, now.time)
+    let rules = read_assignments(entry, "denied_operations") catch { _ => fail bad_request("denied_operations must be an object") }
+    if !change_assignment(mut rules, vault, op, remove) {
+        let status = if remove { "no" } else { "already a" }
+        return print_out("Nothing to change: there is $status rule against '$op' for '$name' on $place.")
+    }
+    let next = changed_field(entry, "denied_operations", .Some(assignments_json(rules)))
+    save_policy_document(mut e, path, changed_field(doc.original, name, .Some(next)), now)?
+    audit(e, if remove { "POLICY_DENY_REMOVE" } else { "POLICY_DENY" }, "agent=$name op=$op vault=$vault", now.time)?
+    if remove { return print_out("✓ Removed the rule against '$op' for '$name' on $place.") }
+    print_out("✓ '$name' may not perform '$op' on $place, whatever is granted or approved.")
+}
+
+priv fn cli_grant(mut e: Engine, cmd: Cli, doc: PolicyDocument, path: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let op = arg(cmd, "op").trim()
+    let name = arg(cmd, "agent")
+    let adding = cmd.path == "policy grant"
+    if !has_name(operations(), op) {
+        let msg = "Unknown operation '$op'."
+        if adding { msg.push("\n  Known: ${std.text.join(operations(), ", ")}") }
+        return print_error(msg)
+    }
+    let entry = draft_policy_entry(doc, name, now.time)
+    let p = read_agent(name, entry, default_limit(), now.time, true) catch { _ => fail bad_request("invalid grant entry") }
+    let plan = GrantPlan { vaults: [] }
+    let result = Output {}
+    if !known_identity(configured_identities(e.root), name) { result.err.push("⚠ ${unknown_identity(name)}\n") }
+    if adding {
+        plan = grant_plan(e.root, cmd, op, now.time)?
+        grant_op(mut p, op, plan)
+    } else if !revoke_op(mut p, op) {
+        result.code = 1
+        result.err.push("✗ '$op' is not granted to '$name' (directly, through '*', or by default); nothing changed in $path\n")
+        result.out.push("  Effective for '$name':\n${describe_policy(effective(e.policy, name), now.time)}")
+        return result
+    }
+    let next = apply_policy_fields(entry, p, ["allowed_operations", "vault_operations", "scoped_grants", "sync_rules"])
+    let updated = changed_field(doc.original, name, .Some(next))
+    if adding { updated = prune_grants(updated, now.time) }
+    if has(cmd, "dry_run") { return grant_preview(doc, updated, name, path, now)? }
+    save_policy_document(mut e, path, updated, now)?
+    if adding {
+        let list = if plan.vaults.is_empty() { "*" } else { std.text.join(plan.vaults, ",") }
+        let extra = if plan.rule.is_some() { " +sync_rule" } else { "" }
+        audit(e, "POLICY_GRANT", "agent=$name op=$op vaults=$list${plan.limits}$extra", now.time)?
+        if has_name(doc.unscoped, name) {
+            result.err.push("⚠ '$name' had no allowed_vaults, which now means no vaults; it was written as [] so this grant did not widen it. Per-vault grants (--vault) apply; to allow more vaults, set allowed_vaults in $path and run `VAULTLY_HUMAN_MODE=1 vaultly policy seal`.\n")
+        }
+        let scope = if plan.vaults.is_empty() { "every vault the agent may access" } else { "only on: ${std.text.join(plan.vaults, ", ")}" }
+        result.out.push("✓ Granted '$op' to '$name' ($scope${plan.limits})\n")
+        if (op == "github_sync" || op == "secret_sync") && plan.rule.is_none() {
+            result.err.push("⚠ Without a sync rule (--sync-key/--sync-dest) the agent can sync nothing.\n")
+        }
+    } else {
+        audit(e, "POLICY_REVOKE", "agent=$name op=$op", now.time)?
+        result.out.push("✓ Revoked '$op' from '$name' (agent-wide and on every vault)\n")
+    }
+    result.out.push("  Effective for '$name':\n${describe_policy(effective(e.policy, name), now.time)}")
+    if adding { result.out.push("  Wrote and sealed $path\n") }
+    result
+}
+
+priv fn cli_admin(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    if cmd.path == "policy validate" { return cli_validate_policy(mut e, cmd, now)? }
+    let path = fs_join(e.root, "agent-policy.json")
+    if cmd.path == "policy grant" && has(cmd, "dry_run") {
+        let doc = load_policy_document(path, "", false, now.time)?
+        return cli_grant(mut e, cmd, doc, path, now)?
+    }
+    let _ = require_store(mut e)?
+    let guard = locked_state(fs_join(e.root, "agent-policy.lock"))?
+    defer std.sys.Fs.close_quiet(move guard)
+    let seal = cmd.path == "policy seal"
+    if seal && !std.sys.Fs.exists(path)? { return print_error("No policy file at $path") }
+    let doc = load_policy_document(path, session_key(e.session), !seal, now.time)?
+    match cmd.path {
+        "policy seal" => {
+            save_policy_document(mut e, path, doc.original, now)?
+            let count = doc.entries.len()
+            audit(e, "POLICY_SEAL", "$count agent entries", now.time)?
+            print_out("✓ Sealed $path ($count agent entries). Its grants now apply.")
+        },
+        "agent add" => cli_profile(mut e, cmd, doc, path, now)?,
+        "agent block" | "agent unblock" => cli_block(mut e, cmd, doc, path, now)?,
+        "policy deny" => cli_deny(mut e, cmd, doc, path, now)?,
+        "policy grant" | "policy revoke" => cli_grant(mut e, cmd, doc, path, now)?,
+        _ => fail bad_request("Unknown policy command."),
+    }
+}

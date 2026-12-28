@@ -1,0 +1,172 @@
+namespace vaultly
+
+priv const NETLIFY_TOKEN: str = "NETLIFY_AUTH_TOKEN"
+
+priv struct SiteConfig {
+    project: str
+    build: str
+    output: str
+    env: Vec<(str, str)>
+    branches: Vec<str>
+}
+
+priv fn netlify_advice(key: str) -> str {
+    match key {
+        "redirects" | "headers" => "Put the rules into a _$key file that the build writes to the publish directory",
+        "plugins" | "integrations" => "Do that work in the build script, or let Netlify build this site",
+        "functions" | "edge_functions" | "server" => "Vaultly publishes static files only: let Netlify build this site",
+        "processing" => "Set it in the project's settings at Netlify, and remove it here",
+        _ => "Remove it if the site does not need it, or let Netlify build this site",
+    }
+}
+
+priv fn allowed_settings(table: std.json.Value, place: str, known: Vec<str>) fails { Fault } {
+    if table is .Null { return }
+    if !table.is_object() { fail bad_request("$place in netlify.toml is not a table") }
+    for key in keys_of(table) {
+        if has_name(known, key) { continue }
+        let setting = printable("$place$key")
+        fail bad_request("netlify.toml sets $setting, which a deploy by Vaultly would leave out. ${netlify_advice(key)}")
+    }
+}
+
+priv fn relative_setting(setting: str, raw: str) -> str fails { Fault } {
+    let parts: Vec<str> = []
+    for part in std.text.split(raw.trim(), "/") {
+        if part.is_empty() || part == "." { continue }
+        parts.push(part.clone())
+    }
+    if has_name(parts, "..") || raw.contains("\\") || has_controls(raw, false) {
+        fail bad_request("build.$setting in netlify.toml must stay inside the project")
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn site_setting(build: std.json.Value, prod: std.json.Value, name: str) -> str fails { Fault } {
+    let setting = prod.get(name) ?? (build.get(name) ?? .Null)
+    if setting is .Null { return "" }
+    let .Some(text) = setting.as_str() else { fail bad_request("build.$name in netlify.toml is not a text") }
+    if text.trim().is_empty() { return "" }
+    text.clone()
+}
+
+priv fn site_environment(build: std.json.Value, prod: std.json.Value) -> Vec<(str, str)> needs { Desktop } fails { Fault } {
+    let entries = jobject([])
+    for scope in [build.clone(), prod.clone()] {
+        let table = scope.get("environment") ?? .Null
+        if table is .Null { continue }
+        if !table.is_object() { fail bad_request("build.environment in netlify.toml is not a table") }
+        for key in keys_of(table) {
+            if !identifier(key) || sensitive_name(key, Desktop.host() == 3) {
+                fail bad_request("netlify.toml sets the variable ${printable(key)}, which can change what programs run. Set it in the build script")
+            }
+            let value = table.get(key) ?? .Null
+            if value.is_object() || value is .List { .. } || value is .Null {
+                fail bad_request("the variable '$key' in netlify.toml is not a text")
+            }
+            let text = value.as_str() ?? value.encode()
+            entries = changed_field(entries, key, .Some(jstr(text)))
+        }
+    }
+    let env: Vec<(str, str)> = []
+    for name in keys_of(entries) { env.push((name.clone(), field(entries, name))) }
+    env
+}
+
+priv fn site_config(raw: str, dir: str, workspace: str) -> SiteConfig
+    needs { Desktop, std.sys.Fs } fails { Fault } {
+    let doc = parse_toml(raw) catch {
+        SyntaxIssue { detail } => fail bad_request("invalid netlify.toml: $detail"),
+    }
+    let config = read_node(doc, 0)
+    let build = config.get("build") ?? .Null
+    let contexts = config.get("context") ?? .Null
+    let prod = contexts.get("production") ?? .Null
+    allowed_settings(config, "", [r"$schema", "build", "context", "dev", "template"])?
+    allowed_settings(build, "build.", ["base", "command", "environment", "ignore", "publish"])?
+    allowed_settings(prod, "context.production.", ["command", "environment", "ignore", "publish"])?
+    let branches: Vec<str> = []
+    for name in keys_of(contexts) {
+        if !has_name(["production", "deploy-preview", "branch-deploy", "dev"], name) { branches.push(name.clone()) }
+    }
+    let base = relative_setting("base", site_setting(build, prod, "base")?)?
+    if !base.is_empty() && dir != workspace {
+        fail bad_request("build.base is only clear in the netlify.toml of the workspace's root. Remove it if the site is built in $dir")
+    }
+    let .Some(project) = system_path(0, fs_join(dir, base)) else {
+        fail bad_request("cannot open the directory build.base of netlify.toml names: No such file or directory (os error 2)")
+    }
+    if !under_dir(project, workspace) { fail bad_request("build.base in netlify.toml must stay inside the project") }
+    let publish_dir = site_setting(build, prod, "publish")?
+    if publish_dir.is_empty() {
+        fail bad_request("netlify.toml does not say which directory to publish. Set it, for example: [build] publish = \"dist\"")
+    }
+    let output = relative_setting("publish", publish_dir)?
+    if output.is_empty() {
+        fail bad_request("build.publish in netlify.toml is the project itself, so its sources would be published too. Let the build write the site to a directory of its own, such as dist")
+    }
+    let command = std.text.split_whitespace(site_setting(build, prod, "command")?)
+    if command.len() != 3 || command[0] != "npm" || command[1] != "run" ||
+       !ascii_name(command[2], command[2].len(), "-_:.") || !alphanumeric(command[2].byte(0)) {
+        fail bad_request("build.command in netlify.toml must be one script of package.json, such as \"npm run build\". Put anything else into that script")
+    }
+    let script = command[2]
+    let scripts = package_scripts(project, false) catch { Fault { message, .. } => fail bad_request(message) }
+    if get_text(scripts, script).is_none() {
+        fail bad_request("build.command in netlify.toml runs the script '$script', which $project/package.json does not have")
+    }
+    SiteConfig { project, build: "npm run $script", output, env: site_environment(build, prod)?, branches }
+}
+
+priv fn check_site_branch(config: SiteConfig, branch: Option<str>) fails { Fault } {
+    for name in config.branches {
+        let special = if branch is .Some(b) { name == b } else { name == "master" || name == "main" }
+        if special {
+            fail bad_request("netlify.toml has settings for the production branch (${printable(name)}). Move them to [context.production]")
+        }
+    }
+}
+
+priv fn non_static(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for name in ["netlify/functions", "netlify/edge-functions", ".netlify/functions", ".netlify/functions-internal",
+                 ".netlify/edge-functions", ".netlify/edge-functions-dist", ".netlify/internal", ".netlify/deploy",
+                 ".netlify/deploy-config", ".netlify/blobs", ".netlify/v1", ".netlify/v2"] {
+        let path = fs_join(dir, name)
+        if !(std.sys.Fs.exists(path) ?? true) { continue }
+        if !std.sys.Fs.list(path)?.is_empty() catch { std.sys.IoError { .. } => true } { found.push(name.clone()) }
+    }
+    found
+}
+
+priv fn only_static(project: str, dir: str) needs { std.sys.Fs } fails { Fault } {
+    for base in [project.clone(), dir.clone()] {
+        for name in non_static(base) {
+            fail bad_request("'$name' in $base needs more of Netlify than static files (functions, edge functions, a server, blobs or a database), and Vaultly would leave it out. Let Netlify build this site; or delete the directory if it is left over")
+        }
+    }
+}
+
+priv fn linked_site(dir: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let link = ".netlify/state.json"
+    let help = "Run `netlify link` in $dir, or write the Project ID from the project's settings at Netlify to ${link}: {\"siteId\": \"<Project ID>\"}"
+    let path = fs_join(dir, link)
+    if !(std.sys.Fs.exists(path) ?? true) { fail bad_request("the project is not linked to a Netlify site. $help") }
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail bad_request("cannot read $link: I/O error") }
+    let id = field(std.json.Value.parse(raw) ?? .Null, "siteId")
+    if !plain_id(id) { fail bad_request("$link names no site. $help") }
+    id
+}
+
+priv fn netlify_config(t: Target) -> SiteConfig needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    let path = t.config_path ?? ""
+    let dir = fs_parent(path) ?? path.clone()
+    let raw = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail io_fault(), _ => ?, }
+    let config = site_config(raw, dir, dir)?
+    if t.config_digest != .Some(hex(std.hash.blake3(raw))) || config.project != t.project_dir ||
+       config.build != t.build_command || config.output != t.output_dir {
+        fail denied("netlify.toml no longer matches the adopted target; adopt it again")
+    }
+    only_static(config.project, dir)?
+    config
+}

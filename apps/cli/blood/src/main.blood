@@ -1,0 +1,355 @@
+namespace vaultly
+
+priv fn printable(name: str) -> str {
+    if name.is_empty() || name.len() > 128 { return "(invalid identifier)" }
+    for c in name.chars() {
+        if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+             c == '_' || c == '-' || c == ':' || c == '.') { return "(invalid identifier)" }
+    }
+    "'$name'"
+}
+
+priv fn pretty(text: str) -> str fails { std.json.Bad } {
+    let out = std.json.format_pretty(text)?
+    out.push("\n")
+    out
+}
+
+priv fn saved_catalog(path: str) -> Registry needs { std.sys.Fs } fails { CatalogError } {
+    let limit: u64 = 8388608
+    let bytes = std.sys.Fs.read_regular_bounded(path, limit) catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = match kind {
+                .NotFound => "No such file or directory (os error 2)",
+                .Denied => "Permission denied (os error 13)",
+                .NotDir => "Not a directory (os error 20)",
+                .IsDir => "Is a directory (os error 21)",
+                .Invalid => {
+                    let info: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+                    if info is .Some(file) {
+                        if file.kind == .File && file.len > limit { fail CatalogError { reason: "it is larger than 8 MiB" } }
+                    }
+                    "expected a regular file no larger than 8 MiB"
+                },
+                _ => "could not read the saved list",
+            }
+            fail CatalogError { reason }
+        },
+    }
+    let text = bytes.into_str() catch {
+        std.Malformed { .. } => fail CatalogError { reason: "stream did not contain valid UTF-8" },
+    }
+    parse_catalog(text)?
+}
+
+priv fn compare(here: Registry, source: str, json: bool, color: bool) -> Output
+    needs { std.sys.Fs } fails { Invalid, std.json.Bad } {
+    let expected = parse_fingerprint(source) ?? ""
+    let diff: Option<Difference> = .None
+    if expected == "" {
+        let saved = saved_catalog(source) catch {
+            CatalogError { reason } => {
+                let label = if key_name_ok(source) { "'$source'" } else { "(invalid path)" }
+                return Output { code: 2, err: "${red("✗", color)} cannot compare with $label: $reason\n" }
+            },
+        }
+        expected = saved.fingerprint.clone()
+        diff = .Some(difference(here, saved)?)
+    }
+    let fingerprint = here.fingerprint.clone()
+    let same = fingerprint == expected
+    if json {
+        let obj = std.json.object()
+        obj.push("difference", std.json.Value.parse(std.json.encode(diff))?)
+        obj.push("expected", .Str { value: expected.clone() })
+        obj.push("fingerprint", .Str { value: fingerprint.clone() })
+        obj.push("matches", .Bool { value: same })
+        obj.push("version", .Str { value: VERSION })
+        return Output { code: if same { 0 } else { 1 }, out: "${format_doc(obj.finish())}\n" }
+    }
+    if same {
+        let mark = green("✓", color)
+        return print_out("$mark The ${here.tools.len()} tools of this program are the same as in the saved list.\n  $fingerprint")
+    } else {
+        let mark = red("✗", color)
+        let out = "$mark The tools of this program are not the same as in the saved list.\n  here:  $fingerprint\n  saved: $expected\n"
+        if diff is .Some(found) {
+            for change in found.changed {
+                out.push("  changed         ${printable(change.tool)}")
+                for i in 0..change.fields.len() {
+                    out.push(if i == 0 { ": " } else { ", " })
+                    out.push(printable(change.fields[i]))
+                }
+                out.push("\n")
+            }
+            for name in found.added { out.push("  only here       ${printable(name)}\n") }
+            for name in found.removed { out.push("  only in saved   ${printable(name)}\n") }
+        } else {
+            out.push("  To see what changed, compare with a saved list instead of a fingerprint.\n")
+        }
+        Output { out, code: 1 }
+    }
+}
+
+priv fn capabilities(cmd: Cli) -> Output needs { std.sys.Fs } fails { Invalid, std.json.Bad } {
+    let json = has(cmd, "json")
+    let markdown = has(cmd, "markdown")
+    let quiet = has(cmd, "quiet")
+    let verify = opt(cmd, "verify")
+    let rows = contract_rows()
+    let listed = std.text.join(rows, ",")
+    let here = parse_list("[$listed]")?
+    if verify is .Some(source) {
+        let definitions = std.text.join(definition_rows(), ",")
+        let full = parse_list("[$definitions]")?
+        if full.fingerprint != here.fingerprint { fail Invalid {} }
+        return compare(full, source, json, cmd.color)?
+    }
+    if json {
+        let text = "{\"fingerprint\":\"${here.fingerprint}\",\"tools\":[$listed],\"version\":\"$VERSION\"}"
+        return Output { out: pretty(text)? }
+    }
+    Output { out: render(rows, here.fingerprint, markdown, quiet, cmd.color)? }
+}
+
+priv fn completion_path(shell: str) -> Option<str> needs { std.sys.Env, Desktop } {
+    let root = std.sys.Env.var("VAULTLY_COMPLETIONS_DIR")
+    if root.is_none() {
+        let .Some(home) = std.sys.home_dir() else { return .None }
+        if Desktop.host() == 3 { root = std.sys.Env.var("APPDATA") }
+        else if Desktop.host() == 2 { root = .Some(fs_join(home, "Library/Application Support")) }
+        else {
+            let env = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+            root = .Some(if fs_absolute(env) { env } else { fs_join(home, ".local/share") })
+        }
+    }
+    let .Some(base) = root else { return .None }
+    let suffix = match shell {
+        "bash" => "bash-completion/completions/vaultly",
+        "fish" => "fish/vendor_completions.d/vaultly.fish",
+        "zsh" => "zsh/vendor-completions/_vaultly",
+        _ => return .None,
+    }
+    .Some(fs_join(base, suffix))
+}
+
+priv fn completions(cmd: Cli) -> Output needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let shell = arg(cmd, "shell")
+    let script = cli_data(cli_completion_data(shell))?
+    if !has(cmd, "install") { return Output { out: script } }
+    cli_guard(cmd, .Confirm, owner_present(cmd))?
+    let .Some(path) = completion_path(shell) else {
+        return print_error("No standard completion directory for $shell. Write the script yourself:\n  vaultly completions $shell > <path>")
+    }
+    private_dir(fs_parent(path) ?? ".")?
+    publish(path, script, false)?
+    print_out("✓ Installed $shell completions to $path")
+}
+
+priv fn generate_cli(cmd: Cli) -> u8 needs { std.sys.Stdio, std.sys.Random } fails { Fault, std.sys.IoError } {
+    let length = num(cmd, "length")
+    if length < 16 || length > 4096 {
+        fail fault("cli", "secret length must be between 16 and 4096 characters (got $length)")
+    }
+    let data = generate(length, has(cmd, "symbols")) catch { _ => fail fault("crypto", "Secure randomness unavailable.") }
+    defer std.crypto.Secret.wipe(move data)
+    if std.sys.Stdio.write_out_or_broken_pipe(data.expose_bytes())? { std.sys.Stdio.write_out("\n")? }
+    0
+}
+
+priv fn cli_execute(mut e: Engine, cmd: Cli, words: Vec<str>, supplied: [u8], now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop,
+            std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { Fault, std.sys.IoError } {
+    match cmd.path {
+        "list" => cli_list(mut e, cmd, now)?,
+        "inspect" => cli_inspect(mut e, cmd, now)?,
+        "history" => cli_history(mut e, cmd, now)?,
+        "diff" => cli_diff(mut e, cmd, arg(cmd, "vault_a"), arg(cmd, "vault_b"), now)?,
+        "trash list" => cli_trash(mut e, cmd, now)?,
+        "trash restore" => if has(cmd, "secret_key") { cli_restore_key(mut e, cmd, now)? } else { cli_restore_whole(mut e, cmd, now)? },
+        "status" => cli_status(mut e, cmd, now)?,
+        "stats" => cli_stats(mut e, cmd, now)?,
+        "expire" => cli_expire(mut e, cmd, now)?,
+        "rotate" => cli_rotate(mut e, cmd, now)?,
+        "health" => cli_health(mut e, cmd, now)?,
+        "sync status" => cli_sync_status(mut e, cmd, now)?,
+        "audit" => cli_audit(mut e, cmd, now)?,
+        "receipts" | "receipts show" => cli_receipts(mut e, cmd, now)?,
+        "project init" | "project check" | "project diff" => cli_project(mut e, cmd, now)?,
+        "approvals" | "approvals list" | "approvals request" | "approvals show" | "approvals cancel" |
+        "approvals approve" | "approvals deny" | "approvals revoke" => cli_approvals(mut e, cmd, now)?,
+        "policy list" => cli_policy_list(e, cmd, now),
+        "policy explain" => cli_policy_explain(e, cmd, now)?,
+        "agent list" => cli_agent_list(mut e, cmd, now)?,
+        "agent inspect" => cli_agent_inspect(mut e, cmd, now)?,
+        "cf list" => cli_cf_accounts(mut e, cmd, now)?,
+        "cf zones" | "cf pages" | "cf pages-bindings" | "cf d1" | "cf r2" | "cf kv" | "cf versions" |
+        "cf dns list" => cli_cf_read(mut e, cmd, now),
+        "sync copy" | "cf sync-github-secret" | "cf sync-vercel-env" => cli_copy(mut e, cmd, now),
+        "target list" => cli_targets(mut e, cmd, now)?,
+        "deploy" | "exec" | "preflight" => cli_target_operation(mut e, cmd, now)?,
+        "target pin" => cli_pin(e, cmd, now)?,
+        "target add" => cli_register_target(mut e, cmd, now)?,
+        "target remove" => cli_remove_target(e, arg(cmd, "id"), now)?,
+        "target adopt" => cli_adopt(mut e, cmd, now),
+        "target accept-migration" => cli_accept_migration(mut e, cmd, now)?,
+        "cf secrets" => cli_worker(mut e, cmd, words)?,
+        "cf dns upsert" | "cf dns delete" => cli_dns_write(mut e, cmd, words)?,
+        "backup" => cli_backup(mut e, cmd, now)?,
+        "restore" => cli_restore(mut e, cmd)?,
+        "keychain store" | "keychain remove" => cli_keychain(mut e, cmd)?,
+        "human approve" | "human revoke" => cli_human(mut e, cmd)?,
+        "kill" => cli_kill(mut e)?,
+        "unlock" => reopen_killed(mut e)?,
+        "init" => cli_initialize(mut e, cmd, supplied)?,
+        "passwd" => cli_passwd(mut e, cmd, supplied.len > 0 || Desktop.empty_env() != 0)?,
+        "integrity" => cli_integrity(mut e, cmd, now)?,
+        "add" | "delete" | "rollback" | "trash purge" => cli_change(mut e, cmd, words, now)?,
+        "cf remove" => cli_delete_whole(mut e, cmd, cf_vault(arg(cmd, "name")))?,
+        "cf add" => cli_cf_add(mut e, cmd, words)?,
+        "import" => cli_import(mut e, cmd, now)?,
+        "get" | "env" | "export" => cli_owner_output(mut e, cmd)?,
+        "trap add" | "trap list" | "trap remove" => cli_traps(mut e, cmd)?,
+        "scan" => scan_result(scan_directory(mut e, opt(cmd, "path") ?? ".", now)?, has(cmd, "json"), has(cmd, "quiet")),
+        "policy grant" | "policy revoke" | "policy deny" | "policy seal" | "policy validate" |
+        "agent add" | "agent block" | "agent unblock" => cli_admin(mut e, cmd, now)?,
+        "run" => cli_owner_run(mut e, cmd, now)?,
+        "platform login" | "platform logout" | "platform status" | "platform send" | "platform activity" =>
+            cli_platform(mut e, cmd, words, now)?,
+        "phone list" | "phone remove" | "phone pair" | "phone serve" => cli_phone(mut e, cmd, now)?,
+        _ => fail usage_error("Unrecognized command. See vaultly --help."),
+    }
+}
+
+priv fn cli_store(cmd: Cli, words: Vec<str>, supplied: [u8], remote: Providers) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop,
+            std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { Fault, std.sys.IoError } {
+    let owner = owner_present(cmd)
+    let access = if owner && cmd.path == "integrity" { CliAccess.Terminal }
+                 else if owner && cmd.path == "audit" { CliAccess.Optional }
+                 else { cli_access(cmd) }
+    let root = store_root()?
+    let caller = Caller { agent: if owner { .None } else { .Some(CLI_AGENT) } }
+    let e = new_engine(root, caller, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    e.remote = remote.clone()
+    if !owner { e.remote.extra_dirs = [] }
+    if !owner && has_name(["add", "delete", "get", "rollback"], cmd.path) && std.sys.Fs.exists(config_path(root))? {
+        let key = opt(cmd, "secret_key") ?? arg(cmd, "key")
+        if !key.is_empty() {
+            start_transaction(mut e)?
+            defer end_transaction(mut e)
+            note_credential(mut e, "vaultly ${cmd.path}", arg(cmd, "vault_name"), key, false, clock_now())?
+        }
+    }
+    cli_guard(cmd, access, owner)?
+    if has_name(["run", "deploy", "exec", "cf sync-github-secret"], cmd.path) && Desktop.signals() != 1 {
+        fail fault("io", "Could not install shutdown handlers.")
+    }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    refresh_policy(mut e, std.sys.Clock.wall())?
+    cli_unlock(mut e, cmd, access, supplied)?
+    let scrub = (!owner || cmd.path == "audit" || cmd.path == "run" || cmd.path.starts_with("platform ")) && e.session.unlocked
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    if scrub {
+        let snapshot: Option<Store> = try require_store(mut e)
+        let issue = fault("redaction_unavailable", "A vault, history or trash file could not be decoded, so agent-mode output cannot be scrubbed safely. The owner should run `vaultly doctor`.")
+        let .Some(s) = snapshot else { fail issue }
+        absorb_store(mut set, s, session_key(e.session), e.session.password.expose_bytes()) catch { _ => fail issue }
+    }
+    let result = cli_execute(mut e, cmd, words, supplied, clock_now()) catch {
+        Fault { code, message } => cli_issue(e, cmd, fault(code, message)),
+        std.sys.IoError { .. } => cli_issue(e, cmd, io_fault()),
+    }
+    if !has(cmd, "quiet") && access == .Unlocked {
+        for warning in e.policy.warnings { result.err = "⚠ $warning\n${result.err}" }
+    }
+    if !e.warnings.is_empty() { result.err = "${std.text.join(e.warnings, "\n")}\n${result.err}" }
+    if scrub { cli_scrub(mut result, set) }
+    result
+}
+
+priv fn cli_entry(cmd: Cli, words: Vec<str>, supplied: [u8], remote: Providers) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop,
+            std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Unix, std.sys.Process, std.sys.Tty }
+    fails { Fault, std.sys.IoError } {
+    if cmd.display == "version" { return cli_emit(print_out("vaultly $VERSION")) }
+    if cmd.display == "missing" { return cli_emit(Output { code: 2, err: cli_help(cmd.path, false, cli_parser_color(2))? }) }
+    if !cmd.display.is_empty() { return cli_emit(Output { out: cli_help(cmd.path, cmd.display == "help", cli_parser_color(1))? }) }
+    match cmd.path {
+        "" => cli_emit(print_out(cli_help("", false, cli_parser_color(1))?)),
+        "version" => cli_emit(print_out(VERSION)),
+        "capabilities" => {
+            let result: Option<Output> = try capabilities(cmd)
+            if result is .Some(output) { return cli_emit(output) }
+            fail usage_error("Invalid arguments or unreadable tool list. Use --help for supported commands.")
+        },
+        "completions" => cli_emit(completions(cmd)?),
+        "demo" => walkthrough(has(cmd, "step"))?,
+        "generate" => generate_cli(cmd)?,
+        "doctor" => cli_emit(doctor(cmd, supplied.len > 0 || Desktop.empty_env() != 0)?),
+        "schedule print" => cli_emit(cli_schedule(cmd)?),
+        "keychain status" => cli_emit(cli_keychain_status(store_root()?, cmd.color)),
+        "human status" => cli_emit(print_out("${cyan("ℹ", cmd.color)} Owner approval: ${approval_state_description(store_root()?, std.sys.Clock.wall())}")),
+        "mcp install" => cli_emit(install_client(cmd)?),
+        "broker serve" | "broker connect" => {
+            // Resolve this at compile time. Unix sockets and poll(2) have
+            // no Windows broker implementation.
+            if std.os.target() is .Windows {
+                cli_emit(print_error("The broker does not run on Windows. It recognizes agents by a Unix socket and their user id."))
+            } else {
+                if cmd.path == "broker serve" { return cli_broker_serve(cmd, supplied, remote)? }
+                broker_connect(arg(cmd, "socket"), remote)?
+            }
+        },
+        "tui" => cli_tui(cmd, supplied, remote),
+        "mcp" => {
+            let args: Vec<str> = []
+            if opt(cmd, "agent") is .Some(name) { args.push("--agent"); args.push(name) }
+            mcp_server(args, supplied, remote)?
+        },
+        _ => cli_emit(cli_store(cmd, words, supplied, remote)?),
+    }
+}
+
+priv fn cli_start(words: Vec<str>, password: [u8], remote: Providers) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop,
+            std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Unix, std.sys.Process, std.sys.Tty } {
+    let cmd = parse_cli(words, cli_parser_color(2)) catch {
+        Fault { code, message } => return cli_emit(cli_failure(fault(code, message))),
+    }
+    cmd.color = cli_colors(cmd)
+    if cmd.display.is_empty() && cmd.path.is_empty() && !(std.os.target() is .Windows) &&
+       Desktop.is_terminal(0) == 1 && Desktop.is_terminal(1) == 1 {
+        cmd.path = "tui"
+    }
+    cli_entry(cmd, words, password, remote) catch {
+        Fault { code, message } => cli_emit(cli_failure(fault(code, message), cmd.color)),
+        std.sys.IoError { .. } => cli_emit(cli_failure(io_fault(), cmd.color)),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let captured = capture_env() catch {
+            Fault { message, .. } => { std.sys.Stdio.eprintln("✗ $message"); return 1 },
+        }
+        defer std.crypto.Secret.wipe(move captured)
+        cli_start(std.os.args(), captured.expose_bytes(), local_programs())
+    }
+}
+
+// Dedicated parity entry point. Release builds never select a test endpoint.
+pub fn cli_simulator.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let captured = capture_env() catch { Fault { .. } => return 2 }
+        defer std.crypto.Secret.wipe(move captured)
+        let remote = simulated_providers() catch { Fault { .. } => return 2 }
+        cli_start(std.os.args(), captured.expose_bytes(), remote)
+    }
+}

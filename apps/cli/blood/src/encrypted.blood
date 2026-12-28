@@ -1,0 +1,94 @@
+namespace vaultly
+
+priv const SOURCE_ENTRY: str = "\0vaultly:source-vault"
+priv const EXPORT_DOMAIN: str = "vaultly/v3/export"
+
+@derive(std.Json)
+priv struct EncryptedExport {
+    version: u32
+    salt: str
+    @std.Json(omit_empty)
+    kdf: Option<Kdf> = .None
+    iv: str
+    authTag: str
+    ciphertext: str
+}
+
+priv fn vault_empty(name: str) -> Fault {
+    fault("vault_empty", "Vault '$name' exists but has no secrets.")
+}
+
+priv fn encrypt_export(s: Store, vault: str, key: [u8], now: std.time.Timestamp)
+    -> (EncryptedExport, u64) needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let data = read_entries(s, .Vault, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let entries = entry_ranges(vault, src)?
+    if entries.is_empty() { fail vault_empty(vault) }
+    let marker = make_entry(vault, Dates { created: iso(now), updated: iso(now) })?
+    defer std.crypto.Secret.wipe(move marker)
+    let out = std.bytes.Bytes.with_capacity(6 * src.len + 512 * entries.len() + marker.expose_bytes().len + 128)
+    defer std.bytes.Bytes.zeroize(mut out)
+    out.push_str("{")
+    std.json.push_str(mut out, SOURCE_ENTRY)
+    out.push_str(":")
+    out.push_bytes(marker.expose_bytes())
+    for item in entries {
+        let raw = src[item.range.start..item.range.end]
+        let value = entry_bytes(vault, raw)?
+        defer std.crypto.Secret.wipe(move value)
+        let entry = make_entry(value.expose_bytes(), entry_dates(vault, raw)?)?
+        defer std.crypto.Secret.wipe(move entry)
+        out.push_str(",")
+        std.json.push_str(mut out, item.name)
+        out.push_str(":")
+        out.push_bytes(entry.expose_bytes())
+    }
+    out.push_str("}")
+    let blob = payload(key, EXPORT_DOMAIN, out.view_of()) catch {
+        Invalid {} => fail fault("crypto", "Export encryption failed")
+    }
+    (EncryptedExport {
+        version: 2, salt: s.config.salt.clone(), kdf: .Some(s.config.kdf.clone() ?? standard_kdf()),
+        iv: blob.iv, authTag: blob.authTag, ciphertext: blob.ciphertext
+    }, entries.len())
+}
+
+priv fn same_store(cfg: StoreConfig, blob: EncryptedExport) -> bool {
+    blob.version == 2 && blob.salt == cfg.salt && (blob.kdf ?? standard_kdf()) == (cfg.kdf ?? standard_kdf())
+}
+
+priv fn unpack_export(blob: EncryptedExport, key: [u8]) -> std.crypto.Secret<Vec<u8>>
+    needs { Crypto } fails { Fault } {
+    if blob.version != 2 && blob.version != 1 {
+        fail fault("decrypt", "Unsupported export version ${blob.version} (this build reads 1..=2; upgrade Vaultly for newer exports)")
+    }
+    let payload = Payload { iv: blob.iv.clone(), authTag: blob.authTag.clone(), ciphertext: blob.ciphertext.clone() }
+    let context = if blob.version == 1 { "" } else { EXPORT_DOMAIN }
+    let data = open_payload(key, context, payload) catch {
+        Invalid {} => fail fault("decrypt", "Decryption failed: the export could not be authenticated"),
+    }
+    errdefer std.crypto.Secret.wipe(move data)
+    let checked: Option<Vec<NamedChunk>> = try index_map(data.expose_bytes(), true)
+    let .Some(items) = checked else { fail fault("decrypt", "Export payload is not a valid Vaultly secret map") }
+    for item in items {
+        let raw = data.expose_bytes()[item.range.start..item.range.end]
+        if !object_bytes(raw) { fail fault("decrypt", "Export payload is not a valid Vaultly secret map") }
+        let _ = entry_dates("export", raw)?
+    }
+    move data
+}
+
+priv fn read_export(s: Store, blob: EncryptedExport, key: [u8], password: [u8])
+    -> std.crypto.Secret<Vec<u8>> needs { Crypto } fails { Fault } {
+    if same_store(s.config, blob) { return unpack_export(blob, key)? }
+    if password.len == 0 {
+        fail denied("this export was written by another store, before a rekey, or by an older Vaultly; importing it needs the master password used at export time")
+    }
+    let kdf = if blob.version == 1 { standard_kdf() } else { blob.kdf ?? standard_kdf() }
+    let original = derive_key(password, blob.salt, kdf.algorithm, kdf.iterations) catch {
+        Invalid {} => fail fault("decrypt", "Invalid export key derivation settings")
+    }
+    defer std.crypto.Secret.wipe(move original)
+    unpack_export(blob, original.expose_bytes())?
+}

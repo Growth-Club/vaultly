@@ -1,0 +1,122 @@
+namespace vaultly
+
+priv struct D1Binding {
+    binding: str
+    name: str
+    id: str
+    dir: Option<str>
+    pattern: Option<str>
+    table: Option<str>
+    env: Option<str>
+}
+
+priv struct R2Binding {
+    binding: str
+    bucket: str
+    preview: Option<str>
+    remote: bool
+    jurisdiction: Option<str>
+}
+
+priv fn present_text(o: std.json.Value, key: str) -> Option<str> {
+    let s = field(o, key)
+    if s.trim().is_empty() { return .None }
+    .Some(s)
+}
+
+priv fn config_sections(config: std.json.Value) -> Vec<(Option<str>, std.json.Value)> {
+    let sections: Vec<(Option<str>, std.json.Value)> = [(.None, config.clone())]
+    let envs = config.get("env") ?? .Null
+    for name in keys_of(envs) {
+        sections.push((.Some(name.clone()), envs.get(name) ?? .Null))
+    }
+    sections
+}
+
+priv fn section_rows(section: std.json.Value, key: str) -> Vec<std.json.Value> fails { Fault } {
+    if section.get_view(key).is_none() { return [] }
+    let value = section.get(key) ?? .Null
+    if value is .List { .. } { return response_items(value) }
+    fail denied("$key must be an array")
+}
+
+priv fn d1_bindings(config: std.json.Value) -> Vec<D1Binding> fails { Fault } {
+    let out: Vec<D1Binding> = []
+    for pair in config_sections(config) {
+        let (env, section) = pair
+        for item in section_rows(section, "d1_databases")? {
+            let binding = field(item, "binding")
+            if binding.is_empty() { fail denied("d1_databases entries need a binding name") }
+            out.push(D1Binding { binding, name: field(item, "database_name"), id: field(item, "database_id"),
+                                 dir: present_text(item, "migrations_dir"), pattern: present_text(item, "migrations_pattern"),
+                                 table: present_text(item, "migrations_table"), env: env.clone() })
+        }
+    }
+    out
+}
+
+priv fn r2_bindings(config: std.json.Value) -> Vec<R2Binding> fails { Fault } {
+    let out: Vec<R2Binding> = []
+    for pair in config_sections(config) {
+        let (env, section) = pair
+        let rows = section_rows(section, "r2_buckets")?
+        if env.is_some() { continue }
+        for item in rows {
+            let binding = field(item, "binding")
+            if binding.is_empty() { fail denied("r2_buckets entries need a binding name") }
+            out.push(R2Binding { binding, bucket: field(item, "bucket_name"), preview: present_text(item, "preview_bucket_name"),
+                                 remote: flag(item, "remote"), jurisdiction: present_text(item, "jurisdiction") })
+        }
+    }
+    out
+}
+
+priv fn placeholder_id(id: str) -> bool {
+    id.starts_with("00000000-") || std.text.ascii_lower_str(id) == "placeholder"
+}
+
+priv fn pages_settings() -> Vec<str> {
+    ["ai", "analytics_engine_datasets", "browser", "durable_objects", "hyperdrive", "kv_namespaces",
+     "mtls_certificates", "queues", "r2_buckets", "services", "vars", "vectorize"]
+}
+
+priv fn unset_pages_settings(config: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let scopes = config_sections(config)
+    for setting in pages_settings() {
+        for pair in scopes {
+            let (_, section) = pair
+            let value = section.get(setting) ?? .Null
+            if !response_items(value).is_empty() || !keys_of(value).is_empty() { out.push(setting.clone()); break }
+        }
+    }
+    out
+}
+
+priv fn pages_environment(branch: Option<str>, production: Option<str>) -> str {
+    if branch.is_some() && branch != production { return "preview" }
+    "production"
+}
+
+priv fn pages_bindings(config: std.json.Value, environment: str) -> Vec<D1Binding> fails { Fault } {
+    let envs = config.get("env") ?? .Null
+    let section = envs.get(environment) ?? .Null
+    let scope: Option<str> = .None
+    for name in keys_of(section) {
+        if name == "send_email" || name == "d1_databases" || has_name(pages_settings(), name) {
+            scope = .Some(environment.clone())
+            break
+        }
+    }
+    let out: Vec<D1Binding> = []
+    for binding in d1_bindings(config)? { if binding.env == scope { out.push(binding.clone()) } }
+    out
+}
+
+priv fn required_secrets(config: std.json.Value) -> Vec<str> fails { Fault } {
+    let section = config.get("secrets") ?? .Null
+    if section.get_view("required").is_none() { return [] }
+    to_strings(section.get("required") ?? .Null) catch {
+        _ => fail denied("secrets.required in the Wrangler config is not a list of names"),
+    }
+}

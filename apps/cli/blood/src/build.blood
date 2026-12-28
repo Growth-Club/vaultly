@@ -1,0 +1,102 @@
+namespace vaultly
+
+// Tokenize an adopted build command without invoking a shell. No expansion,
+// redirects or pipelines are evaluated here.
+priv fn build_words(command: str) -> Vec<str> fails { Fault } {
+    let words: Vec<str> = []
+    let word = ""
+    let quote: u32 = 0
+    let started = false
+    let comment = false
+    let escape = false
+    for c in command.chars() {
+        if comment { if c == 10 { comment = false }; continue }
+        if escape {
+            escape = false
+            if c == 10 { continue }
+            if quote == 34 && c != 36 && c != 96 && c != 34 && c != 92 { word.push("\\") }
+        } else if c == 92 && quote != 39 { escape = true; continue }
+        else if quote != 0 {
+            if c == quote { quote = 0; continue }
+        } else if c == 39 || c == 34 { quote = if c == 39 { 39 } else { 34 }; started = true; continue }
+        else if c == 32 || c == 9 || c == 10 {
+            if started { words.push(move word); word = ""; started = false }
+            continue
+        } else if c == '#' && !started { comment = true; continue }
+        std.text.push_scalar(mut word, c)
+        started = true
+    }
+    if quote != 0 { fail spawn_error("shell-parse", "missing closing quote") }
+    if escape { word.push("\\"); started = true }
+    if started { words.push(word) }
+    if words.is_empty() { fail spawn_error("", "Empty build command") }
+    words
+}
+
+priv fn clean_build(remote: Providers, words: Vec<str>, variables: Vec<(str, str)>, dir: str, set: PatternSet) -> RunResult
+    needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    if words.is_empty() { fail spawn_error("", "Empty build command") }
+    let program = program_chain(remote, words[0])?
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    let env = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut env)
+    for item in variables {
+        let (name, value) = item
+        child_variable(mut env, name, value)?
+    }
+    launch(remote, program, args, env.view_of(), dir, "", 1800000, set)?
+}
+
+priv fn local_build(mut e: Engine, t: Target, dir: str, variables: Vec<(str, str)>)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let words = build_words(t.build_command)?
+    let set = store_patterns(mut e, .Output)?
+    defer clear_patterns(move set)
+    let program = scrub_output(set, fs_name(words[0]) ?? "")
+    audit(e, "BUILD", "target=${t.id} program=\"$program\" args=${words.len() - 1}", std.sys.Clock.wall())?
+    pause_transaction(mut e)?
+    let build = clean_build(e.remote, words, variables, dir, set) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+        std.sys.IoError { kind, path } => { resume_transaction(mut e)?; fail std.sys.IoError { kind, path } },
+    }
+    resume_transaction(mut e)?
+    if build.code != 0 { fail command_failed("Build for target '${t.id}'", build) }
+}
+
+@derive(std.Json)
+priv struct Deployment {
+    target: str
+    provider: str
+    status: str = "success"
+    @std.Json(omit_empty)
+    deploymentId: Option<str> = .None
+    @std.Json(omit_empty)
+    url: Option<str> = .None
+    files: u64 = 0
+    @std.Json(omit_empty)
+    skippedSourceMaps: Option<u64> = .None
+    verification: str
+    @std.Json(omit_empty)
+    unverified: Vec<str> = []
+    @std.Json(omit_empty)
+    environment: Option<str> = .None
+}
+
+priv fn deployment_outcome(done: Deployment) -> Outcome {
+    let state = match done.verification { "confirmed" => "succeeded", "pending" => "submitted", _ => "unverified" }
+    Outcome { state, verification: .Some(done.verification.clone()), unverified: done.unverified.clone(),
+              reference: done.deploymentId.clone(), url: done.url.clone() }
+}
+
+priv fn wait_status(remote: Providers, seconds: i64) needs { std.sys.Clock } {
+    if remote.loopback_port.is_none() && remote.demo.is_none() && seconds > 0 { std.sys.Clock.sleep(std.time.millis(seconds * 1000)) }
+}
+
+test "build arguments remain literal and only a complete word opens a comment" {
+    assert build_words("npm run 'build:static' \"two words\" a\\ b \"\" # skip")? ==
+        ["npm", "run", "build:static", "two words", "a b", ""]
+    assert build_words(r#"echo $PATH a#b \* "\x" "#)? == ["echo", r"$PATH", "a#b", "*", "\\x"]
+    assert (try build_words("npm run 'build")).is_err()
+    assert (try build_words("    ")).is_err()
+}

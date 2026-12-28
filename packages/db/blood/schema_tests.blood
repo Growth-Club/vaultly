@@ -1,0 +1,23 @@
+namespace registry
+
+test "validate account roles and metadata tables" {
+    assert parse_role("owner") == .Some(.Owner)
+    assert parse_role("admin") == .Some(.Admin)
+    assert parse_role("member") == .Some(.Member)
+    assert parse_role("guest").is_none()
+    let sql = baseline()
+    assert sql.split("--> statement-breakpoint").len() == 10
+    assert !sql.contains("secret") && !sql.contains("token") && !sql.contains("password")
+}
+
+test "render the baseline D1 migration byte-for-byte" {
+    provide { std.sys.Host } {
+        let prefix = ""
+        for _ in 0..6 {
+            if (std.sys.Fs.exists("${prefix}workspace.blood") ?? false) { break }
+            prefix.push("../")
+        }
+        let migration = std.sys.Fs.read_text("${prefix}packages/db/migrations/0000_dashing_rockslide.sql")?
+        assert baseline() == migration
+    }
+}

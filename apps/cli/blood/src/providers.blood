@@ -1,0 +1,145 @@
+namespace vaultly
+
+priv fn ascii_name(s: str, max: u64, extra: str) -> bool {
+    if s.is_empty() || s.len() > max { return false }
+    for c in s.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        let ok = for b in extra.chars() { if b == c { break true } } else { false }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn check_source(key: str) fails { Fault } {
+    if key.trim().is_empty() || !key_name_ok(key) { fail bad_request("source key name is invalid") }
+}
+
+priv fn check_worker(name: str) fails { Fault } {
+    if !ascii_name(name, 63, "-_") || name.starts_with("-") || name.starts_with("_") || name != std.text.ascii_lower_str(name) {
+        fail bad_request("invalid Worker name '$name': use lowercase letters, digits, '-' and '_'")
+    }
+}
+
+priv fn worker_secret_scope(vault: str, action: str, worker: str, name: Option<str>) -> Scope fails { Fault } {
+    if action != "set" && action != "delete" { fail fault("unknown_secret_action", "Unknown worker secret action: $action") }
+    let .Some(key) = name else { fail fault("required_field", "'name' is required for worker secret $action.") }
+    check_worker(worker)?
+    if key.len() > 256 || !identifier(key) {
+        fail bad_request("invalid Worker secret name '$key': use letters, digits and '_'")
+    }
+    let s = Scope { operation: "cf_write", vault: vault.clone() }
+    set_param(mut s, "action", action)
+    set_param(mut s, "destination", "cloudflare-worker:$worker")
+    set_param(mut s, "name", key)
+    s
+}
+
+priv fn github_scope(source: CredentialRef, repo: str, name: str, env: Option<str>) -> Scope fails { Fault } {
+    let path = std.text.split(repo, "/")
+    if path.len() != 2 || !ascii_name(path[0], 100, "-_.") || !ascii_name(path[1], 100, "-_.") {
+        fail bad_request("GitHub repo must look like 'owner/name' (letters, numbers, '-', '_', '.')")
+    }
+    if !ascii_name(name, 64, "_") || name != std.text.ascii_upper_str(name) {
+        fail bad_request("GitHub secret name must be 1-64 chars of A-Z, 0-9, '_'")
+    }
+    if env is .Some(environment) {
+        if !ascii_name(environment, 100, "-_") {
+            fail bad_request("GitHub environment must be 1-100 chars of letters, numbers, '-', '_'")
+        }
+    }
+    check_source(source.key)?
+    copy_scope(source, "github:$repo", name, env, .None)
+}
+
+priv fn vercel_slug(value: str, label: str) -> str fails { Fault } {
+    let v = value.trim()
+    if !ascii_name(v, 100, "-_.") || v.starts_with(".") { fail bad_request("invalid Vercel $label") }
+    v
+}
+
+priv fn vercel_scope(source: CredentialRef, project: str, name: str, target: str, team: Option<str>)
+    -> Scope fails { Fault } {
+    let _ = vercel_slug(project, "project")?
+    if !ascii_name(name, 128, "_-") { fail bad_request("invalid Vercel environment name") }
+    if !has_name(["production", "preview", "development"], target) {
+        fail bad_request("Vercel target must be production, preview, or development")
+    }
+    if team is .Some(id) { let _ = vercel_slug(id, "team id")? }
+    check_source(source.key)?
+    copy_scope(source, "vercel:$project", name, .Some(target.clone()), team)
+}
+
+priv fn service_name(id: str) -> str {
+    match id { "gitlab" => "GitLab", "render" => "Render", "supabase" => "Supabase", _ => "" }
+}
+
+priv fn service_credential(id: str) -> str fails { Fault } {
+    match id {
+        "gitlab" => "GITLAB_TOKEN", "render" => "RENDER_API_KEY", "supabase" => "SUPABASE_ACCESS_TOKEN",
+        _ => fail bad_request("unknown provider"),
+    }
+}
+
+priv fn destination(s: str) -> (str, str) fails { Fault } {
+    let invalid = bad_request("the destination must be gitlab:<group>/<project> or render:srv-<service id> or supabase:<project ref, 20 lowercase letters>")
+    let pair = std.text.split_once(s, ":") catch { std.NotFound {} => fail invalid }
+    let id = pair.before
+    let place = pair.after
+    if id == "gitlab" {
+        let valid = place.len() <= 255 && place.contains("/")
+        for part in std.text.split(place, "/") {
+            if !ascii_name(part, 255, "-_.") || part.starts_with(".") { valid = false }
+        }
+        if !valid { fail bad_request("a GitLab destination must be gitlab:<group>/<project>") }
+    } else if id == "render" {
+        if !place.starts_with("srv-") || !ascii_name(place[4..], 64, "") {
+            fail bad_request("a Render destination must be render:srv-<service id>")
+        }
+    } else if id == "supabase" {
+        let valid = place.len() == 20
+        for c in place.chars() { if c < 'a' || c > 'z' { valid = false } }
+        if !valid { fail bad_request("a Supabase destination must be supabase:<project ref, 20 lowercase letters>") }
+    } else { fail invalid }
+    (id, place)
+}
+
+priv fn service_scope(source: CredentialRef, dest: str, name: str, env: Option<str>) -> Scope fails { Fault } {
+    let (id, _) = destination(dest)?
+    if name.len() > 255 || !identifier(name) {
+        fail bad_request("the variable name may have letters, digits and underscores only")
+    }
+    if id == "gitlab" {
+        let .Some(target) = env else { fail bad_request("GitLab needs an environment: its name, or * for every environment") }
+        if !ascii_name(target, 255, "-_/.*") { fail bad_request("invalid GitLab environment") }
+    } else if env.is_some() { fail bad_request("${service_name(id)} variables have no environment: leave it out") }
+    if id == "supabase" && name.starts_with("SUPABASE_") { fail bad_request("Supabase reserves names that start with SUPABASE_") }
+    check_source(source.key)?
+    copy_scope(source, dest, name, env, .None)
+}
+
+priv fn neon_id(text: str) -> bool {
+    ascii_name(text, 60, "-") && !text.starts_with("-") && text == std.text.ascii_lower_str(text)
+}
+
+priv fn neon_role(role: str) -> Vec<str> fails { Fault } {
+    let invalid = bad_request("the role must be neon:<project id>/<branch id, starts with br->/<role name>")
+    if !role.starts_with("neon:") { fail invalid }
+    let parts = std.text.split(role[5..].clone(), "/")
+    if parts.len() != 3 || !neon_id(parts[0]) || !parts[1].starts_with("br-") ||
+       !neon_id(parts[1][3..]) || !ascii_name(parts[2], 63, "-_.") || parts[2].starts_with(".") { fail invalid }
+    parts
+}
+
+priv fn provider_scope(vault: str, role: str, keys: Vec<str>) -> Scope fails { Fault } {
+    let _ = neon_role(role)?
+    if keys.is_empty() || keys.len() > 20 { fail bad_request("name between 1 and 20 credentials that hold the password") }
+    let names: Vec<str> = []
+    for key in keys {
+        check_source(key)?
+        if key.contains(",") { fail bad_request("a credential whose name has a comma cannot be rotated at a provider") }
+        if issuer(key) is .Some(service) { fail bad_request("'$key' is a credential from $service, not a database password") }
+        if !has_name(names, key) { names.push(key.clone()) }
+    }
+    names.sort()
+    rotation_scope(vault, role, names)
+}

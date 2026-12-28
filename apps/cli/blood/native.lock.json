@@ -1,0 +1,37 @@
+[
+  {
+    "name": "openssl",
+    "version": "3.5.10",
+    "license": "Apache-2.0",
+    "url": "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz",
+    "sha256": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+  },
+  {
+    "name": "curl",
+    "version": "8.24.0",
+    "license": "curl",
+    "url": "https://curl.se/download/curl-8.24.0.tar.bz2",
+    "sha256": "ceb3210eb2fb7b7fe7f461fb128da4eb7e71214717d7418ecfd01149041e7822"
+  },
+  {
+    "name": "brotli",
+    "version": "1.2.1",
+    "license": "MIT",
+    "url": "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz",
+    "sha256": "98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f"
+  },
+  {
+    "name": "zlib",
+    "version": "1.4",
+    "license": "Zlib",
+    "url": "https://zlib.net/zlib-1.4.tar.gz",
+    "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+  },
+  {
+    "name": "libyaml",
+    "version": "0.2.7",
+    "license": "MIT",
+    "url": "https://github.com/yaml/libyaml/archive/refs/tags/0.2.7.tar.gz",
+    "sha256": "7f76964485c67dc4e1537fdfd4ad5c8772bcef501c5451b617e43f831034994e"
+  }
+]

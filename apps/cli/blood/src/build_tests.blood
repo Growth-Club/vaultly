@@ -1,0 +1,50 @@
+namespace vaultly
+
+test "precompressed builds check every gzip member, Brotli, bad streams and expansion limits" {
+    provide { Desktop } {
+        let set = patterns(.Artifact)
+        defer clear_patterns(move set)
+        absorb(mut set, "static data")
+        let single = std.enc.base64_decode_vec("H4sIAAAAAAAC/ysuSSzJTFZISSxJBADI3d9NCwAAAA==", .Standard)?
+        let multi = std.enc.base64_decode_vec("H4sIAAAAAAAC/ysuSSzJTFYAACrb6KIHAAAAH4sIAAAAAAAC/0tJLEkEAGPz860EAAAA", .Standard)?
+        let br = std.enc.base64_decode_vec("G0sE+KVBwsjoFCGtVQCHeD+5AA==", .Standard)?
+        assert scan_asset(set, "app.gz", single) == VALUE_FOUND
+        assert scan_asset(set, "part.tgz", multi) == VALUE_FOUND
+        assert scan_asset(set, "opaque", multi) == VALUE_FOUND
+        assert scan_asset(set, "small.BR", br, 1100) == VALUE_FOUND
+        assert scan_asset(set, "small.br", br, 1099) == TOO_LARGE
+        assert scan_asset(set, "app.gz", single, 1) == TOO_LARGE
+        assert scan_asset(set, "app.svgz", "invalid") == UNREADABLE_ASSET
+        assert scan_asset(set, "app.br", "") == UNREADABLE_ASSET
+        assert scan_asset(set, "app", [31, 139, 8]) == ""
+    }
+}
+
+test "Pages collection ignores local metadata, separates worker code and rejects changed files" {
+    provide { VaultHost } {
+        assert asset_hash("a.js", "abc") == "49f11b0071eb62c0003bdc4b150dfd6d"
+        assert asset_hash("a", "abc") == asset_hash(".js", "abc")
+        let temp = std.test.TempDir.with_prefix("vaultly-build")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        private_dir(fs_join(dir, "_worker.js"))?
+        for name in ["_worker.js/index.js", "worker.bundle.js", "a.js", "a.js.map.br", ".env.local", ".npmrc",
+                     "a.css.map", "_routes.json", "_headers", "index.html", ".dev.vars.test"] {
+            publish(fs_join(dir, name), "abc", true)?
+        }
+        let .Some(worker) = collect_worker(dir)? else { fail Invalid {} }
+        assert worker.relative == "worker.bundle.js"
+        let upload = Upload {}
+        collect_files(dir, true, true, true, mut upload)?
+        assert upload.skipped == 2 && upload.files.len() == 2 && upload.size == 6
+        assert upload.files[0].relative == "a.js" && upload.files[1].relative == "index.html"
+        netlify_digests(mut upload)?
+        assert upload.files[0].sha1 == upload.files[1].sha1 && upload.files[1].sha1.len() == 40
+        publish(fs_join(dir, "a.js"), "changed", false)?
+        let changed: Option<()> = try {
+            let bytes = scanned_bytes(upload.files[0])?
+            std.crypto.Secret.wipe(move bytes)
+        }
+        assert changed.is_none()
+    }
+}

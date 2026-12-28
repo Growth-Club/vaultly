@@ -6,6 +6,13 @@ on:
     paths:
       - "apps/platform/**"
       - "packages/db/**"
+      - "packages/wire/**"
+      - "packages/wasm/**"
+      - "scripts/blood/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".dockerignore"
+      - ".github/actions/blood-wasm/**"
       - ".github/workflows/platform-ci.yml"
   pull_request:
     branches: [main]
@@ -50,7 +57,7 @@ jobs:
           # parent is the base tip, so HEAD^1..HEAD is the whole PR diff even
           # for multi-commit PRs.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if git diff --name-only HEAD^1 HEAD | grep -qE '^(apps/platform/|packages/db/|\.github/workflows/platform-ci\.yml)'; then
+            if git diff --name-only HEAD^1 HEAD | grep -E '^(apps/platform/|packages/(db|wire|wasm)/|scripts/blood/|workspace\.blood$|package\.lock$|\.dockerignore$|\.github/(actions/blood-wasm/|workflows/platform-ci\.yml$))' >/dev/null; then
               platform=true
             else
               platform=false
@@ -59,79 +66,63 @@ jobs:
           echo "platform=$platform" >> "$GITHUB_OUTPUT"
 
   validate-hosted:
-    name: Rust checks and HTTP smoke test (GitHub-hosted)
+    name: Blood checks and HTTP smoke test (GitHub-hosted)
     needs: changes
     if: needs.changes.outputs.platform == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: apps/platform
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Check the Rust service and Worker report the same version
-        run: |
-          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
-          npm_version=$(node -p 'require("./package.json").version')
-          if [ "$cargo_version" != "$npm_version" ]; then
-            echo "Cargo.toml version $cargo_version differs from package.json version $npm_version" >&2
-            exit 1
-          fi
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --locked
-
-      - name: Build service
-        run: cargo build --locked
-
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - uses: ./.github/actions/blood-wasm
+      - name: Check the native service and Worker version
+        run: |
+          version=$(node -p 'require("./apps/platform/package.json").version')
+          grep -Fxq "pub const VERSION: str = \"$version\"" apps/platform/blood/model.blood
+      - name: Check the shared Blood packages
+        run: |
+          blood check platform native worker packages/wire registry migration --frozen
+          blood lint platform native worker packages/wire registry migration --frozen
+          blood test platform native worker packages/wire registry migration --frozen --release
       - name: Verify D1 schema and migrations
         working-directory: packages/db
         run: |
-          npm ci
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run check
+          npm run check:registry
           npm test
-      - name: Verify Cloudflare Worker
+      - name: Build the native service and test the Worker locally
+        working-directory: apps/platform
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_SEND_ERROR_REPORTS: "false"
         run: |
-          npm ci
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build:native
           npm run test:worker
           npm run check:worker
-
-      - name: Build container image
-        run: docker build -t vaultly-platform:ci .
-
-      - name: Run the container image under the compose hardening
-        run: sh scripts/ci-image-smoke.sh vaultly-platform:ci
-
-      - name: Verify local HTTP endpoints
-        run: python3 scripts/ci-smoke.py
-
+      - name: Build the source image with its restricted context
+        run: docker build -t vaultly-platform:ci -f apps/platform/Dockerfile .
+      - name: Verify the native service and both Compose builds
+        run: |
+          python3 scripts/blood/test_compose.py apps/platform/target/blood/vaultly-platform --sdk "$RUNNER_TEMP/sdk"
+          python3 apps/platform/scripts/ci-smoke.py
+          sh apps/platform/scripts/ci-image-smoke.sh vaultly-platform:ci
       - name: Hold the service, the image and the Worker to one contract
+        working-directory: apps/platform
         run: |
           npm run test:contract -- binary
           npm run test:contract -- image vaultly-platform:ci
           npm run test:contract -- worker
 
   validate-nuc:
-    name: Rust checks on dedicated NUC runner
+    name: Blood checks on dedicated NUC runner
     # Skipped for pull_request events, but this `if:` is NOT a security
     # boundary: a pull_request run uses the PR's own copy of the workflow
     # files, so a PR can drop this condition or add a workflow that targets
@@ -147,38 +138,26 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nuc, data2, repo-growth-club-vaultly]
     timeout-minutes: 20
     continue-on-error: true
-    defaults:
-      run:
-        working-directory: apps/platform
     steps:
       - name: Check out source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Check formatting
-        run: cargo fmt --check
-
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --locked
-
-      - name: Build service
-        run: cargo build --locked
-
-      - name: Build container image
-        run: docker build -t vaultly-platform:ci .
-
-      - name: Run the container image under the compose hardening
-        run: sh scripts/ci-image-smoke.sh vaultly-platform:ci
-
-      - name: Verify local HTTP endpoints
-        run: python3 scripts/ci-smoke.py
+      - name: Prepare the pinned SDK on the ephemeral runner
+        run: |
+          python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
+          echo "$RUNNER_TEMP/sdk" >> "$GITHUB_PATH"
+      - name: Check and build the native Blood service
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check platform native packages/wire --frozen
+          blood lint platform native packages/wire --frozen
+          blood test platform native packages/wire --frozen --release
+          blood build native.main --frozen --release -o "$RUNNER_TEMP/vaultly-platform"
+      - name: Build and smoke test both services
+        run: |
+          docker build -t vaultly-platform:ci -f apps/platform/Dockerfile .
+          sh apps/platform/scripts/ci-image-smoke.sh vaultly-platform:ci
+          python3 apps/platform/scripts/ci-smoke.py "$RUNNER_TEMP/vaultly-platform"

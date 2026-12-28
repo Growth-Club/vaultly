@@ -1,0 +1,116 @@
+namespace vaultly
+
+priv struct RestorePreview {
+    config: Option<StoreConfig>
+    generation: Option<str> = .None
+    foreign: bool = false
+    removed: Vec<str> = []
+}
+
+priv struct RestoreResult {
+    count: u64
+    reencrypted: bool
+    removed: Vec<str>
+    policy_written: bool
+}
+
+priv fn restore_preview(root: str, backup: Backup, replace: bool) -> RestorePreview
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if !std.sys.Fs.exists(config_path(root))? { return RestorePreview { config: backup.config.clone() } }
+    let cfg = load_config(root)?
+    let generation = generation_id(cfg)
+    let foreign = if backup.config is .Some(source) { generation != generation_id(source) } else { false }
+    let removed: Vec<str> = if replace { missing_from_backup(root, backup)? } else { [] }
+    RestorePreview { config: .Some(cfg), generation: .Some(generation), foreign, removed }
+}
+
+priv fn restore_source(backup: Backup, foreign: bool, target: StoreConfig, key: [u8], original: [u8])
+    -> std.crypto.Secret<Vec<u8>> needs { Crypto } fails { Fault } {
+    if !foreign {
+        let _ = check_backup(backup, key, target.version, false)?
+        return protected_copy(key)
+    }
+    let .Some(source) = backup.config else { fail backup_error("Backup configuration missing.") }
+    if original.len == 0 { fail backup_error("Re-run with --reencrypt and the backup's master password.") }
+    let unlocked = config_key(source, original) catch {
+        _ => fail backup_error("the backup's master password does not verify against the backup's own config"),
+    }
+    defer std.crypto.Secret.wipe(move unlocked)
+    let _ = check_backup(backup, unlocked.expose_bytes(), source.version, true)?
+    protected_copy(unlocked.expose_bytes())
+}
+
+priv fn restore_payload(mut s: Store, key: [u8], source: [u8], version: u32, backup: Backup,
+                        removed: Vec<str>, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let detail = "${backup.vaults.len()} vaults restored"
+    if !removed.is_empty() { detail.push("; replace mode removed ${removed.len()} vault(s): ${std.text.join(removed, ",")}") }
+    audit_simple(s.root, "RESTORE", detail, now)?
+    for item in backup.vaults {
+        let raw = decrypt_file(source, .Vault, item.name, version, item.file) catch { _ => fail corrupt_file(item.name) }
+        defer std.crypto.Secret.wipe(move raw)
+        if s.config.version == STORE_VERSION {
+            save_entries(mut s, .Vault, item.name, key, raw.expose_bytes(), item.file.label, now)?
+        } else {
+            // Legacy configs accept format 4 files. The next unlock migrates
+            // the complete set together, including any surviving sidecars.
+            let prior = load_file(s, .Vault, item.name)?
+            let previous: u64 = if prior is .Some(f) { f.generation ?? 0 } else { 0 }
+            let next = next_generation(s, .Vault, item.name, previous, now)?
+            let file = encrypt_file(key, .Vault, item.name, item.file.label, iso(now), next, raw.expose_bytes()) catch {
+                _ => fail corrupt_file(item.name),
+            }
+            publish(kind_path(s.root, .Vault, item.name)?, std.json.encode(file), false)?
+        }
+    }
+    for name in removed {
+        for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+            if s.config.version == STORE_VERSION {
+                let _ = remove_entries(mut s, kind, name, key)?
+            } else {
+                let path = kind_path(s.root, kind, name)?
+                if std.sys.Fs.exists(path)? { remove_durable(path)? }
+            }
+        }
+    }
+}
+
+priv fn restore_backup(root: str, backup: Backup, preview: RestorePreview, replace: bool, password: [u8],
+                       original: [u8], at: std.time.Timestamp) -> RestoreResult
+    needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let _ = recover_pending(root, password, at, true)?
+    let current = restore_preview(root, backup, replace)?
+    if current.generation != preview.generation || current.removed != preview.removed {
+        fail backup_error("The store changed while confirmation was pending. Review the restore again.")
+    }
+    let .Some(cfg) = current.config else {
+        fail backup_error("it carries no config (salt/verifier), so it can only be restored into the initialized store it came from")
+    }
+    let key = config_key(cfg, password) catch { _ => fail wrong_password() }
+    defer std.crypto.Secret.wipe(move key)
+    let source = restore_source(backup, current.foreign, cfg, key.expose_bytes(), original)?
+    defer std.crypto.Secret.wipe(move source)
+    let version = if backup.config is .Some(old) { old.version } else { cfg.version }
+    let created = false
+    if current.generation.is_none() {
+        if cfg.version == STORE_VERSION {
+            let records = records_for(cfg, key.expose_bytes()) catch { _ => fail backup_error("Invalid vault-set seal.") }
+            for i in 0..records.len() { records[i].deleted = true }
+            cfg.vaultSet = .Some(signed_set(key.expose_bytes(), cfg.autoLockMinutes, records) catch { _ => fail corrupt_file("config.json") })
+        }
+        created = install_new_store(root, cfg, key.expose_bytes(), at)?
+    }
+    prepare_store(root)?
+    let s = open_store(root, key.expose_bytes())?
+    let names: Vec<str> = []
+    for v in backup.vaults { names.push(v.name.clone()) }
+    let point = save_point(root, cfg, false, names, current.removed)?
+    restore_payload(mut s, key.expose_bytes(), source.expose_bytes(), version, backup, current.removed, at) catch {
+        _ => {
+            roll_back(root, point) catch { _ => fail recovery_issue("Restore and rollback both failed. Snapshot retained.") }
+            fail recovery_issue("Restore failed. The original files were restored.")
+        },
+    }
+    finish_point(point, true)?
+    RestoreResult { count: names.len(), reencrypted: current.foreign, removed: current.removed, policy_written: created }
+}

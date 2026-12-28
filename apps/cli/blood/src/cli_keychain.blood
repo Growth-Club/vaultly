@@ -1,0 +1,108 @@
+namespace vaultly
+
+priv fn seconds_text(at: std.time.Timestamp) -> str {
+    let raw = iso(at)
+    "${raw[0..19]}Z"
+}
+
+priv fn same_user_warning() -> str needs { Desktop } {
+    if Desktop.host() == 1 {
+        return "Linux Secret Service has no per-application access control. While your login keyring is unlocked, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user or in a sandbox without access to your session bus."
+    }
+    "Windows Credential Manager has no per-application access control. While you are signed in, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user."
+}
+
+priv fn keychain_available(root: str) -> bool needs { std.sys.Fs, std.sys.Env, Desktop } {
+    let scope = keychain_scope(root) catch { Fault { .. } => return false }
+    keychain_action(scope, .Master, 0, false, "") == 1
+}
+
+priv fn confirm_automatic(mut e: Engine) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
+    if Desktop.host() != 2 { std.sys.Stdio.eprintln("⚠ ${same_user_warning()}") }
+    owner_confirm(mut e, "Store the master password in ${keychain_name()}, so that agents can unlock without it?")?
+}
+
+priv fn store_automatic(root: str, password: [u8], now: std.time.Timestamp)
+    needs { std.sys.Fs, std.sys.Env, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let scope = keychain_scope(root)?
+    if !password_matches(load_config(root)?, password) { fail wrong_password() }
+    keychain_write(scope, .Master, password)?
+    if Desktop.host() == 2 { return }
+    let marker = jobject([("backend", jstr(keychain_name())), ("store", jstr(scope)),
+                          ("acknowledged", jstr(seconds_text(now))), ("warning", jstr(same_user_warning()))])
+    publish(fs_join(root, "keychain-auto-unlock.json"), format_doc(marker), false) catch {
+        _ => fail fault("cli", "The password was stored, but recording the auto-unlock opt-in failed."),
+    }
+}
+
+priv fn remove_keychain_item(root: str, slot: KeySlot) -> i64
+    needs { std.sys.Fs, std.sys.Env, Desktop } {
+    let scope = keychain_scope(root) catch { Fault { .. } => return -2 }
+    let failed = false
+    if slot == .Master && Desktop.host() != 2 {
+        let marker = fs_join(root, "keychain-auto-unlock.json")
+        if std.sys.Fs.exists(marker) ?? true { remove_durable(marker) catch { std.sys.IoError { .. } => failed = true } }
+    }
+    let result = keychain_action(scope, slot, 4, false, "")
+    if slot == .HumanApproval || (slot == .Master && Desktop.host() == 2 && default_store(root)) {
+        let legacy = keychain_action(scope, slot, 4, true, "")
+        if legacy == 1 && result == -1 { result = 1 }
+        if legacy < -1 { return legacy }
+    }
+    if failed { -5 } else { result }
+}
+
+priv fn cli_keychain(mut e: Engine, cmd: Cli) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let name = keychain_name()
+    if cmd.path == "keychain remove" {
+        return match remove_keychain_item(e.root, .Master) {
+            1 => print_out("✓ Removed from $name."),
+            -1 => print_out("⚠ No $name entry found."),
+            -2 => print_error("OS credential store unavailable."),
+            n => print_error("Failed to remove the $name entry: ${keychain_error(n).message}"),
+        }
+    }
+    if !keychain_available(e.root) { return print_error("OS credential store is unavailable. ${unlock_hint()}") }
+    let password = owner_secret(mut e, "🔑 Master password to store in the OS credential store: ")?
+    defer std.crypto.Secret.wipe(move password)
+    let now = clock_now()
+    unlock_session(mut e, password.expose_bytes(), now.time, now.tick)?
+    if Desktop.host() != 2 && !confirm_automatic(mut e)? { return print_error("Cancelled; nothing was stored.") }
+    store_automatic(e.root, password.expose_bytes(), std.sys.Clock.wall())?
+    print_out("✓ Master password stored in $name.\n  MCP server will auto-unlock without password prompt.")
+}
+
+priv fn cli_human(mut e: Engine, cmd: Cli) -> Output
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    if cmd.path == "human revoke" {
+        return match remove_keychain_item(e.root, .HumanApproval) {
+            1 => print_out("✓ Owner approval revoked."),
+            -1 => print_out("⚠ No owner approval was active."),
+            -2 => print_error("OS credential store unavailable."),
+            n => print_error("Revoking the owner approval FAILED; it may still be active: ${keychain_error(n).message}"),
+        }
+    }
+    let minutes = num(cmd, "minutes")
+    if minutes == 0 || minutes > 1440 { return Output { code: 2, err: "✗ --minutes must be between 1 and 1440.\n" } }
+    if !owner_confirm(mut e, "Grant human-only Vaultly operations on this machine for $minutes minutes?")? {
+        return Output { err: "✗ Cancelled.\n" }
+    }
+    let _ = require_store(mut e)?
+    let now = std.sys.Clock.wall()
+    let expires = seconds_text(std.time.Timestamp { ns: now.ns + minutes.to_i64() * 60000000000 })
+    let approval = HumanApproval {
+        v: 1, scope: std.path.resolve(e.root)?, issued_at: seconds_text(now), expires_at: expires.clone(), mac: ""
+    }
+    approval.mac = owner_mac(session_key(e.session), "human-approval", approval_signed_data(approval)) catch {
+        _ => fail fault("crypto", "Could not sign owner approval."),
+    }
+    keychain_write(keychain_scope(e.root)?, .HumanApproval, std.json.encode(approval))?
+    audit(e, "HUMAN_APPROVE", "owner approval until $expires", now)?
+    print_out("✓ Owner approval stored in ${keychain_name()} (expires $expires).")
+}

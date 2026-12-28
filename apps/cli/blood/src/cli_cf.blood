@@ -1,0 +1,193 @@
+namespace vaultly
+
+priv fn cf_vault(name: str) -> str { if name.starts_with("cf-") { name.clone() } else { "cf-$name" } }
+
+priv fn cli_cf_accounts(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    for vault in list_vaults(mut e, now.time, now.tick)? {
+        if !vault.starts_with("cf-") { continue }
+        let name = vault.clone()
+        while name.starts_with("cf-") { name = name[3..].clone() }
+        rows.push(jobject([("name", jstr(name)), ("vault", jstr(vault))]))
+        out.push("  ${cyan(name, cmd.color)} ${dim("", cmd.color)} (vault: $vault)\n")
+    }
+    if has(cmd, "json") { return print_doc(jobject([("accounts", json_value(std.json.encode(rows)))])) }
+    if has(cmd, "quiet") { return Output { out } }
+    if rows.is_empty() {
+        let lead = dim("No Cloudflare accounts. Add one:", cmd.color)
+        return print_out("$lead\n${cyan("  vaultly cf add personal", cmd.color)}")
+    }
+    let title = bold("\n☁️  Cloudflare Accounts (${rows.len()}):\n", cmd.color)
+    print_out("$title\n$out")
+}
+
+priv fn cli_zones(cmd: Cli, name: str, page: Paged) -> Output {
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    if !has(cmd, "quiet") {
+        out.push(bold("\n☁️  Zones for '$name' (${page.rows.len()}):\n", cmd.color))
+        out.push("\n")
+        if page.truncated { out.push("  (truncated: more zones exist than Vaultly reads)\n") }
+    }
+    for zone in page.rows {
+        let row = std.json.object()
+        for key in ["name", "id", "status"] { row.push(key, json_value(std.json.encode(get_text(zone, key)))) }
+        rows.push(row.finish())
+        let label = green(shown(zone, "name"), cmd.color)
+        out.push("  $label ${dim("", cmd.color)} id=${shown(zone, "id")} status=${shown(zone, "status")}\n")
+    }
+    if has(cmd, "json") {
+        return print_doc(jobject([("zones", json_value(std.json.encode(rows))), ("truncated", jbool(page.truncated))]))
+    }
+    print_out(out)
+}
+
+priv fn cli_pages(cmd: Cli, name: str, page: Paged) -> Output {
+    let names: Vec<str> = []
+    for row in page.rows { if get_text(row, "name") is .Some(label) { names.push(label) } }
+    if has(cmd, "json") { return print_doc(jobject([("projects", strings(names)), ("truncated", jbool(page.truncated))])) }
+    let out = ""
+    if !has(cmd, "quiet") {
+        out.push("☁️  Pages projects for '$name' (${names.len()}):\n")
+        if page.truncated { out.push("  (truncated: more projects exist than Vaultly reads)\n") }
+    }
+    for project in names { out.push("  - ${green(project, cmd.color)}\n") }
+    Output { out }
+}
+
+@derive(std.Json)
+priv struct PagesBinding {
+    environment: str
+    kind: str
+    name: str
+    @std.Json(omit_empty)
+    resource: Option<str>
+}
+
+// Environment variables are described by their type only. A provider response
+// can include the value in a sibling field, which must never be rendered.
+priv fn pages_binding_list(project: std.json.Value) -> Vec<PagesBinding> {
+    let configs = project.get("deployment_configs") ?? .Null
+    let rows: Vec<PagesBinding> = []
+    for environment in ["production", "preview"] {
+        let groups = configs.get(environment) ?? .Null
+        for kind in keys_of(groups) {
+            let bindings = groups.get(kind) ?? .Null
+            for name in keys_of(bindings) {
+                let binding = bindings.get(name) ?? .Null
+                let id: Option<str> = .None
+                if kind == "env_vars" { id = get_text(binding, "type") }
+                else if binding is .Object { .. } {
+                    for label in ["id", "namespace_id", "database_id", "name", "service", "dataset", "index_name"] {
+                        if get_text(binding, label) is .Some(value) { id = .Some(value); break }
+                    }
+                } else { continue }
+                rows.push(PagesBinding { environment: environment.clone(), kind: kind.clone(), name: name.clone(), resource: id })
+            }
+        }
+    }
+    rows
+}
+
+priv fn cli_cf_bindings(mut e: Engine, cmd: Cli, vault: str, now: Now) -> Output
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let project = arg(cmd, "project")
+    let route = "/pages/projects/${path_segment(project)?}"
+    let path = account_path(mut e, vault, route, now)?
+    let found = cf_read(mut e, vault, path)?
+    if !success_status(found.status) { fail cf_error("Pages project lookup failed: ${cf_failure(route, found)}") }
+    let rows = pages_binding_list(found.data.get("result") ?? .Null)
+    if has(cmd, "json") { return print_doc(jobject([("project", jstr(project)), ("bindings", json_value(std.json.encode(rows)))])) }
+    if rows.is_empty() { return print_out("Pages project '$project' has no bindings or variables.") }
+    let out = ""
+    let prior = ""
+    for row in rows {
+        if row.environment != prior {
+            prior = row.environment.clone()
+            out.push("${bold(prior, cmd.color)}\n")
+        }
+        let resource = dim(row.resource ?? "-", cmd.color)
+        out.push("  ${padded(row.kind, 24)} ${padded(row.name, 28)} $resource\n")
+    }
+    Output { out }
+}
+
+priv fn cli_storage(cmd: Cli, name: str, label: str, items: Vec<std.json.Value>) -> Output {
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    if !has(cmd, "quiet") { out.push("☁️  $label for '$name' (${items.len()}):\n") }
+    for item in items {
+        let id = field(item, "id")
+        let what = field(item, "name")
+        rows.push(jobject([("name", jstr(what)), ("id", jstr(id))]))
+        out.push("  - ${green(what, cmd.color)}")
+        if !id.is_empty() { out.push(" id=$id") }
+        out.push("\n")
+    }
+    if has(cmd, "json") { return print_doc(jobject([("items", json_value(std.json.encode(rows)))])) }
+    Output { out }
+}
+
+priv fn cli_versions(cmd: Cli, script: str, rows: Vec<std.json.Value>) -> Output {
+    if has(cmd, "json") { return print_doc(json_value(std.json.encode(rows))) }
+    let out = "☁️  Worker '$script' versions (${rows.len()}):\n"
+    for r in rows {
+        let created = get_text(r, "created_on") ?? (get_text(r, "createdOn") ?? "-")
+        let author = get_text(r, "author_email") ?? (get_text(r, "authorEmail") ?? "-")
+        out.push("  - ${green(shown(r, "id"), cmd.color)}  $created  $author\n")
+    }
+    Output { out }
+}
+
+priv fn cli_dns_records(cmd: Cli, zone: str, page: Paged) -> Output {
+    if has(cmd, "json") {
+        return print_doc(jobject([("result", json_value(std.json.encode(page.rows))), ("truncated", jbool(page.truncated))]))
+    }
+    let out = "☁️  DNS records in zone '$zone' (${page.rows.len()}):\n"
+    if page.truncated { out.push("  (truncated: more records exist than Vaultly reads)\n") }
+    for r in page.rows {
+        let suffix = if flag(r, "proxied") { " [proxied]" } else { "" }
+        let id = dim(shown(r, "id"), cmd.color)
+        out.push("  - $id ${padded(shown(r, "type"), 6)} ${shown(r, "name")} -> ${field(r, "content")}$suffix\n")
+    }
+    Output { out }
+}
+
+priv fn cli_cf_fetch(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let name = opt(cmd, "name") ?? arg(cmd, "account")
+    let vault = cf_vault(name)
+    let zone = if cmd.path == "cf dns list" { resource_id(arg(cmd, "zone"), "zone id")? } else { "" }
+    gate(mut e, "cf_api", vault, now.time, now.tick)?
+    match cmd.path {
+        "cf zones" => cli_zones(cmd, name, cf_pages(mut e, vault, "/zones", 50)?),
+        "cf pages" => {
+            let route = account_path(mut e, vault, "/pages/projects", now)?
+            cli_pages(cmd, name, cf_pages(mut e, vault, route, 10)?)
+        },
+        "cf pages-bindings" => cli_cf_bindings(mut e, cmd, vault, now)?,
+        "cf dns list" => cli_dns_records(cmd, zone, cf_pages(mut e, vault, "/zones/$zone/dns_records", 100)?),
+        "cf versions" => {
+            let script = arg(cmd, "script_name")
+            cli_versions(cmd, script, cf_versions(mut e, vault, script, now)?)
+        },
+        "cf d1" => cli_storage(cmd, name, "D1 databases", cf_storage(mut e, vault, "D1", "/d1/database", now)?),
+        "cf kv" => cli_storage(cmd, name, "KV namespaces", cf_storage(mut e, vault, "KV", "/storage/kv/namespaces", now)?),
+        "cf r2" => cli_storage(cmd, name, "R2 buckets", cf_storage(mut e, vault, "R2", "/r2/buckets", now)?),
+        _ => fail usage_error("Unrecognized Cloudflare operation."),
+    }
+}
+
+priv fn cli_cf_read(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } {
+    let label = if cmd.path == "cf zones" { "Failed to fetch zones" } else { "Failed" }
+    cli_cf_fetch(mut e, cmd, now) catch {
+        Fault { code, message } => {
+            if cmd.path == "cf pages-bindings" { return cli_fails(e, cmd, fault(code, message)) }
+            print_error("$label: $message", cmd.color)
+        },
+        std.sys.IoError { .. } => print_error("$label: ${io_fault().message}", cmd.color),
+    }
+}

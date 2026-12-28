@@ -20,33 +20,12 @@ concurrency:
 # Actions are pinned to full commit SHAs (tag in the trailing comment);
 # update a pin and its comment together, by hand.
 jobs:
-  cargo-deny:
-    name: cargo deny (both Rust workspaces)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
-        with:
-          toolchain: stable
-      # Built from crates.io with its own lockfile, so every input is
-      # checksum-verified (unlike a curl-downloaded release binary).
-      - run: cargo install --locked cargo-deny --version 0.22.3
-      # Policy: deny.toml at the repository root.
-      - name: Check the CLI workspace
-        run: cargo deny --manifest-path apps/cli/rust/Cargo.toml check advisories bans sources
-      - name: Check the Platform workspace
-        if: ${{ !cancelled() }}
-        run: cargo deny --manifest-path apps/platform/Cargo.toml check advisories bans sources
-
   npm-audit:
     name: npm audit (${{ matrix.directory }})
     strategy:
       fail-fast: false
       matrix:
-        directory: [apps/web, apps/platform, packages/db, .github/ci-tools]
+        directory: [apps/web, apps/web/scripts/browser, apps/platform, packages/db, .github/ci-tools]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:

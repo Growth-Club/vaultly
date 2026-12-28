@@ -1,0 +1,36 @@
+namespace phone_ui
+
+test "all pages and actions are defined in the bootstrap data" {
+    let data = std.json.Value.parse(bootstrap())?
+    let messages = data.get("messages")?
+    for key in ["offline", "failed", "reload", "cancelled", "serviceName", "accountName"] {
+        assert !field(messages, key).is_empty()
+    }
+    for name in ["pair", "unlock", "approve", "deny", "revoke"] {
+        let plan = flow(name)
+        assert !plan.steps.is_empty()
+        let action = data.get("actions")?.get(name)?
+        assert action.get("steps")?.encode() == std.json.encode(plan.steps)
+    }
+    assert flow("approve").steps[0] == "prepare"
+    assert flow("approve").steps[1] == "sign"
+    assert flow("approve").steps[2] == "approve"
+    assert flow("unknown").steps.is_empty()
+    for name in ["pair", "empty", "locked", "unsupported"] {
+        let expected = screen(name, "", "")
+        assert data.get("screens")?.get(name)?.encode() == std.json.encode(expected)
+    }
+}
+
+test "approval cards render dynamic text and choose only the permitted buttons" {
+    let sample = "{\"agent\":\"bot\",\"id\":\"a\",\"details\":{\"destination\":\"site\"},\"vault\":\"v\",\"operation\":\"copy\",\"sideEffects\":[\"write\"],\"reason\":\"<em>literal</em>\"}"
+    let nodes = request_card(std.json.Value.parse(sample)?)
+    assert nodes[1].text == "bot wants copy on site"
+    assert nodes[6].text == "<em>literal</em>" && nodes[6].tag == "blockquote"
+    assert nodes[nodes.len() - 2].action == "approve"
+    assert nodes[nodes.len() - 1].action == "deny"
+    for i in 0..nodes.len() { assert nodes[i].parent <= i }
+    let granted = request_card(std.json.Value.parse("{\"status\":\"approved\"}")?)
+    assert granted[granted.len() - 1].action == "revoke"
+    for el in granted { assert el.action != "approve" && el.action != "deny" }
+}

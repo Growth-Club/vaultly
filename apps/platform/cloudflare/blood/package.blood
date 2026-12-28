@@ -1,0 +1,9 @@
+Package {
+    name: "worker"
+    caps: []
+    deps: [
+        Dep { name: "platform", caps: [] }
+        Dep { name: "registry", caps: [] }
+    ]
+    ffi: Ffi { symbols: ["plan", "body", "complete", "settings"] }
+}

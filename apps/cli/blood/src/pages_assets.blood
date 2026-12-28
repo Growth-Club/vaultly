@@ -1,0 +1,187 @@
+namespace vaultly
+
+priv const PAGES_BATCH_BYTES: u64 = 41943040
+priv const PAGES_BATCH_FILES: u64 = 2000
+
+priv fn mime_index() -> std.Map<str, str> {
+    let extensions = std.text.split(MIME_EXTENSIONS, "|")
+    let types = std.text.split(MIME_TYPES, "|")
+    let index = std.Map.new<str, str>()
+    for i in 0..extensions.len() { index.insert(extensions[i].clone(), types[i].clone()) }
+    index
+}
+
+priv fn content_type(index: std.Map<str, str>, path: str) -> str {
+    let ext = std.text.ascii_lower_str(extension(path))
+    let mime = index.get(ext) ?? "application/octet-stream"
+    let base = std.text.split(mime, ";")[0]
+    if !mime.contains("charset=") && (base.starts_with("text/") ||
+        has_name(["application/javascript", "application/xml", "application/json"], base) ||
+        base.ends_with("+json") || base.ends_with("+xml")) {
+        return "$base; charset=utf-8"
+    }
+    mime.clone()
+}
+
+priv fn cf_messages(data: std.json.Value) -> str {
+    for key in ["errors", "messages"] {
+        let entries = response_items(data.get(key) ?? .Null)
+        let details: Vec<str> = []
+        for i in 0..entries.len() {
+            if i >= 3 { break }
+            let .Some(message) = get_text(entries[i], "message") else { continue }
+            let text = ""
+            let count: u64 = 0
+            for c in message.chars() {
+                if count == 240 { break }
+                std.text.push_scalar(mut text, c)
+                count += 1
+            }
+            if number(entries[i], "code") is .Some(code) { text.push(" ($code)") }
+            details.push(text)
+        }
+        if !details.is_empty() { return std.text.join(details, "; ") }
+    }
+    "Cloudflare returned no error details"
+}
+
+priv fn create_pages_project(mut e: Engine, mut op: Operation, t: Target)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let body = jobject([("name", jstr(t.project)), ("production_branch", jstr(t.branch ?? "main"))]).encode()
+    let path = "/accounts/${url_encode(t.account_id)}/pages/projects"
+    let res = cf_send(mut e, t.vault, .Post, path, body, mut op.provider_change)?
+    if !success_status(res.status) {
+        fail cf_error("Pages project auto-create failed with HTTP ${res.status}: ${cf_messages(res.data)}")
+    }
+    audit_result(mut e, "DEPLOY", "target=${t.id} provider=pages project_created=${t.project}", std.sys.Clock.wall())
+}
+
+// The upload JWT must only be used on the three Pages asset routes.
+// Parse it directly from the wipeable response and never put it in a string.
+priv fn pages_jwt(raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Invalid, std.json.Bad } {
+    let token = std.json.Cursor.new(raw).field("result")?.field("jwt")?.as_str_raw()?
+    decode_secret(token)?
+}
+
+priv fn upload_token(mut e: Engine, mut op: Operation, t: Target, base: str, headers: [u8]) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let path = "$base/upload-token"
+    let created = false
+    loop {
+        let res = http_request(e.remote, .Cloudflare, .Get, path, headers, "", true)?
+        defer wipe_http(move res)
+        if res.status == 404 && !created {
+            create_pages_project(mut e, mut op, t)?
+            created = true
+            continue
+        }
+        if !success_status(res.status) { fail cf_error("upload-token failed with HTTP ${res.status}") }
+        return pages_jwt(res.body.expose_bytes()) catch {
+            _ => fail cf_error("Cloudflare did not return a Pages upload token"),
+        }
+    }
+}
+
+priv fn asset_post(remote: Providers, headers: [u8], route: str, body: [u8], label: str) -> std.json.Value
+    needs { Desktop, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let res = http_request(remote, .Cloudflare, .Post, "/pages/assets/$route", headers, body, true)?
+    defer wipe_http(move res)
+    if !success_status(res.status) { fail cf_error("$label failed with HTTP ${res.status}") }
+    if route != "check-missing" { return .Null }
+    std.json.Value.parse_bytes(res.body.expose_bytes()) catch {
+        _ => fail service_error(.Cloudflare, "error decoding response body")
+    }
+}
+
+priv fn batch_end(files: Vec<DeployFile>, start: u64) -> u64 {
+    let total: u64 = 0
+    let end = start
+    while end < files.len() && end - start < PAGES_BATCH_FILES {
+        let bytes = files[end].size
+        if end > start && total + bytes > PAGES_BATCH_BYTES { break }
+        total += bytes
+        end += 1
+    }
+    end
+}
+
+priv fn upload_batch(remote: Providers, headers: [u8], mimes: std.Map<str, str>,
+                     files: Vec<DeployFile>, start: u64, end: u64)
+    needs { std.sys.Fs, std.sys.Clock, Desktop } fails { Fault, std.sys.IoError } {
+    let size: u64 = 2
+    for i in start..end { size += 256 + std.enc.base64_encoded_len(files[i].size, .Standard) }
+    let body = std.bytes.Bytes.with_capacity(size)
+    defer std.bytes.Bytes.zeroize(mut body)
+    body.push_byte('[')
+    for i in start..end {
+        let file = files[i]
+        let data = scanned_bytes(file) catch {
+            Fault { code: "invalid_request", .. } => fail bad_request("Pages asset '${file.relative}' changed during upload"),
+            _ => ?,
+        }
+        defer std.crypto.Secret.wipe(move data)
+        if i > start { body.push_byte(',') }
+        body.push_str("{\"base64\":true,\"key\":")
+        std.json.push_str(mut body, file.hash)
+        body.push_str(",\"metadata\":{\"contentType\":")
+        std.json.push_str(mut body, content_type(mimes, file.relative))
+        body.push_str("},\"value\":\"")
+        push_base64(mut body, data.expose_bytes())
+        body.push_str("\"}")
+    }
+    body.push_byte(']')
+    let _ = asset_post(remote, headers, "upload", body.view_of(), "asset upload")?
+}
+
+priv fn upload_assets(mut e: Engine, mut op: Operation, t: Target, files: Vec<DeployFile>, base: str, api: [u8])
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let token = upload_token(mut e, mut op, t, base, api)?
+    defer std.crypto.Secret.wipe(move token)
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    header(mut headers, "Authorization: Bearer ", token.expose_bytes())?
+    json_header(mut headers)?
+    let hashes: Vec<str> = []
+    for file in files { hashes.push(file.hash.clone()) }
+    let body = jobject([("hashes", strings(hashes))]).encode()
+    let data = asset_post(e.remote, headers.view_of(), "check-missing", body, "asset check")?
+    let missing = std.Map.new<str, bool>()
+    for item in response_items(data.get("result") ?? .Null) {
+        if item.as_str() is .Some(hash) { missing.insert(hash, true) }
+    }
+    let wanted: Vec<DeployFile> = []
+    for file in files { if missing.get(file.hash) ?? false { wanted.push(file.clone()) } }
+    let mimes = mime_index()
+    let start: u64 = 0
+    while start < wanted.len() {
+        check_kill(mut e)?
+        let end = batch_end(wanted, start)
+        upload_batch(e.remote, headers.view_of(), mimes, wanted, start, end)?
+        start = end
+    }
+    let _ = asset_post(e.remote, headers.view_of(), "upsert-hashes", body, "asset hash registration")?
+}
+
+test "Pages uses the pinned file types and appends a charset only to textual types" {
+    let index = mime_index()
+    assert content_type(index, "index.HTML") == "text/html; charset=utf-8"
+    assert content_type(index, "bundle.mjs") == "application/javascript; charset=utf-8"
+    assert content_type(index, "img/document.svg") == "image/svg+xml; charset=utf-8"
+    assert content_type(index, "info.jsonld") == "application/ld+json; charset=utf-8"
+    assert content_type(index, "logo.avif") == "image/avif"
+    assert content_type(index, "font.woff2") == "font/woff2"
+    assert content_type(index, "data.unknownext") == "application/octet-stream"
+}
+
+test "Pages batches cap raw bytes and count, including empty files" {
+    let files: Vec<DeployFile> = []
+    for _ in 0..2005 { files.push(DeployFile { relative: "", path: "", size: 0 }) }
+    assert batch_end(files, 0) == 2000
+    assert batch_end(files, 2000) == 2005
+    files[0].size = MAX_ASSET_BYTES
+    files[1].size = PAGES_BATCH_BYTES - MAX_ASSET_BYTES
+    files[2].size = 1
+    assert batch_end(files, 0) == 2
+    files[1].size += 1
+    assert batch_end(files, 0) == 1
+}

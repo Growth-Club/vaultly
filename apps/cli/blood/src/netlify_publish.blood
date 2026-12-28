@@ -1,0 +1,229 @@
+namespace vaultly
+
+priv struct PublishStage {
+    state: str = "working"
+    details: str = "its state is not known"
+    data: std.json.Value = .Null
+}
+
+priv fn netlify_state(data: std.json.Value) -> str {
+    let state = get_text(data, "state") ?? "unknown"
+    if state.len() > 32 { return "unknown" }
+    for c in state.chars() { if (c < 'a' || c > 'z') && c != '_' { return "unknown" } }
+    state
+}
+
+priv fn netlify_stage(data: std.json.Value) -> PublishStage {
+    let state = netlify_state(data)
+    if flag(data, "skipped") { return PublishStage { state: "ended", details: "Netlify skipped it", data: data.clone() } }
+    if state == "ready" { return PublishStage { state: "ready", details: "", data: data.clone() } }
+    let ended = has_name(["error", "failed", "rejected", "canceled", "cancelled"], state)
+    PublishStage { state: if ended { "ended" } else { "working" }, details: "its state is '$state'", data: data.clone() }
+}
+
+priv fn requested_files(data: std.json.Value) -> Option<Vec<str>> {
+    let items = data.get("required") ?? .Null
+    if items is .List { .. } {
+        let out: Vec<str> = []
+        for item in response_items(items) { if item.as_str() is .Some(s) { out.push(s) } }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn provider_detail(service: Service, message: str) -> str {
+    let prefix = "${http_service_name(service)} request failed: "
+    if message.starts_with(prefix) { return message[prefix.len()..].clone() }
+    message.clone()
+}
+
+priv fn netlify_lost(t: Target, reason: str) -> Fault {
+    service_error(.Netlify, "$reason, so it is not known whether the deploy exists. Look at the deploys of '${t.project}' at Netlify before you deploy again")
+}
+
+priv fn create_site_deploy(mut e: Engine, mut op: Operation, t: Target, site: str, files: Vec<DeployFile>, token: [u8])
+    -> (str, Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let sync = files.len() <= 100
+    let digests = std.json.object()
+    for file in files { digests.push("/${file.relative}", jstr(file.sha1)) }
+    let body = jobject([("async", jbool(!sync)), ("draft", jbool(false)), ("files", digests.finish())]).encode()
+    check_kill(mut e)?
+    audit(e, "DEPLOY", "target=${t.id} provider=netlify status=starting site=$site files=${files.len()}", std.sys.Clock.wall())?
+    op.provider_change = true
+    let reply = netlify_request(e.remote, token, .Post, "/sites/$site/deploys", body, false) catch {
+        Fault { message, .. } => {
+            let issue = provider_detail(.Netlify, message)
+            if issue.starts_with("no connection: ") { fail service_error(.Netlify, issue) }
+            op.unknown = true
+            fail netlify_lost(t, "the answer to the deploy request was lost ($issue)")
+        },
+    }
+    if reply.status >= 400 && reply.status <= 499 { fail netlify_refusal(reply) }
+    let id = field(reply.data, "id")
+    if !success_status(reply.status) || !plain_id(id) {
+        op.unknown = true
+        fail netlify_lost(t, "Netlify's answer to the deploy request cannot be used (HTTP ${reply.status})")
+    }
+    (id, if sync { requested_files(reply.data) } else { .None })
+}
+
+priv fn wait_for_files(remote: Providers, token: [u8], id: str, path: str) -> Vec<str>
+    needs { std.sys.Fs, Desktop, std.sys.Clock } fails { Fault } {
+    let last = "no answer"
+    let delays = status_delays()
+    for i in 0..delays.len() + 9 {
+        let delay: i64 = if i == 0 { 0 } else if i <= delays.len() { delays[i - 1] } else { 30 }
+        wait_status(remote, delay)
+        let res = netlify_request(remote, token, .Get, path, "", true) catch {
+            Fault { message, .. } => { last = message; continue },
+        }
+        if !success_status(res.status) { last = "HTTP ${res.status}"; continue }
+        let stage = netlify_stage(res.data)
+        if stage.state == "ended" {
+            fail service_error(.Netlify, "${stage.details}${netlify_message(res.data, "error_message")}")
+        }
+        let state = netlify_state(res.data)
+        if has_name(["prepared", "uploading", "uploaded", "processing", "ready"], state) {
+            return requested_files(res.data) ?? []
+        }
+        last = "the state of '$id' is '$state'"
+    }
+    fail service_error(.Netlify, "Netlify did not say in time which files it needs ($last)")
+}
+
+priv fn send_netlify_files(mut e: Engine, mut op: Operation, t: Target, token: [u8], id: str, files: Vec<DeployFile>, required: Vec<str>)
+    needs { VaultFiles, std.sys.Clock, Desktop } fails { Fault, std.sys.IoError } {
+    let index = std.Map.new<str, u64>()
+    for i in 0..files.len() { index.insert(files[i].sha1.clone(), i) }
+    for i in 0..required.len() {
+        let last = i + 1 == required.len()
+        let at = index.get(required[i]) catch { _ => fail service_error(.Netlify, "it asked for a file that is not in this build") }
+        let file = files[at]
+        authorize_step(e, op, "deploy", t.vault, clock_now())?
+        check_kill(mut e)?
+        let data = scanned_bytes(file)?
+        defer std.crypto.Secret.wipe(move data)
+        let parts: Vec<str> = []
+        for segment in std.text.split(file.relative, "/") { parts.push(url_encode(segment)) }
+        let path = "/deploys/$id/files/${std.text.join(parts, "/")}"
+        let delays = status_delays()
+        let attempt: u64 = 0
+        loop {
+            let res = netlify_request(e.remote, token, .Put, path, data.expose_bytes(), true) catch {
+                Fault { code, message } => { if last { op.unknown = true }; fail fault(code, message) },
+            }
+            if success_status(res.status) { break }
+            if res.status == 429 && attempt < delays.len() {
+                wait_status(e.remote, delays[attempt])
+                attempt += 1
+                continue
+            }
+            if last && res.status >= 500 && res.status < 600 { op.unknown = true }
+            fail netlify_refusal(res)
+        }
+    }
+}
+
+priv fn wait_for_site_deploy(remote: Providers, token: [u8], path: str) -> PublishStage needs { std.sys.Fs, std.sys.Clock, Desktop } {
+    let stage = PublishStage {}
+    for wait in status_delays() {
+        wait_status(remote, wait)
+        let res = netlify_request(remote, token, .Get, path, "", true) catch {
+            Fault { code, .. } => { stage.details = "its state could not be read ($code)"; continue },
+        }
+        if !success_status(res.status) { stage.details = "its state could not be read (HTTP ${res.status})"; continue }
+        stage = netlify_stage(res.data)
+        if stage.state != "working" { break }
+    }
+    stage
+}
+
+priv fn published_site(mut e: Engine, t: Target, id: str) -> NetlifySite
+    needs { std.sys.Fs, std.sys.Clock, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let site_id = t.site_id ?? ""
+    let site = netlify_site(mut e, t.vault, site_id)?
+    for wait in [1i64, 2] {
+        if site.published == .Some(id.clone()) { break }
+        wait_status(e.remote, wait)
+        site = netlify_site(mut e, t.vault, site_id)?
+    }
+    site
+}
+
+priv fn netlify_confirm(mut e: Engine, t: Target, token: [u8], id: str, path: str, upload: Upload) -> Deployment
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    pause_transaction(mut e)?
+    let stage = wait_for_site_deploy(e.remote, token, path)
+    resume_transaction(mut e)?
+    let issues: Vec<str> = []
+    let url = shown_url(get_text(stage.data, "deploy_ssl_url"))
+    if stage.state == "ready" {
+        try {
+            let site = published_site(mut e, t, id)?
+            if site.published == .Some(id.clone()) {
+                if site.url.is_some() { url = site.url.clone() }
+            } else {
+                stage.state = "working"
+                stage.details = "it is ready, but the site still serves another deploy; publishing may be locked at Netlify"
+            }
+        } catch {
+            Fault { code, .. } => issues.push("Netlify reports the deploy as ready; which deploy the site serves could not be read ($code)"),
+            std.sys.IoError { .. } => issues.push("Netlify reports the deploy as ready; which deploy the site serves could not be read (io)"),
+        }
+    }
+    let live = stage.state == "ready"
+    let label = if live { "verified" } else if stage.state == "ended" { "failed" } else { "pending" }
+    let extra = if live { "" } else { " detail=[${stage.details}]" }
+    audit_result(mut e, "DEPLOY_VERIFY", "target=${t.id} provider=netlify status=$label deployment=$id$extra", std.sys.Clock.wall())
+    if stage.state == "ended" {
+        let note = netlify_message(stage.data, "error_message")
+        fail service_error(.Netlify, "deploy '$id' did not go live: ${stage.details}$note")
+    }
+    if !live { issues.push("the deployment is not live yet: ${stage.details}") }
+    let verification = if !live { "pending" } else if issues.is_empty() { "confirmed" } else { "partial" }
+    Deployment { target: t.id.clone(), provider: "netlify", deploymentId: .Some(id.clone()), url,
+                 status: if live { "success" } else { "submitted" }, verification, unverified: issues,
+                 environment: .Some("production"), files: upload.files.len(),
+                 skippedSourceMaps: if upload.skipped == 0 { .None } else { .Some(upload.skipped) } }
+}
+
+priv fn publish_netlify(mut e: Engine, mut op: Operation, t: Target, upload: Upload) -> Deployment
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let token = netlify_token(mut e, t.vault, clock_now())?
+    defer std.crypto.Secret.wipe(move token)
+    let site = path_segment(t.site_id ?? "")?
+    let (id, first) = create_site_deploy(mut e, mut op, t, site, upload.files, token.expose_bytes())?
+    let path = "/sites/$site/deploys/$id"
+    try {
+        let required = if first is .Some(names) { names.clone() } else {
+            pause_transaction(mut e)?
+            let result = wait_for_files(e.remote, token.expose_bytes(), id, path) catch {
+                Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+            }
+            resume_transaction(mut e)?
+            result
+        }
+        send_netlify_files(mut e, mut op, t, token.expose_bytes(), id, upload.files, required)?
+    } catch {
+        Fault { code, message } => {
+            if code != "provider_error" { fail fault(code, message) }
+            let text = provider_detail(.Netlify, message)
+            fail service_error(.Netlify, "deploy '$id' was created, but its files were not all sent: $text")
+        },
+        _ => ?,
+    }
+    audit_result(mut e, "DEPLOY", "target=${t.id} provider=netlify status=submitted files=${upload.files.len()} deployment=$id", std.sys.Clock.wall())
+    netlify_confirm(mut e, t, token.expose_bytes(), id, path, upload)?
+}
+
+priv fn deploy_netlify(mut e: Engine, mut op: Operation, t: Target, output: str, allow: bool) -> Deployment
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let _ = netlify_config(t)?
+    let upload = prepare_upload(mut e, t, output, allow)?
+    let _ = target_site(mut e, t)?
+    spend(mut e, mut op, clock_now())?
+    errdefer {
+        audit_result(mut e, "DEPLOY", "target=${t.id} provider=netlify status=failed", std.sys.Clock.wall())
+    }
+    publish_netlify(mut e, mut op, t, upload)?
+}

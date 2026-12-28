@@ -1,0 +1,154 @@
+namespace native
+
+priv fn token_problem(name: str, value: str) -> Option<str> {
+    if platform.usable(value) { return .None }
+    if value.is_empty() { return .Some("$name must not be empty") }
+    for c in value.chars() {
+        if c < 33 || c > 126 { return .Some("$name must contain only visible ASCII characters (no spaces)") }
+    }
+    .Some("$name is still a published placeholder. Generate a random value with openssl rand -hex 32")
+}
+
+priv fn settings() -> Option<Config> needs { std.sys.Env, std.sys.Stdio } {
+    let prefix = "vaultly-platform: "
+    let .Some(viewer) = std.sys.Env.var("PLATFORM_TOKEN") else {
+        std.sys.Stdio.eprintln("${prefix}PLATFORM_TOKEN must be set (see .env.example)")
+        return .None
+    }
+    if token_problem("PLATFORM_TOKEN", viewer) is .Some(issue) {
+        std.sys.Stdio.eprintln("$prefix$issue")
+        return .None
+    }
+    let admin = ""
+    if std.sys.Env.var("PLATFORM_ADMIN_TOKEN") is .Some(value) {
+        if token_problem("PLATFORM_ADMIN_TOKEN", value) is .Some(issue) {
+            std.sys.Stdio.eprintln("$prefix$issue")
+            return .None
+        }
+        if std.crypto.ct_eq(viewer, value) {
+            std.sys.Stdio.eprintln("${prefix}PLATFORM_TOKEN and PLATFORM_ADMIN_TOKEN must be different")
+            return .None
+        }
+        admin = value
+    }
+    let verbosity: u8 = match std.text.ascii_lower_str((std.sys.Env.var("RUST_LOG") ?? "info").trim()) {
+        "off" => 0, "error" => 1, "warn" => 2, _ => 3,
+    }
+    if admin.is_empty() && verbosity >= 2 {
+        std.sys.Stdio.eprintln("PLATFORM_ADMIN_TOKEN is not set — /v1/admin/* is disabled")
+    }
+    let dir = std.sys.Env.var("PLATFORM_DATA_DIR") ?? "/data"
+    .Some(Config { viewer, admin, dir, verbosity })
+}
+
+priv fn address(bind: str, value: str, prefix: str) -> Option<std.sys.SocketAddr> needs { std.sys.Stdio } {
+    let raw = bind.trim()
+    let host = if raw.starts_with("[") && raw.ends_with("]") { raw[1..raw.len()-1].clone() } else { raw.clone() }
+    let parsed: Option<u64> = try std.num.parse_u64(value.trim())
+    let port = parsed ?? 65536
+    if port > 65535 {
+        std.sys.Stdio.eprintln("$prefix: PLATFORM_PORT must be 0-65535, got ${std.json.encode(value)}")
+        return .None
+    }
+    let addr: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, port.to_u16())
+    if addr.is_none() {
+        std.sys.Stdio.eprintln("$prefix: PLATFORM_BIND must be an IPv4 or IPv6 address, got ${std.json.encode(bind)}")
+    }
+    addr
+}
+
+priv fn server_address(prefix: str) -> Option<std.sys.SocketAddr> needs { std.sys.Stdio, std.sys.Env } {
+    address(std.sys.Env.var("PLATFORM_BIND") ?? "127.0.0.1", std.sys.Env.var("PLATFORM_PORT") ?? "8080", prefix)
+}
+
+// The probe takes an IP literal only. Connect to it directly so it also
+// works in a minimal container without name resolution or a TLS trust store.
+priv fn probe(target: std.sys.SocketAddr) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let limit: u64 = 2000000000
+    let fd = std.sys.Net.connect(target, std.sys.poll_timespec(.Some(limit)))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    let data = std.bytes.Bytes.new()
+    while data.len() < platform.MAX_BODY {
+        if std.sys.Clock.now() - start >= limit { return false }
+        if sent < request.len() {
+            let n = std.sys.Net.send_from(fd, request, sent) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                err => fail err,
+            }
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+            sent += n
+            continue
+        }
+        let remaining = platform.MAX_BODY - data.len()
+        let n = std.sys.Net.recv_upto(fd, mut data, remaining) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            err => fail err,
+        }
+        if n == 0 { break }
+    }
+    let text = data.to_str() ?? ""
+    text.starts_with("HTTP/1.1 200 ") && text.contains("\"status\":\"ok\"")
+}
+
+priv fn healthcheck() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let .Some(addr) = server_address("healthcheck") else { return 1 }
+    let port = addr.port()
+    let target = if addr == std.sys.SocketAddr.unspecified(port) { std.sys.SocketAddr.localhost(port) }
+        else if addr == std.sys.SocketAddr.unspecified_v6(port) { std.sys.SocketAddr.localhost_v6(port) }
+        else { addr }
+    if probe(target) ?? false { return 0 }
+    std.sys.Stdio.eprintln("healthcheck: ${target.text()}/health did not report ok")
+    1
+}
+
+priv fn serve(addr: std.sys.SocketAddr, config: Config) -> u8
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    if config.verbosity >= 3 {
+        let bound = addr.with_port(std.sys.Net.local_port(listener)?)
+        std.sys.Stdio.eprintln("Vaultly Platform listening on ${bound.text()}")
+    }
+    let limits = http.Config { idle_ms: 30000, read_progress_ms: 10000, queue_at_cap: true }
+    let opts = http.ServeOptions { config: limits, max_conns: 256, drain_ms: 8000 }
+    provide { Api(config), Uploads(config) } {
+        let router = http.compile_app()?
+        let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, opts)?
+        defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+        while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+            let instant = cycle.begin(mut reactor, mut transport, signals)?
+            reactor.dispatch_service_gated_sockets(transport, router, instant)?
+            cycle.end(mut reactor, mut transport, instant, .Continue)
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            if args[0] == "healthcheck" { return healthcheck() }
+            std.sys.Stdio.eprintln("vaultly-platform: unknown argument ${std.json.encode(args[0])} (expected none or 'healthcheck')")
+            return 2
+        }
+        let .Some(config) = settings() else { return 1 }
+        let .Some(addr) = server_address("vaultly-platform") else { return 1 }
+        let result: Option<u8> = try serve(addr, config)
+        if result is .Some(code) { return code }
+        std.sys.Stdio.eprintln("vaultly-platform: failed to serve on ${addr.text()}")
+        1
+    }
+}

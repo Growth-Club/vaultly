@@ -3,33 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "packageManager": "npm@10.9.9",
   "engines": {
     "node": ">=22.19.0"
   },
   "scripts": {
-    "dev": "next dev",
-    "build": "next build --webpack",
-    "postbuild": "node scripts/check-export.mjs",
-    "start": "npm --prefix ../platform exec --offline -- wrangler pages dev out",
-    "lint": "eslint",
-    "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@fontsource-variable/albert-sans": "5.3.1",
-    "lucide-react": "1.88.0",
-    "next": "16.5.3",
-    "react": "19.3.1",
-    "react-dom": "19.3.1"
-  },
-  "devDependencies": {
-    "@tailwindcss/postcss": "4.3.5",
-    "@types/node": "22.20.7",
-    "@types/react": "19.3.3",
-    "@types/react-dom": "19.3.0",
-    "eslint": "9.39.5",
-    "eslint-config-next": "16.5.3",
-    "tailwindcss": "4.3.5",
-    "typescript": "6.0.3"
+    "lint": "blood lint website controls --frozen && node --check blood/browser.mjs && node --check blood/export-contract.mjs && node --check scripts/check-export.mjs && node --check scripts/browser/site.mjs && node --check scripts/browser/phone.mjs",
+    "build": "bash blood/build.sh",
+    "check": "node scripts/check-export.mjs",
+    "test:browser": "npm --prefix scripts/browser test"
   }
 }

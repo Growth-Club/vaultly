@@ -1,0 +1,91 @@
+namespace vaultly
+
+priv fn demo_project(root: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let source = fs_join(root, "project")
+    let files = [
+        (".git/HEAD", "ref: refs/heads/main\n"),
+        (".git/refs/heads/main", "c0ffee0000000000000000000000000000000001"),
+        ("package.json", r#"{"name":"acme","private":true}"#),
+        ("vaultly.json", r#"{"project":"acme","required":["DATABASE_URL"],"environments":{"staging":{"vault":"acme-staging","targets":["acme-web-staging"]},"production":{"vault":"acme-production","required":["STRIPE_SECRET_KEY","SENTRY_AUTH_TOKEN"],"targets":["acme-web","acme-api"]}}}"#),
+        ("web/package.json", r#"{"name":"acme-web","scripts":{"build":"next build"}}"#),
+        ("web/wrangler.jsonc", r#"{"name":"acme-web","pages_build_output_dir":"dist"}"#),
+        ("web/dist/index.html", "<h1>Acme</h1>"),
+        ("api/package.json", r#"{"name":"acme-api","scripts":{"build":"tsc --noEmit","deploy":"wrangler deploy","migrate:apply":"node scripts/migrate.mjs","check:migrations":"node scripts/check.mjs","smoke":"node scripts/smoke.mjs"}}"#),
+        ("api/wrangler.jsonc", r#"{"name":"acme-api","main":"src/index.ts","d1_databases":[{"binding":"DB","database_name":"acme-orders","database_id":"0d1acee0-0000-4000-8000-000000000001"}]}"#),
+        ("api/src/index.ts", "export default {};\n"),
+        ("api/migrations/0001_orders.sql", "CREATE TABLE orders (id INTEGER PRIMARY KEY);\n"),
+        ("api/migrations/0002_order_status.sql", "ALTER TABLE orders ADD COLUMN status TEXT;\n"),
+    ]
+    for pair in files {
+        let (name, text) = pair
+        let path = fs_join(source, name)
+        private_dir(fs_parent(path) ?? source)?
+        publish(path, text, true)?
+    }
+    let bin = fs_join(root, "bin")
+    private_dir(bin)?
+    // A fingerprintable marker. demo_program handles these invocations
+    // internally and never hands a password or a program to the operating system.
+    let program = fs_join(bin, if std.os.target() is .Windows { "npm.exe" } else { "npm" })
+    publish(program, "Vaultly offline build simulator\n", true)?
+    let fd = std.sys.Fs.open(program, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    restrict_fd(fd, PRIVATE_DIR)?
+}
+
+priv fn demo_values(mut e: Engine, mut private: PatternSet, now: Now, tag: str = "") -> u64
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let store = require_store(mut e)?
+    let key = session_key(e.session)
+    let count: u64 = 0
+    let names = ["CLOUDFLARE_API_TOKEN", "STRIPE_SECRET_KEY", "SENTRY_AUTH_TOKEN", "VERCEL_TOKEN", "GITLAB_TOKEN",
+                 "NETLIFY_AUTH_TOKEN", "NEON_API_KEY", "ORDERS_DATABASE_URL"]
+    for vault in [DEMO_STAGING, DEMO_PRODUCTION] {
+        // These are public fixture identifiers like the ones shown by the Rust demo.
+        let account = if vault == DEMO_STAGING { "10001000100010001000100010001000" } else { "20002000200020002000200020002000" }
+        let _ = mutate(mut store, key, vault, CF_ACCOUNT, account, Mutation {}, now.time)?
+        let items: Vec<str> = if vault == DEMO_STAGING { [CF_TOKEN, "DATABASE_URL"] } else { names.to_vec() }
+        for name in items {
+            let secret = generate(36, false) catch { _ => fail fault("crypto", "Cannot create temporary demo data.") }
+            defer std.crypto.Secret.wipe(move secret)
+            let days: i64 = match name { "STRIPE_SECRET_KEY" => 9, "SENTRY_AUTH_TOKEN" => -3, _ => 0 }
+            let request = Mutation {}
+            if days != 0 { request.expiry = .Some(iso(std.time.Timestamp { ns: now.time.ns + days * 86400000000000 })) }
+            let value = std.bytes.Bytes.with_capacity(tag.len + secret.expose_bytes().len)
+            defer std.bytes.Bytes.zeroize(mut value)
+            value.push_str(tag)
+            value.push_bytes(secret.expose_bytes())
+            let _ = mutate(mut store, key, vault, name, value.view_of(), request, now.time)?
+            absorb(mut private, value.view_of())
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn demo_setup(mut e: Engine, mut private: PatternSet, root: str, tag: str = "") -> u64
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    demo_project(root)?
+    let now = clock_now()
+    e.remote = Providers { demo: .Some(DemoSite { root: root.clone() }) }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let master = generate(52, false) catch { _ => fail fault("crypto", "Cannot create a temporary master password.") }
+    defer std.crypto.Secret.wipe(move master)
+    initialize_files(e.root, master.expose_bytes(), now)?
+    unlock_session(mut e, master.expose_bytes(), now.time, now.tick)?
+    let count = demo_values(mut e, mut private, now, tag)?
+    let web = adopt_target(mut e, DEMO_PRODUCTION, "web/wrangler.jsonc", false, now)?
+    let api = adopt_target(mut e, DEMO_PRODUCTION, "api/wrangler.jsonc", false, now)?
+    web.id = web.project.clone()
+    api.id = api.project.clone()
+    let preview = web.clone()
+    preview.id = "acme-web-staging"
+    preview.vault = DEMO_STAGING
+    preview.branch = .Some("staging")
+    preview.account_id = resolve_account(mut e, DEMO_STAGING, now)?
+    save_targets(e.root, [web, api, preview])?
+    let result = pin_programs(e, ["npm"], now)?
+    if result.pins.is_empty() { fail fault("cli", "The temporary build marker could not be pinned.") }
+    count
+}

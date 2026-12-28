@@ -1,0 +1,126 @@
+namespace vaultly
+
+@derive(std.Json, Eq)
+priv struct PinnedFile {
+    path: str
+    @std.Json(omit_empty)
+    digest: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+priv struct AcceptedMigration {
+    databaseId: str
+    migrationsTable: str
+    migration: str
+    reason: str
+    acceptedAt: str
+}
+
+@derive(std.Json, Eq)
+priv struct Target {
+    id: str
+    provider: str
+    vault: str
+    account_id: str
+    project: str
+    @std.Json(omit_empty)
+    site_id: Option<str> = .None
+    project_dir: str
+    build_command: str
+    output_dir: str
+    @std.Json(omit_empty)
+    branch: Option<str> = .None
+    worker_package_deploy: bool = false
+    @std.Json(omit_empty)
+    compatibility_date: Option<str> = .None
+    @std.Json(omit_empty)
+    compatibility_flags: Vec<str> = []
+    @std.Json(omit_empty)
+    config_path: Option<str> = .None
+    @std.Json(omit_empty)
+    config_digest: Option<str> = .None
+    allow_create: bool = false
+    @std.Json(omit_empty)
+    pinned_files: Vec<PinnedFile> = []
+    @std.Json(omit_empty)
+    publish_source_maps: Option<bool> = .None
+    @std.Json(omit_empty)
+    accepted_migrations: Vec<AcceptedMigration> = []
+    created_at: str
+}
+
+priv fn plain_id(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for c in name.chars() {
+        if c != '-' && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn target_field(label: str, value: str) fails { Fault } {
+    if value.trim().is_empty() || !key_name_ok(value) {
+        fail denied("deployment target $label is empty or contains control characters")
+    }
+}
+
+priv fn validate_target(t: Target) fails { Fault } {
+    target_field("id", t.id)?
+    target_field("vault", t.vault)?
+    target_field("account_id", t.account_id)?
+    target_field("project", t.project)?
+    target_field("project_dir", t.project_dir)?
+    target_field("build_command", t.build_command)?
+    target_field("output_dir", t.output_dir)?
+    if t.id.contains("/") || t.id.contains("\\") || t.id == "." || t.id == ".." {
+        fail denied("deployment target id must be a simple name")
+    }
+    if !has_name(["netlify", "pages", "worker"], t.provider) { fail denied("unknown deployment provider") }
+    if t.provider == "netlify" {
+        if !plain_id(t.account_id) || !plain_id(t.project) || !plain_id(t.site_id ?? "") ||
+            t.config_path.is_none() || t.config_digest.is_none() {
+            fail denied("a Netlify target needs the ids that its adoption records")
+        }
+    } else if t.site_id.is_some() { fail denied("site_id is valid only for Netlify targets") }
+    else if t.account_id.len() != 32 || (try unhex(t.account_id)).is_err() {
+        fail denied("deployment target account_id must be a 32-character hexadecimal ID")
+    }
+    if !relative_output(std.path.host_flavor(), t.output_dir) {
+        fail denied("deployment target output_dir must stay inside project_dir")
+    }
+    if t.worker_package_deploy && t.provider != "worker" { fail denied("worker_package_deploy is valid only for Worker targets") }
+}
+
+priv fn targets_path(root: str) -> str { fs_join(root, "deployment-targets.json") }
+
+priv fn load_targets(root: str) -> Vec<Target> needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let path = targets_path(root)
+    if !std.sys.Fs.exists(path)? { return [] }
+    let raw = read_text(path)?
+    let rows = std.json.decode<Vec<Target>>(raw) catch {
+        std.json.Bad { .. } => fail fault("config_corrupt", "Config file is corrupt: deployment targets: invalid JSON")
+    }
+    for t in rows {
+        validate_target(t) catch { Fault { message, .. } => fail fault("config_corrupt", "Config file is corrupt: $message") }
+    }
+    rows
+}
+
+priv fn target_json(t: Target) -> std.json.Value {
+    let obj = std.json.Value.parse(std.json.encode(t)) ?? .Null
+    if !t.allow_create { return changed_field(obj, "allow_create", .None) }
+    obj
+}
+
+priv fn save_targets(root: str, targets: Vec<Target>) needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let seen = std.Set.new<str>()
+    for t in targets {
+        validate_target(t)?
+        if !seen.insert(t.id.clone()) { fail denied("duplicate deployment target id '${t.id}'") }
+    }
+    let rows: Vec<std.json.Value> = []
+    for t in targets { rows.push(target_json(t)) }
+    let text = std.json.format_pretty(std.json.encode(rows)) catch {
+        std.json.Bad { .. } => fail fault("config_corrupt", "Cannot encode deployment targets")
+    }
+    publish(targets_path(root), text, false)?
+}

@@ -1,0 +1,93 @@
+namespace vaultly
+
+priv fn permissions_detail(p: VaultPermissions, color: bool) -> str {
+    let out = "\n  ${bold(p.vault, color)}\n"
+    if !p.allowed.is_empty() { out.push("    ${padded("allowed", 16)} ${std.text.join(p.allowed, ", ")}\n") }
+    if p.allowedUntil is .Some(dates) {
+        for op in keys_of(dates) { out.push("    ${padded("", 16)} $op ends ${field(dates, op)}\n") }
+    }
+    if !p.ownerCanApprove.is_empty() { out.push("    ${padded("needs approval", 16)} ${std.text.join(p.ownerCanApprove, ", ")}\n") }
+    if !p.refused.is_empty() { out.push("    ${padded("refused", 16)} ${std.text.join(p.refused, ", ")}\n") }
+    for target in p.targets {
+        out.push("    ${padded("target ${target.target}", 16)} deploy: ${target.deploy}, scripts: ${target.run}\n")
+    }
+    out
+}
+
+priv fn cli_agent_inspect(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let name = report_name(e.caller, opt(cmd, "name"), "inspect only")?
+    let caller = Caller { agent: .Some(name.clone()) }
+    let names = list_vaults(mut e, now.time, now.tick)?
+    let only = opt(cmd, "vault")
+    if only is .Some(vault) { if !has_name(names, vault) { fail usage_error("there is no vault '$vault'") } }
+    let targets = load_targets(e.root)?
+    let source = identity_source(configured_identities(e.root), name)
+    let rows: Vec<VaultPermissions> = []
+    let out = "${bold(name, cmd.color)} ${dim("($source)", cmd.color)}\n"
+    let policy = e.policy.clone()
+    refresh_pauses(mut policy, e.root, caller, now.time)
+    for vault in names {
+        if only is .Some(label) { if vault != label { continue } }
+        let row = permissions_for(policy, caller, vault, targets, now)
+        out.push(permissions_detail(row, cmd.color))
+        rows.push(row)
+    }
+    if has(cmd, "json") {
+        let warning = owner_policy_warning(policy)
+        return print_doc(jobject([("agent", jstr(name)), ("usedBy", jstr(source)), ("policyWarning", json_value(std.json.encode(warning))),
+                                  ("vaults", json_value(std.json.encode(rows)))]))
+    }
+    if rows.is_empty() { out.push("  There is no vault yet.\n") }
+    if !has(cmd, "quiet") { out.push("\n${dim("Why: vaultly policy explain <OPERATION> --vault <VAULT> --agent <NAME>", cmd.color)}\n") }
+    Output { out }
+}
+
+priv fn displayed_agents(e: Engine, configured: Vec<str>) -> Vec<str> {
+    if e.caller.agent is .Some(name) { return [name.clone()] }
+    let names: Vec<str> = [MCP_AGENT, CLI_AGENT]
+    for name in configured { if !has_name(names, name) { names.push(name.clone()) } }
+    for row in e.policy.entries { if row.name != "*" && !has_name(names, row.name) { names.push(row.name.clone()) } }
+    names.sort()
+    names
+}
+
+priv fn cli_agent_list(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let configured = configured_identities(e.root)
+    let vaults = list_vaults(mut e, now.time, now.tick)?
+    let records = pauses(e.root, e.caller, now.time)?
+    let targets = load_targets(e.root)?
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    let policy = e.policy.clone()
+    for name in displayed_agents(e, configured) {
+        let caller = Caller { agent: .Some(name.clone()) }
+        refresh_pauses(mut policy, e.root, caller, now.time)
+        let source = identity_source(configured, name)
+        let blocked = false
+        for entry in policy.entries { if (entry.name == name || entry.name == "*") && entry.blocked { blocked = true } }
+        let until: Option<str> = .None
+        for row in records { if row.agent == name && row.active { until = .Some(row.until.clone()) } }
+        let usable: u64 = 0
+        let beyond: Vec<str> = []
+        for vault in vaults {
+            let p = permissions_for(policy, caller, vault, targets, now)
+            if !p.allowed.is_empty() { usable += 1 }
+            for op in p.allowed {
+                if !has_name(defaults(false), op) && !has_name(beyond, op) { beyond.push(op.clone()) }
+            }
+        }
+        beyond.sort()
+        rows.push(jobject([("agent", jstr(name)), ("usedBy", jstr(source)), ("ownEntry", jbool(policy_index(policy.entries, name).is_some())),
+                           ("blocked", jbool(blocked)), ("pausedUntil", json_value(std.json.encode(until))),
+                           ("vaults", jnum(usable)), ("beyondDefault", strings(beyond))]))
+        let state = if blocked { red("blocked", cmd.color) } else if until.is_some() { red("paused after repeated refusals", cmd.color) }
+                    else if beyond.is_empty() { "default operations or fewer" } else { "also ${std.text.join(beyond, ", ")}" }
+        out.push("  ${bold(padded(name, 20), cmd.color)} $usable of ${vaults.len()} vault(s) · $state\n")
+        out.push("  ${padded("", 20)} ${dim(source, cmd.color)}\n")
+    }
+    if has(cmd, "json") { return print_doc(jobject([("agents", json_value(std.json.encode(rows))), ("totalVaults", jnum(vaults.len()))])) }
+    if !has(cmd, "quiet") { out.push("\n${dim("Details: vaultly agent inspect <NAME>. Stop one: vaultly agent block <NAME>", cmd.color)}\n") }
+    Output { out }
+}
