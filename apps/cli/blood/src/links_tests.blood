@@ -1,0 +1,130 @@
+namespace vaultly
+
+priv const LINKED_COMMIT: str = "abcdef0123456789abcdef0123456789abcdef01"
+
+test "a store and a file the owner names may be reached through a link" {
+    // Creating links needs an extra privilege on Windows.
+    if std.os.target() is .Windows { return }
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-links")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let place = temp.join("disk/store")?
+        private_dir(place)?
+        let root = temp.join("store")?
+        std.sys.Fs.symlink(place, root)?
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        prepare_store(root)?
+        assert (std.sys.Fs.stat(place)?.mode & 511) == 448
+        assert file_names(root, .Vault)?.is_empty()
+        publish(fs_join(root, "config.json"), "{}", true)?
+        assert has_name(store_paths(root), fs_join(root, "config.json"))
+        assert !has_name(store_paths(root), root)
+        let file = temp.join("file")?
+        let link = temp.join("link")?
+        publish(file, "text", true)?
+        std.sys.Fs.symlink(file, link)?
+        assert named_text(link)? == "text"
+        // The store's own files are still never read through a link.
+        assert (try read_text(link)).is_err()
+        assert (try named_text(place)).is_err()
+        assert (try private_dir(link)).is_err()
+        assert (try private_dir(fs_join(link, "below"))).is_err()
+        let gone = temp.join("gone")?
+        std.sys.Fs.symlink(temp.join("missing")?, gone)?
+        assert (try private_dir(gone)).is_err()
+        assert file_pin(gone)?.digest.is_none()
+        assert file_pin(link)?.digest == file_pin(file)?.digest
+    }
+}
+
+test "the first interpreter on the child path is refused when a link leads to an untrusted one" {
+    if std.os.target() is .Windows { return }
+    provide { VaultHost, std.os.Libc, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-links")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = temp.join("real")?
+        publish(file, "#!/bin/sh\n", true)?
+        let fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        restrict_fd(fd, 511)?
+        let dir = temp.join("bin")?
+        private_dir(dir)?
+        std.sys.Fs.symlink(file, fs_join(dir, "sh"))?
+        assert is_file(fs_join(dir, "sh"))
+        let _ = find_program("sh", [dir.clone(), "/bin"])?
+        let refused = false
+        let _ = find_program("sh", [dir.clone(), "/bin"], true) catch {
+            Fault { message, .. } => { refused = message.contains("the first 'sh' on the child PATH"); "" },
+        }
+        assert refused
+    }
+}
+
+test "approval revision reads a checkout made of links" {
+    if std.os.target() is .Windows { return }
+    provide { VaultHost } {
+        let temp = std.test.TempDir.with_prefix("vaultly-links")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let git = temp.join("objects/project.git")?
+        let project = temp.join("project")?
+        private_dir(git)?
+        private_dir(project)?
+        publish(fs_join(git, "branch"), "ref: refs/heads/main\n", true)?
+        publish(fs_join(git, "packed-refs"), "$LINKED_COMMIT refs/heads/main\n", true)?
+        std.sys.Fs.symlink("branch", fs_join(git, "HEAD"))?
+        std.sys.Fs.symlink(git, fs_join(project, ".git"))?
+        assert repository_revision(project) == .Some(LINKED_COMMIT)
+    }
+}
+
+test "client setup keeps a linked settings file" {
+    if std.os.target() is .Windows { return }
+    provide { VaultHost, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-links")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let real = temp.join("dotfiles/mcp.json")?
+        private_dir(temp.join("dotfiles")?)?
+        publish(real, "{\"other\":1}", true)?
+        std.sys.Fs.symlink(temp.join("dotfiles")?, temp.join("config")?)?
+        let link = temp.join("mcp.json")?
+        std.sys.Fs.symlink(temp.join("config/mcp.json")?, link)?
+        let result = save_client(McpClient { title: "Example", file: link.clone() }, .None)?
+        assert result.code == 0
+        assert std.sys.Fs.lstat(link)?.kind == .Symlink
+        let doc = std.json.Value.parse(read_text(real)?)?
+        assert doc.get_view("other").is_some() && doc.get_view("mcpServers").is_some()
+    }
+}
+
+test "a file name that is not UTF-8 is never left out silently" {
+    // Only Linux file systems keep such a name.
+    if !(std.os.target() is .Linux) { return }
+    provide { VaultHost, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-names")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.join("out")?
+        private_dir(dir)?
+        publish(fs_join(dir, "001.sql"), "SELECT 1;", true)?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("$dir/002")
+        raw.push_byte(255)
+        raw.push_str(".sql")
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(raw.view_of()), .CreateNew, PRIVATE_FILE)?)?
+        assert std.sys.Fs.list(dir)?.len() == 1
+        assert (try migration_files(dir, .None)).is_err()
+        let upload = Upload {}
+        let refused = false
+        collect_files(dir, false, false, false, mut upload) catch {
+            Fault { message, .. } => { refused = message.contains("not valid UTF-8") },
+            _ => ?,
+        }
+        assert refused
+        let reset: Option<Vec<str>> = try reset_candidates(dir)
+        assert reset.is_none()
+        let values = search_values()
+        defer clear_search(move values)
+        let report = walk_search(dir, values)
+        assert report.filesSearched == 1 && report.notSearched.len() == 1
+    }
+}

@@ -29,8 +29,6 @@ priv fn store_owned(name: str) -> bool {
 
 priv fn store_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
     let paths: Vec<str> = []
-    let dir = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return paths }
-    if dir.kind != .Dir { return paths }
     for entry in std.sys.Fs.list(root) ?? [] {
         if !store_owned(entry.name) { continue }
         let path = fs_join(root, entry.name)
@@ -41,7 +39,8 @@ priv fn store_paths(root: str) -> Vec<str> needs { std.sys.Fs } {
             if child.kind == .File { paths.push(fs_join(path, child.name)) }
         }
     }
-    paths.push(root.clone())
+    // The mode of a link to the store says nothing.
+    if (std.sys.Fs.lstat(root)?.kind == .Dir) catch { std.sys.IoError { .. } => false } { paths.push(root.clone()) }
     paths
 }
 

@@ -102,6 +102,8 @@ priv fn toml_datetime(word: str) -> Option<str> {
     let date = word.len() >= 10 && word.byte(4) == '-' && word.byte(7) == '-'
     let time = word.len() >= 5 && word.byte(2) == ':'
     if !date && !time { return .None }
+    // Dates are ASCII. The slices below must never split another character.
+    for i in 0..word.len() { if word.byte(i) > 127 { return .None } }
     if date && word.len() == 10 {
         if parse_instant("${word}T00:00:00Z").is_some() { return .Some(word.clone()) }
         return .None

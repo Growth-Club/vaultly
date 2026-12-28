@@ -57,8 +57,11 @@ priv fn gh_environment(mut env: std.bytes.Bytes, e: Engine)
     let dir = fs_join(home, path)
     for file in ["config.yml", "hosts.yml"] {
         let source = fs_join(dir, file)
-        if !std.sys.Fs.exists(source)? { continue }
-        let data = std.sys.Fs.read_regular_bounded_nofollow(source, 8388608)?
+        // gh follows a link here, so the check has to read what gh reads.
+        let data = std.sys.Fs.read_regular_bounded(source, 8388608) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            other => fail other,
+        }
         defer std.bytes.Bytes.zeroize(mut data)
         gh_route(data.view_of(), file == "hosts.yml")?
     }

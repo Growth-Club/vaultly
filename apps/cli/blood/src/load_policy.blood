@@ -129,7 +129,7 @@ priv fn load_policies(root: str, key: [u8], now: std.time.Timestamp)
     let p = Policies { base: baseline(false, default_limit(), now) }
     let env = (std.sys.Env.var("VAULTLY_AGENT_POLICY") ?? "").trim()
     if !env.is_empty() {
-        let raw = read_text(env)?
+        let raw = named_text(env)?
         let (entries, _) = parse_policies(raw, p.base.limit, now, false) catch {
             Invalid {} => fail fault("config_corrupt", "Config file is corrupt: policy file '$env' is invalid")
         }

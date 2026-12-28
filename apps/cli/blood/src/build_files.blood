@@ -151,7 +151,12 @@ priv fn collect_files(dir: str, pages: bool, bundle: bool, no_maps: bool, mut up
     while cursor < dirs.len() {
         let (current, prefix) = dirs[cursor].clone()
         cursor += 1
-        for item in std.sys.Fs.list(current)? {
+        let listing = std.sys.Fs.list_lossless(current)?
+        for raw in listing.invalid {
+            let name = escaped_file(std.text.from_utf8_lossy(raw))
+            fail bad_request("Build output has a file name that is not valid UTF-8: '$prefix$name'. Rename it")
+        }
+        for item in listing.entries {
             let path = fs_join(current, item.name)
             let rel = "$prefix${item.name}"
             let meta = std.sys.Fs.lstat(path)?

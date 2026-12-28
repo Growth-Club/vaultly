@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 
 from fixture import fresh_store
@@ -62,8 +63,8 @@ def color_mode(env, enabled):
     return env
 
 
-def rotations(rust, blood, *, color=False):
-    """Compare receipts and date handling without reading a value back."""
+def rotations(rust, blood, *, color=False, linked=False):
+    """Compare receipts and date handling without reading a value back, also in a store behind a link."""
     actions = ("rotate app ALPHA", "rotate app --expired --no-expiry", "rotate app ABSENT --create",
                "rotate app ABSENT --ttl 1800 -q", "rotate app ABSENT -sql64", "history app ABSENT --json",
                "rotate second --expired", "rotate second GAMMA --expires 2099-05-01T12:15:00Z",
@@ -74,6 +75,9 @@ def rotations(rust, blood, *, color=False):
             home = Path(d)
             env = color_mode(fresh_store(home), color)
             private = seed_values(rust.with_name("vaultly-mcp"), env)
+            if linked:
+                (home / "store").rename(home / "disk")
+                (home / "store").symlink_to(home / "disk")
             # The provider syntax error is local and both references reject it before any request.
             data = [invoke(exe, env, args, private) for args in actions]
             assert [row["exit"] for row in data] == [0] * 9 + [1]
@@ -443,6 +447,8 @@ def main():
         rotations(rust, blood, color=color)
         projects(rust, blood, color=color)
         approvals(rust, blood, color=color)
+    if sys.platform != "win32":
+        rotations(rust, blood, linked=True)
     logs(rust, blood)
     reports(rust, blood)
     setup(rust, blood, args.guest_binary.resolve(strict=True) if args.guest_binary else None)

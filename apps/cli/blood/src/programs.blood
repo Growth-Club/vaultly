@@ -92,11 +92,8 @@ priv fn find_program(command: str, dirs: Vec<str>, first: bool = false) -> str
     for dir in dirs {
         for path in program_candidates(dir, command) {
             if trusted_program(path) { return path.clone() }
-            if first {
-                let regular = (std.sys.Fs.stat(path)?.kind == .File) catch { std.sys.IoError { .. } => false }
-                if regular {
-                    fail spawn_error(command, "the first '$command' on the child PATH, $path, is not trusted (${trust_rule()}); the child would run it, so fix its permissions or remove it")
-                }
+            if first && is_file(path) {
+                fail spawn_error(command, "the first '$command' on the child PATH, $path, is not trusted (${trust_rule()}); the child would run it, so fix its permissions or remove it")
             }
         }
     }

@@ -51,3 +51,42 @@ test "scan lists locations and names, suppresses duplicate history and skips adm
         assert escaped_file("test\npath") == "test\\npath"
     }
 }
+
+test "scan accepts a linked root and reports a linked Git config as not searched" {
+    provide { VaultHost, std.os.Libc, Crypto, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-scan-link")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.join("store")?
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [6; 32]
+        let store = seed_test_store(root, key)?
+        let value = generate(32, false)?
+        defer std.crypto.Secret.wipe(move value)
+        let _ = mutate(mut store, key, "demo", "ONE", value.expose_bytes(), Mutation {}, now.time)?
+        let dir = temp.join("project")?
+        private_dir(dir)?
+        private_dir(fs_join(dir, ".git"))?
+        publish(fs_join(dir, "notes"), value.expose_bytes(), true)?
+        publish(temp.join("config")?, value.expose_bytes(), true)?
+        // Creating links needs an extra privilege on Windows.
+        let links = !(std.os.target() is .Windows)
+        let place = if links { temp.join("link")? } else { dir.clone() }
+        if links {
+            std.sys.Fs.symlink(temp.join("config")?, fs_join(dir, ".git/config"))?
+            std.sys.Fs.symlink(dir, place)?
+        }
+        let e = new_engine(root, Caller { agent: .None }, 60, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let report = scan_directory(mut e, place, now)?
+        assert report.filesSearched == 1 && report.found.len() == 1 && report.found[0].file == "notes"
+        let expected: Vec<str> = if links { [".git/config"] } else { [] }
+        assert report.notSearched == expected
+        for other in [fs_join(dir, "notes"), temp.join("missing")?] {
+            let refused: Option<ScanReport> = try scan_directory(mut e, other, now)
+            assert refused.is_none()
+        }
+    }
+}

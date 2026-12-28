@@ -9,7 +9,7 @@ priv fn deleted_vaults(root: str) -> Vec<DeletedVault> needs { std.sys.Fs } fail
     let dir = fs_join(root, "deleted-vaults")
     let rows: Vec<DeletedVault> = []
     if !std.sys.Fs.exists(dir)? { return rows }
-    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail file_error(dir) }
+    if !is_dir(dir) { fail file_error(dir) }
     for item in std.sys.Fs.list(dir)? {
         if item.kind != .File || !item.name.ends_with(".vault") { continue }
         let parts = std.text.split(item.name, ".")

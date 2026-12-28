@@ -143,18 +143,21 @@ priv fn walk_search(root: str, values: SearchValues) -> ScanReport needs { std.s
     while !pending.is_empty() {
         let .Some(dir) = pending.try_pop() else { break }
         let path = fs_join(root, dir)
-        let entries = std.sys.Fs.list(path) catch {
+        let listing = std.sys.Fs.list_lossless(path) catch {
             std.sys.IoError { .. } => { report.notSearched.push(search_name(values, dir)); continue },
         }
-        for entry in entries {
+        for raw in listing.invalid {
+            let name = std.text.from_utf8_lossy(raw)
+            report.notSearched.push(search_name(values, if dir.is_empty() { name } else { "$dir/$name" }))
+        }
+        for entry in listing.entries {
             let relative = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
             if entry.kind == .File { search_file(mut report, values, root, relative); continue }
             if entry.kind != .Dir { continue }
             if entry.name == ".git" {
                 let config = "$relative/config"
-                if (try std.sys.Fs.lstat(fs_join(root, config))) is .Ok(info) {
-                    if info.kind == .File { search_file(mut report, values, root, config) }
-                }
+                // A linked config is not opened, but is reported as not searched.
+                if is_file(fs_join(root, config)) { search_file(mut report, values, root, config) }
             } else if entry.name == "node_modules" || entry.name == "target" {
                 report.skippedDirectories.push(search_name(values, relative))
             } else { pending.push(relative) }
@@ -174,9 +177,8 @@ priv fn walk_search(root: str, values: SearchValues) -> ScanReport needs { std.s
 priv fn scan_directory(mut e: Engine, root: str, now: Now) -> ScanReport
     needs { std.sys.Fs, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     if e.caller.agent.is_some() { fail denied("only the owner may search files for stored values") }
-    if (std.sys.Fs.lstat(root) catch { _ => fail bad_request("the path to search must be a directory") }).kind != .Dir {
-        fail bad_request("the path to search must be a directory")
-    }
+    // The owner may name a link to a directory. Links below it are not followed.
+    if !is_dir(root) { fail bad_request("the path to search must be a directory") }
     let s = require_store(mut e)?
     let values = search_values()
     defer clear_search(move values)

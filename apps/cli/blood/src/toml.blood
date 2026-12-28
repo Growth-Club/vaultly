@@ -156,7 +156,8 @@ test "TOML dotted keys, Unicode escapes, multiline literals, comments and type c
     assert field(config, "compatibility_date") == "2026-03-01"
     let build = config.get("build")?
     assert field(build, "command") == "npm run build" && field(build.get("environment")?, "A") == "test#literal"
-    for bad in ["a=1\na=2", "a={b=1}\na.c=2", "[a]\n[a]", "a='x", "a=0__1", "a=[,]", "a=-", "a=01"] {
+    for bad in ["a=1\na=2", "a={b=1}\na.c=2", "[a]\n[a]", "a='x", "a=0__1", "a=[,]", "a=-", "a=01",
+                "a=2026-03-01€€€", "a=2026-03-01T1€€", "a=2026-03-01T12:3€", "a=12:€€€€", "a=2026-0€-1111"] {
         assert (try parse_toml(bad)).is_err()
     }
 }

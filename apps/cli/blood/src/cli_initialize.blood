@@ -3,7 +3,9 @@ namespace vaultly
 priv fn reset_candidates(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     let paths: Vec<str> = []
     let unknown: Vec<str> = []
-    for item in std.sys.Fs.list(root)? {
+    let listing = std.sys.Fs.list_lossless(root)?
+    for raw in listing.invalid { unknown.push(std.text.from_utf8_lossy(raw)) }
+    for item in listing.entries {
         if has_name([".write.lock", ".queue.lock", "exports"], item.name) { continue }
         if store_owned(item.name) { paths.push(fs_join(root, item.name)) }
         else { unknown.push(item.name.clone()) }

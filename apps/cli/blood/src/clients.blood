@@ -157,7 +157,7 @@ priv fn save_client(client: McpClient, agent: Option<str>) -> Output
     let exists = std.sys.Fs.exists(file)?
     let error = "'$file' is not plain JSON (comments count too); refusing to overwrite it."
     let old = if exists {
-        std.sys.Fs.read_regular_bounded_nofollow(file, 16777216) catch { std.sys.IoError { .. } => return client_refusal(error, snippet) }
+        std.sys.Fs.read_regular_bounded(file, 16777216) catch { std.sys.IoError { .. } => return client_refusal(error, snippet) }
     } else { std.bytes.Bytes.new() }
     defer std.bytes.Bytes.zeroize(mut old)
     if !exists { old.push_str("{}") }
@@ -168,9 +168,11 @@ priv fn save_client(client: McpClient, agent: Option<str>) -> Output
     defer std.crypto.Secret.wipe(move merged)
     let text = private_pretty(merged.expose_bytes()) catch { Invalid {} => return client_refusal(error, snippet) }
     defer std.crypto.Secret.wipe(move text)
-    let parent = fs_parent(file) ?? "."
+    // Keep a link to a settings file, and change the file it leads to.
+    let target = if exists { std.sys.Fs.resolve(file)? } else { file.clone() }
+    let parent = fs_parent(target) ?? "."
     if !parent.is_empty() { private_dir(parent)? }
-    publish(file, text.expose_bytes(), !exists)?
+    publish(target, text.expose_bytes(), !exists)?
     print_out("✓ Updated $file\n  Restart ${client.title}. Unlock via `vaultly keychain store` to avoid a password prompt.")
 }
 

@@ -22,6 +22,9 @@ test "time zones, fractions, leap years and carry-forward expiry" {
     assert parse_instant("2100-02-29T00:00:00Z").is_none()
     assert parse_instant("2026-02-30T00:00:00Z").is_none()
     assert parse_instant("2030-01-01").is_none()
+    for bad in ["2030-01-01€€€€€", "2030-01-01T00:00:0€", "2030-01-01T00:00:00.1€", "2030-01-01T00:00:00€", "2030€-01-01T00:00:00Z"] {
+        assert parse_instant(bad).is_none()
+    }
     let data = Dates {
         updated: "2020-05-05T09:02:30.555Z", expires: .Some("2020-05-06T09:02:30.123Z"),
     }

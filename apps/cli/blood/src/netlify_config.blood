@@ -134,7 +134,9 @@ priv fn non_static(dir: str) -> Vec<str> needs { std.sys.Fs } {
                  ".netlify/deploy-config", ".netlify/blobs", ".netlify/v1", ".netlify/v2"] {
         let path = fs_join(dir, name)
         if !(std.sys.Fs.exists(path) ?? true) { continue }
-        if !std.sys.Fs.list(path)?.is_empty() catch { std.sys.IoError { .. } => true } { found.push(name.clone()) }
+        let listing: Option<std.os.DirListing> = try std.sys.Fs.list_lossless(path)
+        let empty = if listing is .Some(all) { all.entries.is_empty() && all.invalid.is_empty() } else { false }
+        if !empty { found.push(name.clone()) }
     }
     found
 }

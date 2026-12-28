@@ -23,7 +23,7 @@ priv fn cli_import_blob(mut e: Engine, cmd: Cli, path: str, target: str, now: No
     needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     if e.caller.agent.is_some() { fail denied("Owner required.") }
     let vault = if target.is_empty() { "imported" } else { target.clone() }
-    let raw = read_text(path)?
+    let raw = named_text(path)?
     if !wire.valid_unicode(raw) { fail fault("cli", "Not a valid encrypted export.") }
     let blob = std.json.decode<EncryptedExport>(raw) catch {
         std.json.Bad { at, .. } => fail parse_fault("Not a valid encrypted export", raw, at),
@@ -52,10 +52,12 @@ priv fn cli_import(mut e: Engine, cmd: Cli, now: Now) -> Output
     let path = arg(cmd, "file")
     let vault = arg(cmd, "vault")
     if has(cmd, "encrypted") { return cli_import_blob(mut e, cmd, path, vault, now)? }
-    if !std.sys.Fs.exists(path)? { return print_error("File not found: $path") }
-    let info = std.sys.Fs.lstat(path)?
-    if info.kind != .File { return print_error("Failed to read file: expected a regular file.") }
-    let input = std.sys.Fs.read_regular_bounded_nofollow(path, 1073741824)?
+    let info = follow(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return print_error("File not found: $path"),
+        other => fail other,
+    }
+    if info.kind == .Dir { return print_error("Failed to read file: Is a directory (os error 21)") }
+    let input = read_named(path)?
     defer std.bytes.Bytes.zeroize(mut input)
     let rows = import_rows()
     defer std.bytes.Bytes.zeroize(mut rows.data)

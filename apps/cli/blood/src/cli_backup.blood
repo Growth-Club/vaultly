@@ -17,7 +17,7 @@ priv fn cli_backup(mut e: Engine, cmd: Cli, now: Now) -> Output
         }
         return print_out("✓ Encrypted backup of $count vault(s) written to $file\n  checksum: $checksum")
     }
-    let backup = parse_backup(read_text(file)?)?
+    let backup = parse_backup(named_text(file)?)?
     let .Some(cfg) = backup.config else {
         return print_error("This backup has no key settings, so it only restores into the store it came from.")
     }
@@ -65,7 +65,7 @@ priv fn cli_restore(mut e: Engine, cmd: Cli) -> Output
     let fresh = !std.sys.Fs.exists(config_path(e.root))?
     let password = owner_secret(mut e, if fresh { "🔑 The backup's master password: " } else { "🔑 Master password: " })?
     defer std.crypto.Secret.wipe(move password)
-    let backup = parse_backup(read_text(file)?)?
+    let backup = parse_backup(named_text(file)?)?
     let replace = has(cmd, "replace")
     let yes = has(cmd, "yes")
     let plan = restore_preview(e.root, backup, replace)?

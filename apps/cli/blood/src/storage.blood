@@ -121,7 +121,7 @@ priv fn file_names(root: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } fails
     let dir = kind_dir(root, kind)
     let names: Vec<str> = []
     if !std.sys.Fs.exists(dir)? { return names }
-    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail file_error(dir) }
+    if !is_dir(dir) { fail file_error(dir) }
     for item in std.sys.Fs.list(dir)? {
         if !item.name.ends_with(".vault") || item.name.len() <= 6 { continue }
         let name = item.name[0..item.name.len() - 6].clone()

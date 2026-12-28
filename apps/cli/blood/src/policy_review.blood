@@ -105,7 +105,7 @@ priv fn cli_validate_policy(mut e: Engine, cmd: Cli, now: Now) -> Output
     if e.caller.agent.is_some() { fail denied("Owner required.") }
     let json = has(cmd, "json")
     if opt(cmd, "file") is .Some(path) {
-        let n = policy_document(read_text(path)?, path, now.time)?.entries.len()
+        let n = policy_document(named_text(path)?, path, now.time)?.entries.len()
         if json { return print_doc(jobject([("valid", jbool(true)), ("file", jstr(path)), ("agents", jnum(n))])) }
         return print_out("✓ $path is a valid policy file with $n entries.")
     }

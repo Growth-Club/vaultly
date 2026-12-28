@@ -6,6 +6,12 @@ priv fn commit_id(raw: str) -> Option<str> {
     .Some(std.text.ascii_lower_str(text))
 }
 
+// Git's own files may be links, as in a checkout made by the `repo` tool.
+priv fn git_text(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path, 16777216) catch { std.sys.IoError { .. } => return "" }
+    data.into_str() ?? ""
+}
+
 // Read Git's metadata directly. Never run repository helpers, hooks, or
 // external commands to discover the revision attached to an approval.
 priv fn repository_revision(directory: str) -> Option<str> needs { std.sys.Fs } {
@@ -13,11 +19,10 @@ priv fn repository_revision(directory: str) -> Option<str> needs { std.sys.Fs } 
     let git = ""
     for i in 0..16 {
         let dot = fs_join(dir, ".git")
-        if std.sys.Fs.exists(dot) ?? false {
-            let meta = std.sys.Fs.lstat(dot) catch { std.sys.IoError { .. } => return .None }
-            if meta.kind == .Dir { git = dot.clone() }
+        if (try follow(dot)).is_ok() {
+            if is_dir(dot) { git = dot.clone() }
             else {
-                let pointer = (read_text(dot, 16777216) ?? "").trim()
+                let pointer = git_text(dot).trim()
                 if !pointer.starts_with("gitdir:") { return .None }
                 git = fs_join(dir, pointer[7..].trim())
             }
@@ -28,20 +33,20 @@ priv fn repository_revision(directory: str) -> Option<str> needs { std.sys.Fs } 
         dir = parent
     }
     if git.is_empty() { return .None }
-    let head = (read_text(fs_join(git, "HEAD"), 16777216) ?? "").trim()
+    let head = git_text(fs_join(git, "HEAD")).trim()
     if !head.starts_with("ref:") { return commit_id(head) }
     let name = head[4..].trim()
     if !name.starts_with("refs/") { return .None }
     for part in std.text.split(name, "/") {
         if part == "" || part == "." || part == ".." { return .None }
     }
-    let pointer = read_text(fs_join(git, "commondir"), 16777216) ?? ""
+    let pointer = git_text(fs_join(git, "commondir"))
     let common = fs_join(git, pointer.trim())
     for root in [git.clone(), common.clone()] {
-        let raw = read_text(fs_join(root, name), 16777216) ?? ""
+        let raw = git_text(fs_join(root, name))
         if commit_id(raw) is .Some(id) { return .Some(id) }
     }
-    let packed = read_text(fs_join(common, "packed-refs"), 16777216) ?? ""
+    let packed = git_text(fs_join(common, "packed-refs"))
     for line in std.text.lines(packed) {
         let ref = std.text.split_once(line, " ") catch { std.NotFound {} => continue }
         if ref.after.trim() == name {

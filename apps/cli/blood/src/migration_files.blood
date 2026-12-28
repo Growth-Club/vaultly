@@ -54,8 +54,12 @@ priv struct MigrationListing {
 priv fn walk_migrations(root: str, dir: str, prefix: str, depth: u64, pattern: str, mut out: MigrationListing)
     needs { std.sys.Fs } fails { Fault } {
     if depth > 8 { fail denied("migrations directory '$root' is nested too deeply") }
-    let entries = std.sys.Fs.list(dir) catch { _ => fail denied("cannot list local migrations '$dir': I/O error") }
-    for entry in entries {
+    let listing = std.sys.Fs.list_lossless(dir) catch { _ => fail denied("cannot list local migrations '$dir': I/O error") }
+    for raw in listing.invalid {
+        let name = escaped_file(std.text.from_utf8_lossy(raw))
+        fail denied("local migrations '$dir' have a file name that is not valid UTF-8: '$name'. Rename it")
+    }
+    for entry in listing.entries {
         let rel = "$prefix${entry.name}"
         if entry.kind == .Dir {
             walk_migrations(root, fs_join(dir, entry.name), "$rel/", depth + 1, pattern, mut out)?
