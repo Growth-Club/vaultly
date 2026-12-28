@@ -12,23 +12,38 @@ priv fn asset_compression(name: str, data: [u8]) -> str {
     ""
 }
 
-priv fn unpack_asset(kind: str, data: [u8], limit: u64, mut out: std.bytes.Bytes) -> str needs { Desktop } {
+// One attempt with a fixed amount of room. None means that more is needed.
+// Vec's own growth would leave unwiped copies, so the caller starts over.
+priv fn expand(kind: str, data: [u8], cap: u64, mut out: Vec<u8>) -> Option<bool> needs { Desktop } {
+    if kind != "br" {
+        let _ = std.compress.gzip.decompress_into(data, cap, mut out) catch {
+            std.compress.gzip.Error.OutputTooLarge => return .None
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => return .Some(false)
+        }
+        return .Some(true)
+    }
+    for _ in 0..cap { out.push(0) }
+    let n = Desktop.unbrotli(data, mut out.items.slice_mut(0, cap))
+    if n == -2 { return .None }
+    if n < 0 { return .Some(false) }
+    out.truncate(n.to_u64())
+    .Some(true)
+}
+
+priv fn unpack_asset(kind: str, data: [u8], limit: u64, mut out: Vec<u8>) -> str needs { Desktop } {
     let cap: u64 = 65536
-    let br: i32 = if kind == "br" { 1 } else { 0 }
     loop {
         if cap > limit + 1 { cap = limit + 1 }
-        out.resize(cap, 0)
-        let n = Desktop.unpack(br, data, mut out.slice_mut(0, cap))
-        if n == -2 {
-            if cap > limit { return TOO_LARGE }
-            std.bytes.Bytes.zeroize(mut out)
-            cap *= 2
-            continue
+        out = Vec.with_capacity<u8>(cap)
+        let done = expand(kind, data, cap, mut out)
+        if done is .Some(readable) {
+            if !readable { return UNREADABLE_ASSET }
+            if out.len() > limit { return TOO_LARGE }
+            return ""
         }
-        if n < 0 { return UNREADABLE_ASSET }
-        if n.to_u64() > limit { return TOO_LARGE }
-        out.truncate(n.to_u64())
-        return ""
+        std.crypto.Wipe.wipe_in_place(mut out)
+        if cap > limit { return TOO_LARGE }
+        cap *= 2
     }
 }
 
@@ -36,8 +51,8 @@ priv fn scan_asset(set: PatternSet, name: str, data: [u8], limit: u64 = MAX_EXPA
     if artifact_contains(set, data) { return VALUE_FOUND }
     let kind = asset_compression(name, data)
     if kind.is_empty() { return "" }
-    let out = std.bytes.Bytes.new()
-    defer std.bytes.Bytes.zeroize(mut out)
+    let out = Vec.new<u8>()
+    defer std.crypto.Wipe.wipe_in_place(mut out)
     let problem = unpack_asset(kind, data, limit, mut out)
     if problem == UNREADABLE_ASSET && kind == "magic" { return "" }
     if !problem.is_empty() { return problem }

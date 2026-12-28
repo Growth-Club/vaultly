@@ -2,7 +2,7 @@ namespace vaultly
 
 priv fn under_dir(path: str, root: str) -> bool needs { Desktop } {
     if path == root { return true }
-    if Desktop.host() == 3 {
+    if std.os.target() is .Windows {
         let child = std.text.ascii_lower_str(path.replace("/", "\\"))
         let parent = std.text.ascii_lower_str(root.replace("/", "\\"))
         if child == parent { return true }

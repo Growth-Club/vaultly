@@ -122,7 +122,7 @@ priv fn cli_expire(mut e: Engine, cmd: Cli, now: Now) -> Output
 }
 
 priv fn auto_state(root: str) -> str needs { VaultFiles, std.sys.Env, Desktop } {
-    if Desktop.host() != 1 && Desktop.host() != 3 { return "enabled" }
+    if !(std.os.target() is .Linux) && !(std.os.target() is .Windows) { return "enabled" }
     let scope = keychain_scope(root) ?? ""
     if !scope.is_empty() {
         if marker_matches(root, scope) { return "enabled (owner opted in; same-user processes can read the keyring item)" }

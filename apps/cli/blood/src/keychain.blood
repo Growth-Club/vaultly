@@ -13,8 +13,8 @@ priv fn keychain_inert() -> bool needs { std.sys.Env } {
 }
 
 priv fn keychain_name() -> str needs { Desktop } {
-    match Desktop.host() {
-        1 => "Linux Secret Service", 2 => "macOS Keychain", 3 => "Windows Credential Manager", _ => "OS credential store",
+    match std.os.target() {
+        .Linux => "Linux Secret Service", .MacOs => "macOS Keychain", .Windows => "Windows Credential Manager", .Wasm => "OS credential store",
     }
 }
 
@@ -22,11 +22,11 @@ priv fn unlock_hint() -> str needs { std.sys.Env, Desktop } {
     if keychain_inert() {
         return "This custom vault store has OS auto-unlock disabled. The owner can configure its credential store with VAULTLY_ALLOW_KEYCHAIN=1, or supply VAULTLY_MASTER_PASSWORD only to Vaultly."
     }
-    match Desktop.host() {
-        1 => "Linux Secret Service auto-unlock is an explicit owner opt-in: run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in the desktop session and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
-        2 => "Configure macOS Keychain with `vaultly keychain store` as the owner, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
-        3 => "Unlocking from Windows Credential Manager is an explicit owner opt-in: run `vaultly keychain store` at a console with VAULTLY_HUMAN_MODE=1 set and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
-        _ => "Supply VAULTLY_MASTER_PASSWORD only to the Vaultly process; no OS credential-store backend is available on this platform.",
+    match std.os.target() {
+        .Linux => "Linux Secret Service auto-unlock is an explicit owner opt-in: run `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in the desktop session and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        .MacOs => "Configure macOS Keychain with `vaultly keychain store` as the owner, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        .Windows => "Unlocking from Windows Credential Manager is an explicit owner opt-in: run `vaultly keychain store` at a console with VAULTLY_HUMAN_MODE=1 set and confirm the same-user readability warning, or supply VAULTLY_MASTER_PASSWORD only to Vaultly.",
+        .Wasm => "Supply VAULTLY_MASTER_PASSWORD only to the Vaultly process; no OS credential-store backend is available on this platform.",
     }
 }
 
@@ -62,8 +62,8 @@ priv fn marker_matches(root: str, scope: str) -> bool needs { VaultFiles } {
 }
 
 priv fn auto_allowed(root: str, scope: str) -> bool needs { VaultFiles, Desktop } {
-    if Desktop.host() == 2 { return true }
-    if Desktop.host() != 1 && Desktop.host() != 3 { return false }
+    if std.os.target() is .MacOs { return true }
+    if !(std.os.target() is .Linux) && !(std.os.target() is .Windows) { return false }
     marker_matches(root, scope)
 }
 
@@ -108,7 +108,7 @@ priv fn keychain_write(scope: str, slot: KeySlot, value: [u8])
     if rc != 1 { fail keychain_error(rc) }
     let check = keychain_read(scope, slot, false)?
     defer std.crypto.Secret.wipe(move check)
-    if Crypto.equal(value, check.expose_bytes()) != 1 { fail keychain_error(-5) }
+    if !std.crypto.ct_eq(value, check.expose_bytes()) { fail keychain_error(-5) }
 }
 
 priv fn password_matches(config: StoreConfig, value: [u8]) -> bool needs { Crypto } {
@@ -123,7 +123,7 @@ priv fn auto_password(root: str) -> std.crypto.Secret<Vec<u8>>
     if !auto_allowed(root, scope) { fail keychain_error(-2) }
     let scoped = keychain_read(scope, .Master, false) catch {
         Fault { code, message } => {
-            if code != "keychain_absent" || Desktop.host() != 2 || !default_store(root) {
+            if code != "keychain_absent" || !(std.os.target() is .MacOs) || !default_store(root) {
                 fail Fault { code, message }
             }
             // Migrate only a verified legacy macOS item in the default store.

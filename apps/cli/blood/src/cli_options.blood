@@ -81,12 +81,10 @@ priv fn opt_num(cmd: Cli, key: str) -> Option<u64> {
     .None
 }
 
-priv fn cli_data(data: str) -> str needs { Desktop } fails { Fault } {
+priv fn cli_data(data: str) -> str fails { Fault } {
     let fail_data = fault("cli", "Cannot load the built-in CLI resources.")
     let raw = std.enc.base64_decode_vec(data, .Standard) catch { _ => fail fail_data }
-    let text = std.bytes.Bytes.new()
-    if !unpack_asset("gzip", raw.view_of(), 2097152, mut text).is_empty() { fail fail_data }
-    text.to_str() catch { _ => fail fail_data }
+    std.text.from_utf8(std.compress.gzip.decompress(raw, 2097152) catch { _ => fail fail_data.clone() }) catch { _ => fail fail_data }
 }
 
 // Clap derives its usage prefix from the executable filename. Change only

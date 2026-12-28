@@ -35,7 +35,7 @@ test "resuming a Platform send preserves the private legacy field and rejects st
         defer std.crypto.Secret.wipe(move data)
         let saved = arg_secret(data.expose_bytes(), "token")?
         defer std.crypto.Secret.wipe(move saved)
-        assert Crypto.equal(saved.expose_bytes(), token.expose_bytes()) == 1
+        assert std.crypto.ct_eq(saved.expose_bytes(), token.expose_bytes())
         assert read_platform(root)?.lastSent == .Some("op_0123456789abcdef")
     }
 }

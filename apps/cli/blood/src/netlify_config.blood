@@ -57,7 +57,7 @@ priv fn site_environment(build: std.json.Value, prod: std.json.Value) -> Vec<(st
         if table is .Null { continue }
         if !table.is_object() { fail bad_request("build.environment in netlify.toml is not a table") }
         for key in keys_of(table) {
-            if !identifier(key) || sensitive_name(key, Desktop.host() == 3) {
+            if !identifier(key) || sensitive_name(key, std.os.target() is .Windows) {
                 fail bad_request("netlify.toml sets the variable ${printable(key)}, which can change what programs run. Set it in the build script")
             }
             let value = table.get(key) ?? .Null

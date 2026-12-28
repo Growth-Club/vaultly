@@ -58,7 +58,7 @@ priv fn child_variable(mut env: std.bytes.Bytes, name: str, raw: [u8]) fails { F
 }
 
 priv fn script_shell() -> str needs { Desktop } {
-    if Desktop.host() != 3 { return "/bin/sh" }
+    if !(std.os.target() is .Windows) { return "/bin/sh" }
     fs_join(system_path(4, "") ?? "C:\\Windows\\System32", "cmd.exe")
 }
 
@@ -69,7 +69,7 @@ priv fn base_environment(mut env: std.bytes.Bytes, remote: Providers, program: s
     for path in dirs { if path.contains(separator) { unsafe = true } }
     let path = if unsafe { "/usr/bin:/bin" } else { std.text.join(dirs, separator) }
     child_variable(mut env, "PATH", path)?
-    if Desktop.host() != 3 { return }
+    if !(std.os.target() is .Windows) { return }
     child_variable(mut env, "OS", "Windows_NT")?
     child_variable(mut env, "PATHEXT", ".COM;.EXE;.BAT;.CMD")?
     child_variable(mut env, "NoDefaultCurrentDirectoryInExePath", "1")?
@@ -110,7 +110,7 @@ priv fn launch(remote: Providers, chain: Vec<Program>, args: Vec<str>, variables
     }
     let words = std.bytes.Bytes.new()
     defer std.bytes.Bytes.zeroize(mut words)
-    if Desktop.host() == 3 && chain.len() > 1 {
+    if std.os.target() is .Windows && chain.len() > 1 {
         push_argument(mut words, program.name, chain[1].path)?
     }
     push_argument(mut words, program.name, program.path)?

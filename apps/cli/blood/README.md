@@ -57,9 +57,9 @@ four-tool synthetic snapshot. It is excluded from release archives.
 
 Blood implements the operations, authorization decisions, serialization,
 redaction and output. The [FFI declarations](package.blood) identify the C
-adapters. OpenSSL preserves the existing authenticated file format and
-passkey verification. Other adapters handle operating-system facilities,
-HTTP transport, YAML parsing and decompression. The portable build uses
+adapters. [crypto.blood](src/crypto.blood) calls OpenSSL directly for the existing
+authenticated file format and passkey verification. The C adapters handle
+operating-system facilities, HTTP transport, YAML parsing and Brotli. The portable build uses
 [locked native sources](native.lock.json) and the target's system libraries.
 Linux loads Secret Service only when needed.
 

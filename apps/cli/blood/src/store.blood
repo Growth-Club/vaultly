@@ -9,10 +9,9 @@ priv fn check_verifier(key: [u8], verifier: std.json.Cursor)
     let ciphertext = verifier.field("ciphertext")?.as_str()?
     if iv.len() != 32 || tag.len() != 32 || ciphertext.len() != 20 { fail Invalid {} }
     let wire = unhex("$iv$ciphertext$tag")?
-    let plain: [u8; 10] = [0; 10]
-    defer std.mem.volatile_zero(mut plain)
-    if Crypto.open(key, "vaultly/v4/verifier", wire, mut plain) != 1 ||
-       !std.bytes.eq(plain, "vaultly-ok") { fail Invalid {} }
+    let plain = open_bytes(key, "vaultly/v4/verifier", wire)?
+    defer std.crypto.Secret.wipe(move plain)
+    if !std.bytes.eq(plain.expose_bytes(), "vaultly-ok") { fail Invalid {} }
 }
 
 priv fn read_records(entries: std.json.Cursor) -> Vec<Record> fails { std.json.Bad } {

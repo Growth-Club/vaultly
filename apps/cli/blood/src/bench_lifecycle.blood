@@ -7,7 +7,7 @@ priv fn bench_equal(mut e: Engine, vault: str, key: str, expected: [u8], now: No
     defer clear_material(move data)
     let value = credential(data, key)?
     defer std.crypto.Secret.wipe(move value)
-    expected.len > 0 && Crypto.equal(value.expose_bytes(), expected) == 1
+    expected.len > 0 && std.crypto.ct_eq(value.expose_bytes(), expected)
 }
 
 priv fn bench_upgrade(mut s: Scenario, root: str, now: Now)

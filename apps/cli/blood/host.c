@@ -57,18 +57,6 @@ int vaultly_optimized(void) {
 #endif
 }
 
-int vaultly_host(void) {
-#if defined(__linux__)
-    return 1;
-#elif defined(__APPLE__)
-    return 2;
-#elif defined(_WIN32)
-    return 3;
-#else
-    return 0;
-#endif
-}
-
 int vaultly_protect(void) {
 #ifdef _WIN32
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);

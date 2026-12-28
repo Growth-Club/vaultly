@@ -55,7 +55,7 @@ priv fn cli_initialize(mut e: Engine, cmd: Cli, supplied: [u8]) -> Output
     } else {
         let second = owner_secret(mut e, "Confirm master password: ")?
         defer std.crypto.Secret.wipe(move second)
-        if Crypto.equal(password.expose_bytes(), second.expose_bytes()) != 1 { return print_error("Passwords don't match.") }
+        if !std.crypto.ct_eq(password.expose_bytes(), second.expose_bytes()) { return print_error("Passwords don't match.") }
     }
     let _ = idle_setting()?
     if reset is .Some(raw) { reset_confirmed(root, raw)? }

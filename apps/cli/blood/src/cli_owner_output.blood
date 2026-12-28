@@ -35,7 +35,7 @@ priv fn cli_save_export(file: str, bytes: [u8], force: bool) -> str
         std.sys.IoError { kind: .Exists, .. } => fail fault("cli", "'$file' already exists. Choose a new path, or pass --force to replace it."),
         _ => fail fault("cli", "Failed to write '$file'."),
     }
-    if Desktop.host() == 3 { "only you have access" } else { "mode 0600" }
+    if std.os.target() is .Windows { "only you have access" } else { "mode 0600" }
 }
 
 priv fn cli_owner_output(mut e: Engine, cmd: Cli) -> Output

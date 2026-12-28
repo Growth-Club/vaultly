@@ -38,7 +38,7 @@ priv fn cli_schedule(cmd: Cli) -> Output needs { Desktop } fails { Fault } {
 }
 
 priv fn auto_unlock_description(root: str, scope: str) -> str needs { VaultFiles, Desktop } {
-    if Desktop.host() == 2 { return "enabled" }
+    if std.os.target() is .MacOs { return "enabled" }
     if marker_matches(root, scope) { return "enabled (owner opted in; same-user processes can read the keyring item)" }
     "disabled (owner opt-in required: VAULTLY_HUMAN_MODE=1 vaultly keychain store)"
 }

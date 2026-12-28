@@ -9,8 +9,8 @@ priv struct McpClient {
 }
 
 priv fn config_directory(home: str) -> str needs { Desktop, std.sys.Env } {
-    if Desktop.host() == 2 { return fs_join(home, "Library/Application Support") }
-    if Desktop.host() == 3 { return system_path(6, "") ?? fs_join(home, "AppData/Roaming") }
+    if std.os.target() is .MacOs { return fs_join(home, "Library/Application Support") }
+    if std.os.target() is .Windows { return system_path(6, "") ?? fs_join(home, "AppData/Roaming") }
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if fs_absolute(xdg) { return xdg }
     fs_join(home, ".config")
@@ -33,7 +33,7 @@ priv fn mcp_client(name: str, path: Option<str>) -> McpClient needs { std.sys.En
             McpClient { title: "VS Code", file: fs_join(base, "mcp-config.json"), format: "copilot" }
         },
         "zed" => {
-            let file = if Desktop.host() == 3 { fs_join(cfg, "Zed/settings.json") } else { fs_join(home, ".config/zed/settings.json") }
+            let file = if std.os.target() is .Windows { fs_join(cfg, "Zed/settings.json") } else { fs_join(home, ".config/zed/settings.json") }
             McpClient { title: "Zed", file, servers: ["context_servers"] }
         },
         _ => fail usage_error("unknown client '$name'"),

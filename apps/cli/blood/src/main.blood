@@ -116,8 +116,8 @@ priv fn completion_path(shell: str) -> Option<str> needs { std.sys.Env, Desktop 
     let root = std.sys.Env.var("VAULTLY_COMPLETIONS_DIR")
     if root.is_none() {
         let .Some(home) = std.sys.home_dir() else { return .None }
-        if Desktop.host() == 3 { root = std.sys.Env.var("APPDATA") }
-        else if Desktop.host() == 2 { root = .Some(fs_join(home, "Library/Application Support")) }
+        if std.os.target() is .Windows { root = std.sys.Env.var("APPDATA") }
+        else if std.os.target() is .MacOs { root = .Some(fs_join(home, "Library/Application Support")) }
         else {
             let env = std.sys.Env.var("XDG_DATA_HOME") ?? ""
             root = .Some(if fs_absolute(env) { env } else { fs_join(home, ".local/share") })

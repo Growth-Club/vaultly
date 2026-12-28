@@ -39,9 +39,7 @@ priv fn kind_name(kind: Kind) -> str {
 }
 
 priv fn seal_mac(key: [u8], domain: str, bytes: [u8]) -> str needs { Crypto } fails { Invalid } {
-    let tag: [u8; 32] = [0; 32]
-    if Crypto.mac(key, domain, bytes, mut tag) != 1 { fail Invalid {} }
-    hex(tag)
+    hex(purpose_mac(key, domain, bytes)?)
 }
 
 priv fn owner_mac(key: [u8], purpose: str, bytes: [u8]) -> str needs { Crypto } fails { Invalid } {
@@ -52,12 +50,12 @@ priv fn valid_owner_mac(key: [u8], purpose: str, bytes: [u8], mac: str) -> bool 
     let expected = owner_mac(key, purpose, bytes) catch { Invalid {} => return false }
     let text = mac.trim()
     if text.len() != 64 { return false }
-    Crypto.equal(expected, std.text.ascii_lower_str(text)) == 1
+    std.crypto.ct_eq(expected, std.text.ascii_lower_str(text))
 }
 
 priv fn verify_set(key: [u8], minutes: Option<u64>, entries: Vec<Record>, mac: str)
     needs { Crypto } fails { Invalid } {
     if mac.len() != 64 { fail Invalid {} }
     let body = seal_body(minutes, entries)?
-    if Crypto.equal(seal_mac(key, SET_LABEL, body)?, mac) != 1 { fail Invalid {} }
+    if !std.crypto.ct_eq(seal_mac(key, SET_LABEL, body)?, mac) { fail Invalid {} }
 }

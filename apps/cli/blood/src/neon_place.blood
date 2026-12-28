@@ -83,7 +83,7 @@ priv fn same_password(places: Vec<Place>, m: Material, password: [u8]) -> bool n
         let v = credential(m, p.key)?
         defer std.crypto.Secret.wipe(move v)
         let old = v.expose_bytes()[p.old.start..p.old.end]
-        if Crypto.equal(old, password) == 1 || Crypto.equal(old, encoded.view_of()) == 1 { return true }
+        if std.crypto.ct_eq(old, password) || std.crypto.ct_eq(old, encoded.view_of()) { return true }
     }
     false
 }

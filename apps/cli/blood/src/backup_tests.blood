@@ -56,7 +56,7 @@ test "a cross-key restore authenticates the full input, preserves metadata and r
         defer std.crypto.Secret.wipe(move one)
         let two = read_entries(reopened, .Vault, "src", kb.expose_bytes())?
         defer std.crypto.Secret.wipe(move two)
-        assert Crypto.equal(one.expose_bytes(), two.expose_bytes()) == 1
+        assert std.crypto.ct_eq(one.expose_bytes(), two.expose_bytes())
         assert read_text(kind_path(from_dir, .Vault, "src")?)? != read_text(kind_path(dest, .Vault, "src")?)?
     }
 }

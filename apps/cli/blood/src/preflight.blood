@@ -9,7 +9,7 @@ priv fn beneath(path: str, root: str) -> Option<str> needs { Desktop } {
     if !under_dir(path, root) { return .None }
     if path.len() == root.len() { return .Some("") }
     let rest = path[root.len()..].clone()
-    if Desktop.host() == 3 { rest = rest.replace("\\", "/") }
+    if std.os.target() is .Windows { rest = rest.replace("\\", "/") }
     let names: Vec<str> = []
     for name in std.text.split(rest, "/") {
         if name == ".." { return .None }

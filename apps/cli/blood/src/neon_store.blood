@@ -33,7 +33,7 @@ priv fn has_history(s: Store, key: [u8], vault: str, name: str, old: [u8]) -> bo
     defer std.crypto.Secret.wipe(move value)
     let expected = entry_bytes(vault, old)?
     defer std.crypto.Secret.wipe(move expected)
-    Crypto.equal(value.expose_bytes(), expected.expose_bytes()) == 1
+    std.crypto.ct_eq(value.expose_bytes(), expected.expose_bytes())
 }
 
 // Publish every replacement in the same authenticated vault generation.

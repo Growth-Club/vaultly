@@ -6,7 +6,7 @@ priv fn seconds_text(at: std.time.Timestamp) -> str {
 }
 
 priv fn same_user_warning() -> str needs { Desktop } {
-    if Desktop.host() == 1 {
+    if std.os.target() is .Linux {
         return "Linux Secret Service has no per-application access control. While your login keyring is unlocked, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user or in a sandbox without access to your session bus."
     }
     "Windows Credential Manager has no per-application access control. While you are signed in, ANY process running as your user (including build and deploy scripts, and commands an agent starts) can read this master password and decrypt every vault offline. Enable this only where agents and untrusted build code run as a different user."
@@ -19,7 +19,7 @@ priv fn keychain_available(root: str) -> bool needs { std.sys.Fs, std.sys.Env, D
 
 priv fn confirm_automatic(mut e: Engine) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
-    if Desktop.host() != 2 { std.sys.Stdio.eprintln("⚠ ${same_user_warning()}") }
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("⚠ ${same_user_warning()}") }
     owner_confirm(mut e, "Store the master password in ${keychain_name()}, so that agents can unlock without it?")?
 }
 
@@ -28,7 +28,7 @@ priv fn store_automatic(root: str, password: [u8], now: std.time.Timestamp)
     let scope = keychain_scope(root)?
     if !password_matches(load_config(root)?, password) { fail wrong_password() }
     keychain_write(scope, .Master, password)?
-    if Desktop.host() == 2 { return }
+    if std.os.target() is .MacOs { return }
     let marker = jobject([("backend", jstr(keychain_name())), ("store", jstr(scope)),
                           ("acknowledged", jstr(seconds_text(now))), ("warning", jstr(same_user_warning()))])
     publish(fs_join(root, "keychain-auto-unlock.json"), format_doc(marker), false) catch {
@@ -40,12 +40,12 @@ priv fn remove_keychain_item(root: str, slot: KeySlot) -> i64
     needs { std.sys.Fs, std.sys.Env, Desktop } {
     let scope = keychain_scope(root) catch { Fault { .. } => return -2 }
     let failed = false
-    if slot == .Master && Desktop.host() != 2 {
+    if slot == .Master && !(std.os.target() is .MacOs) {
         let marker = fs_join(root, "keychain-auto-unlock.json")
         if std.sys.Fs.exists(marker) ?? true { remove_durable(marker) catch { std.sys.IoError { .. } => failed = true } }
     }
     let result = keychain_action(scope, slot, 4, false, "")
-    if slot == .HumanApproval || (slot == .Master && Desktop.host() == 2 && default_store(root)) {
+    if slot == .HumanApproval || (slot == .Master && std.os.target() is .MacOs && default_store(root)) {
         let legacy = keychain_action(scope, slot, 4, true, "")
         if legacy == 1 && result == -1 { result = 1 }
         if legacy < -1 { return legacy }
@@ -71,7 +71,7 @@ priv fn cli_keychain(mut e: Engine, cmd: Cli) -> Output
     defer std.crypto.Secret.wipe(move password)
     let now = clock_now()
     unlock_session(mut e, password.expose_bytes(), now.time, now.tick)?
-    if Desktop.host() != 2 && !confirm_automatic(mut e)? { return print_error("Cancelled; nothing was stored.") }
+    if !(std.os.target() is .MacOs) && !confirm_automatic(mut e)? { return print_error("Cancelled; nothing was stored.") }
     store_automatic(e.root, password.expose_bytes(), std.sys.Clock.wall())?
     print_out("✓ Master password stored in $name.\n  MCP server will auto-unlock without password prompt.")
 }

@@ -20,10 +20,10 @@ priv fn trusted_program(path: str) -> bool needs { Desktop } {
     Desktop.system_path(2, path, mut scratch) == 1
 }
 
-priv fn path_separator() -> str needs { Desktop } { if Desktop.host() == 3 { ";" } else { ":" } }
+priv fn path_separator() -> str needs { Desktop } { if std.os.target() is .Windows { ";" } else { ":" } }
 
 priv fn trust_rule() -> str needs { Desktop } {
-    if Desktop.host() == 3 {
+    if std.os.target() is .Windows {
         return "must be an .exe, or a script with a #! line, that only you, the system and administrators can change, in a directory for which the same is true; .cmd and .bat files are not run"
     }
     "must be a regular executable owned by root or you, not group/world-writable"
@@ -43,12 +43,12 @@ priv fn program_dirs(remote: Providers) -> Vec<str> needs { Desktop } {
     if remote.loopback_port.is_some() {
         let .Some(path) = remote.programs else { return dirs }
         dirs.push(path.clone())
-        if Desktop.host() == 3 {
+        if std.os.target() is .Windows {
             if system_path(3, "") is .Some(files) { dirs.push(fs_join(files, "Git\\usr\\bin")) }
         } else { dirs.push("/usr/bin"); dirs.push("/bin") }
         return dirs
     }
-    if Desktop.host() == 3 {
+    if std.os.target() is .Windows {
         if system_path(3, "") is .Some(files) {
             for path in ["nodejs", "GitHub CLI", "Git\\cmd"] { dirs.push(fs_join(files, path)) }
         }
@@ -56,7 +56,7 @@ priv fn program_dirs(remote: Providers) -> Vec<str> needs { Desktop } {
     } else {
         dirs.push("/usr/local/sbin")
         dirs.push("/usr/local/bin")
-        if Desktop.host() == 2 { dirs.push("/opt/homebrew/bin") }
+        if std.os.target() is .MacOs { dirs.push("/opt/homebrew/bin") }
         for path in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] { dirs.push(path.clone()) }
     }
     for path in remote.extra_dirs { if fs_absolute(path) { dirs.push(path.clone()) } }
@@ -71,7 +71,7 @@ priv fn child_dirs(remote: Providers, path: str) -> Vec<str> needs { Desktop } {
 
 priv fn program_candidates(dir: str, name: str) -> Vec<str> needs { Desktop } {
     let result: Vec<str> = []
-    if Desktop.host() == 3 {
+    if std.os.target() is .Windows {
         result.push(fs_join(dir, "$name.exe"))
         if name == "npm" || name == "npx" { result.push(fs_join(dir, "node_modules\\npm\\bin\\${name}-cli.js")) }
     }
@@ -133,7 +133,7 @@ priv fn program_chain(remote: Providers, command: str) -> Vec<Program>
     let .Some(pair) = shebang(bytes.view_of()) else { return chain }
     let (program, env) = pair
     let name = if env { program.clone() } else { fs_name(program) ?? "interpreter" }
-    if !env && Desktop.host() != 3 {
+    if !env && !(std.os.target() is .Windows) {
         if !trusted_program(program) {
             fail spawn_error(name, "interpreter $program is not trusted (${trust_rule()})")
         }

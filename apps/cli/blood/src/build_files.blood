@@ -24,7 +24,7 @@ priv struct Upload {
 priv fn output_dir(t: Target) -> str needs { Desktop, std.sys.Fs } fails { Fault } {
     let dir = canonical_path(t.project_dir)?
     if !relative_output(std.path.host_flavor(), t.output_dir) { fail denied("deployment target output_dir must stay inside project_dir") }
-    let output = if Desktop.host() == 3 { t.output_dir.replace("\\", "/") } else { t.output_dir.clone() }
+    let output = if std.os.target() is .Windows { t.output_dir.replace("\\", "/") } else { t.output_dir.clone() }
     for part in std.text.split(output, "/") {
         if part == "." || part.is_empty() { continue }
         if part == ".." { fail denied("deployment target output_dir must stay inside project_dir") }

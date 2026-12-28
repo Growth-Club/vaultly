@@ -206,7 +206,7 @@ priv fn verify_audit(root: str, key: [u8]) -> Vec<Violation>
             if !found { violations.push(Violation {
                 index: ANCHOR_INDEX, reason: "audit anchor: the anchored head entry is missing (log truncated, deleted or rewritten)"
             }) }
-            if key.len() > 0 && Crypto.equal(field(obj, "mac"), audit_mac(key, head)?) != 1 {
+            if key.len() > 0 && !std.crypto.ct_eq(field(obj, "mac"), audit_mac(key, head)?) {
                 violations.push(Violation {
                     index: ANCHOR_INDEX, reason: "audit anchor: MAC does not verify (anchor forged or written under another key)"
                 })

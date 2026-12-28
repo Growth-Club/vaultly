@@ -2,18 +2,6 @@
 // handles an individual file. A store must also authenticate the vault set.
 namespace vaultly
 
-// The adapter requires a threaded OpenSSL build. Every call owns its
-// contexts and writes to caller-provided buffers, including HMAC output.
-priv shareable extern service Crypto {
-    fn passkey_valid(point: [u8]) -> i32 = "vaultly_passkey_valid"
-    fn verify_passkey(point: [u8], data: [u8], signature: [u8]) -> i32 = "vaultly_verify_passkey"
-    fn mac(key: [u8], purpose: [u8], body: [u8], mut tag: [u8]) -> i32 = "vaultly_mac"
-    fn equal(a: [u8], b: [u8]) -> i32 = "vaultly_equal"
-    fn derive(password: [u8], salt: [u8], rounds: u32, mut key: [u8]) -> i32 = "vaultly_derive"
-    fn seal(key: [u8], aad: [u8], plain: [u8], mut wire: [u8]) -> i32 = "vaultly_seal"
-    fn open(key: [u8], aad: [u8], wire: [u8], mut plain: [u8]) -> i32 = "vaultly_open"
-}
-
 @derive(Copy)
 priv struct Invalid {}
 
@@ -54,7 +42,7 @@ priv fn derive_key(password: [u8], salt: str, algorithm: str, rounds: u32)
     }
     let bytes = unhex(salt)?
     let key: [u8; 32] = [0; 32]
-    if Crypto.derive(password, bytes, rounds, mut key) != 1 { fail Invalid {} }
+    if !derive_bytes(password, bytes, rounds, mut key) { fail Invalid {} }
     std.crypto.Secret.from_mut(mut key)
 }
 
@@ -95,10 +83,8 @@ priv fn encrypt_file(key: [u8], kind: Kind, name: str, label: Option<str>,
     let file = VaultFile { version: 4, iv: "", authTag: "", data: "", updatedAt: updated.clone(),
                            label: label.clone(), generation: .Some(generation) }
     let context = aad(file, kind, name, 4)?
-    if plain.len > 2147483647 { fail Invalid {} }
-    let n = plain.len + 32
-    let wire = Vec.filled<u8>(n, 0)
-    if Crypto.seal(key, context, plain, mut wire.items.slice_mut(0, n)) != 1 { fail Invalid {} }
+    let wire = seal_bytes(key, context, plain)?
+    let n = wire.len()
     file.iv = hex(wire.view_of()[0..16])
     file.data = hex(wire.view_of()[16..n - 16])
     file.authTag = hex(wire.view_of()[n - 16..])
@@ -111,9 +97,5 @@ priv fn decrypt_file(key: [u8], kind: Kind, name: str, store_version: u32, file:
     if file.iv.len() != 32 || file.authTag.len() != 32 || file.data.len() > 4294967294 {
         fail Invalid {}
     }
-    let wire = unhex("${file.iv}${file.data}${file.authTag}")?
-    let n = wire.len() - 32
-    let plain = Vec.filled<u8>(n, 0)
-    if Crypto.open(key, context, wire, mut plain.items.slice_mut(0, n)) != 1 { fail Invalid {} }
-    std.crypto.Secret.new(move plain)
+    open_bytes(key, context, unhex("${file.iv}${file.data}${file.authTag}")?)?
 }

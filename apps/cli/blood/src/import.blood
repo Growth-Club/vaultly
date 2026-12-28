@@ -13,7 +13,7 @@ priv fn import_items(src: [u8], encrypted: bool, agent: bool, vault: str)
         if encrypted && item.name == SOURCE_ENTRY {
             let marker = entry_bytes("export", raw)?
             defer std.crypto.Secret.wipe(move marker)
-            matched = Crypto.equal(marker.expose_bytes(), vault) == 1
+            matched = std.crypto.ct_eq(marker.expose_bytes(), vault)
             continue
         }
         check_write_name(item.name, agent)?
@@ -56,7 +56,7 @@ priv fn imported_value(mut out: std.bytes.Bytes, vault: str, name: str, input: [
         d.expires = earlier_expiry(prior.expires, d.expires)
         let old = entry_bytes(vault, existing)?
         defer std.crypto.Secret.wipe(move old)
-        changed = Crypto.equal(value.expose_bytes(), old.expose_bytes()) != 1
+        changed = !std.crypto.ct_eq(value.expose_bytes(), old.expose_bytes())
     }
     let entry = make_entry(value.expose_bytes(), d)?
     defer std.crypto.Secret.wipe(move entry)

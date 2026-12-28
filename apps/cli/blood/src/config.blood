@@ -68,10 +68,8 @@ priv fn generation_id(cfg: StoreConfig) -> str {
 }
 
 priv fn payload(key: [u8], context: str, plain: [u8]) -> Payload needs { Crypto } fails { Invalid } {
-    if plain.len > 2147483647 { fail Invalid {} }
-    let n = plain.len + 32
-    let bytes = Vec.filled<u8>(n, 0)
-    if Crypto.seal(key, context, plain, mut bytes.items.slice_mut(0, n)) != 1 { fail Invalid {} }
+    let bytes = seal_bytes(key, context, plain)?
+    let n = bytes.len()
     Payload {
         iv: hex(bytes.view_of()[0..16]),
         authTag: hex(bytes.view_of()[n - 16..]),
@@ -82,11 +80,7 @@ priv fn payload(key: [u8], context: str, plain: [u8]) -> Payload needs { Crypto 
 priv fn open_payload(key: [u8], context: str, item: Payload)
     -> std.crypto.Secret<Vec<u8>> needs { Crypto } fails { Invalid } {
     if item.iv.len() != 32 || item.authTag.len() != 32 || item.ciphertext.len() > 4294967294 { fail Invalid {} }
-    let bytes = unhex("${item.iv}${item.ciphertext}${item.authTag}")?
-    let n = bytes.len() - 32
-    let plain = Vec.filled<u8>(n, 0)
-    if Crypto.open(key, context, bytes, mut plain.items.slice_mut(0, n)) != 1 { fail Invalid {} }
-    std.crypto.Secret.new(move plain)
+    open_bytes(key, context, unhex("${item.iv}${item.ciphertext}${item.authTag}")?)?
 }
 
 priv fn current_key(cfg: StoreConfig, key: [u8]) -> bool needs { Crypto } {
@@ -94,7 +88,7 @@ priv fn current_key(cfg: StoreConfig, key: [u8]) -> bool needs { Crypto } {
     let domain = if cfg.version < 3 { "" } else if cfg.version == 3 { "vaultly/v3/verifier" } else { "vaultly/v4/verifier" }
     let marker = open_payload(key, domain, cfg.verifier) catch { Invalid {} => return false }
     defer std.crypto.Secret.wipe(move marker)
-    Crypto.equal(marker.expose_bytes(), "vaultly-ok") == 1
+    std.crypto.ct_eq(marker.expose_bytes(), "vaultly-ok")
 }
 
 priv fn config_key(cfg: StoreConfig, password: [u8])

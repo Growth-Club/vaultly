@@ -118,7 +118,7 @@ priv fn in_trash(vault: str, raw: [u8], trash: [u8], group: Bucket) -> bool
         let deleted = deleted_entry(vault, trash[item.range.start..item.range.end])?
         let check = entry_bytes(vault, deleted)?
         defer std.crypto.Secret.wipe(move check)
-        if Crypto.equal(value.expose_bytes(), check.expose_bytes()) == 1 { return true }
+        if std.crypto.ct_eq(value.expose_bytes(), check.expose_bytes()) { return true }
     }
     false
 }

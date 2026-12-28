@@ -90,7 +90,7 @@ priv fn check_assertion(phone: Phone, challenge: [u8], assertion: Assertion) nee
     for byte in std.crypto.sha256(client) { signed.push(byte) }
     let point = unb64url(phone.publicKey)?
     let signature = unb64url(assertion.signature)?
-    if Crypto.verify_passkey(point, signed, signature) != 1 { fail Invalid {} }
+    if !verify_passkey(point, signed, signature) { fail Invalid {} }
 }
 
 priv fn phone_key(origin: str, challenge: [u8], new: NewPasskey) -> str needs { Crypto } fails { Invalid } {
@@ -100,7 +100,7 @@ priv fn phone_key(origin: str, challenge: [u8], new: NewPasskey) -> str needs { 
     let spki = unb64url(new.publicKey)?
     let header = unhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")?
     if spki.len() != 91 || spki[26] != 4 || !std.bytes.eq(spki.view_of()[..26], header) { fail Invalid {} }
-    if Crypto.passkey_valid(spki.view_of()[26..]) != 1 { fail Invalid {} }
+    if !passkey_valid(spki.view_of()[26..]) { fail Invalid {} }
     let id = unb64url(new.credentialId)?
     if id.is_empty() || id.len() > 1023 { fail Invalid {} }
     b64url(spki.view_of()[26..])

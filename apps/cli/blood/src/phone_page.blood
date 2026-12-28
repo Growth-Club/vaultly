@@ -77,7 +77,7 @@ priv fn pair_device(mut page: PhonePage, root: str, key: [u8], route: str, input
     let link = phone_argument(input, "link")?
     let problem = phone_refuse("This pairing link is no longer valid. Run `vaultly phone pair` again.")
     let .Some(pair) = page.pairing else { fail problem }
-    if pair.until <= now.tick || Crypto.equal(pair.digest, hex(std.crypto.sha256(link))) != 1 { fail problem }
+    if pair.until <= now.tick || !std.crypto.ct_eq(pair.digest, hex(std.crypto.sha256(link))) { fail problem }
     if route == "pair" {
         return jobject([("challenge", jstr(b64url(pair.challenge))), ("user", jstr(b64url(phone_random(16)?)))])
     }
@@ -136,7 +136,7 @@ priv fn phone_session(mut page: PhonePage, token: str, phones: Vec<Phone>, tick:
     if token.is_empty() { fail phone_locked() }
     let digest = hex(std.crypto.sha256(token))
     for i in 0..page.sessions.len() {
-        if Crypto.equal(page.sessions[i].digest, digest) != 1 { continue }
+        if !std.crypto.ct_eq(page.sessions[i].digest, digest) { continue }
         if page.sessions[i].until > tick {
             for p in phones { if p.id == page.sessions[i].phone { return i } }
         }
