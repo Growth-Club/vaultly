@@ -10,6 +10,7 @@ import re
 import select
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -23,10 +24,18 @@ END = b"\x1b[?7h"
 START = b"\x1b[?7l"
 PASTE = b"\x1b[200~"
 CLOSE = b"\x1b[201~"
+PENDIN = 0x20000000 if sys.platform == "darwin" else 0
 
 
 def paste(s):
     return PASTE + s.encode() + CLOSE
+
+
+def terminal_flags(fd):
+    """macOS sets PENDIN itself when a program leaves raw mode, until the next read."""
+    flags = termios.tcgetattr(fd)
+    flags[3] &= ~PENDIN
+    return flags
 
 
 def size(fd, columns, rows):
@@ -117,7 +126,7 @@ class Terminal:
         self.private = [*private, env.get("VAULTLY_MASTER_PASSWORD", "")]
         self.master, self.slave = pty.openpty()
         size(self.slave, 96, 20)
-        self.original = termios.tcgetattr(self.slave)
+        self.original = terminal_flags(self.slave)
         self.output = bytearray()
         self.proc = subprocess.Popen([*invocation(exe), *args], stdin=self.slave, stdout=self.slave, stderr=self.slave,
                                      cwd=env["HOME"], env=env, start_new_session=True)
@@ -167,7 +176,8 @@ class Terminal:
         os.write(self.master, data)
         self.capture(b"\x1b[?25h")
         assert self.proc.wait(timeout=5) == 0
-        assert termios.tcgetattr(self.slave) == self.original, "raw terminal flags leaked after exit"
+        flags = terminal_flags(self.slave)
+        assert flags == self.original, f"raw terminal flags leaked after exit: {self.original} became {flags}"
         assert self.output.count(b"\x1b[?2004h") == self.output.count(b"\x1b[?2004l")
         assert self.output.count(b"\x1b[?1049h") == self.output.count(b"\x1b[?1049l")
         assert self.output.count(b"\x1b[?25h") == self.output.count(b"\x1b[?25l")

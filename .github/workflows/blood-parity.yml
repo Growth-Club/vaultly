@@ -221,6 +221,7 @@ jobs:
             --reference "$RUNNER_TEMP/ref/standard" --providers "$RUNNER_TEMP/ref/probes" \
             --source "$RUNNER_TEMP/candidate" --dist "$RUNNER_TEMP/checked" "${flags[@]}"
       - name: Reopen historical stores in both directions
+        if: ${{ !cancelled() }}
         run: |
           python3 apps/cli/blood/historical_parity.py "$RUNNER_TEMP/ref" \
             "$RUNNER_TEMP/candidate/tests/vaultly-mcp"
@@ -237,7 +238,7 @@ jobs:
             python3 scripts/blood/check_sources.py "$RUNNER_TEMP/ref/standard/vaultly"
           CARGO_TARGET_DIR="$RUNNER_TEMP/ref/probe-target" python3 apps/cli/blood/syntax_parity.py "$RUNNER_TEMP/ref/harness"
       - name: Compare native Platform storage and service on ARM Linux and both Macs
-        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        if: ${{ !cancelled() && matrix.target != 'x86_64-unknown-linux-gnu' }}
         run: |
           python3 apps/platform/scripts/native-parity.py \
             "$RUNNER_TEMP/ref/standard/vaultly-platform" "$RUNNER_TEMP/candidate/vaultly-platform"

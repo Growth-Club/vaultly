@@ -100,7 +100,8 @@ def closed(peer):
 
 def slow_client(path):
     with closing(connect(path)) as slow, closing(connect(path)) as fast:
-        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        # macOS reports a socket writable only when its peer has 2 KiB free.
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         slow.sendall(line(request("tools/list")) * 12)
         ping(fast)
         with slow.makefile("rb") as output:
