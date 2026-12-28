@@ -177,9 +177,12 @@ jobs:
             ln -s /usr/bin/python3 "$RUNNER_TEMP/fixture-bin/python3"
             fixture_bin="$RUNNER_TEMP/fixture-bin"
           else
-            brew install b3sum python@3.13
-            "$(brew --prefix python@3.13)/bin/python3.13" -m venv "$RUNNER_TEMP/fixture"
+            # Homebrew has no Intel packages for these and compiles Rust and LLVM instead.
+            pythons=("$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python3.13)
+            "${pythons[0]}" -m venv "$RUNNER_TEMP/fixture"
             fixture_bin="$RUNNER_TEMP/fixture/bin"
+            cargo +stable install b3sum --version 1.8.9 --locked --root "$RUNNER_TEMP/b3sum"
+            ln -s "$RUNNER_TEMP/b3sum/bin/b3sum" "$fixture_bin/b3sum"
             "$fixture_bin/python3" -m pip install --only-binary=:all: --require-hashes -r scripts/blood/requirements.txt
             echo "TMPDIR=/private/tmp" >> "$GITHUB_ENV"
           fi
