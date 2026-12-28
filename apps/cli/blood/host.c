@@ -5,6 +5,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <openssl/crypto.h>
+#ifndef OPENSSL_THREADS
+#error "Vaultly requires OpenSSL with thread support"
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #include <werapi.h>

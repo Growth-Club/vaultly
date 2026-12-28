@@ -11,7 +11,7 @@ namespace vaultly
 @repr(transparent) @derive(Copy) priv struct CipherKind { priv raw: u64 }
 @repr(transparent) @derive(Copy) priv struct DigestKind { priv raw: u64 }
 
-// The build requires a threaded OpenSSL (see release/native.py).
+// host.c refuses to compile against an OpenSSL without thread support.
 priv shareable extern service Crypto {
     fn sha256() -> DigestKind = "EVP_sha256"
     fn aes256_gcm() -> CipherKind = "EVP_aes_256_gcm"
