@@ -41,7 +41,7 @@ priv fn imported_value(mut out: std.bytes.Bytes, vault: str, name: str, input: [
     let d = Dates { created: at.clone(), updated: at.clone() }
     if encrypted {
         let imported = entry_dates("export", input)?
-        if imported.expires is .Some(text) { d.expires = .Some(normalize_expiry(text)?) }
+        d.expires = restored_expiry(imported.expires)
         if imported.created.ends_with("z") { d.created = trap_date(at, true) }
     }
     let value = entry_bytes("import", input)?

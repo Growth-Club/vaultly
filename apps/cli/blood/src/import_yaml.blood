@@ -22,12 +22,30 @@ priv fn yaml_node(doc: YamlBuffer, parent: i32, index: u64) -> Option<YamlNode> 
     .Some(node)
 }
 
+priv const YAML_QUOTE_NEXT: i32 = std.i32.MIN
+
+// A quoted scalar that a YAML reader would take for null, a boolean, a number
+// or a date without its quotes. Other strings may lose them.
+priv fn yaml_ambiguous(doc: YamlBuffer, id: i32) -> bool needs { Desktop } {
+    let data: [u8; 512] = [0; 512]
+    defer std.mem.volatile_zero(mut data)
+    let n = Desktop.yaml_scalar(doc, id, mut data)
+    if n <= 0 { return true }
+    let text = data[0..n.to_u64()]
+    for word in ["null", "true", "false", "yes", "no", "on", "off", "y", "n"] {
+        if header_text(text, word) { return true }
+    }
+    let c = text[0]
+    (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == '~' || c == '=' || c == '<'
+}
+
 // Nested fields are standalone block documents. Build a bounded event list
 // using node numbers only. The same alias can occur in sibling branches.
 priv fn yaml_visit(doc: YamlBuffer, node: YamlNode, mut path: [i32], depth: u64,
                    mut remaining: u64, mut events: Vec<i32>) -> bool needs { Desktop } {
     if depth >= path.len || remaining == 0 || node.children >= remaining { return false }
     remaining -= 1
+    if node.kind == YAML_QUOTED && yaml_ambiguous(doc, node.id) { events.push(YAML_QUOTE_NEXT) }
     events.push(node.id)
     if node.kind == YAML_PLAIN || node.kind == YAML_QUOTED { return true }
     if node.kind != YAML_MAPPING && node.kind != YAML_SEQUENCE { return false }

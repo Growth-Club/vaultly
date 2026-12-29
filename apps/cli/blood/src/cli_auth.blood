@@ -37,8 +37,12 @@ priv fn human_request() -> bool needs { std.sys.Env } {
     (std.sys.Env.var("VAULTLY_HUMAN_MODE") ?? "") == "1" || (std.sys.Env.var("VAULTLY_AGENT_MODE") ?? "") == "0"
 }
 
+priv fn reads_stdin(cmd: Cli) -> bool {
+    has(cmd, "value_stdin") || has(cmd, "token_stdin") || has(cmd, "new_password_stdin") || has(cmd, "backup_password_stdin")
+}
+
 priv fn owner_present(cmd: Cli) -> bool needs { std.sys.Env, Desktop } {
-    human_request() && (Desktop.is_terminal(0) == 1 || (has(cmd, "value_stdin") && Desktop.terminal() == 1))
+    human_request() && (Desktop.is_terminal(0) == 1 || (reads_stdin(cmd) && Desktop.terminal() == 1))
 }
 
 priv fn owner_label(cmd: Cli) -> str {
@@ -58,7 +62,7 @@ priv fn owner_label(cmd: Cli) -> str {
 priv fn owner_only(cmd: Cli, kind: CliAccess) -> Fault needs { std.sys.Env } {
     let verb = owner_label(cmd)
     let reason = if human_request() {
-        "VAULTLY_HUMAN_MODE=1 is set, but there is no interactive terminal (stdin, or the controlling terminal with --value-stdin)."
+        "VAULTLY_HUMAN_MODE=1 is set, but there is no interactive terminal (stdin, or the controlling terminal with an option that reads stdin)."
     } else {
         "Agents cannot read stored values or administer Vaultly. They use `vaultly mcp`, or `vaultly deploy <target>`."
     }

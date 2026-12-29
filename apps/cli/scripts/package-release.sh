@@ -28,7 +28,7 @@ mkdir "$work/$name"
 install -m 755 "$binary" "$work/$name/vaultly"
 if [[ -n "${5:-}" ]]; then
   install -m 644 "$5" "$work/$name/THIRD-PARTY-NOTICES.txt"
-  python3 "$(dirname "$0")/../blood/release/archive.py" "$work/$name"
+  "${VAULTLY_RELEASE_TOOL:-vaultly-release}" archive "$work/$name"
 else
   tar -czf "$work/$name.tar.gz" -C "$work" "$name"
 fi

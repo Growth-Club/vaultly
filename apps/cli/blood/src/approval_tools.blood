@@ -68,6 +68,7 @@ priv fn request_approval(mut e: Engine, s: Scope, reason: Option<str>, now: Now)
     if d.allowed { return Requested { note: d.reason } }
     if !d.approvalCanHelp {
         let error = decision_error(d)
+        e.last_denial = .Some(denial_for(s.operation, s.vault, s.target, d))
         record_denial(mut e, s.operation, s.vault, error, now.time, now.tick)?
         fail error
     }

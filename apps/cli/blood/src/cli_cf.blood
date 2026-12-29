@@ -35,8 +35,8 @@ priv fn cli_zones(cmd: Cli, name: str, page: Paged) -> Output {
         let row = std.json.object()
         for key in ["name", "id", "status"] { row.push(key, json_value(std.json.encode(get_text(zone, key)))) }
         rows.push(row.finish())
-        let label = green(shown(zone, "name"), cmd.color)
-        out.push("  $label ${dim("", cmd.color)} id=${shown(zone, "id")} status=${shown(zone, "status")}\n")
+        let label = green(plain(shown(zone, "name")), cmd.color)
+        out.push("  $label ${dim("", cmd.color)} id=${plain(shown(zone, "id"))} status=${plain(shown(zone, "status"))}\n")
     }
     if has(cmd, "json") {
         return print_doc(jobject([("zones", json_value(std.json.encode(rows))), ("truncated", jbool(page.truncated))]))
@@ -53,7 +53,7 @@ priv fn cli_pages(cmd: Cli, name: str, page: Paged) -> Output {
         out.push("☁️  Pages projects for '$name' (${names.len()}):\n")
         if page.truncated { out.push("  (truncated: more projects exist than Vaultly reads)\n") }
     }
-    for project in names { out.push("  - ${green(project, cmd.color)}\n") }
+    for project in names { out.push("  - ${green(plain(project), cmd.color)}\n") }
     Output { out }
 }
 
@@ -108,8 +108,8 @@ priv fn cli_cf_bindings(mut e: Engine, cmd: Cli, vault: str, now: Now) -> Output
             prior = row.environment.clone()
             out.push("${bold(prior, cmd.color)}\n")
         }
-        let resource = dim(row.resource ?? "-", cmd.color)
-        out.push("  ${padded(row.kind, 24)} ${padded(row.name, 28)} $resource\n")
+        let resource = dim(plain(row.resource ?? "-"), cmd.color)
+        out.push("  ${padded(plain(row.kind), 24)} ${padded(plain(row.name), 28)} $resource\n")
     }
     Output { out }
 }
@@ -122,8 +122,8 @@ priv fn cli_storage(cmd: Cli, name: str, label: str, items: Vec<std.json.Value>)
         let id = field(item, "id")
         let what = field(item, "name")
         rows.push(jobject([("name", jstr(what)), ("id", jstr(id))]))
-        out.push("  - ${green(what, cmd.color)}")
-        if !id.is_empty() { out.push(" id=$id") }
+        out.push("  - ${green(plain(what), cmd.color)}")
+        if !id.is_empty() { out.push(" id=${plain(id)}") }
         out.push("\n")
     }
     if has(cmd, "json") { return print_doc(jobject([("items", json_value(std.json.encode(rows)))])) }
@@ -136,7 +136,7 @@ priv fn cli_versions(cmd: Cli, script: str, rows: Vec<std.json.Value>) -> Output
     for r in rows {
         let created = get_text(r, "created_on") ?? (get_text(r, "createdOn") ?? "-")
         let author = get_text(r, "author_email") ?? (get_text(r, "authorEmail") ?? "-")
-        out.push("  - ${green(shown(r, "id"), cmd.color)}  $created  $author\n")
+        out.push("  - ${green(plain(shown(r, "id")), cmd.color)}  ${plain(created)}  ${plain(author)}\n")
     }
     Output { out }
 }
@@ -149,8 +149,8 @@ priv fn cli_dns_records(cmd: Cli, zone: str, page: Paged) -> Output {
     if page.truncated { out.push("  (truncated: more records exist than Vaultly reads)\n") }
     for r in page.rows {
         let suffix = if flag(r, "proxied") { " [proxied]" } else { "" }
-        let id = dim(shown(r, "id"), cmd.color)
-        out.push("  - $id ${padded(shown(r, "type"), 6)} ${shown(r, "name")} -> ${field(r, "content")}$suffix\n")
+        let id = dim(plain(shown(r, "id")), cmd.color)
+        out.push("  - $id ${padded(plain(shown(r, "type")), 6)} ${plain(shown(r, "name"))} -> ${plain(field(r, "content"))}$suffix\n")
     }
     Output { out }
 }

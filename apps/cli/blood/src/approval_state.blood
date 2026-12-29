@@ -77,8 +77,13 @@ priv fn end_request(root: str, id: str, agent: Option<str>, action: str, note: O
         rows[i].mac = .None
         rows[i].signature = .None
     } else {
-        if status != "pending" { fail bad_request("approval request '$id' is $status, not pending") }
-        if action == "cancel" { rows[i].status = "cancelled" }
+        // An agent may also give up an approval it has not used.
+        if action == "cancel" && status == "approved" && rows[i].status == "approved" {
+            rows[i].status = "revoked"
+            rows[i].mac = .None
+            rows[i].signature = .None
+        } else if status != "pending" { fail bad_request("approval request '$id' is $status, not pending") }
+        else if action == "cancel" { rows[i].status = "cancelled" }
         else if action == "deny" && agent.is_none() {
             rows[i].status = "denied"
             rows[i].decidedAt = .Some(iso(now))
@@ -123,7 +128,7 @@ priv fn logged_end(root: str, approval: Approval) -> Option<str> needs { std.sys
         if entry.action == "APPROVAL_USED" && about && approval.mode == .Some("once") {
             end = .Some("was already used once")
         }
-        if (entry.action == "APPROVAL_REVOKE" && about) ||
+        if ((entry.action == "APPROVAL_REVOKE" || entry.action == "APPROVAL_CANCEL") && about) ||
            ((entry.action == "APPROVAL_REVOKE_ALL" || entry.action == "KILL") && end.is_none()) {
             end = .Some("was revoked")
         }

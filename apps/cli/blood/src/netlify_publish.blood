@@ -92,15 +92,14 @@ priv fn wait_for_files(remote: Providers, token: [u8], id: str, path: str) -> Ve
 }
 
 priv fn send_netlify_files(mut e: Engine, mut op: Operation, t: Target, token: [u8], id: str, files: Vec<DeployFile>, required: Vec<str>)
-    needs { VaultFiles, std.sys.Clock, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let index = std.Map.new<str, u64>()
     for i in 0..files.len() { index.insert(files[i].sha1.clone(), i) }
     for i in 0..required.len() {
         let last = i + 1 == required.len()
         let at = index.get(required[i]) catch { _ => fail service_error(.Netlify, "it asked for a file that is not in this build") }
         let file = files[at]
-        authorize_step(e, op, "deploy", t.vault, clock_now())?
-        check_kill(mut e)?
+        authorize_resumed(mut e, op, "deploy", t.vault, clock_now())?
         let data = scanned_bytes(file)?
         defer std.crypto.Secret.wipe(move data)
         let parts: Vec<str> = []
@@ -109,13 +108,20 @@ priv fn send_netlify_files(mut e: Engine, mut op: Operation, t: Target, token: [
         let delays = status_delays()
         let attempt: u64 = 0
         loop {
+            pause_transaction(mut e)?
             let res = netlify_request(e.remote, token, .Put, path, data.expose_bytes(), true) catch {
-                Fault { code, message } => { if last { op.unknown = true }; fail fault(code, message) },
+                Fault { code, message } => {
+                    if last { op.unknown = true }
+                    resume_transaction(mut e)?
+                    fail fault(code, message)
+                },
             }
+            resume_transaction(mut e)?
             if success_status(res.status) { break }
             if res.status == 429 && attempt < delays.len() {
                 wait_status(e.remote, delays[attempt])
                 attempt += 1
+                authorize_resumed(mut e, op, "deploy", t.vault, clock_now())?
                 continue
             }
             if last && res.status >= 500 && res.status < 600 { op.unknown = true }
@@ -188,7 +194,7 @@ priv fn netlify_confirm(mut e: Engine, t: Target, token: [u8], id: str, path: st
 }
 
 priv fn publish_netlify(mut e: Engine, mut op: Operation, t: Target, upload: Upload) -> Deployment
-    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let token = netlify_token(mut e, t.vault, clock_now())?
     defer std.crypto.Secret.wipe(move token)
     let site = path_segment(t.site_id ?? "")?
@@ -217,7 +223,7 @@ priv fn publish_netlify(mut e: Engine, mut op: Operation, t: Target, upload: Upl
 }
 
 priv fn deploy_netlify(mut e: Engine, mut op: Operation, t: Target, output: str, allow: bool) -> Deployment
-    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let _ = netlify_config(t)?
     let upload = prepare_upload(mut e, t, output, allow)?
     let _ = target_site(mut e, t)?

@@ -21,7 +21,7 @@ owner. State: 23 December 2026. Nothing was published, tagged, pushed or deploye
 | macOS build | Requires owner verification | Compiled and tested only by the project's CI; the changes in this tree have not been through it |
 | Platform (Docker) | Ready for release | The shared contract test passes on the binary and the image |
 | Platform (Cloudflare) | Requires live integration verification | The same contract passes on the Worker with a local D1. Not deployed |
-| Website | Requires owner verification | Builds and passes its checks. It describes 1.2.4, so it can go live before the release. A merge to `main` puts it online by itself (`deploy-web.yml`) |
+| Website | Requires owner verification | Builds and passes its checks. It describes 1.2.4, so it can go live before the release. A merge to `main` puts it online by itself once the parity run for it has passed (`deploy-web.yml`) |
 
 ## Before the next release
 
@@ -93,7 +93,7 @@ newer than 2.34, optional functions included, so a newer requirement stops the r
 of reaching users.
 
 The container script went away with the Rust release path. The Blood build uses the
-[locked sysroot](../../apps/cli/blood/release/sysroot.py) and keeps the same 2.34 limit.
+[locked sysroot](../../packages/release/sysroot.blood) and keeps the same 2.34 limit.
 
 **Linux ARM64** (built after 1.3.0): an `ubuntu-24.04-arm` entry in the matrix uses the same script
 and image, and `install-release.sh` knows `Linux/aarch64`. The CI runs the tests on the same

@@ -89,7 +89,7 @@ priv fn restore_deleted(mut e: Engine, name: str, now: Now)
 priv fn restore_deleted_files(mut s: Store, key: [u8], name: str, now: Now)
     needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     let safe = safe_name(name)?
-    if load_file(s, .Vault, safe)?.is_some() { fail bad_request("a vault named '$name' exists, and restoring would replace it") }
+    if std.sys.Fs.exists(kind_path(s.root, .Vault, safe)?)? { fail bad_request("a vault named '$name' exists, and restoring would replace it") }
     for copy in deleted_vaults(s.root)? {
         if copy.name != safe { continue }
         let file = std.json.decode<VaultFile>(read_text(copy.path)?) catch { _ => fail corrupt_file(name) }

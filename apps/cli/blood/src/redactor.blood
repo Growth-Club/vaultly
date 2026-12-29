@@ -108,6 +108,13 @@ priv fn refresh_redactor(mut r: Redactor, mut e: Engine, now: Now)
     }
 }
 
+// The session can reach its deadline while a tool runs. Its answer still has
+// to be checked, so keep the patterns from the start of the call. The caller
+// wipes them once the answer is final.
+priv fn refresh_after(mut r: Redactor, mut e: Engine, now: Now) needs { std.sys.Fs, Crypto } {
+    if e.session.unlocked && !expire(mut e.session, now.tick) { refresh_redactor(mut r, mut e, now) }
+}
+
 // Input echoes are indexed from the original request bytes. A client may
 // recognize its own arguments, including keys and nested JSON strings, but
 // gets no indication of whether they matched anything in the store.

@@ -61,9 +61,14 @@ for tool in "$cc" cmake make perl git curl; do
   command -v "$tool" >/dev/null || die "Missing $tool. See docs/engineering/15-blood-port.md for the build requirements."
 done
 cache=${VAULTLY_BUILD_CACHE:-"$work/downloads"}
+mkdir -p "$cache"
+cache=$(cd "$cache" && pwd)
 printf 'Building Vaultly %s from local Blood sources for %s.\n' "$version" "$target"
 python3 "$root/scripts/blood/sdk.py" "$work/sdk" --cache "$cache"
-python3 "$root/scripts/blood/candidate.py" "$target" --cli-only --cc "$cc" \
+export BLOOD_CC="$cc"
+bash "$root/scripts/blood/release-tool.sh" "$work/sdk" "$work/vaultly-release"
+cd "$root"
+"$work/vaultly-release" candidate "$target" --cli-only --cc "$cc" \
   --jobs "${VAULTLY_BUILD_JOBS:-4}" --sdk "$work/sdk" --workspace "$work/build" --cache "$cache"
 payload="$work/build/candidate"
 [[ $(read_version "$payload/vaultly") == "$version" ]] || die 'The built CLI version differs from the source contract.'

@@ -21,6 +21,36 @@ void vaultly_yaml_close(yaml_document_t *doc) {
     }
 }
 
+/* libyaml resolves a missing tag and an explicit !!str to the same node. Read
+ * the events again and mark tagged strings as quoted, so that `!!str null`
+ * stays text. Nodes are numbered in the order of their start events. */
+static int keep_tagged_strings(yaml_document_t *doc, const unsigned char *data, size_t len) {
+    yaml_parser_t parser;
+    if (!yaml_parser_initialize(&parser)) return 0;
+    yaml_parser_set_input_string(&parser, data, len);
+    int id = 0, ok = 1, done = 0;
+    while (ok && !done) {
+        yaml_event_t event;
+        if (!yaml_parser_parse(&parser, &event)) { ok = 0; break; }
+        if (event.type == YAML_DOCUMENT_END_EVENT || event.type == YAML_STREAM_END_EVENT) done = 1;
+        if (event.type == YAML_SEQUENCE_START_EVENT || event.type == YAML_MAPPING_START_EVENT) id++;
+        if (event.type == YAML_SCALAR_EVENT) {
+            yaml_node_t *node = yaml_document_get_node(doc, ++id);
+            const char *tag = (const char *)event.data.scalar.tag;
+            if (!node || node->type != YAML_SCALAR_NODE) ok = 0;
+            else if (tag && (!strcmp(tag, "!") || !strcmp(tag, YAML_STR_TAG)) &&
+                     node->data.scalar.style == YAML_PLAIN_SCALAR_STYLE)
+                node->data.scalar.style = YAML_SINGLE_QUOTED_SCALAR_STYLE;
+        }
+        /* Scalars here can hold credentials. */
+        if (event.type == YAML_SCALAR_EVENT && event.data.scalar.value)
+            OPENSSL_cleanse(event.data.scalar.value, event.data.scalar.length);
+        yaml_event_delete(&event);
+    }
+    yaml_parser_delete(&parser);
+    return ok;
+}
+
 yaml_document_t *vaultly_yaml_open(const unsigned char *data, size_t len,
                                    uint64_t *info, size_t n) {
     if (!data || n < 3) return NULL;
@@ -44,6 +74,11 @@ yaml_document_t *vaultly_yaml_open(const unsigned char *data, size_t len,
         }
     }
     yaml_parser_delete(&parser);
+    if (doc && yaml_document_get_root_node(doc) && !keep_tagged_strings(doc, data, len)) {
+        forget_document(doc);
+        free(doc);
+        doc = NULL;
+    }
     return doc;
 }
 
@@ -99,7 +134,7 @@ int64_t vaultly_yaml_scalar(yaml_document_t *doc, int32_t id, unsigned char *out
 
 /* A negative number closes the corresponding collection. No recursive C
  * calls or pointers into Blood buffers survive this call. */
-static int emit_node(yaml_document_t *doc, yaml_emitter_t *emitter, int32_t id) {
+static int emit_node(yaml_document_t *doc, yaml_emitter_t *emitter, int32_t id, int quote) {
     if (id == 0 || id == INT32_MIN) return 0;
     yaml_node_t *node = yaml_document_get_node(doc, id < 0 ? -id : id);
     if (!node) return 0;
@@ -109,7 +144,8 @@ static int emit_node(yaml_document_t *doc, yaml_emitter_t *emitter, int32_t id) 
     case YAML_SCALAR_NODE:
         if (id < 0 || node->data.scalar.length > INT_MAX) return 0;
         ok = yaml_scalar_event_initialize(&ev, NULL, NULL, node->data.scalar.value,
-                                          (int)node->data.scalar.length, 1, 1, YAML_ANY_SCALAR_STYLE);
+                                          (int)node->data.scalar.length, !quote, 1,
+                                          quote ? YAML_SINGLE_QUOTED_SCALAR_STYLE : YAML_ANY_SCALAR_STYLE);
         break;
     case YAML_SEQUENCE_NODE:
         ok = id < 0 ? yaml_sequence_end_event_initialize(&ev)
@@ -137,7 +173,12 @@ int64_t vaultly_yaml_emit(yaml_document_t *doc, const int32_t *events, size_t co
              yaml_emitter_emit(&emitter, &event) &&
              yaml_document_start_event_initialize(&event, NULL, NULL, NULL, 1) &&
              yaml_emitter_emit(&emitter, &event);
-    for (size_t i = 0; ok && i < count; ++i) ok = emit_node(doc, &emitter, events[i]);
+    /* INT32_MIN asks for quotes around the scalar that follows it. */
+    for (size_t i = 0; ok && i < count; ++i) {
+        int quote = events[i] == INT32_MIN;
+        if (quote && ++i == count) ok = 0;
+        else ok = emit_node(doc, &emitter, events[i], quote);
+    }
     ok = ok && yaml_document_end_event_initialize(&event, 1) &&
          yaml_emitter_emit(&emitter, &event) &&
          yaml_stream_end_event_initialize(&event) &&

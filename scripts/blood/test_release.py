@@ -3,13 +3,13 @@ import json
 import shutil
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
 import yaml
 
-from release import verified
+# Built by scripts/blood/release-tool.sh. Its own rules are tested in packages/release.
+TOOL = shutil.which("vaultly-release")
 
 
 class Selection(unittest.TestCase):
@@ -19,31 +19,6 @@ class Selection(unittest.TestCase):
                  repository={"full_name": repo}, head_repository={"full_name": repo},
                  status="completed", conclusion="success")
 
-    def choose(self, **changes):
-        return verified({"total_count": 1, "workflow_runs": [{**self.match, **changes}]},
-                        self.repo, self.sha)
-
-    def test_only_a_completed_main_push_can_qualify(self):
-        self.assertTrue(self.choose())
-        self.assertFalse(verified({"total_count": 0, "workflow_runs": []}, self.repo, self.sha))
-        for status in ["in_progress", "queued", "waiting", "requested", "pending"]:
-            self.assertFalse(self.choose(status=status, conclusion=None))
-        for result in ["failure", "skipped", "cancelled", "neutral", "timed_out", None]:
-            self.assertFalse(self.choose(conclusion=result))
-
-    def test_inconsistent_results_stop_selection(self):
-        for changes in ({"head_branch": "other"}, {"head_sha": "b" * 40}, {"event": "pull_request"},
-                        {"event": "workflow_dispatch"}, {"path": ".github/workflows/other.yml"},
-                        {"repository": {"full_name": "other/project"}},
-                        {"head_repository": {"full_name": "fork/project"}}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.choose(**changes)
-        for response in ({"total_count": 1, "workflow_runs": []},
-                         {"total_count": 0, "workflow_runs": [self.match]},
-                         {"total_count": 2, "workflow_runs": [self.match, self.match]}):
-            with self.assertRaises(ValueError):
-                verified(response, self.repo, self.sha)
-
     def test_cli_pages_and_worker_select_the_exact_commit(self):
         """Exercise the actual selectors with no network client or login on PATH."""
         workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
@@ -52,10 +27,8 @@ class Selection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / "output"
-            scripts = root / "scripts/blood"
-            scripts.mkdir(parents=True)
-            shutil.copy(Path(__file__).with_name("release.py"), scripts)
-            (root / "python3").symlink_to(sys.executable)
+            self.assertTrue(TOOL, "Put vaultly-release on PATH")
+            (root / "vaultly-release").symlink_to(TOOL)
             (root / "git").write_text(
                 '#!/bin/sh\ncase "$*" in\n'
                 '  "rev-parse HEAD") echo "$CHECKED_OUT" ;;\n'
@@ -119,6 +92,14 @@ class Selection(unittest.TestCase):
         self.assertEqual(pages["deploy"]["if"], "needs.build.outputs.verified == 'true'")
         self.assertEqual(worker["deploy"]["if"],
                          "github.ref == 'refs/heads/main' && needs.module.outputs.verified == 'true'")
+        # An unverified commit never looks like a deployment that worked.
+        for job, event, code in [(web, "workflow_dispatch", 1), (web, "workflow_run", 0),
+                                 (worker["module"], "workflow_dispatch", 1)]:
+            step, = (s for s in job["steps"] if s.get("if") == "steps.source.outputs.verified != 'true'")
+            result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], capture_output=True, timeout=5,
+                                    env=dict(EVENT=event, COMMIT="b" * 40, GITHUB_SHA="b" * 40))
+            self.assertEqual(result.returncode, code)
+            self.assertIn(b"Nothing was deployed", result.stdout)
         # Stand-ins only record the intended build steps. No installed npm,
         # third-party code, project scripts or deploy tools are reachable.
         with tempfile.TemporaryDirectory() as tmp:

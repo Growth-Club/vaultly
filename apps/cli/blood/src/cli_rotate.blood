@@ -102,17 +102,27 @@ priv fn cli_rotate(mut e: Engine, cmd: Cli, now: Now) -> Output
     } else if opt(cmd, "secret_key") is .Some(name) { keys.push(name.clone()) }
     else { return print_error("A key is required unless --expired is set.", cmd.color) }
     let failed: u64 = 0
+    let done: u64 = 0
     for key in keys {
         let written = local_rotate(mut e, cmd, vault, key, request, clock_now()) catch {
             Fault { code, message } => {
-                if !expired || code == "integrity_violation" || code == "rate_limit" || e.policy.paused.is_some() ||
-                   message.contains("Killswitch active") { fail fault(code, message) }
+                let stop = code == "integrity_violation" || code == "rate_limit" || e.policy.paused.is_some() ||
+                           message.contains("Killswitch active")
+                if !expired || (stop && done == 0) { fail fault(code, message) }
+                if stop {
+                    // Some values are already replaced. Say which.
+                    result.err.push("${red("✗", cmd.color)} $vault/$key: $message\n")
+                    result.err.push("${red("✗", cmd.color)} Stopped after $done of ${keys.len()} expired secret(s). The rest were not rotated.\n")
+                    result.code = 1
+                    return result
+                }
                 result.err.push("${red("✗", cmd.color)} $vault/$key: $message\n")
                 failed += 1
                 continue
             },
             _ => ?,
         }
+        done += 1
         result.out.push("${green("✓", cmd.color)} $vault/$key rotated in Vaultly")
         if !expired && written.expiry is .Some(at) { result.out.push(" (expires $at)") }
         result.out.push("\n")

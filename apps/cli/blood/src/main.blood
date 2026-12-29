@@ -201,7 +201,6 @@ priv fn cli_execute(mut e: Engine, cmd: Cli, words: Vec<str>, supplied: [u8], no
         "restore" => cli_restore(mut e, cmd)?,
         "keychain store" | "keychain remove" => cli_keychain(mut e, cmd)?,
         "human approve" | "human revoke" => cli_human(mut e, cmd)?,
-        "kill" => cli_kill(mut e)?,
         "unlock" => reopen_killed(mut e)?,
         "init" => cli_initialize(mut e, cmd, supplied)?,
         "passwd" => cli_passwd(mut e, cmd, supplied.len > 0 || Desktop.empty_env() != 0)?,
@@ -249,6 +248,9 @@ priv fn cli_store(cmd: Cli, words: Vec<str>, supplied: [u8], remote: Providers) 
     if has_name(["run", "deploy", "exec", "cf sync-github-secret"], cmd.path) && Desktop.signals() != 1 {
         fail fault("io", "Could not install shutdown handlers.")
     }
+    // An emergency stop waits for nobody and reads no policy: it has to work
+    // while an upload holds the store, or when a policy file is malformed.
+    if owner && cmd.path == "kill" { return cli_kill(mut e)? }
     start_transaction(mut e)?
     defer end_transaction(mut e)
     refresh_policy(mut e, std.sys.Clock.wall())?
@@ -263,7 +265,10 @@ priv fn cli_store(cmd: Cli, words: Vec<str>, supplied: [u8], remote: Providers) 
         absorb_store(mut set, s, session_key(e.session), e.session.password.expose_bytes()) catch { _ => fail issue }
     }
     let result = cli_execute(mut e, cmd, words, supplied, clock_now()) catch {
-        Fault { code, message } => cli_issue(e, cmd, fault(code, message)),
+        Fault { code, message } => {
+            if code == "integrity_violation" { integrity_alert(mut e, message, std.sys.Clock.wall())? }
+            cli_issue(e, cmd, fault(code, message))
+        },
         std.sys.IoError { .. } => cli_issue(e, cmd, io_fault()),
     }
     if !has(cmd, "quiet") && access == .Unlocked {

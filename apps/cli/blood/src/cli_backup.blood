@@ -1,10 +1,11 @@
 namespace vaultly
 
 priv fn cli_backup(mut e: Engine, cmd: Cli, now: Now) -> Output
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     if e.caller.agent.is_some() { fail denied("Owner required.") }
     let file = arg(cmd, "file")
     if !has(cmd, "check") {
+        if std.sys.Fs.exists(file)? && !owner_confirm(mut e, "'$file' exists. Replace it?")? { return print_out("Cancelled.") }
         let store = require_store(mut e)?
         let doc = backup_snapshot(store, session_key(e.session), now.time)?
         let body = format_doc(doc)

@@ -81,7 +81,7 @@ priv fn parse_backup(raw: str) -> Backup fails { Fault } {
 }
 
 priv fn missing_from_backup(root: str, backup: Backup) -> Vec<str>
-    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let saved = std.Set.new<str>()
     for v in backup.vaults { let _ = saved.insert(v.name.clone()) }
     let removed: Vec<str> = []

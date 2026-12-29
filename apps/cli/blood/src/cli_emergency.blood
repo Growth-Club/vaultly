@@ -1,5 +1,10 @@
 namespace vaultly
 
+priv fn stop_store(root: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    private_dir(root)?
+    publish(fs_join(root, "killswitch"), "killswitch\n", false)?
+}
+
 priv fn reopen_killed(mut e: Engine) -> Output
     needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
     fails { Fault, std.sys.IoError } {
@@ -17,6 +22,8 @@ priv fn reopen_killed(mut e: Engine) -> Output
     print_out("✓ Killswitch cleared; the vault is open again.")
 }
 
+// The caller holds no store lock. Writing the marker needs none, and it is
+// what stops the other processes. Take the lock afterwards for the records.
 priv fn cli_kill(mut e: Engine) -> Output
     needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
     fails { Fault, std.sys.IoError } {
@@ -26,13 +33,17 @@ priv fn cli_kill(mut e: Engine) -> Output
     let now = std.sys.Clock.wall()
     clear_session(mut e.session)
     let result = Output {}
-    let marker = fs_join(e.root, "killswitch")
-    if (try publish(marker, "killswitch\n", false)).is_err() {
-        audit(e, "KILL_FAILED", "🚨 Killswitch marker could not be written", now)?
+    let written = try { stop_store(e.root)? }
+    try { start_transaction(mut e)? } catch { Fault { .. } | std.sys.IoError { .. } => { e.released = true } }
+    defer end_transaction(mut e)
+    if written.is_err() {
+        audit_result(mut e, "KILL_FAILED", "🚨 Killswitch marker could not be written", now)
         result.err.push("✗ Killswitch marker could NOT be written; other Vaultly processes (MCP servers) are NOT stopped.\n")
     } else {
         result.out.push("🚨 Killswitch activated:\n✓ Killswitch marker written; every Vaultly process refuses operations\n✓ Vault locked (key wiped from memory)\n")
-        let revoked: Option<u64> = try void_approvals(e.root, now)
+        // Without the lock another process may be writing them. Re-opening
+        // the vault ends every approval in any case.
+        let revoked: Option<u64> = if e.released { .None } else { try void_approvals(e.root, now) }
         if revoked.is_none() { e.warnings.push("⚠ Vaultly: approvals could not be ended yet.") }
         let detail = if keychain_inert() {
             result.out.push("✓ $name untouched (custom store)\n")

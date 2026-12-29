@@ -1,0 +1,12 @@
+namespace worker
+
+test "an absent admin binding differs from an invalid configured binding" {
+    assert configured("viewer-fixture", "", false)
+    assert configured("viewer-fixture", "admin-fixture", true)
+    assert !configured("viewer-fixture", "", true)
+    assert !configured("viewer-fixture", "admin-fixture", false)
+    assert !configured("viewer-fixture", "viewer-fixture", true)
+    assert !configured("replace-with-viewer", "", false)
+    assert !configured("viewer-fixture", "CHANGE_ME", true)
+    assert !configured("", "admin-fixture", true)
+}

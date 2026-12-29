@@ -75,25 +75,35 @@ async function read(request, action) {
 }
 
 // The Durable Object log is authoritative; the D1 audit_events table is a
-// derived index. A mirror failure therefore never fails the client request
-// (the event is already committed), but it is retried briefly so a transient
-// D1 error does not silently drop the row: ON CONFLICT DO NOTHING means a
-// later retry of the same event would not repair a missed insert.
-async function mirror(db, events) {
-  if (!db || !events.length) return;
+// derived index. Copying runs after the response, so D1 can neither fail nor
+// delay a request whose event is already committed. Each copy continues from
+// the last indexed id, which also brings in events that an earlier D1 outage
+// left out. A long backlog is finished by later writes.
+const indexPage = 1000;
+const indexPages = 5;
+
+async function copyEvents(db, audit) {
+  for (let pages = 0; pages < indexPages; pages++) {
+    const { id } = await db.prepare(sql.indexedThrough).first();
+    const events = await audit.list(indexPage, { after: id });
+    if (events.length) await db.prepare(sql.indexEvents).bind(JSON.stringify(events)).run();
+    if (events.length < indexPage) return;
+  }
+}
+
+async function mirror(db, audit) {
   for (const delay of [0, 50, 150]) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     try {
-      await db.prepare(sql.indexEvents).bind(JSON.stringify(events)).run();
-      return;
+      return await copyEvents(db, audit);
     } catch {
       // Retry; reported once below if all attempts fail.
     }
   }
-  console.error("audit index write failed after retries");
+  console.error("audit index is behind; the next write continues it");
 }
 
-async function dispatch(request, env) {
+async function dispatch(request, env, ctx) {
   const url = new URL(request.url);
   const query = new URLSearchParams();
   for (const key of pageKeys) {
@@ -126,11 +136,12 @@ async function dispatch(request, env) {
     case "list":
       return reply(await audit.list(page.limit, page));
     case "record":
-      await mirror(db, [await audit.append(text)]);
+      await audit.append(text);
+      if (db) ctx.waitUntil(mirror(db, audit));
       return respond(complete(action));
     case "receipts": {
       const added = await audit.appendSent(events);
-      await mirror(db, added);
+      if (db && added.length) ctx.waitUntil(mirror(db, audit));
       return respond(complete(action, events.length, added.length));
     }
     default: throw new Error("Unknown Platform action");
@@ -138,10 +149,10 @@ async function dispatch(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     let response;
     try {
-      response = await dispatch(request, env);
+      response = await dispatch(request, env, ctx);
     } catch {
       console.error("platform request failed");
       response = respond(unavailable);

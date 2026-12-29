@@ -7,6 +7,7 @@ pub const DEFAULT_TEAM_NAME: str = "Self-hosted"
 pub const ENSURE_TEAM: str = "INSERT INTO teams (id, name) VALUES (?, ?) ON CONFLICT(id) DO NOTHING"
 pub const LIST_VAULTS: str = "SELECT id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt FROM vaults WHERE team_id = ? ORDER BY name"
 pub const UPSERT_VAULT: str = "INSERT INTO vaults (id, team_id, name, created_at, updated_at) VALUES (?, ?, ?, unixepoch(), unixepoch()) ON CONFLICT(team_id, name) DO UPDATE SET updated_at = unixepoch() RETURNING id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt"
+pub const INDEXED_THROUGH: str = "SELECT coalesce(max(event_id), 0) AS id FROM audit_events"
 pub const INDEX_EVENTS: str = "INSERT INTO audit_events (event_id, ts, label) SELECT value ->> 'id', value ->> 'ts', value ->> 'label' FROM json_each(?) WHERE value ->> 'id' IS NOT NULL AND value ->> 'ts' IS NOT NULL AND value ->> 'label' IS NOT NULL ON CONFLICT(event_id) DO NOTHING"
 
 // Registration is one ordered D1 batch. Neither the team nor the SQL text

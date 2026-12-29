@@ -7,7 +7,7 @@ the pinned pre-port sources using disposable stores and simulated providers.
 
 ## What runs where
 
-[workspace.blood](../../workspace.blood) pins the SDK and declares ten
+[workspace.blood](../../workspace.blood) pins the SDK and declares eleven
 packages. [package.lock](../../package.lock) pins the upstream Blood packages
 by Git commit and content digest. The build leaves the system toolchain alone.
 
@@ -17,11 +17,12 @@ by Git commit and content digest. The build leaves the system toolchain alone.
 | [phone_ui](../../apps/cli/phone) | Pairing and approval screens, allowed actions, refresh behavior, request fields and passkey options | JavaScript binds these to the DOM, WebAuthn and Fetch |
 | [platform](../../apps/platform/blood) | Shared Platform model, validation and routing | Used by both service targets |
 | [native](../../apps/platform/native) | Native HTTP service and durable event storage | Blood HTTP package and filesystem |
-| [worker](../../apps/platform/cloudflare/blood) | Cloudflare API, atomic receipt batches, binding and deployment checks, and release probes in WebAssembly | [Worker bindings](../../apps/platform/cloudflare/blood.mjs) handle Fetch, D1 and Durable Object storage. [Release scripts](../../apps/platform/scripts/worker-checks.mjs) supply Wrangler reports and HTTP results |
+| [worker](../../apps/platform/cloudflare/blood) | Cloudflare API, and atomic receipt batches in WebAssembly | [Worker bindings](../../apps/platform/cloudflare/blood.mjs) handle Fetch, D1 and Durable Object storage |
 | [registry](../../packages/db/blood) | D1 schema, baseline SQL and parameterized queries | [Existing migrations](../../packages/db/migrations) stay in place |
 | [migration](../../packages/db/migration) | Emit baseline SQL or the registry's table, column and index definitions | [Drizzle adapter](../../packages/db/schema.cjs) maps the definitions to Drizzle objects |
 | [website](../../apps/web/blood) | Static HTML, guides, release selection and site assets | Static templates, CSS and public assets |
 | [controls](../../apps/web/controls) | Theme selection, demo playback and saved guide progress | Binaryen compiles WASM ahead of time for the existing Pages content security policy |
+| [release](../../packages/release) | `vaultly-release`: builds, packages, checks and deploys everything above | Runs Clang, CMake, Docker, Wrangler, `gh` and curl as child processes |
 | [wire](../../packages/wire) | Shared JSON handling | [WASM bridge](../../packages/wasm) connects the browser and Worker hosts to compiled exports |
 
 The [reference exporter](../../scripts/blood/reference.py) reads the
@@ -67,9 +68,24 @@ done
 
 The first fetch populates the SDK's local package store. Stop if resolution
 changes the lock. The candidate builder also checks the lock independently.
-The [compiler installer](../../scripts/blood/sdk.py),
-[native library builder](../../apps/cli/blood/release/native.py) and
-[Linux sysroot builder](../../apps/cli/blood/release/sysroot.py)
+
+[release-tool.sh](../../scripts/blood/release-tool.sh) builds `vaultly-release`
+from [packages/release](../../packages/release). It runs every release and
+deployment step below; `vaultly-release COMMAND --help` lists the options.
+
+```bash
+bash scripts/blood/release-tool.sh "$work/sdk" "$work/tool/vaultly-release"
+export PATH="$work/tool:$PATH"
+```
+
+Two release helpers stay in Python because they run before a Blood compiler
+exists: the [compiler installer](../../scripts/blood/sdk.py) and the
+[version reader](../../scripts/blood/cli_version.py) used by the source
+installer. The comparison suites also stay in Python and JavaScript, so that
+the programs under test do not check themselves.
+The compiler installer,
+[native library builder](../../packages/release/native.blood) and
+[Linux sysroot builder](../../packages/release/sysroot.blood)
 verify their inputs against checked-in hashes, including cached downloads.
 
 ### CLI, MCP and storage
@@ -79,14 +95,15 @@ bash scripts/blood/reference.sh "$work/ref"
 reference="$work/ref/standard"
 CARGO_TARGET_DIR="$work/ref/probe-target" python3 scripts/blood/check_sources.py "$reference/vaultly"
 CARGO_TARGET_DIR="$work/ref/probe-target" python3 apps/cli/blood/syntax_parity.py "$work/ref/harness"
-python3 scripts/blood/candidate.py x86_64-unknown-linux-gnu \
+vaultly-release candidate x86_64-unknown-linux-gnu \
   --sdk "$work/sdk" --cc clang-21 --workspace "$work/build" --cache "$work/downloads"
 candidate="$work/build/candidate"
-python3 apps/cli/blood/release/verify.py --reference "$reference" \
+vaultly-release verify --reference "$reference" \
   --providers "$work/ref/probes" --source "$candidate" --dist "$work/checked" --phone
 python3 apps/cli/blood/historical_parity.py "$work/ref" "$candidate/tests/vaultly-mcp"
-python3 apps/cli/blood/release/test_assets.py "$work/checked" "$candidate"
+vaultly-release reject-assets "$work/checked" "$candidate"
 python3 scripts/blood/test_release.py
+python3 scripts/blood/test_deploy.py
 python3 scripts/blood/test_cli_version.py
 python3 scripts/blood/test_install.py
 ```
@@ -135,7 +152,7 @@ the candidate's sysroot to QEMU only for ARM64 ELF files. Provider tests
 can still inspect the actual simulator executable before using it.
 
 ```bash
-python3 scripts/blood/candidate.py aarch64-unknown-linux-gnu \
+vaultly-release candidate aarch64-unknown-linux-gnu \
   --sdk "$work/sdk" --cc clang-21 --workspace "$work/arm64" --cache "$work/downloads"
 (
   export VAULTLY_TEST_AARCH64_SYSROOT="$work/arm64/sysroot"
@@ -164,7 +181,7 @@ npm run --prefix apps/platform test:worker -- --bundle "$work/worker"
 bash scripts/blood/website.sh "$work/ref/source/apps/web"
 python3 scripts/blood/benchmarks.py "$candidate"
 python3 scripts/blood/test_compose.py "$candidate/vaultly-platform" --sdk "$work/sdk"
-python3 scripts/blood/image.py "$candidate/vaultly-platform" \
+vaultly-release image "$candidate/vaultly-platform" \
   --sdk "$work/sdk" --context "$work/image" --test --benchmark
 ```
 
@@ -191,7 +208,7 @@ For a standalone Compose project, use the same target architecture as the
 Docker host. This creates a new directory and leaves the service stopped.
 
 ```bash
-python3 scripts/blood/image.py "$candidate/vaultly-platform" \
+vaultly-release image "$candidate/vaultly-platform" \
   --sdk "$work/sdk" --compose "$work/self-hosted"
 ```
 
@@ -227,7 +244,7 @@ targets also check the container and the CLI's glibc ceiling of 2.34.
 
 The Mac builds preserve the deployment targets of the v1.3.0 packages,
 macOS 10.12 for Intel and 11.0 for Apple Silicon. The SDK emits address
-waits for newer systems, so the [builder](../../apps/cli/blood/release/build.py)
+waits for newer systems, so the [builder](../../packages/release/compile.blood)
 redirects those imports to a [pthread implementation](../../apps/cli/blood/release/darwin_wait.c).
 On Intel a [spawn adapter](../../apps/cli/blood/release/darwin_spawn.c) uses
 the system directory action when present. On older systems a separate
@@ -237,16 +254,16 @@ timeouts and child directories, including the older Intel path. The
 packager verifies the Mach-O deployment version. Running on a recent Mac
 does not prove behavior on every historical version.
 
-The final [archive check](../../apps/cli/blood/release/assets.py) requires four archives,
+The final [archive check](../../packages/release/assets.blood) requires four archives,
 four checksums, four CycloneDX inventories and one matching tool catalog.
 Use a fresh directory containing just those files for an offline recheck.
 
 ```bash
-python3 apps/cli/blood/release/assets.py "$work/four-targets"
+vaultly-release assets "$work/four-targets"
 ```
 
 The offline check cannot replace the native execution record. The
-[selection check](../../scripts/blood/release.py) accepts only a successful
+[selection check](../../packages/release/parity.blood) accepts only a successful
 push run on `main` in this repository at the exact commit. A missing,
 pending or failed evaluation blocks publication. There is no Rust build to
 fall back to, so a tag from before the port cannot be released again.
@@ -267,8 +284,10 @@ artifacts never enter a release.
   the production job gets it. The [Worker workflow](../../.github/workflows/deploy-worker.yml)
   remains manually triggered. For a verified commit it builds the WASM
   without production credentials, checks its digest, then exercises it
-  with local D1 and Durable Objects before deployment. Neither workflow
-  deploys in response to a parity run.
+  with local D1 and Durable Objects before deployment. The Pages workflow
+  also runs after a successful parity run of a push to `main`, because
+  the site cannot go out before that. A manual run of either workflow
+  fails when parity has not passed for the commit.
 * Homebrew changes still require the existing review. The release summary
   for a verified build includes a proposed formula pinned to the four
   archive digests. To regenerate it locally, append `--formula FILE` to
@@ -282,7 +301,7 @@ MinGW-w64 POSIX compiler and binutils can build an x64 test executable
 without changing the four release targets.
 
 ```bash
-python3 scripts/blood/windows.py --sdk "$work/sdk" --workspace "$work/windows" \
+vaultly-release windows --sdk "$work/sdk" --workspace "$work/windows" \
   --cc clang-21 --cache "$work/downloads"
 ```
 

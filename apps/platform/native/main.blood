@@ -110,34 +110,41 @@ priv fn healthcheck() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Env, std
     1
 }
 
-priv fn serve(addr: std.sys.SocketAddr, config: Config) -> u8
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals }
-    fails { std.sys.IoError, http.RouteConflict } {
-    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
-    defer std.sys.Net.close_quiet(move listener)
+priv const MAX_CONNECTIONS: u64 = 256
+
+priv fn serve(addr: std.sys.SocketAddr, config: Config) -> bool
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    // A connection has at most one request in progress, so none is turned away.
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_CONNECTIONS } })?
+    defer pool.release()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 256 })?
+    let port = std.sys.Net.local_port(listener) ?? addr.port()
     if config.verbosity >= 3 {
-        let bound = addr.with_port(std.sys.Net.local_port(listener)?)
-        std.sys.Stdio.eprintln("Vaultly Platform listening on ${bound.text()}")
+        std.sys.Stdio.eprintln("Vaultly Platform listening on ${addr.with_port(port).text()}")
     }
-    let limits = http.Config { idle_ms: 30000, read_progress_ms: 10000, queue_at_cap: true }
-    let opts = http.ServeOptions { config: limits, max_conns: 256, drain_ms: 8000 }
-    provide { Api(config), Uploads(config) } {
-        let router = http.compile_app()?
-        let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, opts)?
-        defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
-        while !reactor.is_drained() && !std.tasks.scope_cancelled() {
-            let instant = cycle.begin(mut reactor, mut transport, signals)?
-            reactor.dispatch_service_gated_sockets(transport, router, instant)?
-            cycle.end(mut reactor, mut transport, instant, .Continue)
+    // Uploads refuses a declared length above MAX_BODY. A chunked body declares
+    // none, so also bound what the server buffers for one connection.
+    let limits = http.Config { max_body: platform.MAX_BODY * 2, idle_ms: 30000, read_progress_ms: 10000, queue_at_cap: true }
+    let opts = http.ServerConfig { config: limits, max_conns: MAX_CONNECTIONS, drain_ms: 8000 }
+    // The server closes the listener. It only reports this address back to us.
+    let (server, handle) = http.BoundServer.from_listener(move listener, .Tcp { addr: 0, port }, opts)
+    defer handle.release()
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None, Api(config), Uploads(config), Storage(config), http.Exchange.FromAppGated, http.WorkerLane.FromPool(pool) } {
+        scope {
+            let workers = fork { pool.run() }
+            let served = server.run_on_signals(signals) ?? ()
+            pool.close()
+            workers.join_ok()
+            served == ()
         }
     }
-    0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         if !args.is_empty() {
             if args[0] == "healthcheck" { return healthcheck() }
@@ -146,8 +153,8 @@ pub fn main() -> u8 {
         }
         let .Some(config) = settings() else { return 1 }
         let .Some(addr) = server_address("vaultly-platform") else { return 1 }
-        let result: Option<u8> = try serve(addr, config)
-        if result is .Some(code) { return code }
+        let served: Option<bool> = try serve(addr, config)
+        if served ?? false { return 0 }
         std.sys.Stdio.eprintln("vaultly-platform: failed to serve on ${addr.text()}")
         1
     }

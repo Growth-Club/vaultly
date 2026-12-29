@@ -91,8 +91,10 @@ priv fn rotation_scope(vault: str, role: str, keys: Vec<str>) -> Scope {
 }
 
 priv fn misleading(c: u32) -> bool {
-    c < 32 || (c >= 127 && c <= 159) || (c >= 0x200b && c <= 0x200f) ||
-        (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069) || c == 0xfeff
+    c < 32 || (c >= 127 && c <= 159) || c == 0xad || c == 0x34f || c == 0x61c || c == 0x180e ||
+        (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) ||
+        (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) ||
+        (c >= 0xe0000 && c <= 0xe0fff)
 }
 
 priv fn clean_note(text: str) -> Option<str> {

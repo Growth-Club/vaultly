@@ -7,15 +7,16 @@ import shutil
 import subprocess
 import tempfile
 
-from image import REPO, ROOT, compose
-from platform_build import PACKAGES
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / "apps/platform"
+PACKAGES = ("apps/platform/blood", "apps/platform/native", "packages/wire")
 
 
 def check(program, sdk, cli):
     rules = [line for line in (REPO / ".dockerignore").read_text().splitlines()
              if line and not line.startswith("#")]
     expected = ["**", "!LICENSE", "!workspace.blood", "!package.lock", "!scripts/blood/sdk.py",
-                "!scripts/blood/sdk.sha256", "!scripts/blood/platform_build.py", "!apps/platform/Dockerfile",
+                "!scripts/blood/sdk.sha256", "!scripts/blood/platform_build.blood", "!apps/platform/Dockerfile",
                 *(f"!{name}/*.blood" for name in PACKAGES)]
     if rules != expected:
         raise ValueError("Review the Platform source build context before sending it to Docker")
@@ -25,7 +26,9 @@ def check(program, sdk, cli):
         original.mkdir()
         shutil.copyfile(ROOT / "docker-compose.yml", original / "docker-compose.yml")
         result = base / "blood"
-        context = compose(program, sdk, result)
+        subprocess.run(["vaultly-release", "image", program.resolve(), "--sdk", sdk.resolve(), "--compose", result],
+                       cwd=REPO, check=True, timeout=60)
+        context = result / "image"
         if {p.name for p in result.iterdir()} != {"docker-compose.yml", "image"}:
             raise ValueError("Unexpected configuration or local state in project")
         allowed = {"Dockerfile", ".dockerignore", "vaultly-platform", "THIRD-PARTY-NOTICES.txt"}

@@ -33,6 +33,14 @@ priv fn stdin_value() -> std.crypto.Secret<Vec<u8>> needs { Desktop } fails { Fa
     protected_copy(data.view_of()[..pos])
 }
 
+// Typing a password at these options would show it on the screen.
+priv fn piped_value() -> std.crypto.Secret<Vec<u8>> needs { Desktop } fails { Fault } {
+    if Desktop.is_terminal(0) == 1 {
+        fail fault("cli", "This option reads a pipe or a file. Leave it out to type the value at a hidden prompt.")
+    }
+    stdin_value()?
+}
+
 priv fn owner_input(mut e: Engine, cmd: Cli, words: Vec<str>, prompt: str) -> std.crypto.Secret<Vec<u8>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop }
     fails { Fault, std.sys.IoError } {
@@ -41,6 +49,7 @@ priv fn owner_input(mut e: Engine, cmd: Cli, words: Vec<str>, prompt: str) -> st
     pause_transaction(mut e)?
     let value = if has(cmd, "value_stdin") { stdin_value()? } else { terminal_line(prompt, true)? }
     errdefer std.crypto.Secret.wipe(move value)
+    if value.expose_bytes().len == 0 { fail fault("cli", "No value entered; nothing was changed.") }
     resume_transaction(mut e)?
     move value
 }
@@ -59,7 +68,7 @@ priv fn owner_secret(mut e: Engine, prompt: str, piped: bool = false) -> std.cry
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
     if e.caller.agent.is_some() { fail denied("Owner required.") }
     pause_transaction(mut e)?
-    let value = if piped { stdin_value()? } else { terminal_line(prompt, true)? }
+    let value = if piped { piped_value()? } else { terminal_line(prompt, true)? }
     errdefer std.crypto.Secret.wipe(move value)
     resume_transaction(mut e)?
     move value

@@ -207,6 +207,11 @@ int vaultly_has_terminal(void) {
 #endif
 }
 
+#ifndef _WIN32
+static volatile sig_atomic_t prompt_signal;
+static void end_prompt(int number) { prompt_signal = number; }
+#endif
+
 int64_t vaultly_terminal_input(unsigned char *out, size_t cap, int hide) {
 #ifdef _WIN32
     HANDLE fd = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -234,11 +239,37 @@ int64_t vaultly_terminal_input(unsigned char *out, size_t cap, int hide) {
     if (tcgetattr(fd, &old) != 0) { close(fd); return -1; }
     mode = old;
     if (hide) mode.c_lflag &= ~(ECHO | ECHONL);
-    if (tcsetattr(fd, TCSAFLUSH, &mode) != 0) { close(fd); return -1; }
+    /* A signal must not end or stop the process while echo is off. Hold the
+     * signals back except inside pselect, restore the terminal, then deliver. */
+    static const int ending[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT};
+    enum { ENDING = sizeof ending / sizeof *ending };
+    struct sigaction handler = {0}, saved[ENDING];
+    sigset_t held, before, waiting;
+    handler.sa_handler = end_prompt;
+    sigemptyset(&handler.sa_mask);
+    sigemptyset(&held);
+    sigaddset(&held, SIGTSTP);
+    for (size_t i = 0; i < ENDING; ++i) sigaddset(&held, ending[i]);
+    if (fd >= FD_SETSIZE || sigprocmask(SIG_BLOCK, &held, &before) != 0) { close(fd); return -1; }
+    waiting = before;
+    sigaddset(&waiting, SIGTSTP);
+    prompt_signal = 0;
+    for (size_t i = 0; i < ENDING; ++i) {
+        sigaction(ending[i], NULL, &saved[i]);
+        if (saved[i].sa_handler != SIG_IGN) sigaction(ending[i], &handler, NULL);
+    }
+    int ready = tcsetattr(fd, TCSAFLUSH, &mode) == 0;
     size_t n = 0;
     int64_t result = -1;
     unsigned char c;
-    for (;;) {
+    while (ready && !prompt_signal) {
+        fd_set input;
+        FD_ZERO(&input);
+        FD_SET(fd, &input);
+        if (pselect(fd + 1, &input, NULL, NULL, NULL, &waiting) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
         if (read(fd, &c, 1) != 1) break;
         if (c == '\n') { result = (int64_t)n; break; }
         if (n == cap) break;
@@ -248,6 +279,9 @@ int64_t vaultly_terminal_input(unsigned char *out, size_t cap, int hide) {
     if (tcsetattr(fd, TCSANOW, &old) != 0) result = -1;
     if (hide) { ssize_t ignored = write(fd, "\n", 1); (void)ignored; }
     close(fd);
+    for (size_t i = 0; i < ENDING; ++i) sigaction(ending[i], &saved[i], NULL);
+    if (prompt_signal) { OPENSSL_cleanse(out, n); raise(prompt_signal); result = -1; }
+    sigprocmask(SIG_SETMASK, &before, NULL);
     return result;
 #endif
 }

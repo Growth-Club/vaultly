@@ -50,7 +50,7 @@ priv fn restore_payload(mut s: Store, key: [u8], source: [u8], version: u32, bac
         let raw = decrypt_file(source, .Vault, item.name, version, item.file) catch { _ => fail corrupt_file(item.name) }
         defer std.crypto.Secret.wipe(move raw)
         if s.config.version == STORE_VERSION {
-            save_entries(mut s, .Vault, item.name, key, raw.expose_bytes(), item.file.label, now)?
+            save_entries(mut s, .Vault, item.name, key, raw.expose_bytes(), item.file.label, now, true)?
         } else {
             // Legacy configs accept format 4 files. The next unlock migrates
             // the complete set together, including any surviving sidecars.
@@ -66,7 +66,7 @@ priv fn restore_payload(mut s: Store, key: [u8], source: [u8], version: u32, bac
     for name in removed {
         for kind in [Kind.Vault, Kind.History, Kind.Trash] {
             if s.config.version == STORE_VERSION {
-                let _ = remove_entries(mut s, kind, name, key)?
+                discard_entries(mut s, kind, name, key)?
             } else {
                 let path = kind_path(s.root, kind, name)?
                 if std.sys.Fs.exists(path)? { remove_durable(path)? }

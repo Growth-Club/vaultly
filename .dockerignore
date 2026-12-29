@@ -6,7 +6,7 @@
 !package.lock
 !scripts/blood/sdk.py
 !scripts/blood/sdk.sha256
-!scripts/blood/platform_build.py
+!scripts/blood/platform_build.blood
 !apps/platform/Dockerfile
 !apps/platform/blood/*.blood
 !apps/platform/native/*.blood

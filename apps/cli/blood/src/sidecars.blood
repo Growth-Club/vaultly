@@ -47,7 +47,8 @@ priv fn group_index(groups: Vec<Bucket>, name: str) -> Option<u64> {
 priv fn oldest(groups: Vec<Bucket>, position: u64) -> Option<u64> {
     let chosen: Option<u64> = .None
     for i in 0..groups.len() {
-        if groups[i].items.len() <= position { continue }
+        // Never evict the version this write is adding.
+        if groups[i].items.len() <= position || groups[i].items[position].added { continue }
         if chosen is .Some(j) {
             let a = groups[i].items[position].stamp
             let b = groups[j].items[position].stamp
@@ -134,10 +135,32 @@ priv fn save_side(mut s: Store, key: [u8], kind: Kind, vault: str, src: [u8], no
     }
 }
 
+// A history or trash file which no longer decrypts would block every later
+// change to its vault. Keep it aside under another name and start again. An
+// older copy is tampering, not damage, and still fails.
+priv fn writable_side(mut s: Store, key: [u8], kind: Kind, vault: str, now: std.time.Timestamp)
+    -> std.crypto.Secret<Vec<u8>> needs { Crypto, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    read_entries(s, kind, vault, key) catch {
+        Fault { code, message } => {
+            let path = kind_path(s.root, kind, vault)?
+            if code != "vault_corrupt" || std.sys.Fs.lstat(path)?.kind != .File { fail fault(code, message) }
+            let aside = "$path.corrupt-${millis(now)}"
+            if std.sys.Fs.exists(aside)? { fail fault(code, message) }
+            audit_simple(s.root, "SIDECAR_QUARANTINE", "${kind_name(kind)} $vault.vault moved aside: $message", now)?
+            let generation = disk_generation(s, kind, vault)?
+            std.sys.Fs.rename(path, aside)?
+            sync_parent(path)?
+            record_generation(mut s, key, kind, vault, generation, true)?
+            std.crypto.Secret.new(std.bytes.of_str("{}"))
+        },
+        _ => ?,
+    }
+}
+
 priv fn append_side(mut s: Store, key: [u8], kind: Kind, vault: str, name: str, previous: [u8],
                     stamp: str, now: std.time.Timestamp)
-    needs { Crypto, std.sys.Fs } fails { Fault, std.sys.IoError } {
-    let plain = read_entries(s, kind, vault, key)?
+    needs { Crypto, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let plain = writable_side(mut s, key, kind, vault, now)?
     defer std.crypto.Secret.wipe(move plain)
     let updated = push_side(plain.expose_bytes(), kind, name, previous, stamp) catch {
         Invalid {} => fail corrupt_file(vault),

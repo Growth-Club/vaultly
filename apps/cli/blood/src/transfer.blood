@@ -120,20 +120,28 @@ test "export file names stay in the dedicated directory on every host" {
     validate_export_name("app-01_backup.json")?
 }
 
-priv fn authorized_export(mut e: Engine, mut active: Operation, vault: str, now: Now) -> EncryptedExport
+// Write the file before the operation ends, so that a receipt never reports
+// an export which does not exist.
+priv fn authorized_export(mut e: Engine, mut active: Operation, vault: str, path: str, now: Now) -> EncryptedExport
     needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     spend(mut e, mut active, now)?
     let s = require_store(mut e)?
     let (blob, count) = encrypt_export(s, vault, session_key(e.session), now.time)?
     audit(e, "EXPORT", "$vault/$count keys", now.time)?
+    if !path.is_empty() {
+        let raw = std.json.format_pretty(std.json.encode(blob)) catch {
+            std.json.Bad { .. } => fail fault("io", "Serialization failed.")
+        }
+        publish(path, raw, false)?
+    }
     blob
 }
 
-priv fn protected_export(mut e: Engine, vault: str, now: Now) -> EncryptedExport
+priv fn protected_export(mut e: Engine, vault: str, now: Now, path: str = "") -> EncryptedExport
     needs { VaultFiles, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     let scope = Scope { operation: "export_encrypted", vault: vault.clone() }
     let active = begin_operation(mut e, scope, false, now)?
-    let blob = authorized_export(mut e, mut active, vault, now) catch {
+    let blob = authorized_export(mut e, mut active, vault, path, now) catch {
         Fault { code, message } => {
             fail_operation(mut e, active, code, clock_now())
             fail Fault { code, message }
@@ -152,11 +160,7 @@ priv fn export_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
     let vault = required(args, "vaultName")?
     let file = required(args, "file")?
     let path = export_path(e.root, file)?
-    let blob = protected_export(mut e, vault, now)?
-    let raw = std.json.format_pretty(std.json.encode(blob)) catch {
-        std.json.Bad { .. } => fail fault("io", "Serialization failed.")
-    }
-    publish(path, raw, false)?
+    let _ = protected_export(mut e, vault, now, path)?
     reply("✓ Encrypted export of '$vault' → $path (AES-256-GCM, portable). No plaintext values exposed.",
           [("vault", jstr(vault)), ("file", jstr(file))])
 }

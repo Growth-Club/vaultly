@@ -33,7 +33,7 @@ priv fn verify_worker(mut e: Engine, op: Operation, t: Target, started: Now) -> 
 }
 
 priv fn deploy_worker(mut e: Engine, mut op: Operation, original: Target, dir: str) -> Deployment
-    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     spend(mut e, mut op, clock_now())?
     let t = original.clone()
     if bootstrap_storage(mut e, mut op, t)? is .Some(digest) { t.config_digest = .Some(digest) }

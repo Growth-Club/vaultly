@@ -68,6 +68,14 @@ function expectedCopy(path, text) {
     return text.replaceAll("First tagged release of the Rust port", "First tagged release")
       .replaceAll(JSON.stringify(before), after).replaceAll(before, after);
   }
+  if (path === "/self-hosted/") {
+    // The build context is the repository root.
+    return text.replaceAll("docker build -t vaultly-platform .", "docker build -t vaultly-platform -f Dockerfile ../..");
+  }
+  if (path === "/self-hosted/cloudflare/") {
+    return text.replaceAll("Node.js 22.12 or newer, and Wrangler access",
+      "Node.js 22.19 or newer, the pinned Blood compiler with its WebAssembly linker, and Wrangler access");
+  }
   if (path === "/docs/" && !process.env.VAULTLY_RELEASE_TAG) {
     return text.replaceAll("a macOS or Linux desktop with Git and Rust 1.89 or newer",
       "a macOS or Linux desktop with Git, Python 3.12 or newer, curl, Clang and the other build tools the repository documents")
@@ -108,7 +116,9 @@ async function snapshot(page, path, scripts) {
 
 async function compareSites(reference, current) {
   const asset = (base, file) => readFileSync(resolve(base, file));
-  for (const file of ["_redirects", "install.sh", "security.txt", "logo.svg", "og.png",
+  // install.sh also verifies the installer's provenance now. install-ci.yml
+  // runs it, and shellcheck reads it.
+  for (const file of ["_redirects", "security.txt", "logo.svg", "og.png",
     "vault-assembly.webp", "robots.txt", "sitemap.xml"]) {
     assert(asset(current, file).equals(asset(reference, file)), "Asset changed " + file);
   }

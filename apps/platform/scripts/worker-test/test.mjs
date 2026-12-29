@@ -37,13 +37,16 @@ const securityHeaders = {
 
 export default {
   async test(_controller, env) {
+    // Work that the Worker continues after its response. Tests wait for it.
+    const pending = [];
+    const ctx = { waitUntil: (work) => void pending.push(work) };
     function call(path, token, options = {}, config = env) {
       const headers = token ? { Authorization: "Bearer " + token } : {};
-      return api.fetch(new Request("https://example.test" + path, { headers, ...options }), config);
+      return api.fetch(new Request("https://example.test" + path, { headers, ...options }), config, ctx);
     }
     function raw(path, authorization, options = {}) {
       const headers = authorization === undefined ? {} : { Authorization: authorization };
-      return api.fetch(new Request("https://example.test" + path, { headers, ...options }), env);
+      return api.fetch(new Request("https://example.test" + path, { headers, ...options }), env, ctx);
     }
     const viewer = env.PLATFORM_TOKEN;
     const admin = env.PLATFORM_ADMIN_TOKEN;
@@ -150,6 +153,7 @@ export default {
     const queries = migrations.split("--> statement-breakpoint").map(t => t.trim()).filter(Boolean);
     await db.batch(queries.map(sql => db.prepare(sql)));
     const indexed = async () => {
+      await Promise.all(pending.splice(0));
       const { results } = await db.prepare("SELECT event_id AS eventId, ts, label FROM audit_events ORDER BY event_id").all();
       return results;
     };
@@ -222,14 +226,21 @@ export default {
     check((await call("/v1/admin/vaults", admin, {}, withDb)).status === 405, "vault registration requires PUT");
 
     check((await record("indexed", admin, withDb)).status === 201, "record with D1 index");
+    const everything = async () => {
+      const rows = [];
+      for (;;) {
+        const { body } = await page("limit=1000&after=" + (rows.at(-1)?.id ?? 0));
+        rows.push(...body);
+        if (body.length < 1000) return rows;
+      }
+    };
+    const same = (log, index) => log.length === index.length &&
+      log.every(({ id, ts, label }, i) => id === index[i].eventId && ts === index[i].ts && label === index[i].label);
+    // Events recorded before the index existed are copied as well.
     const mirror = await indexed();
-    check(
-      mirror.length === 1 &&
-        mirror[0].label === "indexed" &&
-        Number.isInteger(mirror[0].eventId) &&
-        Number.isInteger(mirror[0].ts),
-      "audit event mirrored to D1",
-    );
+    const start = mirror.length;
+    check(start > 1000 && mirror.at(-1).label === "indexed" && same(await everything(), mirror),
+      "the whole log is mirrored to D1");
 
     // Receipts that a CLI sends: each id counts once, and D1 gets the new ones.
     const receipt = (id) => ({ id, ts: 1_700_000_000, label: "owner: deploy" });
@@ -251,7 +262,7 @@ export default {
       }, withDb);
       check(rejected.status === 400, "reject the entire malformed batch");
     }
-    check((await indexed()).length === 1, "invalid batches leave the D1 mirror unchanged");
+    check((await indexed()).length === start, "invalid batches leave the D1 mirror unchanged");
     const send = async (...ids) => {
       const body = JSON.stringify({ events: ids.map(receipt) });
       const response = await call("/v1/admin/receipts", admin, { method: "POST", body }, withDb);
@@ -269,19 +280,21 @@ export default {
       check(replay.status === 200 && (await replay.json()).known === 1, "JSON receipt replay");
     }
     const rows = await indexed();
-    check(rows.length === 4 && rows[3].ts === 1_700_000_000, "only new receipts mirrored to D1");
+    check(rows.length === start + 3 && rows.at(-1).ts === 1_700_000_000, "only new receipts mirrored to D1");
     const batch = Array.from({ length: 100 }, (_, i) => "bulk_test_" + i);
     const concurrent = await Promise.all([send(...batch), send(...batch)]);
     check(concurrent.includes('{"recorded":100,"known":0}') && concurrent.includes('{"recorded":0,"known":100}'),
       "concurrent receipt replay is idempotent");
     const persisted = await indexed();
-    const log = (await page("after=" + (mirror[0].eventId - 1) + "&limit=200")).body;
-    check(persisted.length === 104 && log.length === persisted.length &&
-      log.every(({ id, ts, label }, i) => id === persisted[i].eventId && ts === persisted[i].ts && label === persisted[i].label),
+    const log = await everything();
+    check(persisted.length === start + 103 && same(log, persisted),
       "the Durable Object and SQLite index agree after concurrent replay");
 
     check((await record("index offline", admin, offline)).status === 201, "append survives an index outage");
     const next = (await page("after=" + log.at(-1).id)).body;
     check(next.length === 1 && next[0].label === "index offline", "committed events remain readable");
+    check((await indexed()).length === persisted.length, "an outage leaves the index behind");
+    check((await record("index back", admin, withDb)).status === 201, "record after the outage");
+    check(same(await everything(), await indexed()), "the next write brings in the events that an outage left out");
   },
 };

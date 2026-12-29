@@ -41,7 +41,7 @@ priv fn save_aux(root: str, dir: str, name: str) needs { std.sys.Fs } fails { st
 }
 
 priv fn file_plan(root: str, rekey: bool, targets: Vec<str>, removed: Vec<str>) -> RestoreManifest
-    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     let plan = RestoreManifest { targets: targets.clone() }
     for kind in [Kind.Vault, Kind.History, Kind.Trash] {
         for name in file_names(root, kind)? {

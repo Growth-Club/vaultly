@@ -111,6 +111,7 @@ priv fn install_key(mut s: Session, move key: std.crypto.Secret<[u8; 32]>, passw
 }
 
 priv struct DeniedAt {
+    agent: str
     operation: str
     vault: str
     tick: u64
@@ -226,6 +227,36 @@ priv fn prepare_unlock(mut e: Engine, password: [u8], now: std.time.Timestamp, t
     cfg
 }
 
+// Record a detected violation. If that is impossible, say so in the error
+// instead: a violation is never passed over in silence.
+priv fn integrity_alert(mut e: Engine, detail: str, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault } {
+    audit(e, "INTEGRITY_ALERT", prefix_chars(detail, 2000), now) catch {
+        Fault { .. } | std.sys.IoError { .. } =>
+            fail fault("audit", "The store has an integrity problem that could not be recorded in the audit log: $detail"),
+    }
+}
+
+// Damage to one file does not fail the unlock. Reads and writes of that file
+// fail on their own, and the owner needs a session to inspect and repair it.
+priv fn report_integrity(mut e: Engine, now: std.time.Timestamp)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let problems = try {
+        let s = open_store(e.root, session_key(e.session))?
+        store_problems(s, session_key(e.session))?
+    } catch {
+        Fault { code, message } => {
+            if code != "integrity_violation" { fail fault(code, message) }
+            let only: Vec<str> = [message]
+            only
+        },
+        _ => ?,
+    }
+    if problems.is_empty() { return }
+    for issue in problems { e.warnings.push("⚠ Vaultly integrity: $issue") }
+    integrity_alert(mut e, "${problems.len()} issue(s) at unlock: ${std.text.join(problems, "; ")}", now)?
+}
+
 priv fn finish_unlock(mut e: Engine, password: [u8], now: std.time.Timestamp, tick: u64,
                       idle: Option<u64>, move key: std.crypto.Secret<[u8; 32]>)
     needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
@@ -234,8 +265,7 @@ priv fn finish_unlock(mut e: Engine, password: [u8], now: std.time.Timestamp, ti
     errdefer clear_session(mut e.session)
     if agent { check_kill(mut e)? }
     if !installed { return }
-    let s = open_store(e.root, session_key(e.session))?
-    verify_files(s, session_key(e.session))?
+    report_integrity(mut e, now)?
     refresh_policy(mut e, now)?
     e.vault = .None
     audit(e, "UNLOCK", "Vault unlocked", now)?

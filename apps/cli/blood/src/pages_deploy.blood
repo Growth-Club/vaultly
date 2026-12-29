@@ -92,7 +92,7 @@ priv fn submit_pages(mut e: Engine, mut op: Operation, t: Target, path: str, hea
 }
 
 priv fn deploy_pages(mut e: Engine, mut op: Operation, original: Target, output: str, allow: bool) -> Deployment
-    needs { VaultFiles, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let t = original.clone()
     let upload = prepare_upload(mut e, t, output, allow)?
     if upload.worker.is_none() && is_dir(fs_join(t.project_dir, "functions")) {

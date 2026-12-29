@@ -107,7 +107,7 @@ blood lint --frozen
 blood test --frozen --release
 ```
 
-The [release verifier](blood/release/verify.py) installs a private archive
+The [release verifier](../../packages/release/verify.blood) installs a private archive
 and runs the same cases against the installed CLI and the unmodified reference.
 Separate executables support provider, browser and broker simulations.
 The test suite uses temporary stores and loopback providers. The ten

@@ -12,7 +12,7 @@
     "build:worker": "node -e \"require('node:fs').mkdirSync('target/blood', { recursive: true })\" && blood build worker --frozen --target wasm32-unknown-unknown --emit cdylib --opt z -o target/blood/worker.wasm",
     "predev": "npm run build:worker",
     "dev": "wrangler dev",
-    "release:worker": "node scripts/release-worker.mjs",
+    "release:worker": "vaultly-release worker",
     "deploy": "wrangler deploy",
     "check:worker": "npm run typecheck && npm run build:worker && wrangler deploy --dry-run",
     "test:worker": "sh scripts/worker-test/run.sh",

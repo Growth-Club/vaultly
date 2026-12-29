@@ -134,7 +134,7 @@ priv fn upload_batch(remote: Providers, headers: [u8], mimes: std.Map<str, str>,
 }
 
 priv fn upload_assets(mut e: Engine, mut op: Operation, t: Target, files: Vec<DeployFile>, base: str, api: [u8])
-    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let token = upload_token(mut e, mut op, t, base, api)?
     defer std.crypto.Secret.wipe(move token)
     let headers = std.bytes.Bytes.new()
@@ -154,11 +154,18 @@ priv fn upload_assets(mut e: Engine, mut op: Operation, t: Target, files: Vec<De
     let mimes = mime_index()
     let start: u64 = 0
     while start < wanted.len() {
-        check_kill(mut e)?
+        authorize_resumed(mut e, op, "deploy", t.vault, clock_now())?
         let end = batch_end(wanted, start)
-        upload_batch(e.remote, headers.view_of(), mimes, wanted, start, end)?
+        // Let the owner and other clients in while this batch is on its way.
+        pause_transaction(mut e)?
+        upload_batch(e.remote, headers.view_of(), mimes, wanted, start, end) catch {
+            Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+            std.sys.IoError { kind, path } => { resume_transaction(mut e)?; fail std.sys.IoError { kind, path } },
+        }
+        resume_transaction(mut e)?
         start = end
     }
+    authorize_resumed(mut e, op, "deploy", t.vault, clock_now())?
     let _ = asset_post(e.remote, headers.view_of(), "upsert-hashes", body, "asset hash registration")?
 }
 

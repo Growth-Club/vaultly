@@ -78,5 +78,6 @@ def run(candidate, *, image=None, platform_only=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--image", help="Run only the Platform scenario, against this local image")
     args = parser.parse_args()
-    run(args.candidate)
+    run(args.candidate, image=args.image, platform_only=bool(args.image))

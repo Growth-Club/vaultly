@@ -70,6 +70,13 @@ priv fn paint(s: str, code: str, enabled: bool) -> str {
     s.clone()
 }
 
+// Text from a provider could hold escape sequences for the terminal.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if misleading(c) { out.push(" ") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
 priv fn bold(s: str, color: bool) -> str { paint(s, "1", color) }
 priv fn dim(s: str, color: bool) -> str { paint(s, "2", color) }
 priv fn red(s: str, color: bool) -> str { paint(s, "31", color) }

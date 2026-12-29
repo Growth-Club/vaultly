@@ -1,12 +1,11 @@
 name: Deploy website to Cloudflare Pages
 on:
   workflow_dispatch:
+  # A push to main starts Blood parity. The site can only go out once that has
+  # passed for the commit, so wait for it instead of racing it.
   workflow_run:
-    workflows: ["Release"]
+    workflows: ["Release", "Blood parity"]
     types: [completed]
-  push:
-    branches: [main]
-    paths: ["apps/web/**", "packages/wasm/**"]
 permissions:
   contents: read
 
@@ -21,7 +20,11 @@ concurrency:
 # comment); update a pin and its comment together, by hand.
 jobs:
   build:
-    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name != 'workflow_run' && github.ref == 'refs/heads/main')
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.name == 'Release' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')))
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -35,16 +38,27 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - uses: ./.github/actions/release-tool
       - id: source
         name: Select the renderer for the checked out commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           commit=$(git rev-parse HEAD)
-          verified=$(python3 scripts/blood/release.py "$GITHUB_REPOSITORY" "$commit")
+          verified=$(vaultly-release parity "$GITHUB_REPOSITORY" "$commit")
           [[ "$verified" = true || "$verified" = false ]]
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "verified=$verified" >> "$GITHUB_OUTPUT"
+      # A later commit on main starts its own run. Someone who asked for this
+      # deployment must not see a green run that published nothing.
+      - name: Report a commit without a finished parity run
+        if: steps.source.outputs.verified != 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          echo "::warning::Nothing was deployed: Blood parity has not passed on main for $COMMIT"
+          [[ "$EVENT" != workflow_dispatch ]]
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.source.outputs.verified == 'true'
         with: { node-version: "22" }

@@ -56,7 +56,7 @@ priv fn self_hosted_guide() -> Guide {
                 id: "start", title: "Start the service",
                 body: "Build and start the container from the checkout. Compose publishes port 8080 on loopback only (<code>127.0.0.1:8080</code>) and stores the manual audit log in a persistent volume. The image listens on all container interfaces (<code>PLATFORM_BIND=0.0.0.0</code>), so without Compose publish it with <code>-p 127.0.0.1:8080:8080</code>.",
                 code: "docker compose up --build -d\ndocker compose ps",
-                result: "Without Compose: <code>docker build -t vaultly-platform .</code> then <code>docker run -d --env-file .env -p 127.0.0.1:8080:8080 -v platform-data:/data vaultly-platform</code>. For remote access, put a TLS reverse proxy in front instead of exposing port 8080.",
+                result: "Without Compose: <code>docker build -t vaultly-platform -f Dockerfile ../..</code> then <code>docker run -d --env-file .env -p 127.0.0.1:8080:8080 -v platform-data:/data vaultly-platform</code>. For remote access, put a TLS reverse proxy in front instead of exposing port 8080.",
             },
             Step {
                 id: "verify", title: "Verify service health",
@@ -83,7 +83,7 @@ priv fn cloudflare_guide() -> Guide {
     Guide {
         title: "Run Platform on Cloudflare.",
         intro: "Serve the Platform API over HTTPS and keep its audit events in a SQLite-backed Durable Object.",
-        prerequisites: "Use a checkout of this repository with the <a href=\"https://github.com/Growth-Club/vaultly/tree/main/apps/platform\">Platform app in apps/platform</a>, Node.js 22.12 or newer, and Wrangler access to your intended Cloudflare account. Install the <a href=\"/docs/\">Vaultly CLI</a> on your desktop.",
+        prerequisites: "Use a checkout of this repository with the <a href=\"https://github.com/Growth-Club/vaultly/tree/main/apps/platform\">Platform app in apps/platform</a>, Node.js 22.19 or newer, the pinned Blood compiler with its WebAssembly linker, and Wrangler access to your intended Cloudflare account. Install the <a href=\"/docs/\">Vaultly CLI</a> on your desktop.",
         steps: [
             Step {
                 id: "verify", title: "Check the Worker",

@@ -1,5 +1,5 @@
 # The context is a private, target-specific directory containing only the
-# portable Blood binary and its notices. See scripts/blood/image.py.
+# portable Blood binary and its notices. See packages/release/image.blood.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY vaultly-platform /usr/local/bin/vaultly-platform
 COPY THIRD-PARTY-NOTICES.txt /usr/share/doc/vaultly-platform/

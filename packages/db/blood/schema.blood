@@ -190,7 +190,7 @@ pub fn migration_role_check() -> str {
     let quoted = std.text.join(quoted_parts, ", ")
     let statements: Vec<str> = [
         "PRAGMA foreign_keys=OFF;",
-        "CREATE TABLE `__new_accounts` (\n\t$columns\n);",
+        "CREATE TABLE `__new_accounts` (\n\t$columns\n);\n",
         "INSERT INTO `__new_accounts`($quoted) SELECT $quoted FROM `accounts`;",
         "DROP TABLE `accounts`;",
         "ALTER TABLE `__new_accounts` RENAME TO `accounts`;",

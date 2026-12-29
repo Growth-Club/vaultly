@@ -59,7 +59,7 @@ priv fn trap_date(created: str, trap: bool) -> str {
 
 priv fn remember(mut s: Store, key: [u8], vault: str, name: str, raw: [u8],
                  dates: Dates, deleted: bool, now: std.time.Timestamp)
-    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     // Normalize legacy scalar entries before retaining them in a sidecar.
     let bytes = entry_bytes(vault, raw)?
     defer std.crypto.Secret.wipe(move bytes)

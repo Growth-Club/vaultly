@@ -143,7 +143,7 @@ priv fn ensure_bucket(mut e: Engine, mut op: Operation, t: Target, name: str, ju
 }
 
 priv fn bootstrap_storage(mut e: Engine, mut op: Operation, t: Target) -> Option<str>
-    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     let .Some(path) = target_config(t) else { return .None }
     let config = wrangler(path)?
     let dbs: Vec<D1Binding> = []
@@ -154,9 +154,8 @@ priv fn bootstrap_storage(mut e: Engine, mut op: Operation, t: Target) -> Option
     if dbs.is_empty() && buckets.is_empty() { return .None }
     let guard = provision_lock(mut e)?
     defer std.sys.Fs.close_quiet(move guard)
-    check_kill(mut e)?
+    authorize_resumed(mut e, op, "cf_api", t.vault, clock_now())?
     verify_config(t)?
-    authorize_step(e, op, "cf_api", t.vault, clock_now())?
     let raw: Option<str> = .None
     for db in dbs {
         if !placeholder_id(db.id) { check_existing_database(mut e, t, db)?; continue }

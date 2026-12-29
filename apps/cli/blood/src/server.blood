@@ -37,14 +37,28 @@ priv fn try_unlock(mut e: Engine, password: [u8]) -> bool
     let now = clock_now()
     let cfg = prepare_unlock(mut e, password, now.time, now.tick) catch {
         Fault { code: "policy_denied", message } => fail fault("policy_denied", message),
-        Fault { .. } | std.sys.IoError { .. } => return false,
+        Fault { code, message } => {
+            if code != "wrong_password" { e.warnings.push("⚠ Vaultly: the vault could not be unlocked: $message") }
+            return false
+        },
+        std.sys.IoError { .. } => { e.warnings.push("⚠ Vaultly: the vault could not be unlocked: ${io_fault().message}"); return false },
     }
     let key = startup_key(mut e, cfg, password) catch {
         Fault { code: "wrong_password", .. } => return false,
         _ => ?,
     }
-    let ok: Option<()> = try finish_unlock(mut e, password, std.sys.Clock.wall(), now.tick, cfg.autoLockMinutes, move key)
-    ok.is_some()
+    finish_unlock(mut e, password, std.sys.Clock.wall(), now.tick, cfg.autoLockMinutes, move key) catch {
+        Fault { message, .. } => { e.warnings.push("⚠ Vaultly: the vault could not be unlocked: $message"); return false },
+        std.sys.IoError { .. } => { e.warnings.push("⚠ Vaultly: the vault could not be unlocked: ${io_fault().message}"); return false },
+    }
+    true
+}
+
+// Say what is wrong with the store. Only a wrong password is reported as one.
+priv fn startup_warnings(mut e: Engine, rejected: str) needs { std.sys.Stdio } {
+    if e.warnings.is_empty() && !e.session.unlocked { std.sys.Stdio.eprintln(rejected) }
+    for warning in e.warnings { std.sys.Stdio.eprintln(warning) }
+    e.warnings = []
 }
 
 priv fn server_start(mut e: Engine, supplied: [u8], now: Now)
@@ -64,18 +78,19 @@ priv fn server_start(mut e: Engine, supplied: [u8], now: Now)
         defer std.crypto.Secret.wipe(move pw)
         if pw.expose_bytes().len > 0 {
             if try_unlock(mut e, pw.expose_bytes())? { std.sys.Stdio.eprintln("✓ Unlocked from ${keychain_name()}") }
-            else { std.sys.Stdio.eprintln("⚠ Keychain password invalid, falling back...") }
+            startup_warnings(mut e, "⚠ Keychain password invalid, falling back...")
         }
     }
     if !e.session.unlocked && supplied.len > 0 {
         if try_unlock(mut e, supplied)? { std.sys.Stdio.eprintln("✓ Unlocked from env var") }
-        else { std.sys.Stdio.eprintln("⚠ Env var password invalid") }
+        startup_warnings(mut e, "⚠ Env var password invalid")
     }
     if !e.session.unlocked && human_terminal() {
         let entered = terminal_line("🔑 Master password: ", true)?
         defer std.crypto.Secret.wipe(move entered)
         if entered.expose_bytes().len > 0 {
             let _ = try_unlock(mut e, entered.expose_bytes())?
+            startup_warnings(mut e, "⚠ Password invalid")
         }
     }
     if !e.session.unlocked { fail fault("locked", "Non-interactive unlock unavailable. ${unlock_hint()}") }

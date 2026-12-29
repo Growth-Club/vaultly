@@ -48,6 +48,14 @@ priv fn admit_peer(mut e: Engine, mut peers: Vec<BrokerPeer>, mut poller: std.sy
     let .Some(name) = broker_name(agents, uid) else {
         std.sys.Net.close_quiet(move fd)
         std.sys.Stdio.eprintln("⚠ Refused a connection from user $uid")
+        // Anyone who can reach the socket could otherwise push the older audit
+        // entries out of the log. Record one refusal per user and minute.
+        let tick = std.sys.Clock.now()
+        let recent: Vec<DeniedAt> = []
+        for row in e.refused { if elapsed(tick, row.tick) < NS_MINUTE { recent.push(row.clone()) } }
+        e.refused = move recent
+        for row in e.refused { if row.operation == "connect" && row.agent == "$uid" { return } }
+        e.refused.push(DeniedAt { agent: "$uid", operation: "connect", vault: "", tick })
         let guard = store_lock(e.root, true) catch { Fault { .. } | std.sys.IoError { .. } => return }
         defer std.sys.Fs.close_quiet(move guard)
         e.caller = Caller { agent: .Some("unknown") }

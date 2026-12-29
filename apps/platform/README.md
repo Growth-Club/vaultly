@@ -71,11 +71,10 @@ npm run check:worker
 `test:worker` builds the module and runs the bundled Worker in workerd with
 isolated SQLite storage. It exercises the migrations, overlapping vault names
 in two teams, concurrent receipt batches and recovery from failed writes.
-It also tests the bundled module's release checks with simulated binding
-lists, deployment reports and HTTP responses. Blood checks the expected
-viewer and admin bindings and selects the HTTPS origin from the latest
-deployment for this Worker. The [release adapter](scripts/worker-checks.mjs)
-uses that origin for all four probes and refuses redirects.
+The [release command](../../packages/release/worker.blood) checks the expected
+viewer and admin bindings after a deployment, selects the HTTPS origin from
+the latest report for this Worker, uses it for all four probes and refuses
+redirects.
 `check:worker` checks the adapter and Blood package, builds the module and
 runs Wrangler locally in dry-run mode.
 Keep the compatibility date and workerd version in step.
@@ -96,7 +95,9 @@ optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
 the loopback URL printed by Wrangler.
 
 To launch both the website and Platform from your desktop, sign in with the
-GitHub CLI and run this command from `apps/platform/` with Python 3.
+GitHub CLI and run this command from the checkout. Build `vaultly-release`
+first, as shown in the
+[workspace guide](../../docs/engineering/15-blood-port.md#run-the-checks-locally).
 It fills missing secrets in the `production` environment (it never writes
 repository-level secrets, which a workflow on any branch could read), starts
 both workflows, and waits for their results. It warns about any
@@ -106,16 +107,16 @@ Cloudflare account ID, scoped deployment token, and a viewer token saved in
 your password manager when prompted.
 
 ```sh
-python3 scripts/launch-cloudflare.py
+vaultly-release launch
 ```
 
-The script targets the repository of the current checkout (from `gh repo
+The command targets the repository of the current checkout (from `gh repo
 view`); pass `--repo OWNER/NAME` to choose another one, such as a fork.
 
 If the Cloudflare credentials are already in Vaultly, append
 `--vault <vault-name>` to sync them directly with `vaultly cf
 sync-github-secret`. The viewer token can also be synced from the same vault.
-Run the script at your own terminal after `VAULTLY_HUMAN_MODE=1 vaultly human
+Run the command at your own terminal after `VAULTLY_HUMAN_MODE=1 vaultly human
 approve` with `VAULTLY_HUMAN_MODE=1` set, or grant the agent-mode CLI
 `github_sync` with one sync rule per key, for example
 `VAULTLY_HUMAN_MODE=1 vaultly policy grant cli-agent --op github_sync --vault

@@ -19,8 +19,12 @@ priv fn prefix_chars(text: str, max: u64) -> str {
 
 priv fn record_denial(mut e: Engine, op: str, vault: str, error: Fault, now: std.time.Timestamp, tick: u64)
     needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
-    if e.caller.agent.is_none() { return }
+    let .Some(agent) = e.caller.agent.clone() else { return }
     if error.code == "policy_denied" {
+        if e.last_denial.is_none() {
+            let d = decide(e.policy, e.caller, op, vault, .None, now)
+            if !d.allowed { e.last_denial = .Some(denial_for(op, vault, .None, d)) }
+        }
         if count_refusal(e.root, e.policy, e.caller, now)? is .Some(until) {
             refresh_pauses(mut e.policy, e.root, e.caller, now)
             e.vault = .None
@@ -29,20 +33,24 @@ priv fn record_denial(mut e: Engine, op: str, vault: str, error: Fault, now: std
     }
     let next: Vec<DeniedAt> = []
     let repeated = false
+    let count: u64 = 0
     for row in e.denials {
         if elapsed(tick, row.tick) >= NS_MINUTE { continue }
-        if row.operation == op && row.vault == vault { repeated = true }
+        if row.agent == agent {
+            count += 1
+            if row.operation == op && row.vault == vault { repeated = true }
+        }
         next.push(row.clone())
     }
     e.denials = move next
-    if repeated || e.denials.len() >= 30 {
+    if repeated || count >= 30 {
         e.suppressed += 1
         return
     }
     let reason = prefix_chars(error.message, 300)
     e.vault = if canonical_name(vault) { .Some(vault.clone()) } else { .None }
     audit(e, "DENY", "op=$op vault=$vault kind=${error.code} suppressed_since_last=${e.suppressed} reason=$reason", now)?
-    e.denials.push(DeniedAt { operation: op.clone(), vault: vault.clone(), tick })
+    e.denials.push(DeniedAt { agent, operation: op.clone(), vault: vault.clone(), tick })
     e.suppressed = 0
 }
 

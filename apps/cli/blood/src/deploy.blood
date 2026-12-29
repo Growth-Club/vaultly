@@ -27,6 +27,24 @@ priv fn authorize_again(mut e: Engine, op: Operation, vault: str, now: Now)
     charge_call(mut e, op.scope.operation, vault, now.time, now.tick)?
 }
 
+// The owner may have changed the policy while the store lock was released.
+// Check again before the next provider change. The operation is not charged
+// twice, and a long upload does not end because the session went idle.
+priv fn authorize_resumed(mut e: Engine, op: Operation, step: str, vault: str, now: Now)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    check_kill(mut e)?
+    refresh_policy(mut e, now.time)?
+    authorize_step(e, op, step, vault, now) catch {
+        Fault { code, message } => {
+            let error = fault(code, message)
+            record_denial(mut e, step, vault, error, now.time, now.tick)?
+            e.vault = .Some(vault.clone())
+            fail error
+        },
+        _ => ?,
+    }
+}
+
 priv fn deploy_local(mut e: Engine, mut op: Operation, t: Target, allow: bool, now: Now) -> Deployment
     needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
     fails { Fault, std.sys.IoError } {
@@ -53,7 +71,7 @@ priv fn deploy_local(mut e: Engine, mut op: Operation, t: Target, allow: bool, n
 }
 
 priv fn deploy_received(mut e: Engine, mut op: Operation, target: Target, repo: Repository, now: Now) -> Deployment
-    needs { VaultFiles, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
     fails { Fault, std.sys.IoError } {
     if repo.root.is_none() { let _ = received_target(target, repo)? }
     check_registered(e, target)?

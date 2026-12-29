@@ -117,7 +117,7 @@ priv fn read_entries(store: Store, kind: Kind, name: str, key: [u8])
     std.crypto.Secret.new(move empty)
 }
 
-priv fn file_names(root: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+priv fn file_names(root: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = kind_dir(root, kind)
     let names: Vec<str> = []
     if !std.sys.Fs.exists(dir)? { return names }
@@ -125,7 +125,10 @@ priv fn file_names(root: str, kind: Kind) -> Vec<str> needs { std.sys.Fs } fails
     for item in std.sys.Fs.list(dir)? {
         if !item.name.ends_with(".vault") || item.name.len() <= 6 { continue }
         let name = item.name[0..item.name.len() - 6].clone()
-        if item.kind != .File || name != safe_name(name)? { fail corrupt_file(name) }
+        // The store never writes links or other names. Leave them alone: a
+        // stray copy must not stop work on the real files. A recorded file
+        // replaced by a link still counts as missing.
+        if item.kind != .File || (safe_name(name) ?? "") != name { continue }
         names.push(move name)
     }
     names.sort()
@@ -146,6 +149,30 @@ priv fn verify_files(store: Store, key: [u8]) needs { std.sys.Fs, Crypto } fails
             fail integrity("${entry.path}: recorded at generation ${entry.generation} but the file is missing")
         }
     }
+}
+
+// One message per problem, with names and generations only.
+priv fn store_problems(s: Store, key: [u8]) -> Vec<str>
+    needs { std.sys.Fs, Crypto } fails { std.sys.IoError } {
+    let problems: Vec<str> = []
+    let seen = std.Set.new<str>()
+    for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+        for name in file_names(s.root, kind)? {
+            let path = record_name(kind, name)
+            let _ = seen.insert(path.clone())
+            let raw = read_entries(s, kind, name, key) catch {
+                Fault { code: "integrity_violation", message } => { problems.push(message); continue },
+                Fault { .. } | std.sys.IoError { .. } => { problems.push("$path: unreadable file"); continue },
+            }
+            std.crypto.Secret.wipe(move raw)
+        }
+    }
+    for r in s.records {
+        if !r.deleted && !seen.contains(r.path) {
+            problems.push("${r.path}: recorded at generation ${r.generation} but the file is missing")
+        }
+    }
+    problems
 }
 
 priv fn record_generation(mut store: Store, key: [u8], kind: Kind, name: str, generation: u64, deleted: bool)
@@ -193,18 +220,32 @@ priv fn next_generation(store: Store, kind: Kind, name: str, previous: u64, at: 
     if time > value { time } else { value + 1 }
 }
 
+// An owner's restore replaces a live file that may be damaged, missing or
+// older than its record. Only its generation matters, and only if readable.
+priv fn disk_generation(store: Store, kind: Kind, name: str) -> u64
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let path = kind_path(store.root, kind, name)?
+    if !std.sys.Fs.exists(path)? { return 0 }
+    if std.sys.Fs.lstat(path)?.kind != .File { fail corrupt_file(name) }
+    let raw = read_text(path) catch { std.sys.IoError { .. } => return 0 }
+    let file: Option<VaultFile> = try std.json.decode<VaultFile>(raw)
+    if file is .Some(f) { return f.generation ?? 0 }
+    0
+}
+
 // Publish ciphertext before the new floor. If the process stops between
 // these writes, the authenticated newer generation can be read on restart.
 priv fn save_entries(mut store: Store, kind: Kind, name: str, key: [u8], bytes: [u8],
-                     label: Option<str>, at: std.time.Timestamp)
+                     label: Option<str>, at: std.time.Timestamp, replace: bool = false)
     needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
     if store.config.version != STORE_VERSION || !current_key(store.config, key) {
         fail fault("stale_key", "The store must be unlocked again.")
     }
     if !object_bytes(bytes) { fail corrupt_file(name) }
     let safe = safe_name(name)?
-    let file = load_file(store, kind, safe)?
-    let prior: u64 = if file is .Some(original) { original.generation ?? 0 } else { 0 }
+    let prior: u64 = if replace { disk_generation(store, kind, safe)? }
+                     else if load_file(store, kind, safe)? is .Some(original) { original.generation ?? 0 }
+                     else { 0 }
     let generation = next_generation(store, kind, safe, prior, at)?
     let sealed = encrypt_file(key, kind, safe, label, iso(at), generation, bytes) catch {
         Invalid {} => fail fault("crypto", "Encryption failed: could not seal the vault file")
@@ -215,6 +256,18 @@ priv fn save_entries(mut store: Store, kind: Kind, name: str, key: [u8], bytes: 
     private_dir(kind_dir(store.root, kind))?
     publish(kind_path(store.root, kind, safe)?, text, false)?
     record_generation(mut store, key, kind, safe, generation, false)?
+}
+
+priv fn discard_entries(mut store: Store, kind: Kind, name: str, key: [u8])
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if !current_key(store.config, key) || store.config.version != STORE_VERSION {
+        fail fault("stale_key", "The store must be unlocked again.")
+    }
+    let safe = safe_name(name)?
+    let generation = disk_generation(store, kind, safe)?
+    let path = kind_path(store.root, kind, safe)?
+    if std.sys.Fs.exists(path)? { remove_durable(path)? }
+    record_generation(mut store, key, kind, safe, generation, true)?
 }
 
 priv fn remove_entries(mut store: Store, kind: Kind, name: str, key: [u8]) -> bool

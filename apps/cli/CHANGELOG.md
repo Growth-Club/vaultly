@@ -22,6 +22,9 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
   MCP server, Platform, website and D1 registry. The source installer builds
   from this checkout. Published installers continue to use the last release
   until the native parity checks pass.
+- The release and deployment scripts are now one Blood program,
+  [`vaultly-release`](../../packages/release). `vaultly-release launch` replaces
+  `launch-cloudflare.py`. The deployed Worker no longer contains the release checks.
 - **Proxy settings.** The Blood CLI and MCP server connect directly to
   providers and the Platform. Networks that require an HTTP proxy may
   prevent these requests from completing.
@@ -51,6 +54,11 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
   `NETLIFY_AUTH_TOKEN`, where a random value would not work.
 - A deploy whose answer from Netlify was lost ends in the state `unknown`, with
   the advice to check first. Until now only a process that ended early did.
+
+- `vaultly env`, `run` and `export` fail when `--keys` names a credential that
+  the vault does not hold. Until now they left it out without a word.
+- `vaultly backup` asks before it replaces an existing file.
+- The website goes out after the parity run for a push to `main` has passed.
 
 ### Added
 
@@ -146,6 +154,38 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ### Fixed
 
+- **A damaged vault file no longer locks the owner out.** `unlock` reports it,
+  records `INTEGRITY_ALERT` and opens a session. `restore` replaces damaged,
+  missing and older files. A history or trash file that cannot be read is moved
+  aside and recorded as `SIDECAR_QUARANTINE`. Links and unknown names in the
+  vault directories are left alone.
+- **`vaultly kill` works while another process holds the store**, and with a
+  malformed policy file. Uploads to Pages and Netlify release the store between
+  files, and check the policy again before each one.
+- An MCP answer is still checked for secrets when the session expires during
+  the call.
+- **Migration checks read table names in single quotes.** `DROP TABLE 'users'`
+  counted as safe. A statement whose table cannot be read is never guarded.
+- A YAML import keeps the quotes of nested values such as `"true"` and `"01234"`,
+  and reads `!!str null` as text.
+- `vaultly add` with an empty prompt changes nothing.
+- A signal at a hidden prompt restores the terminal's echo. The options that
+  read a password or token from stdin work from an owner's shell with a pipe,
+  and refuse a terminal, which would show it.
+- `rotate --expired` says what it rotated when it has to stop. `export` counts
+  the secrets it wrote, and its receipt follows the file.
+- `approval_cancel` also gives up an approval that was not used yet.
+- Refusals are throttled per agent, and refused broker connections per user, so
+  neither can hide another entry in the audit log.
+- A Cloudflare `POST`, `PATCH` or `DELETE` with a lost answer is not sent again.
+- More invisible characters are refused in names and reasons. Names from
+  Cloudflare cannot carry terminal codes into the CLI's output.
+- An import keeps an entry with an expiry date that cannot be read.
+- The Worker's D1 index of audit events catches up after an outage, without
+  delaying the request.
+- The installer refuses a release without attestations when
+  `VAULTLY_REQUIRE_ATTESTATION` is set. A manual deployment of a commit without
+  a passed parity run fails instead of ending green.
 - A delayed background refresh on the phone can no longer replace a newer
   approval decision or lock the screen after a successful update.
 - If the phone cannot reload the list after a decision, **Refresh** reloads

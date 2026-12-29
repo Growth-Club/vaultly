@@ -8,12 +8,12 @@ COPY workspace.blood ./
 COPY scripts/blood/sdk.py scripts/blood/sdk.sha256 scripts/blood/
 RUN python3 scripts/blood/sdk.py /opt/blood
 COPY LICENSE package.lock ./
-COPY scripts/blood/platform_build.py scripts/blood/
+COPY scripts/blood/platform_build.blood scripts/blood/
 COPY apps/platform/blood/*.blood apps/platform/blood/
 COPY apps/platform/native/*.blood apps/platform/native/
 COPY packages/wire/*.blood packages/wire/
 ENV BLOOD_CC=/usr/bin/clang-19 BLOOD_CPU=generic GIT_TERMINAL_PROMPT=0
-RUN python3 scripts/blood/platform_build.py /opt/blood /out
+RUN /opt/blood/blood run scripts/blood/platform_build.blood -- /opt/blood /out
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY --from=builder /out/vaultly-platform /usr/local/bin/vaultly-platform

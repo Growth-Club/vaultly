@@ -69,6 +69,7 @@ priv struct Settings {
     maxBody: u64 = platform.MAX_BODY
     listVaults: registry.Statement
     indexEvents: str = registry.INDEX_EVENTS
+    indexedThrough: str = registry.INDEXED_THROUGH
     createEvents: str = "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)"
     createSentIds: str = "CREATE TABLE IF NOT EXISTS sent_ids (id TEXT PRIMARY KEY) WITHOUT ROWID"
     hasEvents: str = "SELECT EXISTS(SELECT 1 FROM events) AS present"

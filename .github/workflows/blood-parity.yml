@@ -71,7 +71,8 @@ jobs:
           COPYFILE_DISABLE: "1"
         run: |
           python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
-          python3 scripts/blood/candidate.py "$TARGET" --sdk "$RUNNER_TEMP/sdk" \
+          bash scripts/blood/release-tool.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vaultly-release"
+          "$RUNNER_TEMP/vaultly-release" candidate "$TARGET" --sdk "$RUNNER_TEMP/sdk" \
             --workspace "$RUNNER_TEMP/build" --cc clang
           tar -cf "$RUNNER_TEMP/inputs.tar" -C "$RUNNER_TEMP/build/candidate" .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -95,7 +96,8 @@ jobs:
           sudo apt-get install -y clang-21 lld-21 cmake gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
           export PATH="/usr/lib/llvm-21/bin:$PATH"
           python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
-          python3 scripts/blood/windows.py --sdk "$RUNNER_TEMP/sdk" --workspace "$RUNNER_TEMP/build" --cc clang-21
+          BLOOD_CC=clang-21 bash scripts/blood/release-tool.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vaultly-release"
+          "$RUNNER_TEMP/vaultly-release" windows --sdk "$RUNNER_TEMP/sdk" --workspace "$RUNNER_TEMP/build" --cc clang-21
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-inputs-windows
@@ -190,6 +192,10 @@ jobs:
           echo "$fixture_bin" >> "$GITHUB_PATH"
           mkdir "$RUNNER_TEMP/candidate"
           tar -xf "$RUNNER_TEMP/inputs.tar" -C "$RUNNER_TEMP/candidate"
+          # This host may have no Blood compiler. Use the tool from its own build.
+          mkdir "$RUNNER_TEMP/release-tool"
+          cp "$RUNNER_TEMP/candidate/vaultly-release" "$RUNNER_TEMP/release-tool/"
+          echo "$RUNNER_TEMP/release-tool" >> "$GITHUB_PATH"
       - uses: ./.github/actions/blood-wasm
         if: matrix.target == 'x86_64-unknown-linux-gnu'
       - name: Prepare native headers and JavaScript tools
@@ -217,7 +223,7 @@ jobs:
         run: |
           flags=()
           if [ "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64 ]; then flags+=(--phone); fi
-          python3 apps/cli/blood/release/verify.py \
+          vaultly-release verify \
             --reference "$RUNNER_TEMP/ref/standard" --providers "$RUNNER_TEMP/ref/probes" \
             --source "$RUNNER_TEMP/candidate" --dist "$RUNNER_TEMP/checked" "${flags[@]}"
       - name: Reopen historical stores in both directions
@@ -228,8 +234,9 @@ jobs:
       - name: Check the workspace and generated data against reference sources
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
-          python3 apps/cli/blood/release/test_assets.py "$RUNNER_TEMP/checked" "$RUNNER_TEMP/candidate"
+          vaultly-release reject-assets "$RUNNER_TEMP/checked" "$RUNNER_TEMP/candidate"
           python3 scripts/blood/test_release.py
+          python3 scripts/blood/test_deploy.py
           python3 scripts/blood/test_cli_version.py
           blood check --frozen
           blood lint --frozen
@@ -248,7 +255,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
-          python3 scripts/blood/image.py "$RUNNER_TEMP/candidate/vaultly-platform" \
+          vaultly-release image "$RUNNER_TEMP/candidate/vaultly-platform" \
             --sdk "$RUNNER_TEMP/sdk" --context "$RUNNER_TEMP/image" --test
       - name: Compare both native services, Workers and D1
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -264,7 +271,7 @@ jobs:
         run: |
           python3 scripts/blood/benchmarks.py "$RUNNER_TEMP/candidate"
           python3 scripts/blood/test_compose.py "$RUNNER_TEMP/candidate/vaultly-platform" --sdk "$RUNNER_TEMP/sdk"
-          python3 scripts/blood/image.py "$RUNNER_TEMP/candidate/vaultly-platform" \
+          vaultly-release image "$RUNNER_TEMP/candidate/vaultly-platform" \
             --sdk "$RUNNER_TEMP/sdk" --context "$RUNNER_TEMP/image" --test --benchmark
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -293,6 +300,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.commit || github.sha }}
+      - uses: ./.github/actions/release-tool
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: checked-blood-*
@@ -303,7 +311,7 @@ jobs:
         run: |
           args=()
           if [[ -n "$TAG" ]]; then args+=(--tag "$TAG"); fi
-          python3 apps/cli/blood/release/assets.py "$RUNNER_TEMP/checked" --grouped \
+          vaultly-release assets "$RUNNER_TEMP/checked" --grouped \
             --formula "$RUNNER_TEMP/vaultly.rb" "${args[@]}"
           ruby -c "$RUNNER_TEMP/vaultly.rb"
           if [[ -n "$TAG" ]]; then

@@ -40,19 +40,24 @@ priv fn charge_protocol(mut e: Engine, kind: str, now: Now)
     let limited = (try charge_agent(mut e, now)).is_err()
     let arr: Vec<DeniedAt> = []
     let seen = false
+    let count: u64 = 0
+    let agent = (e.caller.agent ?? "").clone()
     for row in e.denials {
         if elapsed(now.tick, row.tick) >= NS_MINUTE { continue }
-        if row.operation == "protocol" && row.vault == kind { seen = true }
+        if row.agent == agent {
+            count += 1
+            if row.operation == "protocol" && row.vault == kind { seen = true }
+        }
         arr.push(row.clone())
     }
     e.denials = move arr
-    if seen || e.denials.len() >= 30 { e.protocol_suppressed += 1 }
+    if seen || count >= 30 { e.protocol_suppressed += 1 }
     else {
         e.vault = .None
         let flag = if limited { "true" } else { "false" }
         audit(e, "MCP_PROTOCOL_ERROR", "kind=$kind rate_limited=$flag suppressed_since_last=${e.protocol_suppressed}", now.time)?
         e.protocol_suppressed = 0
-        e.denials.push(DeniedAt { operation: "protocol", vault: kind.clone(), tick: now.tick })
+        e.denials.push(DeniedAt { agent, operation: "protocol", vault: kind.clone(), tick: now.tick })
     }
     if limited { fail rate_error("Too many invalid requests.") }
 }

@@ -54,10 +54,10 @@ priv fn sql_tokens(sql: str) -> Vec<SqlToken> fails { SyntaxIssue } {
                     if c == '[' || i == s.len() || s[i] != close { break }
                     i += 1
                 }
-                if c != 39 { std.text.push_scalar(mut body, ch) }
+                std.text.push_scalar(mut body, ch)
             }
-            if c == 39 { out.push(SqlToken { kind: .Literal }) }
-            else { out.push(SqlToken { kind: .Quoted, text: std.text.lower(body) }) }
+            let kind = if c == 39 { SqlKind.Literal } else { SqlKind.Quoted }
+            out.push(SqlToken { kind, text: std.text.lower(body) })
         } else if sql_letter(c) {
             let name = ""
             while i < s.len() && sql_letter(s[i]) {
@@ -89,12 +89,18 @@ priv fn sql_name(tokens: Vec<SqlToken>, i: u64) -> Option<str> {
     .None
 }
 
+// SQLite also accepts a string literal where a table name belongs.
+priv fn sql_table(tokens: Vec<SqlToken>, i: u64) -> Option<str> {
+    if i < tokens.len() && tokens[i].kind is .Literal { return .Some(tokens[i].text.clone()) }
+    sql_name(tokens, i)
+}
+
 priv fn sql_object(tokens: Vec<SqlToken>, start: u64) -> Option<str> {
     let i = start
     if sql_word(tokens, i, "if") && sql_word(tokens, i + 1, "exists") { i += 2 }
-    let first = sql_name(tokens, i)
+    let first = sql_table(tokens, i)
     if first.is_some() && sql_punct(tokens, i + 1, ".") {
-        if sql_name(tokens, i + 2) is .Some(second) { return .Some(second) }
+        if sql_table(tokens, i + 2) is .Some(second) { return .Some(second) }
     }
     first
 }
@@ -136,40 +142,50 @@ priv fn migration_verdict(file: str, sql: str) -> Verdict {
         SyntaxIssue { detail } => return Verdict { file: file.clone(), safe: false, reason: "cannot classify SQL ($detail) — refuse" },
     }
     let destructive: Vec<(str, Option<str>)> = []
+    // A table statement whose table cannot be read is never guarded.
+    let unreadable: Vec<str> = []
     let guarded = std.Set.new<str>()
     let any_guard = false
     let alter: Option<str> = .None
+    let altering = false
     for i in 0..tokens.len() {
         if sql_guard(tokens, i) is .Some(names) {
             any_guard = true
             for name in names { let _ = guarded.insert(name.clone()) }
         }
-        if sql_punct(tokens, i, ";") { alter = .None }
+        if sql_punct(tokens, i, ";") { altering = false }
         if sql_word(tokens, i, "alter") && sql_word(tokens, i + 1, "table") {
             alter = sql_object(tokens, i + 2)
+            altering = true
         }
         if sql_word(tokens, i, "drop") {
             if sql_word(tokens, i + 1, "table") {
                 let t = sql_object(tokens, i + 2)
+                if t.is_none() { unreadable.push("DROP TABLE") }
                 destructive.push(("DROP TABLE ${t ?? ""}", t))
             } else if sql_word(tokens, i + 1, "index") { destructive.push(("DROP INDEX", .None)) }
-            else if alter is .Some(table) { destructive.push(("ALTER TABLE $table DROP", .Some(table.clone()))) }
+            else if altering {
+                if alter.is_none() { unreadable.push("ALTER TABLE DROP") }
+                destructive.push(("ALTER TABLE ${alter ?? ""} DROP", alter.clone()))
+            }
             else if sql_word(tokens, i + 1, "column") { destructive.push(("DROP COLUMN", .None)) }
         } else if sql_word(tokens, i, "truncate") {
             let at = if sql_word(tokens, i + 1, "table") { i + 2 } else { i + 1 }
             let t = sql_object(tokens, at)
+            if t.is_none() { unreadable.push("TRUNCATE") }
             destructive.push(("TRUNCATE ${t ?? ""}", t))
         } else if sql_word(tokens, i, "delete") && sql_word(tokens, i + 1, "from") {
             let t = sql_object(tokens, i + 2)
+            if t.is_none() { unreadable.push("DELETE FROM") }
             destructive.push(("DELETE FROM ${t ?? ""}", t))
         }
     }
     if destructive.is_empty() { return Verdict { file: file.clone(), safe: true, reason: "no destructive statements" } }
-    let refused: Vec<str> = []
+    let refused = unreadable.clone()
     for pair in destructive {
         let (label, name) = pair
         let found = if name is .Some(table) { guarded.contains(table) } else { any_guard }
-        if !found { refused.push(label.trim()) }
+        if !found && !has_name(refused, label.trim()) { refused.push(label.trim()) }
     }
     if refused.is_empty() {
         return Verdict { file: file.clone(), safe: true, reason: "destructive but guarded by _migration_guard_abort" }

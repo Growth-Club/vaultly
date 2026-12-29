@@ -83,7 +83,10 @@ priv fn cf_send(mut e: Engine, vault: str, method: Method, path: str, body: [u8]
     let intent = "${method_name(method)} $path (vault=$vault)"
     audit(e, "CF_API", intent, now.time)?
     if mutating && !path.ends_with("/query") { changed = true }
-    let res = http_request(e.remote, .Cloudflare, method, path, headers.view_of(), body, true) catch {
+    // A lost answer to a POST, PATCH or DELETE may still have taken effect.
+    // Vaultly's own D1 queries only read.
+    let repeatable = method == .Get || method == .Put || path.ends_with("/query")
+    let res = http_request(e.remote, .Cloudflare, method, path, headers.view_of(), body, repeatable) catch {
         Fault { code, message } => {
             if mutating { audit_result(mut e, "CF_API_RESULT", "$intent status=error", std.sys.Clock.wall()) }
             fail Fault { code, message }

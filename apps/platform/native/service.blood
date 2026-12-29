@@ -83,14 +83,22 @@ priv fn dispatch(config: Config, req: http.Request) -> platform.Decision
     internal_error(config, plan.action)
 }
 
+// Reading, locking and syncing the event log can take a while. These routes run
+// on the worker pool, so that other connections are still answered meanwhile.
+priv layer Storage(config: Config): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(response(dispatch(config, req)))
+    }
+}
+
 priv layer Api(config: Config): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/v1/me", 1)?
         b.add(.Get, "/v1/status", 2)?
-        b.add(.Get, "/v1/admin/events", 3)?
-        b.add(.Post, "/v1/admin/record", 4)?
-        b.add(.Post, "/v1/admin/receipts", 5)?
+        b.add_with_plan(.Get, "/v1/admin/events", 3, .Worker {})?
+        b.add_with_plan(.Post, "/v1/admin/record", 4, .Worker {})?
+        b.add_with_plan(.Post, "/v1/admin/receipts", 5, .Worker {})?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

@@ -76,7 +76,7 @@ priv fn validate_platform_token(data: [u8]) fails { Fault } {
 priv fn read_platform_input(cmd: Cli, words: Vec<str>) -> std.crypto.Secret<Vec<u8>>
     needs { std.sys.Env, std.sys.Stdio, Desktop } fails { Fault } {
     if !owner_present(cmd) { fail denied("Owner required.") }
-    if has(cmd, "token_stdin") { return stdin_value()? }
+    if has(cmd, "token_stdin") { return piped_value()? }
     if has(cmd, "token") { return protected_copy(cli_input(cmd, words, "token")) }
     let out = std.bytes.Bytes.new()
     errdefer std.bytes.Bytes.zeroize(mut out)

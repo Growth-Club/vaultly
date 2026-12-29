@@ -8,6 +8,7 @@ on:
       - "packages/db/**"
       - "packages/wire/**"
       - "packages/wasm/**"
+      - "packages/release/**"
       - "scripts/blood/**"
       - "workspace.blood"
       - "package.lock"
@@ -57,7 +58,7 @@ jobs:
           # parent is the base tip, so HEAD^1..HEAD is the whole PR diff even
           # for multi-commit PRs.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            if git diff --name-only HEAD^1 HEAD | grep -E '^(apps/platform/|packages/(db|wire|wasm)/|scripts/blood/|workspace\.blood$|package\.lock$|\.dockerignore$|\.github/(actions/blood-wasm/|workflows/platform-ci\.yml$))' >/dev/null; then
+            if git diff --name-only HEAD^1 HEAD | grep -E '^(apps/platform/|packages/(db|wire|wasm|release)/|scripts/blood/|workspace\.blood$|package\.lock$|\.dockerignore$|\.github/(actions/blood-wasm/|workflows/platform-ci\.yml$))' >/dev/null; then
               platform=true
             else
               platform=false
@@ -109,6 +110,10 @@ jobs:
           npm run check:worker
       - name: Build the source image with its restricted context
         run: docker build -t vaultly-platform:ci -f apps/platform/Dockerfile .
+      - name: Build the release tool
+        run: |
+          bash scripts/blood/release-tool.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/release-tool/vaultly-release"
+          echo "$RUNNER_TEMP/release-tool" >> "$GITHUB_PATH"
       - name: Verify the native service and both Compose builds
         run: |
           python3 scripts/blood/test_compose.py apps/platform/target/blood/vaultly-platform --sdk "$RUNNER_TEMP/sdk"

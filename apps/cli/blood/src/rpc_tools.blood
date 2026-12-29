@@ -55,6 +55,12 @@ priv fn rpc_resource(mut e: Engine, mut r: Redactor, id: str, stateless: bool, p
     complete(id, stateless, jobject([("contents", values_json([item]))]), .Some(0))
 }
 
+priv fn result_text(result: std.json.Value) -> str {
+    let content = result.get("content") ?? .Null
+    if content is .List { items } { if items.len() > 0 { return field(items.get(0), "text") } }
+    ""
+}
+
 priv fn tool_transaction(mut e: Engine, mut r: Redactor, name: str, raw: [u8], params: [u8], repo: Repository, now: Now)
     -> std.json.Value needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } {
     start_transaction(mut e) catch {
@@ -68,7 +74,12 @@ priv fn tool_transaction(mut e: Engine, mut r: Redactor, name: str, raw: [u8], p
     defer { if !e.session.unlocked { wipe_redactor(mut r) } }
     let result = invoke_tool(mut e, name, raw, repo, now)
     if e.released { return withheld_result() }
-    if e.session.unlocked { refresh_redactor(mut r, mut e, clock_now()) }
+    refresh_after(mut r, mut e, clock_now())
+    if field(result, "code") == "integrity_violation" {
+        integrity_alert(mut e, "$name: ${result_text(result)}", clock_now().time) catch {
+            Fault { code, message } => return failure_result(Fault { code, message }, e.last_receipt, .None, []),
+        }
+    }
     let tool = if has_name(["cf_deploy", "cf_pages_deploy", "vault_run"], name) { "retired" } else { name.clone() }
     finalize_result(e, r, tool, result, echoes, now)
 }

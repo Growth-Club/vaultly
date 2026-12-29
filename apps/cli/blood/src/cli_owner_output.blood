@@ -11,6 +11,15 @@ priv fn selected_keys(cmd: Cli) -> Option<Vec<str>> {
     .Some(keys)
 }
 
+priv fn require_selected(m: Material, vault: str, chosen: Option<Vec<str>>) fails { Fault } {
+    let .Some(names) = chosen else { return }
+    let known = std.Set.new<str>()
+    for row in m.index { let _ = known.insert(row.name.clone()) }
+    let missing: Vec<str> = []
+    for name in names { if !known.contains(name) { missing.push(name.clone()) } }
+    if !missing.is_empty() { fail fault("secret_not_found", "Not in vault '$vault': ${std.text.join(missing, ", ")}. Check --keys.") }
+}
+
 priv fn withheld(name: str, named: bool) -> Option<str> needs { std.sys.Env } {
     if !identifier(name) { return .Some("not a shell identifier") }
     if !named && sensitive_name(name, std.sys.host_is_windows()) { return .Some("security-sensitive variable name") }
@@ -79,10 +88,12 @@ priv fn cli_owner_output(mut e: Engine, cmd: Cli) -> Output
     }
     if !writing && cmd.path != "env" { fail denied("Unexpected output mode.") }
     let count = m.index.len()
+    let written: u64 = 0
     audit(e, "READ_ALL", "$vault: $count keys", now.time)?
     if count == 0 { return print_error(if writing { "Vault '$vault' has no secrets." } else { "Vault '$vault' is empty or doesn't exist." }) }
     if writing { audit(e, "EXPORT_PLAINTEXT", "$vault: $count keys -> $file", now.time)? }
     let chosen = selected_keys(cmd)
+    require_selected(m, vault, chosen)?
     let skipped: Vec<str> = []
     let result = Output {}
     for item in m.index {
@@ -95,10 +106,11 @@ priv fn cli_owner_output(mut e: Engine, cmd: Cli) -> Output
         let value = entry_bytes(vault, m.data.expose_bytes()[item.range.start..item.range.end])?
         defer std.crypto.Secret.wipe(move value)
         shell_assignment(mut data, item.name, value.expose_bytes(), !writing)
+        written += 1
     }
     if writing {
         let protection = cli_save_export(file, data.view_of(), force)?
-        result.out = "✓ Exported $count secrets from '$vault' to '$file' ($protection)\n"
+        result.out = "✓ Exported $written secrets from '$vault' to '$file' ($protection)\n"
     } else {
         std.sys.Stdio.write_out_no_sigpipe(data.view_of())?
         if !skipped.is_empty() {
