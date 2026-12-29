@@ -738,9 +738,9 @@ environment. Vaultly never passes the master password to a child process and
 never prompts in agent mode.
 
 In agent mode the CLI ignores `VAULTLY_TRUSTED_PATH` and the proxy variables
-(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) for provider and
-Platform requests; set them in the MCP client configuration or a human-mode
-shell.
+(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`). The Blood CLI and
+MCP server connect directly to providers and the Platform in all modes.
+See the [environment settings](config.md) for differences between builds.
 
 ## All commands
 

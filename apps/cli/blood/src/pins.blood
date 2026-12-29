@@ -86,7 +86,7 @@ priv struct PinStatus {
 }
 
 priv fn check_pins(e: Engine, command: str) -> Vec<PinStatus>
-    needs { std.sys.Fs, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     if !e.session.unlocked { fail locked() }
     let pins = read_pins(e.root, session_key(e.session))?
     let result: Vec<PinStatus> = []

@@ -93,7 +93,7 @@ priv fn site_config(raw: str, dir: str, workspace: str) -> SiteConfig
     if !base.is_empty() && dir != workspace {
         fail bad_request("build.base is only clear in the netlify.toml of the workspace's root. Remove it if the site is built in $dir")
     }
-    let .Some(project) = system_path(0, fs_join(dir, base)) else {
+    let .Some(project) = system_path(.Canonical, fs_join(dir, base)) else {
         fail bad_request("cannot open the directory build.base of netlify.toml names: No such file or directory (os error 2)")
     }
     if !under_dir(project, workspace) { fail bad_request("build.base in netlify.toml must stay inside the project") }

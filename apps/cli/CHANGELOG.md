@@ -22,6 +22,12 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
   MCP server, Platform, website and D1 registry. The source installer builds
   from this checkout. Published installers continue to use the last release
   until the native parity checks pass.
+- **Proxy settings.** The Blood CLI and MCP server connect directly to
+  providers and the Platform. Networks that require an HTTP proxy may
+  prevent these requests from completing.
+- The Cloudflare Worker now records a batch of receipts in two SQL statements
+  inside one transaction. Repeated IDs keep the first event. The release
+  checks and Worker use the same Blood configuration rules.
 - `vaultly sync status` reads each source vault once, even when several
   destinations use it. `vaultly health` and `vaultly project check` reuse
   the sorted list of credential names for lookups.
@@ -140,6 +146,11 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ### Fixed
 
+- A delayed background refresh on the phone can no longer replace a newer
+  approval decision or lock the screen after a successful update.
+- If the phone cannot reload the list after a decision, **Refresh** reloads
+  it without sending the decision again. An incomplete pairing link now
+  prompts you to reopen the link or scan the QR code again.
 - At the exact expiry time, credential metadata now reports the same
   expired status as `vaultly health` and `vaultly project check`.
 - On the Cloudflare Worker, a failed receipt batch no longer makes an empty
@@ -147,7 +158,7 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
   Worker also rolls back team creation.
 - Website tabs now share theme changes. Guide progress resumes syncing
   after a temporary storage read failure and keeps unsaved edits when a
-  write fails. The homepage demo pauses in hidden tabs and lets you press
+  write or reset fails. The homepage demo pauses in hidden tabs and lets you press
   Play when reduced motion is on.
 - The installer no longer calls an archive untrusted when the GitHub CLI is too
   old to check it, like the one in Ubuntu 24.04. It warns, as it does without

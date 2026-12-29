@@ -53,10 +53,10 @@ priv fn cli_phone(mut e: Engine, cmd: Cli, now: Now) -> Output
     let quiet = has(cmd, "quiet")
     if pair {
         let origin = page_origin(arg(cmd, "url"))?
-        let bytes = phone_random(32)?
+        let bytes = phone_random(phone_ui.PAIR_BYTES)?
         defer std.Vec.zeroize(mut bytes)
         let code = b64url(bytes)
-        let link = "$origin/#pair=$code"
+        let link = "$origin/${phone_ui.PAIR_MARKER}$code"
         page.pairing = .Some(Pairing { origin, digest: hex(std.crypto.sha256(code)), challenge: phone_random(32)?,
                                        until: std.sys.Clock.now() + 10 * NS_MINUTE })
         std.sys.Stdio.write_out("Open this on the phone within 10 minutes. The link works once:\n\n")?

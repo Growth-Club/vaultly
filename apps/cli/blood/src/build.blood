@@ -34,7 +34,7 @@ priv fn build_words(command: str) -> Vec<str> fails { Fault } {
 }
 
 priv fn clean_build(remote: Providers, words: Vec<str>, variables: Vec<(str, str)>, dir: str, set: PatternSet) -> RunResult
-    needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
     if words.is_empty() { fail spawn_error("", "Empty build command") }
     let program = program_chain(remote, words[0])?
     let args: Vec<str> = []

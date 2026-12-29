@@ -25,11 +25,12 @@ test "routes and guide identities are unique" {
     assert routes.len() == 10
     let ids = std.Set.new<str>()
     for data in [docs_guide(false), self_hosted_guide(), cloudflare_guide()] {
-        assert ids.insert(guide_key(data))
-        assert guide(data)?.contains("data-progress-key=\"${guide_key(data)}\"")
+        let key = guide_key(data)?
+        assert ids.insert(key.clone())
+        assert guide(data)?.contains("data-progress-key=\"$key\"")
     }
-    assert guide_key(docs_guide(false)) == "vaultly-guide:v1:install/initialize/sample-key/connect"
-    assert guide_key(docs_guide(true)) == guide_key(docs_guide(false))
+    assert guide_key(docs_guide(false))? == "vaultly-guide:v1:install/initialize/sample-key/connect"
+    assert guide_key(docs_guide(true))? == guide_key(docs_guide(false))?
     let tools_seen = std.Set.new<str>()
     for group in tool_groups() {
         for tool in group.tools { assert tools_seen.insert(tool.clone()) }

@@ -22,7 +22,7 @@ priv fn platform_login(mut e: Engine, cmd: Cli, words: Vec<str>, now: Now) -> Ou
     }
     write_platform(e.root, config) catch {
         _ => {
-            if previous.expose_bytes().len == 0 { let _ = keychain_action(scope, .Platform, 4, false, "") }
+            if previous.expose_bytes().len == 0 { let _ = keychain_action(scope, .Platform, .Delete, false, "") }
             else { keychain_write(scope, .Platform, previous.expose_bytes()) catch { _ => fail fault("cli", "Could not restore the previous Platform connection.") } }
             return print_error("Failed to write platform config.")
         },
@@ -36,7 +36,7 @@ priv fn platform_logout(root: str) -> Output needs { std.sys.Fs, std.sys.Env, De
     let failed = false
     if std.sys.Fs.exists(path) ?? true { remove_durable(path) catch { std.sys.IoError { .. } => { failed = true } } }
     if (try keychain_scope(root)) is .Ok(scope) {
-        let result = keychain_action(scope, .Platform, 4, false, "")
+        let result = keychain_action(scope, .Platform, .Delete, false, "")
         if result != 1 && result != -1 && result != -2 {
             return print_error("Failed to remove the platform token from ${keychain_name()}: ${keychain_error(result).message}")
         }

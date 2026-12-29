@@ -72,14 +72,18 @@ saved, absent, invalid and inaccessible preferences.
 - `blood/templates/`: HTML partials, structured data and vendored licenses.
 - `blood/public/`: Cloudflare Pages headers, redirects, installer, security.txt,
   llms.txt, logo, Open Graph image and hero asset.
-- `blood/vendor/`: font, license texts, Tailwind preflight and the compiled
-  controls output.
+- `blood/vendor/` contains the font, license texts and Tailwind preflight.
+  The compiled controls go to `build/blood/`.
 - `blood/base.css`, `blood/launch.css`: site styles. Every colour is a token
   with a light and a dark value; check both themes when adding one.
 - `blood/export-contract.mjs`: shared route table, canonical host, theme key
   and inline theme boot script used by export and browser checks.
-- `blood/browser.mjs`: browser-side theme, demo, clipboard and guide logic.
-- `controls/`: Blood package for the interactive site state machine.
+- `blood/browser.mjs` binds DOM events, storage, clipboard and timers to
+  the compiled controls through the [shared bridge](../../packages/wasm/bridge.mjs).
+- `controls/` defines theme changes, demo playback and the v1 guide progress
+  format in Blood. The script that runs before first paint and the interactive
+  controls share the theme key and accepted values. The site builder validates
+  the step IDs and uses the same storage key as the browser.
 - `scripts/check-export.mjs`: Blood export validator.
 - `scripts/browser/site.mjs`: Playwright test for the exported site.
 

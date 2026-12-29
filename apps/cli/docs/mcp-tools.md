@@ -303,10 +303,10 @@ The owner unlocks Vaultly once through the operating system's credential store
 session lasts 120 minutes. While the owner's killswitch is set, unlocking is
 refused and running servers wipe their key.
 
-The server takes its environment from the MCP client's configuration, which
-belongs to the owner. It honours `VAULTLY_TRUSTED_PATH`, `HTTPS_PROXY`,
-`HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` set there. The agent-mode CLI ignores
-them.
+The server honours `VAULTLY_TRUSTED_PATH` in the owner's MCP client
+configuration. The agent-mode CLI ignores that setting. The Blood server
+uses direct HTTP connections. See the [environment settings](config.md)
+for the proxy behavior of each build.
 
 ## Protocol
 

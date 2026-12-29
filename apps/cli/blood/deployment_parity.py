@@ -1,5 +1,6 @@
 """Cross-check local deployments with synthetic stores, programs and loopback providers."""
 import argparse
+import base64
 import json
 from pathlib import Path
 import secrets
@@ -311,6 +312,10 @@ class Publication(Project):
         self.output = self.repo / "dist"
         self.output.mkdir()
         self.assets = {"index.html": b"static site", "assets/some file.js": b"console.log(1)"}
+        if kind == "netlify" and mode == "ready":
+            # 70,000 x bytes. Scan past the first 64 KiB, but keep the
+            # compressed bytes in the manifest even for a cached asset.
+            self.assets["assets/large.txt.br"] = base64.b64decode("W28RgV8CLx4LBFISAgA=")
         if mode == "many":
             self.assets.update({f"file-{i}.txt": str(i).encode() for i in range(100)})
         for name, content in self.assets.items():

@@ -24,6 +24,7 @@ elif { [ "$#" -eq 1 ] && [ "$1" = "--blood" ]; } ||
   fi
   cp -- "$bundle/blood.js" "$test_dir/cloudflare/worker.js"
   cp -- "$bundle/"*-worker.wasm "$test_dir/worker.wasm"
+  node scripts/worker-test/checks.mjs "$test_dir/worker.wasm"
   name=$(basename -- "$bundle/"*-worker.wasm)
   filter="/# unbundled/d; s|target/blood/worker.wasm|cloudflare/$name|"
 elif [ "$#" -eq 2 ] && [ "$1" = "--bundle" ] && [ -s "$2" ] && [ -f "$2" ]; then

@@ -13,9 +13,9 @@ Package {
                   "vaultly_optimized", "vaultly_disk_space", "vaultly_protect", "vaultly_master_env", "vaultly_platform_env", "vaultly_signals", "vaultly_stopping",
                   "vaultly_is_terminal", "vaultly_empty_env", "vaultly_input", "vaultly_has_terminal", "vaultly_terminal_input", "vaultly_os_entry",
                   "vaultly_send", "vaultly_response_free", "vaultly_response_size", "vaultly_response_read",
-                  "vaultly_response_status", "vaultly_system_path", "vaultly_launch", "vaultly_unbrotli",
-                  "vaultly_yaml_open", "vaultly_yaml_field", "vaultly_yaml_close"]
-        common: Link { c_sources: ["host.c", "keyring.c", "request.c", "process.c", "brotli.c", "yaml_reader.c"], libs: ["curl", "crypto", "z", "brotlidec", "yaml"] }
+                  "vaultly_response_status", "vaultly_system_path", "vaultly_windows_program", "vaultly_launch", "BrotliDecoderDecompress",
+                  "vaultly_yaml_open", "vaultly_yaml_node", "vaultly_yaml_scalar", "vaultly_yaml_emit", "vaultly_yaml_close"]
+        common: Link { c_sources: ["host.c", "keyring.c", "request.c", "process.c", "yaml_reader.c"], libs: ["curl", "crypto", "z", "brotlidec", "yaml"] }
         linux: Link { libs: ["dl"] }
         macos: Link { frameworks: ["Security", "CoreFoundation"] }
         windows: Link { c_sources: ["windows_files.c"], libs: ["advapi32", "shell32", "ole32", "uuid", "wer"] }

@@ -1,6 +1,6 @@
 namespace vaultly
 
-priv fn check_programs(e: Engine, mut r: Preflight) needs { std.sys.Fs, Crypto, Desktop } {
+priv fn check_programs(e: Engine, mut r: Preflight) needs { std.sys.Fs, Crypto, std.os.Libc, Desktop } {
     let hint = "Owner: check that npm is installed in a trusted location, then run `VAULTLY_HUMAN_MODE=1 vaultly target pin`"
     let statuses = check_pins(e, "npm") catch {
         Fault { message, .. } => { blocked(mut r, "programs", short_reason(message), hint); return },
@@ -41,7 +41,7 @@ priv fn build_script(command: str) -> Option<str> {
 }
 
 priv fn check_repository(e: Engine, t: Target, scope: Scope, handed: bool, mut r: Preflight) -> bool
-    needs { std.sys.Fs, Crypto, Desktop } {
+    needs { std.sys.Fs, Crypto, std.os.Libc, Desktop } {
     let unchanged = true
     verify_config(t) catch {
         Fault { message, .. } => {

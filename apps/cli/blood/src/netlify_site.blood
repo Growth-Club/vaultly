@@ -116,7 +116,7 @@ priv fn adopt_netlify(mut e: Engine, vault: str, path: str, create: bool) -> Tar
         fail bad_request("Vaultly does not create Netlify sites. Create it at Netlify, link the project, and adopt it without that option")
     }
     let workspace = current_workspace(e)?
-    let .Some(full) = system_path(0, workspace_join(workspace, path)) else {
+    let .Some(full) = system_path(.Canonical, workspace_join(workspace, path)) else {
         fail bad_request("cannot open netlify.toml: No such file or directory (os error 2)")
     }
     let dir = fs_parent(full) ?? ""

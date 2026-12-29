@@ -26,14 +26,24 @@ All paths in the following table start at [blood/src](blood/src).
 | Encrypted files and recovery | `private_files.blood`, `storage.blood`, `restore.blood` |
 | Scope of decrypted data and response checks | `material.blood`, `redactor.blood`, `scrubber.blood` |
 | Deployment and scripts | `adoption.blood`, `preflight.blood`, `deploy.blood`, `target_exec.blood` |
+| Program lookup and executable checks | `programs.blood`, `pins.blood` |
+| OS store naming and HTTP requests | `keychain.blood`, `request.blood`, `platform_http.blood` |
+| Import formats and nested YAML values | `import_text.blood`, `import_yaml.blood` |
 | Approval web service and experimental Unix broker | `phone_http.blood`, `broker_server.blood` |
 | Offline measurements | `bench_main.blood` |
 
-The [phone UI](phone) and [wire package](../../packages/wire) are shared
-workspace members. [C adapters](blood/package.blood) handle operating-system
-services, authenticated file encryption, passkey verification, HTTP transport,
-YAML parsing and compression. The [Platform](../platform/README.md) runs
-as a separate optional service.
+The [phone UI](phone) defines the screens, available actions, request fields,
+refresh behavior and passkey options in Blood. Its browser adapter handles
+DOM events, Fetch and WebAuthn. The [wire package](../../packages/wire)
+handles shared JSON.
+
+Blood calls OpenSSL directly for authenticated file encryption and passkey
+verification and libbrotli for compressed build artifacts. The
+[C adapters](blood/package.blood) connect to operating-system services,
+libcurl and libyaml. Blood selects the HTTP method, timeout and response
+limit. For YAML, Blood checks the document shape and bounds alias expansion
+before libyaml emits a nested value. The [Platform](../platform/README.md)
+runs as a separate optional service.
 
 ## What happens in a call
 

@@ -1,7 +1,6 @@
 namespace website
 
 priv const ORIGIN: str = "https://usevaultly.dev"
-priv const THEME: str = r#"try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}"#
 
 priv struct Page {
     name: str
@@ -17,7 +16,7 @@ priv fn head(page: Page, home: Page) -> str {
     let social_title = if missing { escape(home.title) } else { title.clone() }
     let social_desc = if missing { escape(home.description) } else { desc.clone() }
     let out = r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">"#
-    out.push("<script>$THEME</script>")
+    out.push("<script>${controls.prepaint()}</script>")
     out.push(r#"<link rel="preload" href="/assets/albert-sans.woff2" as="font" crossorigin="" type="font/woff2"><link rel="stylesheet" href="/assets/site.css">"#)
     out.push("<title>$title</title><meta name=\"description\" content=\"$desc\">")
     out.push(r#"<meta name="application-name" content="Vaultly"><meta name="category" content="developer tools">"#)

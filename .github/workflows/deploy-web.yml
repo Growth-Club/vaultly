@@ -6,7 +6,7 @@ on:
     types: [completed]
   push:
     branches: [main]
-    paths: ["apps/web/**"]
+    paths: ["apps/web/**", "packages/wasm/**"]
 permissions:
   contents: read
 

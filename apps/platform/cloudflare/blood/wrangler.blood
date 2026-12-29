@@ -1,0 +1,93 @@
+// The release adapter supplies only Wrangler's binding list and deployment
+// report. Diagnostics are fixed strings and never include command output.
+namespace worker
+
+@derive(std.Json)
+priv struct BindingCheck {
+    removeAdmin: bool = false
+    problem: str = ""
+}
+
+priv fn invalid_list() -> BindingCheck {
+    BindingCheck { problem: "Wrangler did not list the Worker's secret names." }
+}
+
+priv fn check_bindings(text: str, enabled: bool, final_check: bool) -> BindingCheck {
+    let start = std.text.find(text, "[") ?? text.len()
+    let end = std.text.rfind(text, "]") ?? 0
+    if start >= end { return invalid_list() }
+    let parsed = std.json.Value.parse(text[start..end+1]) ?? .Null
+    let .List { items } = parsed else { return invalid_list() }
+    let viewer = false
+    let admin = false
+    for i in 0..items.len() {
+        let .Some(field) = items.get(i).get_view("name") else { return invalid_list() }
+        let .Some(name) = field.as_str_view() else { return invalid_list() }
+        if name.is_empty() { return invalid_list() }
+        if name == "PLATFORM_TOKEN" {
+            if viewer { return invalid_list() }
+            viewer = true
+        } else if name == "PLATFORM_ADMIN_TOKEN" {
+            if admin { return invalid_list() }
+            admin = true
+        }
+    }
+    // Wrangler retains an existing binding when the deploy input omits it.
+    // Cleanup is only available before the independent verification pass.
+    if !final_check { return BindingCheck { removeAdmin: !enabled && admin } }
+    if !viewer { return BindingCheck { problem: "PLATFORM_TOKEN is not bound to the deployed Worker." } }
+    if enabled && !admin { return BindingCheck { problem: "PLATFORM_ADMIN_TOKEN is not bound to the deployed Worker." } }
+    if !enabled && admin {
+        return BindingCheck { problem: "PLATFORM_ADMIN_TOKEN is still bound to the Worker. Admin access was not revoked." }
+    }
+    BindingCheck {}
+}
+
+@export("release_bindings")
+pub fn release_bindings(input: [u8], enabled: u32, final_check: u32, mut out: [u8]) -> i32 {
+    if enabled > 1 || final_check > 1 { return -1 }
+    let check = check_bindings(std.text.from_utf8_slice(input) ?? "", enabled == 1, final_check == 1)
+    write(std.json.encode(check), mut out)
+}
+
+priv fn worker_origin(url: str) -> bool {
+    let prefix = "https://$WORKER_NAME."
+    let suffix = ".workers.dev"
+    if url.len() <= prefix.len() + suffix.len() || !url.starts_with(prefix) || !url.ends_with(suffix) {
+        return false
+    }
+    let label = url[prefix.len()..url.len()-suffix.len()]
+    if label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if c != '-' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') { return false }
+    }
+    true
+}
+
+// Use only the final deployment for this Worker. An older report cannot
+// establish where the current deployment went.
+priv fn deployment_origin(report: str) -> str {
+    let result = ""
+    for line in std.text.split(report.trim(), "\n") {
+        let record = std.json.Value.parse(line) ?? .Null
+        if !(record is .Object { .. }) { return "" }
+        if !matches(record, "type", "deploy") || !matches(record, "worker_name", WORKER_NAME) { continue }
+        result = ""
+        let .List { items } = record.get("targets") ?? .Null else { continue }
+        for i in 0..items.len() {
+            let .Some(url) = items.get(i).as_str_view() else { continue }
+            if worker_origin(url) {
+                result = url.to_owned()
+                break
+            }
+        }
+    }
+    result
+}
+
+@export("release_origin")
+pub fn release_origin(input: [u8], mut out: [u8]) -> i32 {
+    let url = deployment_origin(std.text.from_utf8_slice(input) ?? "")
+    write(std.json.encode(url), mut out)
+}

@@ -40,7 +40,6 @@ static char **unpack(const unsigned char *src, size_t len) {
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,15 +76,9 @@ int32_t vaultly_system_path(int32_t action, const unsigned char *raw, size_t len
         memcpy(out, entry.pw_dir, n);
         return (int32_t)n;
     }
+    if (action != 0) return -1;
     char *path = copy_string(raw, len);
     if (!path) return -1;
-    if (action == 2) {
-        struct stat st;
-        int ok = stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111)
-            && !(st.st_mode & 0022) && (st.st_uid == 0 || st.st_uid == geteuid());
-        free(path);
-        return ok;
-    }
     char *resolved = realpath(path, NULL);
     free(path);
     if (!resolved) return -1;

@@ -25,7 +25,7 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn workspace_root(root: str, home: Option<str>) -> str needs { std.sys.Fs, Desktop } fails { Fault } {
-    let .Some(dir) = system_path(0, root) else { fail denied("cannot resolve current workspace: $root") }
+    let .Some(dir) = system_path(.Canonical, root) else { fail denied("cannot resolve current workspace: $root") }
     let parent = fs_parent(dir) ?? ""
     let blocked = parent.is_empty() || parent == dir
     if home is .Some(h) { if under_dir(h, dir) { blocked = true } }
@@ -41,12 +41,12 @@ priv fn workspace_root(root: str, home: Option<str>) -> str needs { std.sys.Fs, 
 priv fn current_workspace(e: Engine) -> str needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault } {
     if e.remote.demo is .Some(site) { return workspace_root(fs_join(site.root, "project"), .None)? }
     let home = std.sys.home_dir() ?? ""
-    workspace_root(".", system_path(0, home))?
+    workspace_root(".", system_path(.Canonical, home))?
 }
 
 priv fn workspace_of(e: Engine, t: Target) -> (str, str) needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault } {
     let root = current_workspace(e)?
-    let .Some(dir) = system_path(0, t.project_dir) else {
+    let .Some(dir) = system_path(.Canonical, t.project_dir) else {
         fail denied("cannot resolve deployment target directory '${t.project_dir}': No such file or directory (os error 2)")
     }
     if !under_dir(dir, root) {
@@ -115,7 +115,7 @@ priv fn file_pin(path: str) -> PinnedFile needs { std.sys.Fs } fails { Fault } {
 }
 
 priv fn package_pins(project: str) -> Vec<PinnedFile> needs { Desktop, std.sys.Fs } fails { Fault } {
-    let .Some(dir) = system_path(0, project) else { fail denied("cannot resolve deployment target directory '$project'") }
+    let .Some(dir) = system_path(.Canonical, project) else { fail denied("cannot resolve deployment target directory '$project'") }
     let package = file_pin(fs_join(dir, "package.json"))?
     if package.digest.is_none() { fail denied("deployment target directory '$dir' has no package.json to pin") }
     let files: Vec<PinnedFile> = [package, file_pin(fs_join(dir, ".npmrc"))?]

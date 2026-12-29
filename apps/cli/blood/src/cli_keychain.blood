@@ -14,7 +14,7 @@ priv fn same_user_warning() -> str needs { Desktop } {
 
 priv fn keychain_available(root: str) -> bool needs { std.sys.Fs, std.sys.Env, Desktop } {
     let scope = keychain_scope(root) catch { Fault { .. } => return false }
-    keychain_action(scope, .Master, 0, false, "") == 1
+    keychain_action(scope, .Master, .Available, false, "") == 1
 }
 
 priv fn confirm_automatic(mut e: Engine) -> bool
@@ -44,9 +44,9 @@ priv fn remove_keychain_item(root: str, slot: KeySlot) -> i64
         let marker = fs_join(root, "keychain-auto-unlock.json")
         if std.sys.Fs.exists(marker) ?? true { remove_durable(marker) catch { std.sys.IoError { .. } => failed = true } }
     }
-    let result = keychain_action(scope, slot, 4, false, "")
+    let result = keychain_action(scope, slot, .Delete, false, "")
     if slot == .HumanApproval || (slot == .Master && std.os.target() is .MacOs && default_store(root)) {
-        let legacy = keychain_action(scope, slot, 4, true, "")
+        let legacy = keychain_action(scope, slot, .Delete, true, "")
         if legacy == 1 && result == -1 { result = 1 }
         if legacy < -1 { return legacy }
     }

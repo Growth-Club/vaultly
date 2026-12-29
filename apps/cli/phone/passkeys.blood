@@ -1,0 +1,41 @@
+// Static WebAuthn options only. Challenges, user handles and assertions
+// belong to the live request and are never part of the page bootstrap.
+namespace phone_ui
+
+@derive(std.Json)
+priv struct RelyingParty { name: str = "Vaultly" }
+
+@derive(std.Json)
+priv struct Account {
+    name: str = "Vaultly approvals"
+    displayName: str = "Vaultly approvals"
+}
+
+@derive(std.Json)
+priv struct Algorithm {
+    type: str = "public-key"
+    alg: i32 = -7
+}
+
+@derive(std.Json)
+priv struct Selection {
+    residentKey: str = "required"
+    requireResidentKey: bool = true
+    userVerification: str = "required"
+}
+
+@derive(std.Json)
+priv struct Creation {
+    rp: RelyingParty = RelyingParty {}
+    user: Account = Account {}
+    pubKeyCredParams: Vec<Algorithm> = [Algorithm {}]
+    authenticatorSelection: Selection = Selection {}
+    attestation: str = "none"
+}
+
+@derive(std.Json)
+priv struct Passkeys {
+    create: Creation = Creation {}
+    userVerification: str = "required"
+    credentialType: str = "public-key"
+}

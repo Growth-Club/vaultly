@@ -1,0 +1,103 @@
+namespace vaultly
+
+test "program trust preserves the Unix file, mode and owner requirements" {
+    for mode in 0..512 {
+        let user = mode / 64
+        let group = (mode / 8) % 8
+        let other = mode % 8
+        let executable = user % 2 == 1 || group % 2 == 1 || other % 2 == 1
+        let expected = executable && group % 4 < 2 && other % 4 < 2
+        assert unix_executable(.File, mode.to_u16(), 123, 123) == expected
+        assert unix_executable(.File, mode.to_u16(), 0, 123) == expected
+        assert !unix_executable(.File, mode.to_u16(), 456, 123)
+        assert !unix_executable(.Dir, mode.to_u16(), 123, 123)
+        assert !unix_executable(.Other, mode.to_u16(), 0, 123)
+    }
+}
+
+test "program trust follows changes to a temporary executable without launching it" {
+    if std.os.target() is .Windows { return }
+    provide { VaultHost, std.os.Libc, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-program")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("test-file")?
+        assert !trusted_program(path)
+        publish(path, "fixture", true)?
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        restrict_fd(file, 0o755)?
+        assert trusted_program(path)
+        assert !trusted_program("$path\u{0}suffix")
+        restrict_fd(file, 0o775)?
+        assert !trusted_program(path)
+        restrict_fd(file, 0o600)?
+        assert !trusted_program(path)
+    }
+}
+
+test "program trust checks the resolved Windows filename and script marker" {
+    for script in [false, true] {
+        assert windows_executable("program.ExE", script)
+        assert windows_executable("npm-cli.js", script) == script
+        assert windows_executable("script", script) == script
+        for invalid in ["", "tool.cmd", "tool.BAT", "tool.exe.CmD"] {
+            assert !windows_executable(invalid, script)
+        }
+    }
+}
+
+// These tests exercise only the data sent to a host. No OS store is opened.
+test "keychain addresses retain each platform's legacy and scoped formats" {
+    let scope = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let names = [
+        (KeySlot.Master, "vaultly-master-key", "vaultly", "Vaultly master password"),
+        (KeySlot.Platform, "vaultly-platform-token", "default", "Vaultly Platform token"),
+        (KeySlot.HumanApproval, "vaultly-human-approval", "default", "Vaultly human approval"),
+    ]
+    for row in names {
+        let (slot, service_name, account, label) = row
+        for legacy in [false, true] {
+            let .Some(linux) = key_address(slot, scope, legacy, .Linux) else { assert false; return }
+            assert linux.service == service_name && linux.account == account && linux.label == label
+            let .Some(mac) = key_address(slot, scope, legacy, .MacOs) else { assert false; return }
+            assert mac.service == service_name
+            if legacy { assert mac.account == account } else { assert mac.account == "$account-$scope" }
+        }
+        let .Some(win) = key_address(slot, scope, false, .Windows) else { assert false; return }
+        assert win.service == "$service_name/$scope" && win.account == "vaultly"
+        assert key_address(slot, scope, true, .Windows).is_none()
+        assert key_address(slot, scope, false, .Wasm).is_none()
+        for bad in ["", "$scope/", scope[1..].clone(), "Z${scope[1..]}", "\u{0}${scope[1..]}"] {
+            assert key_address(slot, bad, false, .Linux).is_none()
+        }
+    }
+}
+
+test "HTTP options preserve methods, body framing and the two client deadlines" {
+    let url = "https://example.test/path"
+    let headers = "X-First: one\u{0}X-Second:\ttwo\u{0}"
+    for item in [(Method.Get, "GET", false), (.Post, "POST", true), (.Put, "PUT", true),
+                 (.Patch, "PATCH", true), (.Delete, "DELETE", false)] {
+        let (verb, name, body) = item
+        assert method_name(verb) == name
+        let .Some(empty) = request_options(verb, url, headers, 0, false, 300) else { assert false; return }
+        assert empty.deadline == 300 && empty.connect == 20 && empty.local == 0
+        assert empty.limit == 67108864 && (empty.with_body == 1) == body
+        let .Some(local) = request_options(verb, "http://[::1]/v1/me", "", 4, true, 5) else { assert false; return }
+        assert local.local == 1 && local.deadline == 5 && local.with_body == 1
+    }
+}
+
+test "HTTP options reject invalid framing before calling libcurl" {
+    let url = "https://example.test/path"
+    for invalid in ["", "http://example.test/", "$url\n", "$url\r", "$url\u{0}more"] {
+        assert request_options(.Get, invalid, "", 0, false, 5).is_none()
+    }
+    assert request_options(.Get, url, "", 0, true, 5).is_none()
+    for bad in ["\u{0}", "X: one", "X: one\u{0}\u{0}", "X: one\u{0}more", "X: a\rb\u{0}", "X: a\nb\u{0}"] {
+        assert request_options(.Get, url, bad, 0, false, 300).is_none()
+    }
+    assert request_options(.Post, url, "", 9223372036854775808, false, 5).is_none()
+    assert request_options(.Get, url, "", 0, false, 0).is_none()
+    assert request_options(.Get, url, "", 0, false, 301).is_none()
+}

@@ -1,0 +1,119 @@
+namespace controls
+
+// A failed write, including a failed reset to zero marks, protects local
+// edits until the next successful save. The 31 lower bits hold the marks.
+priv const UNSAVED: u32 = 0x80000000
+priv const MARKS: u32 = 0x7fffffff
+priv const PREFIX: str = "vaultly-guide:v1:"
+priv const MAX_STEPS: u32 = 31
+
+// Validate the guide at build time. Each ID must also work as an HTML
+// anchor and fit the comma-separated value and slash-separated v1 key.
+pub fn guide_key(ids: Vec<str>) -> Option<str> {
+    if ids.len() == 0 || ids.len() > MAX_STEPS.to_u64() { return .None }
+    let seen = std.Set.new<str>()
+    for id in ids {
+        if id.is_empty() || !seen.insert(id.clone()) { return .None }
+        for i in 0..id.len() {
+            let c = id.byte(i)
+            if c <= 32 || c >= 127 || c == ',' || c == '/' { return .None }
+        }
+    }
+    .Some("$PREFIX${std.text.join(ids, "/")}")
+}
+
+@export("write_result")
+pub fn write_result(marked: u32, saved: u32) -> u32 {
+    if saved != 0 { marked & MARKS } else { marked | UNSAVED }
+}
+
+@export("can_refresh")
+pub fn can_refresh(marked: u32) -> u32 {
+    if (marked & UNSAVED) == 0 { 1 } else { 0 }
+}
+
+@export("toggle")
+pub fn toggle(marked: u32, index: u32) -> u32 {
+    if index >= MAX_STEPS { return marked }
+    (marked & MARKS) ^ (1u32 << index)
+}
+
+@export("checked")
+pub fn checked(marked: u32, index: u32) -> u32 { bit(marked, index) }
+
+priv fn bit(marked: u32, index: u32) -> u32 {
+    if index >= MAX_STEPS { return 0 }
+    (marked >> index) & 1u32
+}
+
+@export("count")
+pub fn count(marked: u32, total: u32) -> u32 {
+    let result: u32 = 0
+    let i: u32 = 0
+    while i < total && i < MAX_STEPS {
+        result += bit(marked, i)
+        i += 1
+    }
+    result
+}
+
+// Index the IDs already present in the v1 key. Both operations work directly
+// on borrowed bytes so the browser needs no string or collection runtime.
+priv fn index_steps(key: [u8], mut starts: [u64; 32]) -> u32 {
+    if key.len <= PREFIX.len() || !std.bytes.eq(key[0..PREFIX.len()], PREFIX) { return 0 }
+    let n: u32 = 0
+    starts[0] = PREFIX.len()
+    for end in PREFIX.len()..key.len + 1 {
+        if end < key.len && key[end] != '/' { continue }
+        if n >= MAX_STEPS || end == starts[n.to_u64()] { return 0 }
+        n += 1
+        starts[n.to_u64()] = end + 1
+    }
+    n
+}
+
+@export("guide_load")
+pub fn guide_load(key: [u8], saved: [u8]) -> u32 {
+    let starts: [u64; 32] = [0; 32]
+    let n = index_steps(key, mut starts)
+    if n == 0 { return 0 }
+    let marked: u32 = 0
+    let start: u64 = 0
+    for end in 0..saved.len + 1 {
+        if end < saved.len && saved[end] != ',' { continue }
+        if start != end {
+            for i in 0..n.to_u64() {
+                if std.bytes.eq(saved[start..end], key[starts[i]..starts[i + 1] - 1]) {
+                    marked = marked | (1u32 << i.to_u32())
+                    break
+                }
+            }
+        }
+        start = end + 1
+    }
+    marked
+}
+
+// The v1 format lists previous marks in guide order and appends the new one.
+// The key always has enough bytes for all IDs and their comma separators.
+@export("guide_save")
+pub fn guide_save(key: [u8], marked: u32, changed: u32, mut out: [u8]) -> i32 {
+    let starts: [u64; 32] = [0; 32]
+    let n = index_steps(key, mut starts)
+    if n == 0 { return -1 }
+    let used: u64 = 0
+    for slot in 0..n.to_u64() + 1 {
+        let i = if slot == n.to_u64() { changed } else { slot.to_u32() }
+        if i >= n || slot == changed.to_u64() || bit(marked, i) == 0 { continue }
+        let bytes = key[starts[i.to_u64()]..starts[i.to_u64() + 1] - 1]
+        if used != 0 {
+            if used >= out.len { return -1 }
+            out[used] = ','
+            used += 1
+        }
+        if used + bytes.len > out.len { return -1 }
+        for j in 0..bytes.len { out[used + j] = bytes[j] }
+        used += bytes.len
+    }
+    used.to_i32()
+}

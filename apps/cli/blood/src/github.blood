@@ -51,7 +51,7 @@ priv fn gh_environment(mut env: std.bytes.Bytes, e: Engine)
         return
     }
     let root: Option<str> = if e.remote.loopback_port.is_some() || e.remote.demo.is_some() { .Some(fs_join(e.root, ".owner-home")) }
-               else { system_path(1, "") }
+               else { system_path(.Profile) }
     let .Some(home) = root else { fail denied("cannot resolve the owner's home directory for gh") }
     let path = if std.os.target() is .Windows { "AppData\\Roaming\\GitHub CLI" } else { ".config/gh" }
     let dir = fs_join(home, path)

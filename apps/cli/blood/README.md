@@ -51,6 +51,9 @@ four-tool synthetic snapshot. It is excluded from release archives.
 | MCP and capability fingerprints | [MCP server](src/server.blood), [tool dispatch](src/rpc_tools.blood), [registry](src/contract.blood), [contract checker](sync_contract.py) |
 | On-disk state and integrity | [files](src/files.blood), [private permissions](src/private_files.blood), [storage](src/storage.blood), [audit](src/audit.blood), [session](src/session.blood) |
 | Authorization and recovery | [policy loading](src/load_policy.blood), [approvals](src/approvals.blood), [snapshots](src/snapshots.blood), [keychain](src/keychain.blood) |
+| Program selection and pinning | [programs](src/programs.blood), [program fingerprints](src/pins.blood) |
+| Network clients | [shared request handling](src/request.blood), [Platform client](src/platform_http.blood) |
+| Structured imports | [file formats](src/import_text.blood), [YAML traversal](src/import_yaml.blood) |
 | Deployments and transfers | [adoption](src/adoption.blood), [preflight](src/preflight.blood), [target execution](src/target_exec.blood), [transfers](src/transfer.blood) |
 | Local services | [phone API](src/phone_http.blood), [phone presentation](../phone), [Unix broker](src/broker_server.blood) |
 | Measurements | [benchmark entry](src/bench_main.blood), [scenario checks](../../../scripts/blood/benchmarks.py) |
@@ -58,10 +61,21 @@ four-tool synthetic snapshot. It is excluded from release archives.
 Blood implements the operations, authorization decisions, serialization,
 redaction and output. The [FFI declarations](package.blood) identify the C
 adapters. [crypto.blood](src/crypto.blood) calls OpenSSL directly for the existing
-authenticated file format and passkey verification. The C adapters handle
-operating-system facilities, HTTP transport, YAML parsing and Brotli. The portable build uses
+authenticated file format and passkey verification. The [build scanner](src/build_scan.blood)
+uses Blood's gzip decoder and calls libbrotli directly with bounded output
+buffers. Blood derives the OS store entry names and checks executable
+ownership and permissions. The C adapters handle native calls such as
+Windows access checks, process launch and OS store access. The portable build uses
 [locked native sources](native.lock.json) and the target's system libraries.
 Linux loads Secret Service only when needed.
+
+The Platform and provider clients share one Blood request path. It prepares
+the method, headers, body framing and timeout, limits responses to 64 MiB
+and keeps the response bytes in a wipeable buffer. Libcurl handles the
+transfer. Libyaml parses a document and emits nested fields. Blood requires
+a single mapping and limits each nested field to 64 levels and 65,536
+expanded nodes. Traversal uses node numbers, so repeated aliases do not
+require copies of the scalar data.
 
 The user-facing server runs as `vaultly mcp`. The parity suite tests both
 that path and `mcp.main`. It also builds separate simulator executables

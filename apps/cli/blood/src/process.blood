@@ -59,7 +59,7 @@ priv fn child_variable(mut env: std.bytes.Bytes, name: str, raw: [u8]) fails { F
 
 priv fn script_shell() -> str needs { Desktop } {
     if !(std.os.target() is .Windows) { return "/bin/sh" }
-    fs_join(system_path(4, "") ?? "C:\\Windows\\System32", "cmd.exe")
+    fs_join(system_path(.SystemDirectory) ?? "C:\\Windows\\System32", "cmd.exe")
 }
 
 priv fn base_environment(mut env: std.bytes.Bytes, remote: Providers, program: str) needs { Desktop } fails { Fault } {
@@ -74,14 +74,14 @@ priv fn base_environment(mut env: std.bytes.Bytes, remote: Providers, program: s
     child_variable(mut env, "PATHEXT", ".COM;.EXE;.BAT;.CMD")?
     child_variable(mut env, "NoDefaultCurrentDirectoryInExePath", "1")?
     child_variable(mut env, "ComSpec", script_shell())?
-    if system_path(5, "") is .Some(windows) {
+    if system_path(.Windows) is .Some(windows) {
         if windows.len() > 2 && windows.byte(1) == ':' { child_variable(mut env, "SystemDrive", windows[..2])? }
         child_variable(mut env, "SystemRoot", windows)?
         child_variable(mut env, "windir", windows)?
     }
-    if system_path(1, "") is .Some(home) { child_variable(mut env, "USERPROFILE", home)? }
-    if system_path(6, "") is .Some(roaming) { child_variable(mut env, "APPDATA", roaming)? }
-    if system_path(7, "") is .Some(local) {
+    if system_path(.Profile) is .Some(home) { child_variable(mut env, "USERPROFILE", home)? }
+    if system_path(.Roaming) is .Some(roaming) { child_variable(mut env, "APPDATA", roaming)? }
+    if system_path(.Local) is .Some(local) {
         child_variable(mut env, "TEMP", fs_join(local, "Temp"))?
         child_variable(mut env, "TMP", fs_join(local, "Temp"))?
         child_variable(mut env, "LOCALAPPDATA", local)?

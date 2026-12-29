@@ -63,10 +63,6 @@ priv struct ApiResult {
     data: std.json.Value
 }
 
-priv fn method_name(verb: Method) -> str {
-    match verb { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH" }
-}
-
 priv fn cf_send(mut e: Engine, vault: str, method: Method, path: str, body: [u8],
                 mut changed: bool, extra: Vec<(str, str)> = [], submitted: [u8] = "") -> ApiResult
     needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {

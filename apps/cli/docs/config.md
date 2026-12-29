@@ -222,15 +222,16 @@ limit, malformed calls, and calls during the pause do not count.
 | `VAULTLY_PLATFORM_TOKEN` | Platform token for `vaultly platform login` instead of the hidden prompt (prefer the prompt or `--token-stdin`) |
 | `VAULTLY_COMPLETIONS_DIR` | Base directory for `vaultly completions <shell> --install` |
 | `NO_COLOR` | Disable colored output (same as `--no-color`) |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Honoured by the MCP server (from the owner's client configuration) and the human-mode CLI. **Ignored by the agent-mode CLI** for provider HTTP clients (Cloudflare, Vercel, GitHub API) and the Platform client, so an agent cannot route provider tokens through a proxy it chose |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The Blood CLI and MCP server make direct HTTP connections to providers and the Platform in every mode. The Rust release honours these settings in the owner's MCP client configuration and human-mode shell. Agent-mode CLI requests ignore them in both builds. |
 
 The master password is never persisted in `config.json`, passed to builds, or
 returned through MCP.
 
 Agent identities are `mcp-agent` for MCP tool calls (or the owner's
 `vaultly mcp --agent <name>` from the client configuration) and `cli-agent`
-for every agent-mode CLI call. No environment variable changes them. Test builds also read `VAULTLY_ALLOW_NON_TTY_HUMAN`, but only with the
-non-default `test-hooks` Cargo feature; release builds ignore it.
+for every agent-mode CLI call. No environment variable changes them.
+Only the archived Rust test harness with the `test-hooks` feature reads
+`VAULTLY_ALLOW_NON_TTY_HUMAN`. Blood builds and published binaries ignore it.
 
 
 ## Windows (experimental)

@@ -2,13 +2,16 @@ namespace vaultly
 
 priv extern service Desktop {
     fn yaml_open(data: [u8], mut info: [u64]) -> Option<YamlBuffer> = "vaultly_yaml_open"
-    fn yaml_field(doc: YamlBuffer, index: u64, key: i32, mut out: [u8], mut info: [u64]) -> i64 = "vaultly_yaml_field"
+    fn yaml_node(doc: YamlBuffer, parent: i32, index: u64, mut node: YamlNode) -> i32 = "vaultly_yaml_node"
+    fn yaml_scalar(doc: YamlBuffer, id: i32, mut out: [u8]) -> i64 = "vaultly_yaml_scalar"
+    fn yaml_emit(doc: YamlBuffer, events: [i32], mut out: [u8]) -> i64 = "vaultly_yaml_emit"
     fn yaml_close(doc: YamlBuffer) = "vaultly_yaml_close"
-    fn unbrotli(data: [u8], mut output: [u8]) -> i64 = "vaultly_unbrotli"
+    fn unbrotli(size: u64, @ptr data: [u8], @ptr mut written: [u64], @ptr mut output: [u8]) -> i32 = "BrotliDecoderDecompress"
     fn system_path(kind: i32, name: [u8], mut out: [u8]) -> i32 = "vaultly_system_path"
+    fn windows_program(path: [u8], mut name: [u8], @ptr mut script: [i32]) -> i32 = "vaultly_windows_program"
     fn launch(args: [u8], env: [u8], cwd: [u8], input: [u8], timeout: u64,
               mut output: [u8], mut errors: [u8], mut stats: [u64]) -> i32 = "vaultly_launch"
-    fn send(verb: i32, url: [u8], headers: [u8], body: [u8], local: i32, deadline: i32) -> Option<HttpBuffer> = "vaultly_send"
+    fn send(method: std.ffi.CStr, address: [u8], headers: [u8], body: [u8], options: HttpOptions) -> Option<HttpBuffer> = "vaultly_send"
     fn response_size(buffer: HttpBuffer) -> u64 = "vaultly_response_size"
     fn response_status(buffer: HttpBuffer) -> i32 = "vaultly_response_status"
     fn read_response(buffer: HttpBuffer, mut out: [u8]) -> i32 = "vaultly_response_read"
@@ -25,7 +28,8 @@ priv extern service Desktop {
     fn empty_env() -> i32 = "vaultly_empty_env"
     fn terminal() -> i32 = "vaultly_has_terminal"
     fn read_line(mut buffer: [u8], hidden: i32) -> i64 = "vaultly_terminal_input"
-    fn item(action: i32, kind: i32, scope: [u8], legacy: i32, value: [u8], mut buffer: [u8]) -> i64 = "vaultly_os_entry"
+    fn item(action: i32, service_name: std.ffi.CStr, account: std.ffi.CStr, label: std.ffi.CStr,
+            scope: std.ffi.CStr, legacy: i32, value: [u8], mut buffer: [u8]) -> i64 = "vaultly_os_entry"
 }
 
 priv fn system_name() -> str needs { Desktop } {

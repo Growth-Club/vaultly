@@ -332,6 +332,34 @@ async function preferenceChanges() {
   assert(await page.locator(boxes).first().isChecked());
   await other.locator(boxes).nth(1).check();
   await page.getByText("2 of 4 complete", { exact: true }).waitFor();
+  // A reset can fail even when the browser still permits reads. The empty
+  // local selection must survive a new storage event and a bfcache restore.
+  await page.evaluate(() => {
+    const remove = Storage.prototype.removeItem;
+    Storage.prototype.removeItem = function () {
+      Storage.prototype.removeItem = remove;
+      throw new DOMException("Storage unavailable", "SecurityError");
+    };
+  });
+  await page.locator(".guide-summary button").click();
+  await page.getByText("Progress lasts until you leave this page.", { exact: true }).waitFor();
+  await other.locator(boxes).nth(2).check();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  assert.equal(await page.locator(".guide-progress input:checked").count(), 0);
+  await page.locator(boxes).last().check();
+  await other.getByText("1 of 4 complete", { exact: true }).waitFor();
+  assert(await other.locator(boxes).last().isChecked());
+  // An older client may leave repeated or obsolete IDs. They never count
+  // twice and are removed on the next successful write.
+  await other.evaluate(() => {
+    const key = document.querySelector(".guide-progress").dataset.progressKey;
+    localStorage.setItem(key, "install,obsolete,install,,sample-key");
+  });
+  await page.getByText("2 of 4 complete", { exact: true }).waitFor();
+  await page.locator(boxes).nth(1).check();
+  const stored = await page.evaluate(() =>
+    localStorage.getItem(document.querySelector(".guide-progress").dataset.progressKey));
+  assert.equal(stored, "install,sample-key,initialize");
   await other.locator(".theme-toggle").click();
   await page.locator('html[data-theme="dark"]').waitFor();
   await other.evaluate(() => localStorage.clear());

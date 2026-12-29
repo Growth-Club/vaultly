@@ -7,19 +7,24 @@ function check(condition, message) {
 }
 
 async function checkReceiptRollback(audit) {
-  // Fail the second insert after claiming both ids and inserting the first row.
+  // A null label fails the event insert. A null ID fails the following
+  // receipt insert, after the event rows have already been written.
   const batch = [{ id: "rollback-1", ts: 1, label: "first" }, { id: "rollback-2", ts: 2, label: "second" }];
-  let failed = false;
-  try {
-    await audit.appendSent([batch[0], { ...batch[1], label: null }]);
-  } catch {
-    failed = true;
+  for (const field of ["label", "id"]) {
+    let failed = false;
+    try {
+      await audit.appendSent([batch[0], { ...batch[1], [field]: null }]);
+    } catch {
+      failed = true;
+    }
+    check(failed, "invalid receipt aborts the storage transaction");
+    check((await audit.list(10, { offset: 0 })).length === 0, "failed batch leaves the log empty");
+    check(!await audit.hasEvents(), "status ignores rolled back appends");
   }
-  check(failed, "invalid receipt aborts the storage transaction");
-  check((await audit.list(10, { offset: 0 })).length === 0, "failed batch leaves the log empty");
-  check(!await audit.hasEvents(), "status ignores rolled back appends");
-  const added = await audit.appendSent(batch);
+  const added = await audit.appendSent([batch[1], batch[0], { ...batch[1], label: "duplicate" }]);
   check(added.length === 2 && added[0].id === 1 && await audit.hasEvents(), "retry reuses both receipt ids");
+  check(added[0].label === "second" && added[1].label === "first", "first occurrence wins in request order");
+  check((await audit.appendSent(batch)).length === 0, "committed IDs survive a replay");
 }
 
 const securityHeaders = {
@@ -128,14 +133,17 @@ export default {
     const cursor = await page("after=20&limit=5");
     check(cursor.body.length === 2 && cursor.body[0].id === 21, "after cursor");
     check((await page("after=22")).body.length === 0, "cursor at the end");
+    check((await page("after=4294967296")).body.length === 0, "cursor retains its upper bits");
     for (const query of ["offset=1000001", "offset=1&after=1", "limit=1&limit=2", "after=-1", "limit=", "offset=9007199254740992"]) {
       const response = await page(query);
       check(response.status === 400 && response.body === "Invalid pagination", "rejected pagination " + query);
     }
     check((await page("limit=0")).body.length === 1, "limit clamps up to 1");
     const audit = env.AUDIT.getByName("platform");
-    for (let index = 0; index < 1000; index++) await audit.append("bulk-" + index);
-    check((await page("limit=5000")).body.length === 1000, "limit clamps down to 1000");
+    for (let index = 0; index < 1000; index++) await audit.append("bulk-" + index + "x".repeat(64));
+    const largePage = (await page("limit=5000")).body;
+    check(largePage.length === 1000 && JSON.stringify(largePage).length > 65536,
+      "the page cap is independent of the 64 KiB request limit");
 
     // Exercise the same D1 API and SQL as the deployed Worker, without a listener.
     const db = env.TEST_DB;

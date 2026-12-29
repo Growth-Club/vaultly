@@ -132,8 +132,8 @@ priv fn auto_state(root: str) -> str needs { VaultFiles, std.sys.Env, Desktop } 
 
 priv fn credential_backend(root: str) -> (bool, bool) needs { std.sys.Fs, std.sys.Env, Desktop } {
     let scope = keychain_scope(root) catch { Fault { .. } => return (false, false) }
-    let available = keychain_action(scope, .Master, 0, false, "") == 1
-    (available, available && keychain_action(scope, .Master, 1, false, "") == 1)
+    let available = keychain_action(scope, .Master, .Available, false, "") == 1
+    (available, available && keychain_action(scope, .Master, .Present, false, "") == 1)
 }
 
 priv fn cli_status(mut e: Engine, cmd: Cli, now: Now) -> Output

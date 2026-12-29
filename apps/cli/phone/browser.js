@@ -4,8 +4,8 @@
   "use strict";
   const main = document.getElementById("main");
   const message = document.getElementById("message");
-  const { messages } = ui;
-  let token, credentialId, link, shown, timer, fading, busy = false;
+  const { messages, passkeys, screens } = ui;
+  let current, token, credentialId, link, shown, timer, fading, polling, busy = false;
   const bytes = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
   const encoded = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)))
     .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -13,6 +13,7 @@
 
   function render(view, item = {}) {
     const nodes = [document.createDocumentFragment()];
+    const inputs = new Map();
     for (const el of view) {
       const node = document.createElement(el.tag);
       node.textContent = el.text + (el.date ? when(el.date) : "");
@@ -25,7 +26,10 @@
         node.defaultValue = el.value;
       }
       if (el.tag === "option") node.value = el.value;
-      if (el.action) node.addEventListener("click", () => run(el.action, item));
+      if (el.field) inputs.set(el.field, node);
+      if (el.action) node.addEventListener("click", () => {
+        if (node.isConnected) run(el.action, item, inputs);
+      });
       nodes[el.parent].append(node);
       nodes.push(node);
     }
@@ -39,19 +43,27 @@
     message.textContent = text;
   }
 
-  function lock() {
-    token = credentialId = shown = undefined;
-    clearInterval(timer);
-    main.replaceChildren(render(ui.screens.locked));
+  function show(screen, views = []) {
+    current = screen;
+    shown = undefined;
+    if (!screen.keepLink) link = undefined;
+    if (!screen.poll) {
+      clearInterval(timer);
+      timer = token = credentialId = undefined;
+    } else {
+      timer ??= setInterval(poll, ui.pollMs);
+    }
+    main.replaceChildren(...(views.length ? views : [render(screen.view)]));
   }
 
-  async function call(path, body = {}) {
+  async function call(path, body = {}, signal) {
     let reply;
     try {
       reply = await fetch("/api/" + path, {
         method: "POST",
+        signal,
         headers: {
-          "content-type": "application/json", accept: "application/vnd.vaultly.phone+json",
+          "content-type": "application/json", accept: ui.mediaType,
           ...(token && { authorization: "Bearer " + token }),
         },
         body: JSON.stringify(body),
@@ -60,29 +72,40 @@
       throw new Error(messages.offline);
     }
     const data = await reply.json().catch(() => ({}));
-    if (reply.status === 401 && token) lock();
+    signal?.throwIfAborted();
+    if (reply.status === 401 && token) show(screens.locked);
     if (!reply.ok) throw new Error(data.error || messages.failed);
     return data;
   }
 
-  async function refresh() {
-    const current = token;
-    const { cards } = await call("requests");
+  async function refresh(signal) {
+    const { cards } = await call(ui.feed, {}, signal);
+    if (!Array.isArray(cards)) throw new Error(messages.failed);
     const next = JSON.stringify(cards);
-    if (current !== token || next === shown) return;
+    if (signal?.aborted || next === shown) return;
     const views = cards.map((item) => render(item.view, item));
-    main.replaceChildren(...(views.length ? views : [render(ui.screens.empty)]));
+    if (current === screens.retry) say();
+    show(screens.inbox, views);
     shown = next;
+  }
+
+  async function poll() {
+    if (busy || polling || !current.poll || !token || document.hidden) return;
+    polling = new AbortController();
+    try {
+      await refresh(polling.signal);
+    } catch (error) {
+      if (!polling.signal.aborted) say(error.message, true);
+    } finally {
+      polling = undefined;
+    }
   }
 
   async function passkey({ challenge, user }) {
     const { response, rawId } = await navigator.credentials.create({ publicKey: {
+      ...passkeys.create,
       challenge: bytes(challenge),
-      rp: { name: messages.serviceName },
-      user: { id: bytes(user), name: messages.accountName, displayName: messages.accountName },
-      pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-      authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
-      attestation: "none",
+      user: { ...passkeys.create.user, id: bytes(user) },
     } });
     return { credentialId: encoded(rawId), clientData: encoded(response.clientDataJSON),
       authenticatorData: encoded(response.getAuthenticatorData()), publicKey: encoded(response.getPublicKey()) };
@@ -90,51 +113,48 @@
 
   async function sign({ challenge }) {
     const { response, rawId } = await navigator.credentials.get({ publicKey: {
-      challenge: bytes(challenge), userVerification: "required",
-      allowCredentials: credentialId ? [{ type: "public-key", id: bytes(credentialId) }] : [],
+      challenge: bytes(challenge), userVerification: passkeys.userVerification,
+      allowCredentials: credentialId ? [{ type: passkeys.credentialType, id: bytes(credentialId) }] : [],
     } });
     return { credentialId: encoded(rawId), clientData: encoded(response.clientDataJSON),
       authenticatorData: encoded(response.authenticatorData), signature: encoded(response.signature) };
   }
 
-  async function run(action, { id, seen }) {
-    if (busy) return;
+  async function run(action, { id, seen }, inputs) {
+    if (busy || !current.actions.includes(action)) return;
     const plan = ui.actions[action];
     busy = true;
+    // A delayed background response must never replace a newer decision.
+    polling?.abort();
     say();
     document.querySelectorAll("button").forEach(b => b.disabled = true);
     try {
-      let answer, assertion, created;
+      const values = { id, seen, link };
+      for (const [name, node] of inputs) {
+        values[name] = node.localName === "select" ? Number(node.value) || null : node.value;
+      }
       for (const step of plan.steps) {
-        switch (step) {
-          case "start": answer = await call(step); break;
-          case "pair": answer = await call(step, { link }); break;
-          case "create": created = await passkey(answer); break;
-          case "paired":
-            answer = await call(step, { link, name: document.getElementById("name").value, passkey: created });
-            link = undefined;
-            break;
-          case "finish": main.replaceChildren(render(answer)); break;
-          case "sign": assertion = await sign(answer); break;
-          case "open":
-            token = (await call(step, { assertion })).token;
-            credentialId = assertion.credentialId;
-            break;
-          case "requests": await refresh(); break;
-          case "prepare": {
-            const minutes = Number(document.getElementById("for-" + id).value) || null;
-            answer = await call(step, { id, seen, minutes });
-            break;
-          }
-          case "approve": await call(step, { id, assertion }); break;
-          case "deny": case "revoke": await call(step, { id }); break;
-          case "poll":
-            clearInterval(timer);
-            timer = setInterval(() => {
-              if (!busy && token && !document.hidden) refresh().catch(error => say(error.message, true));
-            }, ui.pollMs);
+        const body = Object.fromEntries(step.fields.map(name => [name, values[name]]));
+        const answer = await call(step.endpoint, body);
+        switch (step.effect) {
+          case "": break;
+          case "create": values.passkey = await passkey(answer); break;
+          case "finish": show(screens.paired, [render(answer)]); break;
+          case "sign": values.assertion = await sign(answer); break;
+          case "session":
+            if (!answer.token) throw new Error(messages.failed);
+            token = answer.token;
+            credentialId = values.assertion.credentialId;
             break;
           default: throw new Error(messages.reload);
+        }
+      }
+      if (plan.refresh) {
+        try {
+          await refresh();
+        } catch (error) {
+          if (token) show(screens.retry);
+          throw error;
         }
       }
       say(plan.message);
@@ -146,10 +166,13 @@
     }
   }
 
-  if (!window.PublicKeyCredential) main.replaceChildren(render(ui.screens.unsupported));
-  else if (/^#pair=[\w-]+$/.test(location.hash)) {
-    link = location.hash.slice(6);
+  const pairing = location.hash.startsWith(ui.pairMarker);
+  if (pairing) {
+    const value = location.hash.slice(ui.pairMarker.length);
     history.replaceState(null, "", "/");
-    main.replaceChildren(render(ui.screens.pair));
-  } else lock();
+    if (value.length === ui.pairChars && /^[\w-]+$/.test(value) && encoded(bytes(value)) === value) link = value;
+  }
+  if (!window.PublicKeyCredential) show(screens.unsupported);
+  else if (pairing) show(link ? screens.pair : screens.invalid);
+  else show(screens.locked);
 })(vaultlyPhone);

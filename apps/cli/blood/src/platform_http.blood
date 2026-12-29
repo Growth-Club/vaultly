@@ -44,8 +44,8 @@ priv fn platform_request(base: str, token: [u8], route: str, body: str = "") -> 
     header(mut headers, "Authorization: Bearer ", token)?
     let method = if route == PLATFORM_RECEIPTS { Method.Post } else { Method.Get }
     if method == .Post { json_header(mut headers)? }
-    let local: i32 = if base.starts_with("http://") { 1 } else { 0 }
-    let .Some(buffer) = Desktop.send(method_id(method), "$base$route", headers.view_of(), body, local, 5) else {
+    let local = base.starts_with("http://")
+    let .Some(buffer) = send_http(method, "$base$route", headers.view_of(), body, local, 5) else {
         fail platform_refusal(base, route, 0)
     }
     defer close_http(move buffer)
@@ -53,16 +53,13 @@ priv fn platform_request(base: str, token: [u8], route: str, body: str = "") -> 
     if !success_status(status) { fail platform_refusal(base, route, status) }
     if route == "/v1/me" { return PlatformResponse { status } }
     let problem = if route == "/v1/status" { "Platform returned invalid JSON." } else { "The Platform's answer could not be read." }
-    let n = Desktop.response_size(buffer)
-    let data = std.bytes.Bytes.with_capacity(n)
-    defer std.bytes.Bytes.zeroize(mut data)
-    data.resize(n, 0)
-    if Desktop.read_response(buffer, mut data.slice_mut(0, n)) != 1 { fail fault("cli", problem) }
+    let .Some(data) = response_bytes(buffer) else { fail fault("cli", problem) }
+    defer std.crypto.Secret.wipe(move data)
     let set = patterns(.Output)
     defer clear_patterns(move set)
     absorb(mut set, token)
     if set.failed { fail fault("redaction_unavailable", "Platform response withheld.") }
-    let parsed = std.json.Value.parse_bytes(data.view_of()) catch { _ => fail fault("cli", problem) }
+    let parsed = std.json.Value.parse_bytes(data.expose_bytes()) catch { _ => fail fault("cli", problem) }
     let protected = scrub_data(set, parsed)
     // Object keys as well as values can be controlled by the remote service.
     let encoded = protected.encode()

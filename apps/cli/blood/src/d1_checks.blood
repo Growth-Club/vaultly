@@ -63,7 +63,7 @@ priv fn database_check(mut e: Engine, op: Operation, t: Target, b: D1Binding, ta
     if e.caller.agent.is_some() {
         if workspace.is_none() { workspace = try current_workspace(e) }
         let inside = if workspace is .Some(path) {
-            if system_path(0, dir) is .Some(real) { under_dir(real, path) } else { false }
+            if system_path(.Canonical, dir) is .Some(real) { under_dir(real, path) } else { false }
         } else { false }
         if !inside { return d1_missing(b, "migrations_dir '$directory' does not resolve inside the current workspace") }
     }
@@ -95,7 +95,7 @@ priv fn database_check(mut e: Engine, op: Operation, t: Target, b: D1Binding, ta
     for name in report.pending {
         let path = fs_join(dir, name)
         if workspace is .Some(w) {
-            if system_path(0, path) is .Some(real) {
+            if system_path(.Canonical, path) is .Some(real) {
                 if !under_dir(real, w) { return d1_missing(b, "cannot read migration '$name': outside the current workspace") }
             }
         }

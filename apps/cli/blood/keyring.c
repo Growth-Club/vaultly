@@ -2,23 +2,18 @@
 // caller authorization. No entry name or service comes from a tool argument.
 #include <limits.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <openssl/crypto.h>
 
 enum action { AVAILABLE, PRESENT, READ_ENTRY, WRITE_ENTRY, DELETE_ENTRY };
 enum status { NOT_FOUND = -1, UNAVAILABLE = -2, LOCKED = -3, MULTIPLE = -4, FAILED = -5 };
-static const char *const services[] = {
-    "vaultly-master-key", "vaultly-platform-token", "vaultly-human-approval"
-};
-#ifndef _WIN32
-static const char *const accounts[] = { "vaultly", "default", "default" };
-#endif
-#ifdef __linux__
-static const char *const labels[] = {
-    "Vaultly master password", "Vaultly Platform token", "Vaultly human approval"
-};
-#endif
+typedef struct {
+    const char *service;
+    const char *account;
+    const char *label;
+    const char *scope;
+    int legacy;
+} Entry;
 
 #if defined(__linux__)
 // Link lazily so that a headless Linux install does not require a desktop
@@ -28,7 +23,7 @@ static const char *const labels[] = {
 #define RESOLVE(name) __typeof__(&name) fn_##name = (__typeof__(&name))dlsym(lib, #name); \
                       if (!fn_##name) return UNAVAILABLE
 
-static int64_t os_entry(int action, int slot, const char *scope, int legacy,
+static int64_t os_entry(int action, const Entry *entry,
                         const unsigned char *input, size_t len, unsigned char *out, size_t cap) {
     static void *lib;
     if (!lib) lib = dlopen("libsecret-1.so.0", RTLD_LOCAL | RTLD_NOW);
@@ -57,9 +52,9 @@ static int64_t os_entry(int action, int slot, const char *scope, int legacy,
     GList *items = NULL;
     int64_t answer = UNAVAILABLE;
     GHashTable *attrs = fn_g_hash_table_new(fn_g_str_hash, fn_g_str_equal);
-    fn_g_hash_table_insert(attrs, "service", (gpointer)services[slot]);
-    fn_g_hash_table_insert(attrs, "account", (gpointer)accounts[slot]);
-    if (!legacy) fn_g_hash_table_insert(attrs, "vaultly-store", (gpointer)scope);
+    fn_g_hash_table_insert(attrs, "service", (gpointer)entry->service);
+    fn_g_hash_table_insert(attrs, "account", (gpointer)entry->account);
+    if (!entry->legacy) fn_g_hash_table_insert(attrs, "vaultly-store", (gpointer)entry->scope);
     SecretService *service = fn_secret_service_get_sync(SECRET_SERVICE_OPEN_SESSION, NULL, &error);
     if (!service) goto end;
     if (action == AVAILABLE) { answer = 1; goto end; }
@@ -68,7 +63,7 @@ static int64_t os_entry(int action, int slot, const char *scope, int legacy,
         SecretValue *value = fn_secret_value_new((const char *)input, (ptrdiff_t)len, "text/plain");
         if (!value) goto end;
         if (fn_secret_service_store_sync(service, NULL, attrs, SECRET_COLLECTION_DEFAULT,
-                                         labels[slot], value, NULL, &error)) answer = 1;
+                                         entry->label, value, NULL, &error)) answer = 1;
         fn_secret_value_unref(value);
         goto end;
     }
@@ -77,7 +72,7 @@ static int64_t os_entry(int action, int slot, const char *scope, int legacy,
     SecretItem *first = NULL;
     for (GList *node = items; node; node = node->next) {
         SecretItem *item = node->data;
-        if (legacy) {
+        if (entry->legacy) {
             GHashTable *a = fn_secret_item_get_attributes(item);
             if (!a) goto end;
             int scoped = fn_g_hash_table_contains(a, "vaultly-store");
@@ -123,12 +118,12 @@ end:
 #elif defined(__APPLE__)
 #include <Security/Security.h>
 
-static int64_t os_entry(int action, int slot, const char *scope, int legacy,
+static int64_t os_entry(int action, const Entry *entry,
                         const unsigned char *input, size_t len, unsigned char *out, size_t cap) {
     if (action == AVAILABLE) return 1;
-    char account[100];
-    int n = snprintf(account, sizeof account, "%s%s%s", accounts[slot], legacy ? "" : "-", legacy ? "" : scope);
-    const char *name = services[slot];
+    const char *account = entry->account;
+    UInt32 n = (UInt32)strlen(account);
+    const char *name = entry->service;
     SecKeychainItemRef item = NULL;
     UInt32 size = 0;
     void *bytes = NULL;
@@ -155,18 +150,20 @@ static int64_t os_entry(int action, int slot, const char *scope, int legacy,
 #include <windows.h>
 #include <wincred.h>
 
-static int64_t os_entry(int action, int slot, const char *scope, int legacy,
+static int64_t os_entry(int action, const Entry *entry,
                         const unsigned char *input, size_t len, unsigned char *out, size_t cap) {
-    if (legacy) return NOT_FOUND;
+    if (entry->legacy) return NOT_FOUND;
     if (action == AVAILABLE) return 1;
     wchar_t name[120];
-    swprintf(name, 120, L"%hs/%hs", services[slot], scope);
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, entry->service, -1, name, 120)) return FAILED;
     if (action == WRITE_ENTRY) {
         if (len > CRED_MAX_CREDENTIAL_BLOB_SIZE) return FAILED;
         CREDENTIALW c = {0};
         c.Type = CRED_TYPE_GENERIC;
         c.TargetName = name;
-        c.UserName = L"vaultly";
+        wchar_t account[100];
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, entry->account, -1, account, 100)) return FAILED;
+        c.UserName = account;
         c.Persist = CRED_PERSIST_LOCAL_MACHINE;
         c.CredentialBlobSize = (DWORD)len;
         c.CredentialBlob = (LPBYTE)input;
@@ -187,18 +184,16 @@ static int64_t os_entry(int action, int slot, const char *scope, int legacy,
 }
 #endif
 
-int64_t vaultly_os_entry(int action, int slot, const unsigned char *hash, size_t size, int legacy,
-                        const unsigned char *input, size_t len, unsigned char *out, size_t cap) {
-    if (action < AVAILABLE || action > DELETE_ENTRY || slot < 0 || slot > 2 ||
-        (legacy && action == WRITE_ENTRY) || size != 64 || len > INT_MAX) return FAILED;
-    char scope[65];
-    for (size_t i = 0; i < 64; ++i) {
-        if (!((hash[i] >= '0' && hash[i] <= '9') || (hash[i] >= 'a' && hash[i] <= 'f'))) return FAILED;
-        scope[i] = (char)hash[i];
-    }
-    scope[64] = 0;
+int64_t vaultly_os_entry(int action, const char *service, const char *account, const char *label,
+                         const char *scope, int legacy, const unsigned char *input, size_t len,
+                         unsigned char *out, size_t cap) {
+    if (action < AVAILABLE || action > DELETE_ENTRY || (legacy && action == WRITE_ENTRY) ||
+        len > INT_MAX || !service || !account || !label || !scope || !*service || !*account ||
+        strlen(service) >= 120 || strlen(account) >= 100 || strlen(scope) != 64 ||
+        strspn(scope, "0123456789abcdef") != 64) return FAILED;
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-    return os_entry(action, slot, scope, legacy, input, len, out, cap);
+    const Entry entry = { service, account, label, scope, legacy };
+    return os_entry(action, &entry, input, len, out, cap);
 #else
     return UNAVAILABLE;
 #endif

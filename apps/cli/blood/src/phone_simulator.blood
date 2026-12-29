@@ -25,7 +25,7 @@ priv fn phone_fixture() -> u8
     let origin = page_origin("http://localhost:$port")?
     let link = stdin_value()?
     defer std.crypto.Secret.wipe(move link)
-    if link.expose_bytes().len != 43 { return 2 }
+    if link.expose_bytes().len != phone_ui.PAIR_CHARS { return 2 }
     let pair = Pairing {
         digest: hex(std.crypto.sha256(link.expose_bytes())), origin, challenge: phone_random(32)?,
         until: now.tick + NS_MINUTE

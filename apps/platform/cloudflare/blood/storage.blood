@@ -1,0 +1,49 @@
+namespace worker
+
+// Run these statements, in order, in one synchronous Durable Object
+// transaction. The first occurrence of each unseen ID wins, in input order.
+// Preserve the existing two-table format for upgrades and rollbacks.
+priv const APPEND_SENT: str = r#"WITH batch AS (
+    SELECT key, value,
+           row_number() OVER (PARTITION BY value ->> 'id' ORDER BY key) AS occurrence
+    FROM json_each(?)
+)
+INSERT INTO events (ts, label)
+SELECT value ->> 'ts', value ->> 'label' FROM batch
+WHERE occurrence = 1 AND NOT EXISTS (
+    SELECT 1 FROM sent_ids WHERE id = (batch.value ->> 'id')
+)
+ORDER BY key RETURNING id, ts, label"#
+
+priv const REMEMBER_SENT: str = r#"INSERT INTO sent_ids (id)
+SELECT value ->> 'id' FROM json_each(?) WHERE true
+ON CONFLICT(id) DO NOTHING"#
+
+@export("register")
+pub fn register(name: [u8], id: [u8], mut out: [u8]) -> i32 {
+    let vault = std.text.from_utf8_slice(name) ?? ""
+    let uuid = std.text.from_utf8_slice(id) ?? ""
+    if !platform.valid_name(vault) || !platform.valid_id(uuid) { return -1 }
+    write(std.json.encode(registry.register_vault(uuid, vault)), mut out)
+}
+
+@derive(std.Json)
+priv struct Registration { vault: registry.Vault }
+
+// An upsert can return an existing ID. Verify the scope and requested name
+// and expose just the registry fields, never the D1 result or its metadata.
+priv fn registration(name: [u8], rows: [u8]) -> platform.Decision {
+    let parsed: Option<Vec<registry.Vault>> = try std.json.decode_bytes<Vec<registry.Vault>>(rows)
+    let .Some(result) = parsed else { return platform.unavailable() }
+    if result.len() != 1 { return platform.unavailable() }
+    let vault = result[0].clone()
+    if vault.teamId != registry.DEFAULT_TEAM_ID || !std.bytes.eq(name, vault.name) || vault.id.is_empty() {
+        return platform.unavailable()
+    }
+    platform.json(std.json.encode(Registration { vault }))
+}
+
+@export("registered")
+pub fn registered(name: [u8], rows: [u8], mut out: [u8]) -> i32 {
+    write(std.json.encode(registration(name, rows)), mut out)
+}

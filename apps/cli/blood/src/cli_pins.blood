@@ -6,7 +6,7 @@ priv struct PinReport {
 }
 
 priv fn capture_pins(remote: Providers, name: str, stamp: str) -> Vec<ExecutablePin>
-    needs { Desktop, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    needs { Desktop, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
     let list: Vec<ExecutablePin> = []
     for program in program_chain(remote, name)? { list.push(fingerprint_program(program, stamp)?) }
     list
@@ -59,7 +59,7 @@ priv fn pin_programs(e: Engine, commands: Vec<str>, now: Now) -> PinReport
 }
 
 priv fn cli_pin_status(e: Engine, cmd: Cli, commands: Vec<str>) -> Output
-    needs { Desktop, std.sys.Fs, Crypto } fails { Fault } {
+    needs { Desktop, std.sys.Fs, std.os.Libc, Crypto } fails { Fault } {
     let rows: Vec<std.json.Value> = []
     let out = ""
     for name in commands {

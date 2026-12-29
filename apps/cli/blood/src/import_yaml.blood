@@ -3,6 +3,55 @@ namespace vaultly
 @repr(transparent)
 priv linear struct YamlBuffer { priv raw: u64 }
 
+@repr(C)
+@derive(Copy)
+priv struct YamlNode {
+    id: i32
+    kind: i32
+    children: u64
+}
+
+priv const YAML_PLAIN: i32 = 1
+priv const YAML_QUOTED: i32 = 2
+priv const YAML_SEQUENCE: i32 = 3
+priv const YAML_MAPPING: i32 = 4
+
+priv fn yaml_node(doc: YamlBuffer, parent: i32, index: u64) -> Option<YamlNode> needs { Desktop } {
+    let node = YamlNode { id: 0, kind: 0, children: 0 }
+    if Desktop.yaml_node(doc, parent, index, mut node) != 1 || node.id <= 0 { return .None }
+    .Some(node)
+}
+
+// Nested fields are standalone block documents. Build a bounded event list
+// using node numbers only. The same alias can occur in sibling branches.
+priv fn yaml_visit(doc: YamlBuffer, node: YamlNode, mut path: [i32], depth: u64,
+                   mut remaining: u64, mut events: Vec<i32>) -> bool needs { Desktop } {
+    if depth >= path.len || remaining == 0 || node.children >= remaining { return false }
+    remaining -= 1
+    events.push(node.id)
+    if node.kind == YAML_PLAIN || node.kind == YAML_QUOTED { return true }
+    if node.kind != YAML_MAPPING && node.kind != YAML_SEQUENCE { return false }
+    for i in 0..depth { if path[i] == node.id { return false } }
+    path[depth] = node.id
+    for i in 0..node.children {
+        let .Some(child) = yaml_node(doc, node.id, i) else { return false }
+        if !yaml_visit(doc, child, mut path, depth + 1, mut remaining, mut events) { return false }
+    }
+    events.push(-node.id)
+    true
+}
+
+priv fn yaml_value(doc: YamlBuffer, node: YamlNode, mut out: [u8]) -> i64 needs { Desktop } {
+    if node.kind == YAML_PLAIN || node.kind == YAML_QUOTED {
+        return Desktop.yaml_scalar(doc, node.id, mut out)
+    }
+    let events: Vec<i32> = []
+    let remaining: u64 = 65536
+    let path: [i32; 64] = [0; 64]
+    if !yaml_visit(doc, node, mut path, 0, mut remaining, mut events) { return -1 }
+    Desktop.yaml_emit(doc, events.view_of(), mut out)
+}
+
 priv fn yaml_literal(bytes: [u8], word: str) -> bool {
     if !header_text(bytes, word) { return false }
     if bytes.len == 0 { return true }
@@ -58,31 +107,37 @@ priv fn yaml_plain(mut rows: ImportRows, key: [u8], bytes: [u8]) fails { Fault }
 priv fn import_yaml(mut rows: ImportRows, src: [u8]) needs { Desktop } fails { Fault } {
     let info: [u64; 3] = [0; 3]
     let .Some(doc) = Desktop.yaml_open(src, mut info) else {
-        if info[0] == std.u64.MAX { fail fault("cli", "YAML must be a key/value mapping") }
-        if info[1] > 0 { fail fault("cli", "Invalid YAML (line ${info[1]}, column ${info[2]})") }
+        if info[0] > 0 { fail fault("cli", "Invalid YAML (line ${info[0]}, column ${info[1]})") }
         fail fault("cli", "Invalid YAML")
     }
     defer close_yaml(move doc)
-    let count = info[0]
+    let wrong_root = fault("cli", "YAML must be a key/value mapping")
+    let .Some(root) = yaml_node(doc, 0, 0) else { fail wrong_root }
+    if root.kind != YAML_MAPPING { fail wrong_root }
+    if info[0] > 0 { fail fault("cli", "Invalid YAML (line ${info[0]}, column ${info[1]})") }
+    if info[2] != 0 { fail fault("cli", "Invalid YAML") }
     let first = std.bytes.Bytes.with_capacity(MAX_VALUE_BYTES)
     let second = std.bytes.Bytes.with_capacity(MAX_VALUE_BYTES)
     first.resize(MAX_VALUE_BYTES, 0)
     second.resize(MAX_VALUE_BYTES, 0)
     defer std.bytes.Bytes.zeroize(mut first)
     defer std.bytes.Bytes.zeroize(mut second)
-    for i in 0..count {
-        let kn = Desktop.yaml_field(doc, i, 1, mut first.slice_mut(0, MAX_VALUE_BYTES), mut info)
+    for i in 0..(root.children / 2) {
+        let .Some(name) = yaml_node(doc, root.id, i * 2) else { fail fault("cli", "YAML keys must be strings") }
+        if name.kind != YAML_PLAIN && name.kind != YAML_QUOTED { fail fault("cli", "YAML keys must be strings") }
+        let kn = Desktop.yaml_scalar(doc, name.id, mut first.slice_mut(0, MAX_VALUE_BYTES))
         if kn < 0 || kn.to_u64() > MAX_VALUE_BYTES { fail fault("cli", "YAML keys must be strings") }
         let key = first.view_of()[0..kn.to_u64()]
-        if info[0] == 1 && (yaml_literal(key, "null") || yaml_literal(key, "true") ||
+        if name.kind == YAML_PLAIN && (yaml_literal(key, "null") || yaml_literal(key, "true") ||
             yaml_literal(key, "false") || yaml_integer(key).is_some() || std.bytes.eq(key, "~")) {
             fail fault("cli", "YAML keys must be strings")
         }
         let span = trimmed_range(key, 0, key.len, false)
-        let n = Desktop.yaml_field(doc, i, 0, mut second.slice_mut(0, MAX_VALUE_BYTES), mut info)
+        let .Some(node) = yaml_node(doc, root.id, i * 2 + 1) else { fail fault("cli", "Invalid or oversized YAML value") }
+        let n = yaml_value(doc, node, mut second.slice_mut(0, MAX_VALUE_BYTES))
         if n < 0 || n.to_u64() > MAX_VALUE_BYTES { fail fault("cli", "Invalid or oversized YAML value") }
         let value = second.view_of()[0..n.to_u64()]
-        if info[0] == 1 { yaml_plain(mut rows, key[span.start..span.end], value)? }
+        if node.kind == YAML_PLAIN { yaml_plain(mut rows, key[span.start..span.end], value)? }
         else { add_import(mut rows, key[span.start..span.end], value, 0)? }
     }
 }

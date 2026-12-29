@@ -192,7 +192,7 @@ priv fn cli_unlock(mut e: Engine, cmd: Cli, access: CliAccess, password: [u8])
     if !valid_owner_mac(session_key(e.session), "human-approval", approval_signed_data(a), a.mac) {
         clear_session(mut e.session)
         let scope = keychain_scope(e.root)?
-        let _ = keychain_action(scope, .HumanApproval, 4, false, "")
+        let _ = keychain_action(scope, .HumanApproval, .Delete, false, "")
         fail fault("cli", "The stored owner approval was not minted with this vault's key; it was revoked.\n  Run at a terminal: VAULTLY_HUMAN_MODE=1 vaultly human approve")
     }
 }

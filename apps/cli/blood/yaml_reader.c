@@ -29,28 +29,17 @@ yaml_document_t *vaultly_yaml_open(const unsigned char *data, size_t len,
     if (!doc || !yaml_parser_initialize(&parser)) { free(doc); return NULL; }
     yaml_parser_set_input_string(&parser, data, len);
     if (!yaml_parser_load(&parser, doc)) {
-        info[1] = parser.problem_mark.line + 1;
-        info[2] = parser.problem_mark.column + 1;
+        info[0] = parser.problem_mark.line + 1;
+        info[1] = parser.problem_mark.column + 1;
         free(doc);
         doc = NULL;
-    } else {
-        yaml_node_t *root = yaml_document_get_root_node(doc);
+    } else if (yaml_document_get_root_node(doc)) {
         yaml_document_t extra;
-        if (!root || root->type != YAML_MAPPING_NODE) {
-            info[0] = UINT64_MAX;
-            vaultly_yaml_close(doc);
-            doc = NULL;
-        } else if (!yaml_parser_load(&parser, &extra)) {
-            info[1] = parser.problem_mark.line + 1;
-            info[2] = parser.problem_mark.column + 1;
-            vaultly_yaml_close(doc);
-            doc = NULL;
+        if (!yaml_parser_load(&parser, &extra)) {
+            info[0] = parser.problem_mark.line + 1;
+            info[1] = parser.problem_mark.column + 1;
         } else {
-            info[0] = (uint64_t)(root->data.mapping.pairs.top - root->data.mapping.pairs.start);
-            if (yaml_document_get_root_node(&extra)) {
-                vaultly_yaml_close(doc);
-                doc = NULL;
-            }
+            info[2] = yaml_document_get_root_node(&extra) != NULL;
             forget_document(&extra);
         }
     }
@@ -58,79 +47,101 @@ yaml_document_t *vaultly_yaml_open(const unsigned char *data, size_t len,
     return doc;
 }
 
-/* serde_yaml serializes a non-scalar field as a standalone block document.
- * Bound both recursion and alias expansion when emitting that subtree. */
-static int emit_subtree(yaml_document_t *doc, yaml_emitter_t *emitter, int id,
-                        int *stack, unsigned depth, size_t *remaining) {
-    if (depth == 64 || *remaining == 0) return 0;
-    --*remaining;
-    for (unsigned i = 0; i < depth; ++i) if (stack[i] == id) return 0;
-    stack[depth] = id;
+/* Only node numbers and sizes leave libyaml during traversal. Mapping entries
+ * are indexed as alternating key/value children. Parent zero selects the root. */
+typedef struct {
+    int32_t id, kind;
+    uint64_t children;
+} YamlNode;
+
+int32_t vaultly_yaml_node(yaml_document_t *doc, int32_t parent, uint64_t index, YamlNode *result) {
+    if (!doc || !result) return 0;
+    int id = 1;
+    if (parent) {
+        yaml_node_t *p = yaml_document_get_node(doc, parent);
+        if (!p) return 0;
+        if (p->type == YAML_MAPPING_NODE) {
+            if (index / 2 >= (uint64_t)(p->data.mapping.pairs.top - p->data.mapping.pairs.start)) return 0;
+            yaml_node_pair_t pair = p->data.mapping.pairs.start[index / 2];
+            id = index % 2 ? pair.value : pair.key;
+        } else if (p->type == YAML_SEQUENCE_NODE) {
+            if (index >= (uint64_t)(p->data.sequence.items.top - p->data.sequence.items.start)) return 0;
+            id = p->data.sequence.items.start[index];
+        } else return 0;
+    }
     yaml_node_t *node = yaml_document_get_node(doc, id);
     if (!node) return 0;
-    yaml_event_t ev;
+    *result = (YamlNode){.id = id};
     switch (node->type) {
     case YAML_SCALAR_NODE:
-        if (node->data.scalar.length > INT_MAX ||
-            !yaml_scalar_event_initialize(&ev, NULL, NULL, node->data.scalar.value,
-                                         (int)node->data.scalar.length, 1, 1, YAML_ANY_SCALAR_STYLE))
-            return 0;
+        result->kind = node->data.scalar.style == YAML_PLAIN_SCALAR_STYLE ? 1 : 2;
         break;
     case YAML_SEQUENCE_NODE:
-        if (!yaml_sequence_start_event_initialize(&ev, NULL, NULL, 1, YAML_BLOCK_SEQUENCE_STYLE) ||
-            !yaml_emitter_emit(emitter, &ev)) return 0;
-        for (yaml_node_item_t *i = node->data.sequence.items.start; i != node->data.sequence.items.top; ++i)
-            if (!emit_subtree(doc, emitter, *i, stack, depth + 1, remaining)) return 0;
-        if (!yaml_sequence_end_event_initialize(&ev)) return 0;
+        result->kind = 3;
+        result->children = (uint64_t)(node->data.sequence.items.top - node->data.sequence.items.start);
         break;
     case YAML_MAPPING_NODE:
-        if (!yaml_mapping_start_event_initialize(&ev, NULL, NULL, 1, YAML_BLOCK_MAPPING_STYLE) ||
-            !yaml_emitter_emit(emitter, &ev)) return 0;
-        for (yaml_node_pair_t *p = node->data.mapping.pairs.start; p != node->data.mapping.pairs.top; ++p) {
-            if (!emit_subtree(doc, emitter, p->key, stack, depth + 1, remaining) ||
-                !emit_subtree(doc, emitter, p->value, stack, depth + 1, remaining)) return 0;
-        }
-        if (!yaml_mapping_end_event_initialize(&ev)) return 0;
+        result->kind = 4;
+        result->children = (uint64_t)(node->data.mapping.pairs.top - node->data.mapping.pairs.start) * 2;
         break;
     default: return 0;
     }
-    return yaml_emitter_emit(emitter, &ev);
+    return 1;
 }
 
-int64_t vaultly_yaml_field(yaml_document_t *doc, uint64_t index, int key,
-                           unsigned char *out, size_t cap, uint64_t *info, size_t count) {
-    if (!doc || !out || count < 1) return -1;
-    yaml_node_t *root = yaml_document_get_root_node(doc);
-    if (!root || root->type != YAML_MAPPING_NODE ||
-        index >= (uint64_t)(root->data.mapping.pairs.top - root->data.mapping.pairs.start)) return -1;
-    yaml_node_pair_t item = root->data.mapping.pairs.start[index];
-    int id = key ? item.key : item.value;
+int64_t vaultly_yaml_scalar(yaml_document_t *doc, int32_t id, unsigned char *out, size_t cap) {
+    if (!doc || !out) return -1;
     yaml_node_t *node = yaml_document_get_node(doc, id);
-    if (!node) return -1;
-    info[0] = 0;
-    if (node->type == YAML_SCALAR_NODE) {
-        if (node->data.scalar.length > cap) return -2;
-        if (node->data.scalar.style == YAML_PLAIN_SCALAR_STYLE) info[0] = 1;
-        memcpy(out, node->data.scalar.value, node->data.scalar.length);
-        return (int64_t)node->data.scalar.length;
+    if (!node || node->type != YAML_SCALAR_NODE || node->data.scalar.length > cap) return -1;
+    memcpy(out, node->data.scalar.value, node->data.scalar.length);
+    return (int64_t)node->data.scalar.length;
+}
+
+/* A negative number closes the corresponding collection. No recursive C
+ * calls or pointers into Blood buffers survive this call. */
+static int emit_node(yaml_document_t *doc, yaml_emitter_t *emitter, int32_t id) {
+    if (id == 0 || id == INT32_MIN) return 0;
+    yaml_node_t *node = yaml_document_get_node(doc, id < 0 ? -id : id);
+    if (!node) return 0;
+    yaml_event_t ev;
+    int ok;
+    switch (node->type) {
+    case YAML_SCALAR_NODE:
+        if (id < 0 || node->data.scalar.length > INT_MAX) return 0;
+        ok = yaml_scalar_event_initialize(&ev, NULL, NULL, node->data.scalar.value,
+                                          (int)node->data.scalar.length, 1, 1, YAML_ANY_SCALAR_STYLE);
+        break;
+    case YAML_SEQUENCE_NODE:
+        ok = id < 0 ? yaml_sequence_end_event_initialize(&ev)
+                    : yaml_sequence_start_event_initialize(&ev, NULL, NULL, 1, YAML_BLOCK_SEQUENCE_STYLE);
+        break;
+    case YAML_MAPPING_NODE:
+        ok = id < 0 ? yaml_mapping_end_event_initialize(&ev)
+                    : yaml_mapping_start_event_initialize(&ev, NULL, NULL, 1, YAML_BLOCK_MAPPING_STYLE);
+        break;
+    default: return 0;
     }
-    if (key) return -3;
+    return ok && yaml_emitter_emit(emitter, &ev);
+}
+
+int64_t vaultly_yaml_emit(yaml_document_t *doc, const int32_t *events, size_t count,
+                          unsigned char *out, size_t cap) {
+    if (!doc || !out || !events || !count) return -1;
     yaml_event_t event;
     yaml_emitter_t emitter;
-    int stack[64];
-    size_t n = 0, remaining = 65536;
+    size_t n = 0;
     if (!yaml_emitter_initialize(&emitter)) return -1;
     yaml_emitter_set_output_string(&emitter, out, cap, &n);
     yaml_emitter_set_unicode(&emitter, 1);
     int ok = yaml_stream_start_event_initialize(&event, YAML_UTF8_ENCODING) &&
              yaml_emitter_emit(&emitter, &event) &&
              yaml_document_start_event_initialize(&event, NULL, NULL, NULL, 1) &&
-             yaml_emitter_emit(&emitter, &event) &&
-             emit_subtree(doc, &emitter, id, stack, 0, &remaining) &&
-             yaml_document_end_event_initialize(&event, 1) &&
-             yaml_emitter_emit(&emitter, &event) &&
-             yaml_stream_end_event_initialize(&event) &&
              yaml_emitter_emit(&emitter, &event);
+    for (size_t i = 0; ok && i < count; ++i) ok = emit_node(doc, &emitter, events[i]);
+    ok = ok && yaml_document_end_event_initialize(&event, 1) &&
+         yaml_emitter_emit(&emitter, &event) &&
+         yaml_stream_end_event_initialize(&event) &&
+         yaml_emitter_emit(&emitter, &event);
     yaml_emitter_delete(&emitter);
     return ok ? (int64_t)n : -1;
 }

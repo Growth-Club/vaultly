@@ -3,23 +3,80 @@ namespace phone_ui
 test "all pages and actions are defined in the bootstrap data" {
     let data = std.json.Value.parse(bootstrap())?
     let messages = data.get("messages")?
-    for key in ["offline", "failed", "reload", "cancelled", "serviceName", "accountName"] {
+    for key in ["offline", "failed", "reload", "cancelled"] {
         assert !field(messages, key).is_empty()
     }
+    assert field(data, "mediaType") == MEDIA_TYPE
+    assert field(data, "pairMarker") == PAIR_MARKER
+    assert data.get("pairChars")?.encode() == "43"
+    assert field(data, "feed") == "requests"
     for name in ["pair", "unlock", "approve", "deny", "revoke"] {
         let plan = flow(name)
         assert !plan.steps.is_empty()
         let action = data.get("actions")?.get(name)?
         assert action.get("steps")?.encode() == std.json.encode(plan.steps)
     }
-    assert flow("approve").steps[0] == "prepare"
-    assert flow("approve").steps[1] == "sign"
-    assert flow("approve").steps[2] == "approve"
     assert flow("unknown").steps.is_empty()
-    for name in ["pair", "empty", "locked", "unsupported"] {
-        let expected = screen(name, "", "")
-        assert data.get("screens")?.get(name)?.encode() == std.json.encode(expected)
+    assert data.get("screens")?.encode() == std.json.encode(phone_screens())
+    assert data.get("actions")?.get("refresh")?.encode() == std.json.encode(flow("refresh"))
+}
+
+test "only the inbox offers decisions and a failed refresh can only reload the feed" {
+    let pages = phone_screens()
+    assert pages.pair.keepLink && !pages.pair.poll
+    assert std.text.join(pages.pair.actions, ",") == "pair"
+    assert !pages.locked.keepLink && !pages.locked.poll
+    assert std.text.join(pages.locked.actions, ",") == "unlock"
+    assert pages.inbox.poll && !pages.inbox.keepLink
+    assert std.text.join(pages.inbox.actions, ",") == "approve,deny,revoke"
+    assert pages.retry.poll && !pages.retry.keepLink
+    assert std.text.join(pages.retry.actions, ",") == "refresh"
+    let refresh = flow("refresh")
+    assert refresh.steps.is_empty() && refresh.refresh
+    for page in [pages.unsupported, pages.invalid, pages.paired] {
+        assert !page.poll && !page.keepLink && page.actions.is_empty()
     }
+}
+
+test "phone requests send only the fields for the current step" {
+    let unlock = flow("unlock")
+    assert unlock.refresh && unlock.steps.len() == 2
+    assert unlock.steps[0].endpoint == "start" && unlock.steps[0].effect == "sign"
+    assert unlock.steps[0].fields.is_empty()
+    assert unlock.steps[1].endpoint == "open" && unlock.steps[1].effect == "session"
+    assert std.text.join(unlock.steps[1].fields, ",") == "assertion"
+    let pair = flow("pair")
+    assert !pair.refresh && pair.steps.len() == 2
+    assert pair.steps[0].effect == "create" && pair.steps[1].effect == "finish"
+    assert std.text.join(pair.steps[0].fields, ",") == "link"
+    assert std.text.join(pair.steps[1].fields, ",") == "link,name,passkey"
+    let approve = flow("approve")
+    assert approve.refresh && approve.steps.len() == 2
+    assert approve.steps[0].endpoint == "prepare" && approve.steps[0].effect == "sign"
+    assert std.text.join(approve.steps[0].fields, ",") == "id,seen,minutes"
+    assert approve.steps[1].endpoint == "approve" && approve.steps[1].effect.is_empty()
+    assert std.text.join(approve.steps[1].fields, ",") == "id,assertion"
+    for action in ["deny", "revoke"] {
+        let plan = flow(action)
+        assert plan.refresh && plan.steps.len() == 1 && plan.steps[0].endpoint == action
+        assert std.text.join(plan.steps[0].fields, ",") == "id"
+    }
+}
+
+test "the browser receives the WebAuthn options without live request data" {
+    let options = std.json.Value.parse(bootstrap())?.get("passkeys")?
+    let create = options.get("create")?
+    assert field(create.get("rp")?, "name") == "Vaultly"
+    assert field(create.get("user")?, "displayName") == "Vaultly approvals"
+    assert create.get("pubKeyCredParams")?.encode() == r#"[{"type":"public-key","alg":-7}]"#
+    let selection = create.get("authenticatorSelection")?
+    assert field(selection, "residentKey") == "required"
+    assert selection.get("requireResidentKey")?.as_bool() == .Some(true)
+    assert field(selection, "userVerification") == "required"
+    assert field(options, "userVerification") == "required"
+    assert field(options, "credentialType") == "public-key"
+    assert field(create, "attestation") == "none"
+    assert create.get_view("challenge").is_none() && create.get("user")?.get_view("id").is_none()
 }
 
 test "approval cards render dynamic text and choose only the permitted buttons" {

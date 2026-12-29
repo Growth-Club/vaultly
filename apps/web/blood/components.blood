@@ -75,19 +75,20 @@ priv struct Guide {
 
 // A revised step sequence gets a fresh progress record. Retain the v1 key
 // so existing readers keep their progress when switching site versions.
-priv fn guide_key(data: Guide) -> str {
+priv fn guide_key(data: Guide) -> str fails { Invalid } {
     let ids: Vec<str> = []
     for step in data.steps { ids.push(step.id.clone()) }
-    "vaultly-guide:v1:${std.text.join(ids, "/")}"
+    let .Some(key) = controls.guide_key(ids) else { fail Invalid {} }
+    key
 }
 
 priv fn guide(data: Guide) -> str fails { Invalid } {
     let total = data.steps.len()
-    if total == 0 || total > 31 { fail Invalid {} }
+    let key = guide_key(data)?
     let out = "<header class=\"page-head\">${strip()}<div class=\"frame\"><h1>${escape(data.title)}</h1>"
     out.push("<p class=\"intro\">${escape(data.intro)}</p></div></header>")
     out.push(r#"<div class="guide-grid frame"><aside><div class="guide-index">"#)
-    out.push("<div class=\"guide-progress\" data-progress-key=\"${escape(guide_key(data))}\"><p class=\"index-title\">On this page</p><ol>")
+    out.push("<div class=\"guide-progress\" data-progress-key=\"${escape(key)}\"><p class=\"index-title\">On this page</p><ol>")
     for item in data.steps {
         let title = escape(item.title)
         out.push("<li><input type=\"checkbox\" disabled aria-label=\"Mark $title complete\"><a href=\"#${escape(item.id)}\">$title</a></li>")

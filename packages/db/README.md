@@ -14,10 +14,11 @@ tokens. The encrypted vault stays on the owner's machine; the Durable Object
 remains the serialized source of truth for audit events, and D1 mirrors the
 index for querying and future team features.
 
-The [migration exporter](migration) writes the registry SQL to standard output.
-The local [Drizzle adapter](schema.cjs) loads that SQL into an in-memory SQLite
-database and reads its tables, constraints and indexes. This keeps the existing
-migration history and generator usable without a second schema definition.
+The [migration exporter](migration) has two entry points. `migration.main`
+prints the baseline SQL. `drizzle.main` prints the same schema as JSON for
+the local [Drizzle adapter](schema.cjs), which converts column definitions,
+defaults, foreign keys and indexes to Drizzle objects. Both entry points use
+the [same table definitions](blood/schema.blood).
 The Worker uses the pure registry without the exporter or the adapter.
 Keep applied migrations immutable. See the [parity guide](../../docs/engineering/15-blood-port.md)
 for local checks.

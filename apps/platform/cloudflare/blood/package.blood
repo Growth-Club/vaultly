@@ -5,5 +5,8 @@ Package {
         Dep { name: "platform", caps: [] }
         Dep { name: "registry", caps: [] }
     ]
-    ffi: Ffi { symbols: ["plan", "body", "complete", "settings"] }
+    ffi: Ffi { symbols: [
+        "plan", "body", "complete", "settings", "register", "registered", "release_plan",
+        "release_bindings", "release_origin", "probe_ok"
+    ] }
 }

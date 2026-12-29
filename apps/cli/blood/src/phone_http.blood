@@ -41,7 +41,7 @@ priv fn phone_reply(mut page: PhonePage, root: str, key: [u8], request: http.Req
     }
     // Only our browser adapter requests the presentation. Existing API
     // clients receive the original JSON shape irrespective of browser state.
-    if request.header("accept") == .Some("application/vnd.vaultly.phone+json") {
+    if request.header("accept") == .Some(phone_ui.MEDIA_TYPE) {
         if path == "/api/requests" { return phone_response(200, "application/json", phone_ui.cards(data)) }
         if path == "/api/paired" {
             if page.paired is .Some(p) { return phone_response(200, "application/json", phone_ui.paired(p.name, p.origin)) }

@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "apps/web/**"
+      - "packages/wasm/**"
       - "apps/cli/blood/src/contract.blood"
       - "scripts/blood/**"
       - "workspace.blood"

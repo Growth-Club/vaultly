@@ -1,6 +1,6 @@
 namespace vaultly
 
-priv fn self_program() -> str needs { Desktop } { system_path(8, "") ?? "vaultly" }
+priv fn self_program() -> str needs { Desktop } { system_path(.Executable) ?? "vaultly" }
 
 priv fn cli_schedule(cmd: Cli) -> Output needs { Desktop } fails { Fault } {
     let parts = std.text.split(arg(cmd, "at"), ":")
@@ -45,14 +45,14 @@ priv fn auto_unlock_description(root: str, scope: str) -> str needs { VaultFiles
 
 priv fn cli_keychain_status(root: str, color: bool) -> Output needs { VaultFiles, std.sys.Env, Desktop } {
     let scope = keychain_scope(root) ?? ""
-    if scope.is_empty() || keychain_action(scope, .Master, 0, false, "") != 1 {
+    if scope.is_empty() || keychain_action(scope, .Master, .Available, false, "") != 1 {
         return print_out("${yellow("⚠", color)} OS credential store unavailable. ${unlock_hint()}")
     }
     let backend = keychain_name()
-    let text = if keychain_action(scope, .Master, 1, false, "") == 1 { "${green("✓", color)} Master password is stored in $backend.\n" }
+    let text = if keychain_action(scope, .Master, .Present, false, "") == 1 { "${green("✓", color)} Master password is stored in $backend.\n" }
                else { "${dim("", color)} No $backend entry. Run: vaultly keychain store\n" }
     text.push("  Agent auto-unlock: ${auto_unlock_description(root, scope)}\n")
-    if default_store(root) && keychain_action(scope, .Master, 1, true, "") == 1 {
+    if default_store(root) && keychain_action(scope, .Master, .Present, true, "") == 1 {
         text.push("${yellow("⚠", color)} A legacy unscoped master-password item (readable by any application) is still present. Run `vaultly keychain store` or `vaultly keychain remove` to migrate or delete it.\n")
     }
     Output { out: text }

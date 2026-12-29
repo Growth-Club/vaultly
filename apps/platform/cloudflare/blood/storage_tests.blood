@@ -1,0 +1,25 @@
+namespace worker
+
+test "D1 registration stays scoped and binds data outside the SQL statements" {
+    let batch = registry.register_vault("new-uuid", "west-vault")
+    assert batch.len() == 2
+    assert batch[0].sql == registry.ENSURE_TEAM && batch[1].sql == registry.UPSERT_VAULT
+    assert batch[0].params[0] == registry.list_vaults().params[0]
+    assert batch[0].params[1] == registry.DEFAULT_TEAM_NAME
+    assert batch[1].params[0] == "new-uuid" && batch[1].params[1] == registry.DEFAULT_TEAM_ID
+    assert batch[1].params[2] == "west-vault" && !batch[1].sql.contains("west-vault")
+}
+
+test "a D1 upsert must return exactly the requested vault in the default team" {
+    let row = r#"{"id":"existing","teamId":"self-hosted","name":"sample","createdAt":2,"updatedAt":9}"#
+    let reply = registration("sample", "[$row]")
+    assert reply.json && reply.status == 200
+    assert reply.text == "{\"vault\":$row}"
+    let wrong_team = std.text.replace(row, "self-hosted", "other")
+    let missing_id = std.text.replace(row, "existing", "")
+    for data in ["", "[]", "[{}]", "[$row,$row]", "[$wrong_team]", "[$missing_id]"] {
+        let failure = registration("sample", data)
+        assert failure.status == 503 && failure.text == platform.unavailable().text
+    }
+    assert registration("another", "[$row]").status == 503
+}

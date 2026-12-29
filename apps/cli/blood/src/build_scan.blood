@@ -22,11 +22,19 @@ priv fn expand(kind: str, data: [u8], cap: u64, mut out: Vec<u8>) -> Option<bool
         }
         return .Some(true)
     }
-    for _ in 0..cap { out.push(0) }
-    let n = Desktop.unbrotli(data, mut out.items.slice_mut(0, cap))
-    if n == -2 { return .None }
-    if n < 0 { return .Some(false) }
-    out.truncate(n.to_u64())
+    if data.len == 0 { return .Some(false) }
+    // libbrotli writes the actual output size back into the capacity slot.
+    // Retry only a full buffer. The caller wipes it before growing, and
+    // reserves one extra byte to distinguish exact fits from overflows.
+    out.resize_u8(cap, 0)
+    let written: [u64; 1] = [cap]
+    let status = Desktop.unbrotli(data.len, data, mut written, mut out.items.slice_mut(0, cap))
+    if status != 1 {
+        if written[0] == cap { return .None }
+        return .Some(false)
+    }
+    if written[0] > cap { return .Some(false) }
+    out.truncate(written[0])
     .Some(true)
 }
 

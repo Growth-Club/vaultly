@@ -71,7 +71,7 @@ priv fn next_request(mut relay: Relay) {
 }
 
 priv fn relay_receive(fd: std.os.Fd, mut relay: Relay, remote: Providers) -> bool
-    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, Desktop }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.os.Libc, Desktop }
     fails { Fault, std.sys.IoError } {
     let chunk = std.bytes.Bytes.new()
     defer std.bytes.Bytes.zeroize(mut chunk)

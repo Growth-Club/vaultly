@@ -135,12 +135,12 @@ priv fn diagnostic_policy(mut rows: Vec<Finding>, root: str, now: Now)
 priv fn diagnostic_keychain(mut rows: Vec<Finding>, root: str, supplied: bool)
     needs { std.sys.Env, VaultFiles, Desktop } {
     let scope = keychain_scope(root) ?? ""
-    let available = !scope.is_empty() && keychain_action(scope, .Master, 0, false, "") == 1
-    let exists = available && keychain_action(scope, .Master, 1, false, "") == 1
+    let available = !scope.is_empty() && keychain_action(scope, .Master, .Available, false, "") == 1
+    let exists = available && keychain_action(scope, .Master, .Present, false, "") == 1
     let backend = keychain_name()
     if !available { rows.push(finding("info", "keychain", "OS credential store unavailable")) }
     else {
-        if default_store(root) && keychain_action(scope, .Master, 1, true, "") == 1 {
+        if default_store(root) && keychain_action(scope, .Master, .Present, true, "") == 1 {
             rows.push(finding("warn", "keychain-legacy", "A legacy unscoped master-password item (readable by any application without a prompt) is still present. Run `vaultly keychain store` or `vaultly keychain remove` to migrate or delete it."))
         }
         let state = auto_unlock_description(root, scope)

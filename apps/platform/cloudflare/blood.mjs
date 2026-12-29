@@ -13,32 +13,23 @@ export class AuditLog extends DurableObject {
     this.db = ctx.storage.sql;
     this.db.exec(sql.createEvents);
     this.db.exec(sql.createSentIds);
-    this.present = false;
   }
   hasEvents() {
-    this.present ||= Boolean(this.db.exec(sql.hasEvents).one().present);
-    return this.present;
+    return Boolean(this.db.exec(sql.hasEvents).one().present);
   }
-  list(limit, { offset, after }) {
-    return (after === undefined
-      ? this.db.exec(sql.offset, limit, offset)
-      : this.db.exec(sql.after, after, limit)).toArray();
-  }
-  #insert(label, ts) {
-    return this.db.exec(sql.insert, ts, label).one();
+  list(limit, { offset = 0, after = 0 }) {
+    return this.db.exec(sql.page, after, limit, offset).toArray();
   }
   append(label, ts = Math.floor(Date.now() / 1000)) {
-    const event = this.#insert(label, ts);
-    this.present = true;
-    return event;
+    return this.db.exec(sql.insert, ts, label).one();
   }
   appendSent(events) {
-    const added = this.ctx.storage.transactionSync(() => events
-      .filter(({ id }) => this.db.exec(sql.sent, id).toArray().length === 1)
-      .map(({ label, ts }) => this.#insert(label, ts)));
-    // SQLite can roll back the rows, but it cannot roll back the in-memory flag.
-    this.present ||= added.length > 0;
-    return added;
+    const batch = JSON.stringify(events);
+    return this.ctx.storage.transactionSync(() => {
+      const added = this.db.exec(sql.appendSent, batch).toArray();
+      this.db.exec(sql.rememberSent, batch);
+      return added;
+    });
   }
 }
 
@@ -107,17 +98,15 @@ async function dispatch(request, env) {
   if (decision.readBody) decision = await read(request, decision.action);
   const { action, text, page, events } = decision;
   const db = env.DB;
+  const prepare = ({ sql, params }) => db.prepare(sql).bind(...params);
   switch (action) {
     case "reply": return respond(decision);
     case "vaults":
-      return reply((await db.prepare(sql.listVaults).bind(sql.teamId).all()).results);
+      return reply((await prepare(sql.listVaults).all()).results);
     case "register": {
-      const [, registration] = await db.batch([
-        db.prepare(sql.ensureTeam).bind(sql.teamId, sql.teamName),
-        db.prepare(sql.upsertVault).bind(crypto.randomUUID(), sql.teamId, text),
-      ]);
-      if (registration.results.length !== 1) throw new Error("Expected one registered vault");
-      return reply({ vault: registration.results[0] });
+      const batch = wasm.json("register", text, crypto.randomUUID());
+      const results = await db.batch(batch.map(prepare));
+      return respond(wasm.json("registered", text, JSON.stringify(results.at(-1).results)));
     }
   }
   const audit = env.AUDIT.getByName(auditName);

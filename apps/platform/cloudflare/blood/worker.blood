@@ -17,16 +17,20 @@ priv fn write(text: str, mut out: [u8]) -> i32 {
     text.len().to_i32()
 }
 
+priv fn configured(viewer: [u8], admin: [u8], has_admin: bool) -> bool {
+    if !platform.usable(viewer) { return false }
+    if !has_admin { return admin.len == 0 }
+    platform.usable(admin) && !std.crypto.ct_eq(viewer, admin)
+}
+
 @export("plan")
 pub fn plan(input: [u8], header: [u8], viewer: [u8], admin: [u8], mut out: [u8]) -> i32 {
     let parsed: Option<Request> = try std.json.decode_bytes<Request>(input)
     let .Some(req) = parsed else { return -1 }
-    let role: platform.Role = if !platform.usable(viewer)
-        || (req.hasAdmin && (!platform.usable(admin) || std.crypto.ct_eq(viewer, admin)))
-        || (!req.hasAdmin && admin.len > 0) {
-        .Misconfigured
-    } else {
+    let role: platform.Role = if configured(viewer, admin, req.hasAdmin) {
         platform.authenticate(viewer, admin, header)
+    } else {
+        .Misconfigured
     }
     let storage: platform.Storage = if req.database { .Worker } else { .MissingD1 }
     let decision = platform.route(req.method, req.path, req.query, role, storage)
@@ -63,19 +67,15 @@ priv struct Settings {
     pageKeys: Vec<str>
     auditName: str = "platform"
     maxBody: u64 = platform.MAX_BODY
-    teamId: str = registry.DEFAULT_TEAM_ID
-    teamName: str = registry.DEFAULT_TEAM_NAME
-    ensureTeam: str = registry.ENSURE_TEAM
-    listVaults: str = registry.LIST_VAULTS
-    upsertVault: str = registry.UPSERT_VAULT
+    listVaults: registry.Statement
     indexEvents: str = registry.INDEX_EVENTS
     createEvents: str = "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)"
     createSentIds: str = "CREATE TABLE IF NOT EXISTS sent_ids (id TEXT PRIMARY KEY) WITHOUT ROWID"
     hasEvents: str = "SELECT EXISTS(SELECT 1 FROM events) AS present"
-    after: str = "SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ?"
-    offset: str = "SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?"
+    page: str = "SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ? OFFSET ?"
     insert: str = "INSERT INTO events (ts, label) VALUES (?, ?) RETURNING id, ts, label"
-    sent: str = "INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id"
+    appendSent: str = APPEND_SENT
+    rememberSent: str = REMEMBER_SENT
 }
 
 @export("settings")
@@ -88,6 +88,7 @@ pub fn settings(mut out: [u8]) -> i32 {
     let config = Settings {
         headers: headers.finish(),
         unavailable: platform.unavailable(),
+        listVaults: registry.list_vaults(),
         pageKeys: ["limit", "offset", "after"],
     }
     write(std.json.encode(config), mut out)

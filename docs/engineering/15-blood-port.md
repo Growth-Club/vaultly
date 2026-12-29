@@ -14,14 +14,14 @@ by Git commit and content digest. The build leaves the system toolchain alone.
 | Package | Role | Host boundary |
 |---|---|---|
 | [vaultly](../../apps/cli/blood/README.md) | CLI, core, MCP, broker, terminal, phone service and benchmark runner | C adapters for operating-system APIs and native libraries |
-| [phone_ui](../../apps/cli/phone) | Pairing and approval pages, request cards and presentation | JavaScript handles the DOM, WebAuthn and browser requests |
+| [phone_ui](../../apps/cli/phone) | Pairing and approval screens, allowed actions, refresh behavior, request fields and passkey options | JavaScript binds these to the DOM, WebAuthn and Fetch |
 | [platform](../../apps/platform/blood) | Shared Platform model, validation and routing | Used by both service targets |
 | [native](../../apps/platform/native) | Native HTTP service and durable event storage | Blood HTTP package and filesystem |
-| [worker](../../apps/platform/cloudflare/blood) | Cloudflare API in WebAssembly | [Worker bindings](../../apps/platform/cloudflare/blood.mjs) handle Fetch, D1 and Durable Object storage |
+| [worker](../../apps/platform/cloudflare/blood) | Cloudflare API, atomic receipt batches, binding and deployment checks, and release probes in WebAssembly | [Worker bindings](../../apps/platform/cloudflare/blood.mjs) handle Fetch, D1 and Durable Object storage. [Release scripts](../../apps/platform/scripts/worker-checks.mjs) supply Wrangler reports and HTTP results |
 | [registry](../../packages/db/blood) | D1 schema, baseline SQL and parameterized queries | [Existing migrations](../../packages/db/migrations) stay in place |
-| [migration](../../packages/db/migration) | Emit the registry schema for migration generation | [Drizzle adapter](../../packages/db/schema.cjs) reads it in a temporary in-memory SQLite database |
+| [migration](../../packages/db/migration) | Emit baseline SQL or the registry's table, column and index definitions | [Drizzle adapter](../../packages/db/schema.cjs) maps the definitions to Drizzle objects |
 | [website](../../apps/web/blood) | Static HTML, guides, release selection and site assets | Static templates, CSS and public assets |
-| [controls](../../apps/web/controls) | Interactive site state | Binaryen compiles WASM ahead of time for the existing Pages content security policy |
+| [controls](../../apps/web/controls) | Theme selection, demo playback and saved guide progress | Binaryen compiles WASM ahead of time for the existing Pages content security policy |
 | [wire](../../packages/wire) | Shared JSON handling | [WASM bridge](../../packages/wasm) connects the browser and Worker hosts to compiled exports |
 
 The [reference exporter](../../scripts/blood/reference.py) reads the
@@ -90,6 +90,11 @@ python3 scripts/blood/test_release.py
 python3 scripts/blood/test_cli_version.py
 python3 scripts/blood/test_install.py
 ```
+
+`check_sources.py` compares the Blood sources under `apps/` and `packages/`
+with the compiler's frozen workspace map. If a file is missing, check its
+package's source directory and the member list in `workspace.blood`. The
+check includes new files before they are staged.
 
 The syntax checks exercise every command path through Clap and Blood without
 dispatching any commands. They compare the selected command and explicit

@@ -1,6 +1,8 @@
-// DOM adapters for the state transitions compiled from controls/state.blood.
+// DOM and storage bindings for the ahead-of-time compiled Blood controls.
 import * as ui from "./controls.mjs";
+import { bridge } from "./bridge.mjs";
 
+const data = bridge(() => ui);
 const fragment = (id) => document.getElementById(id).content.cloneNode(true);
 
 // A page restored from the back/forward cache may have missed changes
@@ -14,28 +16,29 @@ function watchStorage(key, refresh) {
   });
 }
 
-function applyTheme(theme) {
+const themeKey = data.call("theme_key", [], 16);
+const dark = matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(raw, toggle = false) {
+  const theme = data.call("theme_value", [raw ?? "", +toggle, +dark.matches], 16);
   const { dataset } = document.documentElement;
-  if (theme === "light" || theme === "dark") dataset.theme = theme;
+  if (theme) dataset.theme = theme;
   else delete dataset.theme;
+  return theme;
 }
 
-watchStorage("theme", () => {
+watchStorage(themeKey, () => {
   try {
-    applyTheme(localStorage.getItem("theme"));
+    applyTheme(localStorage.getItem(themeKey));
   } catch {
     // Keep the current choice when the browser blocks storage.
   }
 });
 
 document.querySelector(".theme-toggle").addEventListener("click", () => {
-  const root = document.documentElement;
-  const themes = [undefined, "light", "dark"];
-  const next = themes[ui.theme(themes.indexOf(root.dataset.theme), +matchMedia("(prefers-color-scheme: dark)").matches)];
-  applyTheme(next);
+  const next = applyTheme(document.documentElement.dataset.theme, true);
   try {
-    if (next) localStorage.setItem("theme", next);
-    else localStorage.removeItem("theme");
+    if (next) localStorage.setItem(themeKey, next);
+    else localStorage.removeItem(themeKey);
   } catch {
     // The page still honours an in-memory choice when storage is disabled.
   }
@@ -60,13 +63,11 @@ for (const block of document.querySelectorAll(".command")) {
 }
 
 function guide(panel) {
-  const ids = Array.from(panel.querySelectorAll("ol a"), (a) => a.hash.slice(1));
   const boxes = Array.from(panel.querySelectorAll("input"));
   const key = panel.dataset.progressKey;
   const reset = panel.querySelector("button");
   const countNode = panel.querySelector("[data-count]");
   const storage = panel.querySelector(".guide-storage");
-  let unsaved = false;
   let marked = 0;
 
   function render(saved) {
@@ -74,7 +75,7 @@ function guide(panel) {
       box.checked = !!ui.checked(marked, i);
       box.disabled = false;
     });
-    const count = ui.count(marked, ids.length);
+    const count = ui.count(marked, boxes.length);
     countNode.textContent = String(count);
     reset.disabled = count === 0;
     panel.querySelector("progress").value = count;
@@ -82,9 +83,7 @@ function guide(panel) {
   }
 
   function refresh() {
-    // Preserve local edits after a failed write. A failed read alone should
-    // allow the next notification to bring the page back in sync.
-    if (unsaved) return;
+    if (!ui.can_refresh(marked)) return;
     let value;
     try {
       value = localStorage.getItem(key);
@@ -92,30 +91,21 @@ function guide(panel) {
       render(false);
       return;
     }
-    const saved = (value ?? "").split(",");
-    marked = 0;
-    ids.forEach((id, i) => {
-      if (saved.includes(id)) marked = ui.toggle(marked, i);
-    });
+    marked = data.call("guide_load", [key, value ?? ""]);
     render(true);
   }
 
-  function save(mask, changedIndex = ids.length) {
-    const selected = [];
-    ids.forEach((id, i) => {
-      const slot = ui.position(mask, i, changedIndex);
-      if (slot >= 0) selected[slot] = id;
-    });
-    const value = selected.join(",");
+  function save(mask, changedIndex = boxes.length) {
+    const value = data.call("guide_save", [key, mask, changedIndex], key.length);
+    let saved = true;
     try {
       if (value) localStorage.setItem(key, value);
       else localStorage.removeItem(key);
-      unsaved = false;
     } catch {
-      unsaved = true;
+      saved = false;
     }
-    marked = mask;
-    render(!unsaved);
+    marked = ui.write_result(mask, +saved);
+    render(saved);
   }
   boxes.forEach((box, i) => box.addEventListener("change", () => save(ui.toggle(marked, i), i)));
   reset.addEventListener("click", () => save(0));
@@ -135,55 +125,50 @@ function demo(stage) {
     for (const child of Array.from(panel.children).slice(1)) first.append(child.cloneNode(true));
     return first;
   });
-  let frame = ui.choose(0);
+  let state = ui.start();
   let visible = false;
-  let playing = true;
-  let manual = false;
   let timer;
 
   function render() {
     clearTimeout(timer);
-    const index = ui.example(frame);
-    const delay = ui.delay(frame, +playing, +(visible && !document.hidden));
+    const index = ui.example(state);
+    const delay = ui.delay(state, +visible, +document.hidden);
     stage.dataset.playing = String(delay > 0);
     if (tabs[index].getAttribute("aria-pressed") !== "true") {
       tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(i === index)));
       while (panel.lastElementChild !== bar) panel.lastElementChild.remove();
       panel.append(examples[index].cloneNode(true));
     }
-    const action = document.getElementById(playing ? "pause-17" : "play-17");
+    const action = document.getElementById(ui.playing(state) ? "pause-17" : "play-17");
     play.setAttribute("aria-label", action.dataset.label);
     play.replaceChildren(action.content.cloneNode(true));
-    panel.querySelectorAll("li").forEach((item, i) => item.classList.toggle("shown", !!ui.revealed(frame, i)));
+    panel.querySelectorAll("li").forEach((item, i) => item.classList.toggle("shown", !!ui.revealed(state, i)));
     const permission = panel.querySelector(".switch");
-    const allowed = !!ui.permission(frame, Number(tabs[index].dataset.granted));
+    const allowed = !!ui.permission(state, Number(tabs[index].dataset.granted));
     permission.classList.toggle("switch-on", allowed);
     permission.classList.toggle("switch-off", !allowed);
     permission.querySelector("circle").setAttribute("cx", allowed ? "32" : "14");
-    panel.querySelector(".demo-result").classList.toggle("shown", !!ui.finished(frame));
+    panel.querySelector(".demo-result").classList.toggle("shown", !!ui.finished(state));
     if (delay) timer = setTimeout(() => {
-      const next = ui.advance(frame, +(still.matches && !manual));
-      if (next === frame) playing = false;
-      frame = next;
+      state = ui.tick(state, +still.matches);
       render();
     }, delay);
   }
 
   tabs.forEach((tab, i) => tab.addEventListener("click", () => {
-    frame = ui.choose(i);
-    playing = false;
+    state = ui.select_example(i);
     render();
   }));
   play.addEventListener("click", () => {
-    playing = !playing;
-    manual = playing;
+    state = ui.play_pause(state);
     render();
   });
   still.addEventListener("change", () => {
-    if (!still.matches) return;
-    playing = false;
-    frame = ui.choose(ui.example(frame));
-    render();
+    const next = ui.motion(state, +still.matches);
+    if (state !== next) {
+      state = next;
+      render();
+    }
   });
   document.addEventListener("visibilitychange", render);
   new IntersectionObserver(([entry]) => {

@@ -63,7 +63,7 @@ priv fn broker_build_env(e: Engine, t: Target) -> Vec<(str, str)>
 }
 
 priv fn connector_entries(t: Target, kind: Sending, remote: Providers) -> BuildEntries
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
     validate_target(t)?
     let e = new_engine("", Caller { agent: .Some("build") }, MCP_MINUTES, std.sys.Clock.wall())
     defer close_engine(move e)

@@ -1,13 +1,29 @@
 namespace phone_ui
 
+pub const MEDIA_TYPE: str = "application/vnd.vaultly.phone+json"
+pub const PAIR_MARKER: str = "#pair="
+pub const PAIR_BYTES: u64 = 32
+pub const PAIR_CHARS: u64 = (PAIR_BYTES * 8 + 5) / 6
+
 // This code runs on the serving computer. The document policy permits
 // same-origin scripts but forbids dynamic code compilation in the browser.
 @derive(std.Json)
+priv struct Screen {
+    view: Vec<Element> = []
+    actions: Vec<str> = []
+    poll: bool = false
+    keepLink: bool = false
+}
+
+@derive(std.Json)
 priv struct Screens {
-    locked: Vec<Element>
-    unsupported: Vec<Element>
-    pair: Vec<Element>
-    empty: Vec<Element>
+    locked: Screen
+    unsupported: Screen
+    invalid: Screen
+    pair: Screen
+    paired: Screen
+    inbox: Screen
+    retry: Screen
 }
 
 @derive(std.Json)
@@ -17,6 +33,7 @@ priv struct Actions {
     approve: Plan
     deny: Plan
     revoke: Plan
+    refresh: Plan
 }
 
 @derive(std.Json)
@@ -25,8 +42,6 @@ priv struct Messages {
     failed: str = "Something went wrong."
     reload: str = "Reload the page."
     cancelled: str = "Not confirmed. Nothing was changed."
-    serviceName: str = "Vaultly"
-    accountName: str = "Vaultly approvals"
 }
 
 @derive(std.Json)
@@ -34,23 +49,36 @@ priv struct Interface {
     screens: Screens
     actions: Actions
     messages: Messages = Messages {}
+    passkeys: Passkeys = Passkeys {}
+    mediaType: str = MEDIA_TYPE
+    pairMarker: str = PAIR_MARKER
+    pairChars: u64 = PAIR_CHARS
+    feed: str = "requests"
     pollMs: u32 = 5000
     dismissMs: u32 = 4000
     maxName: u32 = 40
 }
 
-pub fn bootstrap() -> str {
-    let screens = Screens {
-        locked: screen("locked", "", ""),
-        unsupported: screen("unsupported", "", ""),
-        pair: screen("pair", "", ""),
-        empty: screen("empty", "", ""),
+// A completed decision followed by a failed refresh must not leave the
+// previous decision buttons on screen. Only a fresh feed restores them.
+priv fn phone_screens() -> Screens {
+    Screens {
+        locked: Screen { view: screen("locked", "", ""), actions: ["unlock"] },
+        unsupported: Screen { view: screen("unsupported", "", "") },
+        invalid: Screen { view: screen("invalid", "", "") },
+        pair: Screen { view: screen("pair", "", ""), actions: ["pair"], keepLink: true },
+        paired: Screen {},
+        inbox: Screen { view: screen("empty", "", ""), actions: ["approve", "deny", "revoke"], poll: true },
+        retry: Screen { view: screen("retry", "", ""), actions: ["refresh"], poll: true },
     }
+}
+
+pub fn bootstrap() -> str {
     let actions = Actions {
         unlock: flow("unlock"), pair: flow("pair"), approve: flow("approve"),
-        deny: flow("deny"), revoke: flow("revoke"),
+        deny: flow("deny"), revoke: flow("revoke"), refresh: flow("refresh"),
     }
-    std.json.encode(Interface { screens, actions })
+    std.json.encode(Interface { screens: phone_screens(), actions })
 }
 
 @derive(std.Json)

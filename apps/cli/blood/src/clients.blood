@@ -10,7 +10,7 @@ priv struct McpClient {
 
 priv fn config_directory(home: str) -> str needs { Desktop, std.sys.Env } {
     if std.os.target() is .MacOs { return fs_join(home, "Library/Application Support") }
-    if std.os.target() is .Windows { return system_path(6, "") ?? fs_join(home, "AppData/Roaming") }
+    if std.os.target() is .Windows { return system_path(.Roaming) ?? fs_join(home, "AppData/Roaming") }
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
     if fs_absolute(xdg) { return xdg }
     fs_join(home, ".config")

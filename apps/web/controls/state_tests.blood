@@ -9,24 +9,54 @@ test "switching back to the system theme removes the override" {
     assert theme(2, 1) == 1
 }
 
+test "the theme codec shares its key and values across paint, storage and clicks" {
+    let out: [u8; 5] = [0; 5]
+    assert theme_key(mut out) == 5 && std.bytes.eq(out, "theme")
+    assert prepaint().contains("localStorage.getItem(\"theme\")")
+    for invalid in ["", " DARK ", "system", "light\u{0}", "Dark", "other"] {
+        assert theme_value(invalid, 0, 0, mut out) == 0
+        assert theme_value(invalid, 1, 1, mut out) == 5 && std.bytes.eq(out, "light")
+    }
+    assert theme_value("dark", 0, 1, mut out) == 4 && std.bytes.eq(out[0..4], "dark")
+    assert theme_value("light", 0, 0, mut out) == 5 && std.bytes.eq(out, "light")
+    assert theme_value("light", 1, 1, mut out) == 0
+    assert theme_value("dark", 1, 0, mut out) == 0
+    let short: [u8; 3] = [0; 3]
+    assert theme_key(mut short) == -1 && theme_value("dark", 0, 0, mut short) == -1
+}
+
 test "demo completes before switching and waits while hidden" {
-    let first = choose(0)
+    let first = start()
     assert step(first) == 5
     assert finished(first) == 1
     let frame = first
     for i in 0..15 {
-        assert delay(frame, 0, 1) == 0
-        assert delay(frame, 1, 0) == 0
-        assert delay(frame, 1, 1) == (if i % 5 == 0 { 3600 } else { 950 })
-        assert advance(frame, 1) == frame
-        frame = advance(frame, 0)
+        assert delay(frame, 0, 0) == 0
+        assert delay(frame, 1, 1) == 0
+        assert delay(frame, 1, 0) == (if i % 5 == 0 { 3600 } else { 950 })
+        assert tick(frame, 1) == select_example(example(frame))
+        frame = tick(frame, 0)
     }
     assert frame == first
-    assert example(advance(first, 0)) == 1
-    assert step(advance(first, 0)) == 1
-    assert revealed(advance(first, 0), 0) == 1
-    assert revealed(advance(first, 0), 1) == 0
-    assert example(choose(2)) == 2
+    assert example(tick(first, 0)) == 1
+    assert step(tick(first, 0)) == 1
+    assert revealed(tick(first, 0), 0) == 1
+    assert revealed(tick(first, 0), 1) == 0
+    assert example(select_example(2)) == 2
+}
+
+test "manual playback can override reduced motion until another preference change" {
+    let paused = tick(start(), 1)
+    assert playing(paused) == 0 && delay(paused, 1, 0) == 0
+    assert tick(paused, 0) == paused && motion(paused, 0) == paused
+    let resumed = play_pause(paused)
+    assert playing(resumed) == 1 && delay(resumed, 1, 0) == 3600
+    let next = tick(resumed, 1)
+    assert example(next) == 1 && step(next) == 1
+    assert motion(next, 1) == select_example(1)
+    assert playing(select_example(2)) == 0
+    assert play_pause(next) == tick(play_pause(next), 0)
+    assert play_pause(play_pause(next)) == next
 }
 
 test "the demo reveals each step and only switches on an allowed request after the check" {
@@ -55,14 +85,58 @@ test "each guide keeps independent marks" {
 }
 
 test "guide storage preserves v1 ordering, including reselecting an earlier step" {
-    let marks = toggle(toggle(0, 2), 0)
-    assert position(marks, 2, 0) == 0 && position(marks, 0, 0) == 1
-    assert position(marks, 1, 0) == -1
+    let key = guide_key(["install", "initialize", "sample-key", "connect"]) ?? ""
+    let out: [u8; 80] = [0; 80]
+    let marks = guide_load(key, "sample-key,,old,sample-key,install")
+    assert marks == 5
+    let n = guide_save(key, marks, 0, mut out)
+    assert std.bytes.eq(out[0..n.to_u64()], "sample-key,install")
     marks = toggle(marks, 1)
-    assert position(marks, 0, 1) == 0 && position(marks, 2, 1) == 1 && position(marks, 1, 1) == 2
+    n = guide_save(key, marks, 1, mut out)
+    assert std.bytes.eq(out[0..n.to_u64()], "install,sample-key,initialize")
     marks = toggle(marks, 0)
-    assert position(marks, 0, 0) == -1 && position(marks, 1, 0) == 0 && position(marks, 2, 0) == 1
-    assert position(0, 2, 2) == -1
-    assert position(toggle(0, 30), 30, 30) == 0
-    assert position(toggle(0, 31), 31, 31) == -1
+    n = guide_save(key, marks, 0, mut out)
+    assert std.bytes.eq(out[0..n.to_u64()], "initialize,sample-key")
+    assert guide_save(key, 0, 4, mut out) == 0
+    assert guide_load("unknown", "install") == 0
+    let short: [u8; 1] = [0]
+    assert guide_save(key, marks, 0, mut short) == -1
+    for mask in 0..16 {
+        for changed in 0..5 {
+            n = guide_save(key, mask.to_u32(), changed.to_u32(), mut out)
+            assert guide_load(key, out[0..n.to_u64()]) == mask.to_u32()
+        }
+    }
+}
+
+test "all 31 guide steps round trip and ambiguous or oversized guides are rejected" {
+    let ids: Vec<str> = []
+    assert guide_key(ids).is_none()
+    for i in 0..31 { ids.push("step-$i") }
+    let key = guide_key(ids) ?? ""
+    let out: [u8; 256] = [0; 256]
+    let n = guide_save(key, MARKS, 30, mut out)
+    assert n > 0
+    assert guide_load(key, out[0..n.to_u64()]) == MARKS
+    ids.push("step-31")
+    assert guide_key(ids).is_none()
+    for id in ["", "one", "a/b", "a,b", "two words"] {
+        assert guide_key(["one", id.clone()]).is_none()
+    }
+    for malformed in ["$PREFIX", "${PREFIX}a//b", "${PREFIX}a/", "$key/extra"] {
+        assert guide_load(malformed, "a,step-0") == 0
+        assert guide_save(malformed, 1, 0, mut out) == -1
+    }
+}
+
+test "a failed guide write protects unsaved marks and resets without counting the flag" {
+    for marks in [0u32, 5u32, toggle(0, 30)] {
+        let local = write_result(marks, 0)
+        assert can_refresh(local) == 0 && can_refresh(marks) == 1
+        assert count(local, 32) == count(marks, 31)
+        assert checked(local, 31) == 0 && checked(local, 30) == checked(marks, 30)
+        assert write_result(local, 1) == marks
+        assert toggle(local, 1) == toggle(marks, 1)
+    }
+    assert toggle(0, 31) == 0
 }

@@ -32,6 +32,7 @@ priv fn assets(site: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malf
     copy(site, "blood/templates/LICENSE-lucide", "assets/LICENSE-lucide")?
     copy(site, "blood/vendor/LICENSE-tailwind", "assets/LICENSE-tailwind")?
     copy(site, "blood/browser.mjs", "assets/browser.mjs")?
+    copy(site, "../../packages/wasm/bridge.mjs", "assets/bridge.mjs")?
     copy(site, "build/blood/controls.mjs", "assets/controls.mjs")?
     let base = std.sys.Fs.read_text("blood/vendor/preflight.css")?
     let style = std.sys.Fs.read_text("blood/base.css")?

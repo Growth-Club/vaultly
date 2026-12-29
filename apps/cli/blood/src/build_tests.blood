@@ -13,10 +13,28 @@ test "precompressed builds check every gzip member, Brotli, bad streams and expa
         assert scan_asset(set, "opaque", multi) == VALUE_FOUND
         assert scan_asset(set, "small.BR", br, 1100) == VALUE_FOUND
         assert scan_asset(set, "small.br", br, 1099) == TOO_LARGE
+        assert scan_asset(set, "small.br", br, 1) == TOO_LARGE
+        assert scan_asset(set, "truncated.br", br[0..br.len() - 1]) == UNREADABLE_ASSET
         assert scan_asset(set, "app.gz", single, 1) == TOO_LARGE
         assert scan_asset(set, "app.svgz", "invalid") == UNREADABLE_ASSET
         assert scan_asset(set, "app.br", "") == UNREADABLE_ASSET
         assert scan_asset(set, "app", [31, 139, 8]) == ""
+    }
+}
+
+test "Brotli retries a full first buffer and accepts an exact fit at the scan limit" {
+    provide { Desktop } {
+        // 70,000 ASCII x bytes, larger than the first 64 KiB attempt.
+        let br = std.enc.base64_decode_vec("W28RgV8CLx4LBFISAgA=", .Standard)?
+        let out = Vec.new<u8>()
+        defer std.crypto.Wipe.wipe_in_place(mut out)
+        assert unpack_asset("br", br, 70000, mut out) == ""
+        assert out.len() == 70000 && out[0] == 'x' && out[69999] == 'x'
+        let set = patterns(.Artifact)
+        defer clear_patterns(move set)
+        assert scan_asset(set, "large.br", br, 65535) == TOO_LARGE
+        assert scan_asset(set, "large.br", br, 69999) == TOO_LARGE
+        assert scan_asset(set, "large.br", br, 70000) == ""
     }
 }
 

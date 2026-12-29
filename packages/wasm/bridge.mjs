@@ -1,15 +1,18 @@
 // Blood's exported slices take (pointer, length) pairs, in bytes.
 // All calls are synchronous and allocations stay within one invocation.
 // Never retain a view across a call that could grow WebAssembly.Memory.
-export function bridge(module) {
+// Cloudflare supplies a WebAssembly.Module. Pages supplies a function that
+// returns Binaryen's precompiled exports under the site's script policy.
+export function bridge(source) {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let instance;
 
   function invoke(name, inputs, capacity = 0) {
     if (!instance) {
-      instance = new WebAssembly.Instance(module).exports;
-      instance.__wasm_call_ctors();
+      const exports = typeof source === "function" ? source() : new WebAssembly.Instance(source).exports;
+      exports.__wasm_call_ctors();
+      instance = exports;
     }
     const wasm = instance;
     const allocations = [];

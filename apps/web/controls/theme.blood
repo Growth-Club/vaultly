@@ -1,0 +1,43 @@
+namespace controls
+
+priv const THEME_KEY: str = "theme"
+priv const LIGHT: str = "light"
+priv const DARK: str = "dark"
+
+// This tiny synchronous script runs before the stylesheet loads. The same
+// key and accepted values drive storage events once the controls are ready.
+pub fn prepaint() -> str {
+    "try{var t=localStorage.getItem(\"$THEME_KEY\");if(t===\"$LIGHT\"||t===\"$DARK\")document.documentElement.dataset.theme=t}catch(e){}"
+}
+
+// 0 follows the browser, 1 selects light and 2 selects dark.
+priv fn next_theme(current: i32, prefers_dark: i32) -> i32 {
+    let system: i32 = if prefers_dark != 0 { 2 } else { 1 }
+    if current == 1 || current == 2 {
+        if current != system { return 0 }
+    }
+    3 - system
+}
+
+@export("theme")
+pub fn theme(current: i32, prefers_dark: i32) -> i32 { next_theme(current, prefers_dark) }
+
+priv fn theme_text(text: str, mut out: [u8]) -> i32 {
+    if text.len() > out.len { return -1 }
+    for i in 0..text.len() { out[i] = text.byte(i) }
+    text.len().to_i32()
+}
+
+@export("theme_key")
+pub fn theme_key(mut out: [u8]) -> i32 { theme_text(THEME_KEY, mut out) }
+
+@export("theme_value")
+pub fn theme_value(raw: [u8], toggle: u32, prefers_dark: i32, mut out: [u8]) -> i32 {
+    let current: i32 = if std.bytes.eq(raw, LIGHT) { 1 } else if std.bytes.eq(raw, DARK) { 2 } else { 0 }
+    let next = if toggle == 0 { current } else { next_theme(current, prefers_dark) }
+    match next {
+        1 => theme_text(LIGHT, mut out),
+        2 => theme_text(DARK, mut out),
+        _ => 0,
+    }
+}

@@ -55,8 +55,10 @@ npm run db:migrate:remote    # deployed D1 (needs CLOUDFLARE_* credentials)
 ```
 
 The [Worker](cloudflare/blood) uses the shared [Platform model](blood)
-and [D1 registry](../../packages/db/blood). The [Cloudflare adapter](cloudflare/blood.mjs)
-connects the WebAssembly module to Fetch, D1 and Durable Objects. Set up
+and [D1 registry](../../packages/db/blood). Blood defines the bound D1
+statements and the SQL for receipt batches. The [Cloudflare adapter](cloudflare/blood.mjs)
+runs both receipt statements in one Durable Object transaction. When an ID
+occurs more than once, only its first event is recorded. Set up
 the [pinned Blood SDK and WASM linker](../../docs/engineering/15-blood-port.md#run-the-checks-locally)
 first. Use Node.js 22.19 or newer with Wrangler 4.177.0.
 
@@ -69,6 +71,11 @@ npm run check:worker
 `test:worker` builds the module and runs the bundled Worker in workerd with
 isolated SQLite storage. It exercises the migrations, overlapping vault names
 in two teams, concurrent receipt batches and recovery from failed writes.
+It also tests the bundled module's release checks with simulated binding
+lists, deployment reports and HTTP responses. Blood checks the expected
+viewer and admin bindings and selects the HTTPS origin from the latest
+deployment for this Worker. The [release adapter](scripts/worker-checks.mjs)
+uses that origin for all four probes and refuses redirects.
 `check:worker` checks the adapter and Blood package, builds the module and
 runs Wrangler locally in dry-run mode.
 Keep the compatibility date and workerd version in step.
@@ -123,7 +130,9 @@ desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
 Run **Deploy Platform to Cloudflare** from the Actions tab on `main`
 after the [parity workflow](../../.github/workflows/blood-parity.yml)
 succeeds on a push of the same commit. The deployment job verifies the
-module digest and tests the downloaded Worker with local storage.
+module digest and tests the downloaded Worker with local storage. The release
+script loads that same module to validate the configuration and check the
+deployed version, viewer identity, service status and D1 registry.
 Tokens must be visible ASCII without spaces, and published example values
 (such as those starting with `replace-with-`) are refused: the release fails
 and a Worker configured with one answers every request with 503.

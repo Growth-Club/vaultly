@@ -66,7 +66,7 @@ priv struct Spec {
 }
 
 priv fn discover(path: str, workspace: str) -> Spec needs { std.sys.Fs, Desktop } fails { Fault } {
-    let .Some(config_path) = system_path(0, path) else {
+    let .Some(config_path) = system_path(.Canonical, path) else {
         fail denied("invalid Wrangler config '$path': No such file or directory (os error 2)")
     }
     let dir = fs_parent(config_path) catch { _ => fail denied("Wrangler config has no parent directory") }
@@ -132,7 +132,7 @@ priv fn validate_agent_target(e: Engine, t: Target)
     let configs = config_files(dir)
     if configs.len() != 1 { fail denied("Worker target requires exactly one default Wrangler config") }
     if t.config_path is .Some(pinned) {
-        if system_path(0, configs[0]) != .Some(pinned.clone()) {
+        if system_path(.Canonical, configs[0]) != .Some(pinned.clone()) {
             fail denied("The adopted Wrangler config is not the project's default config; re-adopt the target from its default config")
         }
     }

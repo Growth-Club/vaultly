@@ -1,4 +1,4 @@
-"""Compare generated data and documentation with the source contracts."""
+"""Check Blood workspace coverage, generated data and documentation."""
 import argparse
 import json
 import os
@@ -17,11 +17,31 @@ def contents(root):
     return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
+def check_workspace():
+    # A missing workspace member can silently drop a whole package from
+    # check, lint and test. Compare the checkout with the compiler's own map.
+    paths = subprocess.check_output(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
+         "apps/*.blood", "packages/*.blood"], cwd=REPO, text=True,
+    )
+    sources = {name for name in paths.split("\0") if name and (REPO / name).is_file()
+               and Path(name).name != "package.blood" and name != "apps/platform/Dockerfile.blood"}
+    outline = json.loads(subprocess.check_output(
+        ["blood", "map", "--frozen", "--json", "--outline", "--all", "--in", "apps", "--in", "packages"],
+        cwd=REPO,
+    ))
+    missing = sources - {item["file"] for item in outline}
+    if missing:
+        raise ValueError("Missing from the Blood workspace map: " + ", ".join(sorted(missing)))
+    print(f"Verified {len(sources)} Blood source files in the workspace map", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="Rust CLI with sibling vaultly-mcp")
     args = parser.parse_args()
     reference = args.reference.resolve(strict=True)
+    check_workspace()
     work = reference.parents[1]
     source = work / "source"
     harness = work / "harness"

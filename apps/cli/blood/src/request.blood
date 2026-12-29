@@ -79,8 +79,73 @@ priv fn wipe_http(move reply: HttpReply) {
 
 priv fn success_status(status: i32) -> bool { status >= 200 && status < 300 }
 
-priv fn method_id(verb: Method) -> i32 {
-    match verb { .Get => 0, .Post => 1, .Put => 2, .Patch => 3, .Delete => 4 }
+priv fn method_name(verb: Method) -> str {
+    match verb { .Get => "GET", .Post => "POST", .Put => "PUT", .Delete => "DELETE", .Patch => "PATCH" }
+}
+
+// Shared by the Platform client and the fixed provider endpoints. Only a
+// checked loopback origin can select plain HTTP in either caller.
+@repr(C)
+@derive(Copy)
+priv struct HttpOptions {
+    limit: u64
+    connect: i32
+    deadline: i32
+    local: i32
+    with_body: i32
+}
+
+priv const HTTP_REPLY_LIMIT: u64 = 64 * 1024 * 1024
+
+priv fn request_options(verb: Method, url: str, headers: [u8], size: u64,
+                        local: bool, deadline: i32) -> Option<HttpOptions> {
+    if deadline < 1 || deadline > 300 || size > 9223372036854775807 ||
+       headers.len > 1048576 || url.len() > 1048576 ||
+       !url.starts_with(if local { "http://" } else { "https://" }) ||
+       url.contains("\u{0}") || url.contains("\r") || url.contains("\n") { return .None }
+    // The host's curl_slist takes a sequence of nonempty C strings.
+    let empty = true
+    for b in headers {
+        if b == 0 {
+            if empty { return .None }
+            empty = true
+        } else {
+            if (b < 32 && b != 9) || b == 127 { return .None }
+            empty = false
+        }
+    }
+    if !empty { return .None }
+    let payload = size != 0 || verb == .Post || verb == .Put || verb == .Patch
+    .Some(HttpOptions {
+        limit: HTTP_REPLY_LIMIT, connect: 20, deadline,
+        local: if local { 1 } else { 0 }, with_body: if payload { 1 } else { 0 },
+    })
+}
+
+priv fn send_http(verb: Method, url: str, headers: [u8], body: [u8],
+                  local: bool, deadline: i32) -> Option<HttpBuffer> needs { Desktop } {
+    let .Some(options) = request_options(verb, url, headers, body.len, local, deadline) else { return .None }
+    let address = std.bytes.Bytes.with_capacity(url.len() + 1)
+    defer std.bytes.Bytes.zeroize(mut address)
+    address.push_str(url)
+    address.push_byte(0)
+    provide { std.mem.Arena } {
+        let name: Option<std.ffi.CStr> = try std.ffi.CStr.from_str(method_name(verb))
+        let .Some(method) = name else { return .None }
+        Desktop.send(method, address.view_of(), headers, body, options)
+    }
+}
+
+priv fn response_bytes(buffer: HttpBuffer) -> Option<std.crypto.Secret<Vec<u8>>> needs { Desktop } {
+    let len = Desktop.response_size(buffer)
+    if len > HTTP_REPLY_LIMIT { return .None }
+    let data = std.bytes.Bytes.with_capacity(len)
+    data.resize(len, 0)
+    if Desktop.read_response(buffer, mut data.slice_mut(0, len)) != 1 {
+        std.bytes.Bytes.zeroize(mut data)
+        return .None
+    }
+    .Some(std.crypto.Secret.new(data.into_vec()))
 }
 
 priv fn http_request(remote: Providers, service: Service, verb: Method, path: str,
@@ -92,17 +157,17 @@ priv fn http_request(remote: Providers, service: Service, verb: Method, path: st
     }
     if remote.demo is .Some(site) { return demo_http(site, service, verb, path, body)? }
     let url = "${service_base(remote, service)}$path"
-    let local: i32 = if remote.loopback_port.is_some() { 1 } else { 0 }
+    let local = remote.loopback_port.is_some()
     let attempt: u64 = 0
     loop {
         attempt += 1
-        let .Some(buffer) = Desktop.send(method_id(verb), url, headers, body, local, 300) else {
+        let .Some(buffer) = send_http(verb, url, headers, body, local, 300) else {
             fail service_error(service, "could not prepare the request")
         }
         defer close_http(move buffer)
         let status = Desktop.response_status(buffer)
         if retry && attempt < 3 && ((status >= 500 && status < 600) || status < 0) {
-            if local == 0 { std.sys.Clock.sleep(std.time.millis(attempt.to_i64() * 200)) }
+            if !local { std.sys.Clock.sleep(std.time.millis(attempt.to_i64() * 200)) }
             continue
         }
         if status == -2 && service == .Neon { fail service_error(.Neon, "no connection") }
@@ -110,14 +175,10 @@ priv fn http_request(remote: Providers, service: Service, verb: Method, path: st
             fail service_error(service, "no connection: error sending request for url ($url)")
         }
         if status <= 0 { fail service_error(service, "error sending request for url ($url)") }
-        let len = Desktop.response_size(buffer)
-        let data = std.bytes.Bytes.with_capacity(len)
-        errdefer std.bytes.Bytes.zeroize(mut data)
-        data.resize(len, 0)
-        if Desktop.read_response(buffer, mut data.slice_mut(0, len)) != 1 {
+        let .Some(data) = response_bytes(buffer) else {
             fail service_error(service, "could not read the response")
         }
-        return HttpReply { status, body: std.crypto.Secret.new(data.into_vec()) }
+        return HttpReply { status, body: data }
     }
 }
 

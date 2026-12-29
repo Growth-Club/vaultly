@@ -2,92 +2,70 @@
 // supplies DOM events, visibility, local storage and clipboard results.
 namespace controls
 
-// 0 follows the browser, 1 selects light and 2 selects dark.
-@export("theme")
-pub fn theme(current: i32, prefers_dark: i32) -> i32 {
-    let system: i32 = if prefers_dark != 0 { 2 } else { 1 }
-    if current == 1 || current == 2 {
-        if current != system { return 0 }
-    }
-    3 - system
-}
+// The low four bits hold one of 15 frames. The other bits distinguish
+// automatic playback from an explicit Play with reduced motion enabled.
+priv const FRAME: i32 = 15
+priv const AUTO: i32 = 16
+priv const MANUAL: i32 = 32
 
-// Five frames per example, including the final result. A single frame index
-// keeps the example and the shown steps in sync across pause and tab changes.
-@export("choose")
-pub fn choose(index: i32) -> i32 {
+priv fn selected(index: i32) -> i32 {
     if index < 0 || index > 2 { return 4 }
     index * 5 + 4
 }
 
-// Sample the motion preference at the end of the current frame. A frame
-// that stays in place has no further timer until the user resumes playback
-// or the stage comes back into view.
-@export("advance")
-pub fn advance(frame: i32, reduced: i32) -> i32 {
-    if reduced != 0 { return frame }
-    if frame < 0 || frame >= 14 { return 0 }
-    frame + 1
+priv fn current(state: i32) -> i32 { (state & FRAME) / 5 }
+
+priv fn active(state: i32) -> bool { (state & (AUTO | MANUAL)) != 0 }
+
+@export("select_example")
+pub fn select_example(index: i32) -> i32 { selected(index) }
+
+@export("start")
+pub fn start() -> i32 { AUTO | selected(0) }
+
+@export("playing")
+pub fn playing(state: i32) -> i32 { if active(state) { 1 } else { 0 } }
+
+@export("play_pause")
+pub fn play_pause(state: i32) -> i32 {
+    if active(state) { state & FRAME } else { MANUAL | state }
+}
+
+@export("motion")
+pub fn motion(state: i32, reduced: i32) -> i32 {
+    if reduced != 0 { selected(current(state)) } else { state }
+}
+
+@export("tick")
+pub fn tick(state: i32, reduced: i32) -> i32 {
+    if !active(state) { return state }
+    if reduced != 0 && (state & AUTO) != 0 { return selected(current(state)) }
+    (state & (AUTO | MANUAL)) | (((state & FRAME) + 1) % 15)
 }
 
 @export("example")
-pub fn example(frame: i32) -> i32 { frame / 5 }
+pub fn example(state: i32) -> i32 { current(state) }
 
-@export("step")
-pub fn step(frame: i32) -> i32 { frame % 5 + 1 }
+priv fn step(state: i32) -> i32 { (state & FRAME) % 5 + 1 }
 
 // The four list items and the final result share the same reveal sequence.
-@export("revealed")
-pub fn revealed(frame: i32, index: i32) -> i32 {
-    if index >= 0 && index < step(frame) { 1 } else { 0 }
+priv fn shown(state: i32, index: i32) -> i32 {
+    if index >= 0 && index < step(state) { 1 } else { 0 }
 }
 
+@export("revealed")
+pub fn revealed(state: i32, index: i32) -> i32 { shown(state, index) }
+
 @export("permission")
-pub fn permission(frame: i32, granted: i32) -> i32 {
-    if granted != 0 { revealed(frame, 1) } else { 0 }
+pub fn permission(state: i32, granted: i32) -> i32 {
+    if granted != 0 { shown(state, 1) } else { 0 }
 }
 
 @export("finished")
-pub fn finished(frame: i32) -> i32 { revealed(frame, 4) }
+pub fn finished(state: i32) -> i32 { shown(state, 4) }
 
 @export("delay")
-pub fn delay(frame: i32, playing: i32, visible: i32) -> i32 {
-    if playing == 0 || visible == 0 { return 0 }
-    if finished(frame) != 0 { 3600 } else { 950 }
-}
-
-@export("toggle")
-pub fn toggle(marked: u32, index: u32) -> u32 {
-    if index >= 31 { return marked }
-    marked ^ (1u32 << index)
-}
-
-@export("checked")
-pub fn checked(marked: u32, index: u32) -> u32 { bit(marked, index) }
-
-priv fn bit(marked: u32, index: u32) -> u32 {
-    if index >= 31 { return 0 }
-    (marked >> index) & 1u32
-}
-
-@export("count")
-pub fn count(marked: u32, total: u32) -> u32 {
-    let result: u32 = 0
-    let i: u32 = 0
-    while i < total && i < 31 {
-        result += bit(marked, i)
-        i += 1
-    }
-    result
-}
-
-// The v1 progress format lists previous marks in guide order and appends
-// the new mark. Unchecking a step simply leaves it out of the sequence.
-@export("position")
-pub fn position(marked: u32, index: u32, changed: u32) -> i32 {
-    if bit(marked, index) == 0 { return -1 }
-    if index == changed { return count(marked, 31).to_i32() - 1 }
-    let before = count(marked, index)
-    if changed < index { before -= bit(marked, changed) }
-    before.to_i32()
+pub fn delay(state: i32, visible: i32, hidden: i32) -> i32 {
+    if !active(state) || visible == 0 || hidden != 0 { return 0 }
+    if shown(state, 4) != 0 { 3600 } else { 950 }
 }

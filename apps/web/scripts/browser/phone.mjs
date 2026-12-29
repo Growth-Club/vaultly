@@ -47,7 +47,7 @@ try {
   assert.equal(index.headers.get("cache-control"), "no-store");
   assert.equal(index.headers.get("x-frame-options"), "DENY");
   assert.ok(index.headers.get("content-security-policy").includes("script-src 'self'"));
-  stage = "virtual authenticator";
+  stage = "launch Chromium";
   browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome",
     env, chromiumSandbox: true,
@@ -55,6 +55,26 @@ try {
   const context = await browser.newContext({ viewport: { width: 390, height: 840 }, serviceWorkers: "block" });
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ?
     route.continue() : route.abort());
+  stage = "clear the pairing fragment on a browser without passkeys";
+  const unsupported = await context.newPage();
+  await unsupported.addInitScript(() => Object.defineProperty(window, "PublicKeyCredential", { value: undefined }));
+  await unsupported.goto(origin + "/#pair=unused");
+  await unsupported.getByRole("heading", { name: "This browser has no passkeys" }).waitFor();
+  assert.ok(unsupported.url() === origin + "/");
+  await unsupported.close();
+
+  stage = "discard malformed pairing fragments";
+  for (const fragment of ["", "short", "x".repeat(42) + "%", "x".repeat(43)]) {
+    const invalid = await context.newPage();
+    invalid.setDefaultTimeout(5000);
+    await invalid.goto(origin + "/#pair=" + fragment);
+    await invalid.getByRole("heading", { name: "Invalid pairing link" }).waitFor();
+    assert.ok(invalid.url() === origin + "/");
+    assert.equal(await invalid.getByRole("button").count(), 0);
+    await invalid.close();
+  }
+
+  stage = "virtual authenticator";
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   let errors = 0;
@@ -80,6 +100,7 @@ try {
   assert.equal((await post("open", { assertion: {} })).status, 400);
   assert.equal((await post("open", { padding: "x".repeat(32768) })).ok, false);
   stage = "offline and non-JSON error messages";
+  await page.clock.install();
   await page.reload();
   await page.route(origin + "/api/start", route => route.abort(), { times: 1 });
   await button("Unlock").click();
@@ -94,17 +115,52 @@ try {
   assert.ok((await page.locator(".card h2").first().innerText()).endsWith(" on third"));
   assert.equal(await page.locator("blockquote em").count(), 0);
   assert.equal(await page.locator("blockquote").first().innerText(), "Show <em>text</em> literally");
-  stage = "deny";
+  stage = "a current unauthorized poll locks the phone";
+  await page.route(origin + "/api/requests", route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+  await page.clock.fastForward(5000);
+  await button("Unlock").waitFor();
+  assert.equal(await page.locator(".card").count(), 0);
+  await button("Unlock").click();
+  await card("first").waitFor();
+  assert.equal(await page.locator(".card").count(), 3);
+  stage = "deny while a background response is still being read";
+  // Delay the body of one stale poll past the decision's successful refresh.
+  await page.evaluate(() => {
+    const request = window.fetch;
+    window.fetch = async (path, options) => {
+      if (path !== "/api/requests") return request(path, options);
+      window.fetch = request;
+      return {
+        status: 401, ok: false,
+        json: () => new Promise(resolve => { window.finishPoll = () => resolve({}); }),
+      };
+    };
+  });
+  await page.clock.fastForward(5000);
+  await page.waitForFunction(() => typeof window.finishPoll === "function");
   await button("Deny", card("first")).click();
   await card("first").waitFor({ state: "detached" });
+  await page.evaluate(() => window.finishPoll());
+  assert.equal(await page.locator(".card").count(), 2);
   stage = "approve for 15 minutes";
   await card("second").getByRole("combobox").selectOption("15");
   await button("Approve", card("second")).click();
   await button("Take back", card("second")).waitFor();
   assert.ok((await page.locator(".card h2").first().innerText()).endsWith(" on third"));
-  stage = "take back";
+  stage = "retry the list without repeating a successful take back";
+  let revoked = 0;
+  page.on("request", request => {
+    if (request.url() === origin + "/api/revoke") revoked++;
+  });
+  await page.route(origin + "/api/requests", route => route.fulfill({ status: 503, json: {} }), { times: 1 });
   await button("Take back", card("second")).click();
-  await card("second").waitFor({ state: "detached" });
+  await button("Refresh").waitFor();
+  assert.equal(await page.locator(".card").count(), 0);
+  assert.equal(await page.getByRole("button").count(), 1);
+  await button("Refresh").click();
+  await card("third").waitFor();
+  assert.equal(await card("second").count(), 0);
+  assert.equal(revoked, 1);
   stage = "approve once";
   await button("Approve", card("third")).click();
   await button("Take back", card("third")).waitFor();

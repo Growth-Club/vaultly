@@ -18,7 +18,7 @@ priv fn write_frame(fd: std.os.Fd, name: str, data: [u8]) needs { std.sys.Net } 
 }
 
 priv fn send_entries(fd: std.os.Fd, t: Target, kind: Sending, revision: Option<str>, remote: Providers)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
     let entries = connector_entries(t, kind, remote) catch {
         Fault { code, message } => fail fault(code, message),
         _ => fail io_fault(),
@@ -79,7 +79,7 @@ priv fn forward_request(mut f: Forward, mut tx: std.bytes.Bytes, raw: [u8]) {
 }
 
 priv fn transfer_reply(fd: std.os.Fd, mut f: Forward, mut tx: std.bytes.Bytes, reply: std.json.Value, remote: Providers)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
     if f.phase == .Target {
         if reply.get_view("target").is_none() {
             // An older broker answered the extension with method-not-found.
@@ -116,7 +116,7 @@ priv fn transfer_reply(fd: std.os.Fd, mut f: Forward, mut tx: std.bytes.Bytes, r
 }
 
 priv fn relay_response(fd: std.os.Fd, mut f: Forward, mut tx: std.bytes.Bytes, line: [u8], remote: Providers)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.os.Libc, Desktop } fails { Fault, std.sys.IoError } {
     if f.phase != .None && std.bytes.find(line, 0, line.len, HANDOVER_ID) < line.len {
         let cursor = std.json.Cursor.new(line)
         if rpc_text(cursor, "id") == .Some(HANDOVER_ID) {

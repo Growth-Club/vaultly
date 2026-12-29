@@ -1,1 +1,5 @@
-Package { name: "website", entry: "website.main" }
+Package {
+    name: "website"
+    entry: "website.main"
+    deps: [Dep { name: "controls", caps: [] }]
+}

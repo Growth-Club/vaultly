@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { ROUTES, SITE_URL, THEME_KEY, THEME_SCRIPT } from "../blood/export-contract.mjs";
 
@@ -43,7 +43,13 @@ assert.match(redirects, /^\/\.well-known\/security\.txt\s+\/security\.txt\s+200\
 const documents = new Map();
 const links = [];
 const checked = new Set();
-// The inline initializer runs before hydration on every static route.
+// Exercise the actual staged modules, including the Binaryen output. A
+// successful native test does not establish that this pair works in JS.
+const { bridge } = await import(pathToFileURL(requireFile("assets/bridge.mjs")));
+const controls = await import(pathToFileURL(requireFile("assets/controls.mjs")));
+const data = bridge(() => controls);
+assert.equal(data.call("theme_key", [], 16), THEME_KEY);
+// The inline initializer runs before the controls on every static route.
 // Verify storage failures and unusable values leave the system theme intact.
 for (const saved of ["dark", "light", null, "unknown", new Error("Storage denied")]) {
   const dataset = {};
@@ -55,6 +61,10 @@ for (const saved of ["dark", "light", null, "unknown", new Error("Storage denied
   };
   runInNewContext(THEME_SCRIPT, { document: { documentElement: { dataset } }, localStorage });
   assert.equal(dataset.theme, saved === "light" || saved === "dark" ? saved : undefined);
+  const value = typeof saved === "string" ? saved : "";
+  for (const dark of [0, 1]) {
+    assert.equal(data.call("theme_value", [value, 0, dark], 16), dataset.theme ?? "");
+  }
 }
 for (const page of pages) {
   assert(page.pathname.endsWith("/"), `Expected a static directory route: ${page.pathname}`);
@@ -75,6 +85,15 @@ for (const page of pages) {
     assert.equal(key, "vaultly-guide:v1:" + steps.join("/"), `Wrong checklist storage key on ${page.pathname}`);
     assert(!guideKeys.has(key), `Shared checklist storage key on ${page.pathname}`);
     guideKeys.add(key);
+    // Every exported step must survive an actual save and reload through
+    // the compiled controls, including the final step of the longest guide.
+    let marks = 0;
+    for (const [i, id] of steps.entries()) {
+      marks = controls.toggle(marks, i);
+      const saved = data.call("guide_save", [key, marks, i], Buffer.byteLength(key));
+      assert.equal(saved, steps.slice(0, i + 1).join(","), `Saving guide step ${id}`);
+      assert.equal(data.call("guide_load", [key, saved]), marks, `Reloading guide step ${id}`);
+    }
     assert.deepEqual([...progress.matchAll(/href="#([^"]+)"/g)].map(match => match[1]), steps);
     assert.equal(progress.match(/type="checkbox"/g)?.length, steps.length);
     assert(html.includes(`<span data-count>0</span> of <!-- -->${steps.length}<!-- --> complete`));
@@ -110,6 +129,5 @@ for (const { page, target } of links) {
 }
 assert.equal(guideKeys.size, 3, "Expected three independent setup guides");
 assert(checked.size > 0, "No static assets found");
-requireFile("assets/controls.mjs");
 requireFile("assets/albert-sans.woff2");
 console.log(`Verified ${pages.length} Pages routes, ${checked.size} referenced assets and ${links.length} local links`);

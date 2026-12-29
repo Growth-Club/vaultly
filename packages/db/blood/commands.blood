@@ -8,3 +8,22 @@ pub const ENSURE_TEAM: str = "INSERT INTO teams (id, name) VALUES (?, ?) ON CONF
 pub const LIST_VAULTS: str = "SELECT id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt FROM vaults WHERE team_id = ? ORDER BY name"
 pub const UPSERT_VAULT: str = "INSERT INTO vaults (id, team_id, name, created_at, updated_at) VALUES (?, ?, ?, unixepoch(), unixepoch()) ON CONFLICT(team_id, name) DO UPDATE SET updated_at = unixepoch() RETURNING id, team_id AS teamId, name, created_at AS createdAt, updated_at AS updatedAt"
 pub const INDEX_EVENTS: str = "INSERT INTO audit_events (event_id, ts, label) SELECT value ->> 'id', value ->> 'ts', value ->> 'label' FROM json_each(?) WHERE true ON CONFLICT(event_id) DO NOTHING"
+
+// Registration is one ordered D1 batch. Neither the team nor the SQL text
+// can come from a request. The host supplies a UUID for a possible new row.
+@derive(std.Json)
+pub struct Statement {
+    pub sql: str
+    pub params: Vec<str>
+}
+
+pub fn list_vaults() -> Statement {
+    Statement { sql: LIST_VAULTS, params: [DEFAULT_TEAM_ID] }
+}
+
+pub fn register_vault(id: str, name: str) -> Vec<Statement> {
+    [
+        Statement { sql: ENSURE_TEAM, params: [DEFAULT_TEAM_ID, DEFAULT_TEAM_NAME] },
+        Statement { sql: UPSERT_VAULT, params: [id.clone(), DEFAULT_TEAM_ID, name.clone()] },
+    ]
+}

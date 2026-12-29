@@ -58,7 +58,7 @@ priv fn request_card(r: std.json.Value) -> Vec<Element> {
     } else {
         let id = "for-${field(r, "id")}"
         nodes.push(Element { tag: "label", parent: 1, labelFor: id.clone(), text: "Allow this" })
-        nodes.push(Element { tag: "select", parent: 1, id })
+        nodes.push(Element { tag: "select", parent: 1, id, field: "minutes" })
         let choice = nodes.len()
         nodes.push(Element { tag: "option", parent: choice, text: "Once, within 60 minutes" })
         for minutes in ["15", "60"] {

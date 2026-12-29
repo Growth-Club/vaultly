@@ -40,27 +40,47 @@ static WCHAR *full_name(HANDLE file) {
     return buf;
 }
 
-static int trusted_windows_program(HANDLE file, WCHAR *path) {
+static HANDLE open_path(const unsigned char *raw, size_t len, DWORD access) {
+    char *name = copy_string(raw, len);
+    WCHAR *path = name ? wide(name) : NULL;
+    free(name);
+    if (!path) return INVALID_HANDLE_VALUE;
+    HANDLE file = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(path);
+    return file;
+}
+
+int32_t vaultly_windows_program(const unsigned char *raw, size_t len, unsigned char *out, size_t cap,
+                                int32_t *script) {
+    HANDLE file = open_path(raw, len, GENERIC_READ | READ_CONTROL);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    int result = -1;
+    WCHAR *path = full_name(file);
     BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        GetFileType(file) != FILE_TYPE_DISK || !exclusive_access(file, 0)) return 0;
-    const WCHAR *ext = wcsrchr(path, L'.');
-    if (!ext || _wcsicmp(ext, L".exe")) {
-        if (ext && (!_wcsicmp(ext, L".cmd") || !_wcsicmp(ext, L".bat"))) return 0;
-        char head[2];
-        DWORD n;
-        if (!ReadFile(file, head, 2, &n, NULL) || n != 2 || memcmp(head, "#!", 2)) return 0;
-    }
+    if (!path || !GetFileInformationByHandle(file, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        GetFileType(file) != FILE_TYPE_DISK || !exclusive_access(file, 0)) goto done;
     WCHAR *slash = wcsrchr(path, L'\\');
-    if (!slash || slash == path) return 0;
+    if (!slash || slash == path) goto done;
+    int n = utf8(slash + 1, out, cap);
+    if (n <= 0) goto done;
     if (slash == path + 2 && path[1] == L':') slash++;
     *slash = L'\0';
     HANDLE dir = CreateFileW(path, READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    if (dir == INVALID_HANDLE_VALUE) return 0;
+    if (dir == INVALID_HANDLE_VALUE) goto done;
     int ok = exclusive_access(dir, 0);
     CloseHandle(dir);
-    return ok;
+    if (ok) {
+        char head[2];
+        DWORD got;
+        *script = ReadFile(file, head, 2, &got, NULL) && got == 2 && !memcmp(head, "#!", 2);
+        result = n;
+    }
+done:
+    free(path);
+    CloseHandle(file);
+    return result;
 }
 
 int32_t vaultly_system_path(int32_t action, const unsigned char *raw, size_t len,
@@ -75,7 +95,8 @@ int32_t vaultly_system_path(int32_t action, const unsigned char *raw, size_t len
         UINT n = action == 4 ? GetSystemDirectoryW(path, 32768) : GetSystemWindowsDirectoryW(path, 32768);
         return n > 0 && n < 32768 ? utf8(path, out, cap) : -1;
     }
-    if (action != 0 && action != 2) {
+    if (action != 0) {
+        if (action != 1 && action != 3 && action != 6 && action != 7) return -1;
         const KNOWNFOLDERID *id = action == 1 ? &FOLDERID_Profile : action == 3 ? &FOLDERID_ProgramFiles :
                                   action == 6 ? &FOLDERID_RoamingAppData : &FOLDERID_LocalAppData;
         PWSTR path = NULL;
@@ -83,18 +104,10 @@ int32_t vaultly_system_path(int32_t action, const unsigned char *raw, size_t len
         CoTaskMemFree(path);
         return result;
     }
-    char *name = copy_string(raw, len);
-    WCHAR *path = name ? wide(name) : NULL;
-    free(name);
-    if (!path) return -1;
-    HANDLE file = CreateFileW(path, action == 2 ? GENERIC_READ | READ_CONTROL : FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
-                              FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    free(path);
+    HANDLE file = open_path(raw, len, FILE_READ_ATTRIBUTES);
     if (file == INVALID_HANDLE_VALUE) return -1;
     WCHAR *canonical = full_name(file);
-    int result = -1;
-    if (canonical) result = action == 2 ? trusted_windows_program(file, canonical) : utf8(canonical, out, cap);
+    int result = utf8(canonical, out, cap);
     free(canonical);
     CloseHandle(file);
     return result;
