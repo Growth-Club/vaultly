@@ -22,6 +22,12 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
   MCP server, Platform, website and D1 registry. The source installer builds
   from this checkout. Published installers continue to use the last release
   until the native parity checks pass.
+- `vaultly sync status` reads each source vault once, even when several
+  destinations use it. `vaultly health` and `vaultly project check` reuse
+  the sorted list of credential names for lookups.
+- The native Platform checks for duplicate receipts by tracking only the
+  IDs in the incoming batch (up to 100). Memory for duplicate detection
+  stays bounded as the audit log grows.
 - `vaultly receipts` and `receipt_list` support fixed time ranges, paging
   and a count of visible matches. Agents can filter by caller and operation
   and see the earliest visible audit entry. A denial with no operation ID
@@ -134,6 +140,15 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ### Fixed
 
+- At the exact expiry time, credential metadata now reports the same
+  expired status as `vaultly health` and `vaultly project check`.
+- On the Cloudflare Worker, a failed receipt batch no longer makes an empty
+  audit log appear populated. If the first vault registration fails, the
+  Worker also rolls back team creation.
+- Website tabs now share theme changes. Guide progress resumes syncing
+  after a temporary storage read failure and keeps unsaved edits when a
+  write fails. The homepage demo pauses in hidden tabs and lets you press
+  Play when reduced motion is on.
 - The installer no longer calls an archive untrusted when the GitHub CLI is too
   old to check it, like the one in Ubuntu 24.04. It warns, as it does without
   one, and `VAULTLY_REQUIRE_ATTESTATION=1` still refuses. It also says that it is
