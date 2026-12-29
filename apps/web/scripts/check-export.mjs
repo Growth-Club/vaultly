@@ -40,6 +40,26 @@ assert.deepEqual(
 );
 const redirects = readFileSync(requireFile("_redirects"), "utf8");
 assert.match(redirects, /^\/\.well-known\/security\.txt\s+\/security\.txt\s+200\s*$/m);
+// The staged _headers was already byte-compared against the source above.
+// Assert its security directives so a weakened CSP cannot ship unnoticed.
+// 'unsafe-inline' is a documented exception (inline pre-paint script and
+// inline styles, no static-hosting nonce); 'unsafe-eval' must stay absent.
+const headers = readFileSync(requireFile("_headers"), "utf8");
+const csp = headers.match(/^\s*Content-Security-Policy:\s*(.+)$/m)?.[1];
+assert(csp, "Missing Content-Security-Policy in _headers");
+assert(!csp.includes("'unsafe-eval'"), "CSP must not allow 'unsafe-eval'");
+for (const directive of [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+  "upgrade-insecure-requests",
+]) assert(csp.includes(directive), `CSP missing directive: ${directive}`);
+assert.match(headers, /^\s*Strict-Transport-Security:\s*max-age=\d+;\s*includeSubDomains\s*$/m, "Missing HSTS in _headers");
+assert.match(headers, /^\s*X-Frame-Options:\s*DENY\s*$/m, "Missing X-Frame-Options: DENY in _headers");
 const documents = new Map();
 const links = [];
 const checked = new Set();

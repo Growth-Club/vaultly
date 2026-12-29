@@ -2,7 +2,7 @@
 // supplies the columns, defaults, references and indexes in declaration order.
 const { execFileSync } = require("node:child_process");
 const { sql } = require("drizzle-orm");
-const { index, integer, sqliteTable, text, uniqueIndex } = require("drizzle-orm/sqlite-core");
+const { check, index, integer, sqliteTable, text, uniqueIndex } = require("drizzle-orm/sqlite-core");
 
 const schema = JSON.parse(execFileSync("blood", ["run", "drizzle.main", "--frozen"], {
   cwd: __dirname, encoding: "utf8",
@@ -23,7 +23,10 @@ for (const table of schema) {
     }
     columns[field.name] = column;
   }
-  tables[table.name] = sqliteTable(table.name, columns, (fields) => table.indices.map((item) =>
-    (item.unique ? uniqueIndex : index)(item.name).on(...item.columns.map((name) => fields[name]))));
+  tables[table.name] = sqliteTable(table.name, columns, (fields) => [
+    ...table.indices.map((item) =>
+      (item.unique ? uniqueIndex : index)(item.name).on(...item.columns.map((name) => fields[name]))),
+    ...(table.checks ?? []).map((item) => check(item.name, sql.raw(item.sql))),
+  ]);
 }
 module.exports = tables;

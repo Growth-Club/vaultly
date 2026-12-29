@@ -22,7 +22,7 @@ Vaultly is free forever and open source (MIT), with no paid tiers and no account
 
 ## Key facts
 
-- Agent tools: 43 MCP tools; no tool returns a stored secret value.
+- Agent tools: 43 released MCP tools (45 in the source tree, including 2 unreleased); no tool returns a stored secret value.
 - Default agent operations: list, read key names, write, delete, read-only Cloudflare API.
 - Owner-granted operations: deploy, Cloudflare writes, maintenance scripts, encrypted export, outbound sync.
 - Cryptography: AES-256-GCM, 16-byte nonce, PBKDF2-SHA256 at 600k iterations.

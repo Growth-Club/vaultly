@@ -8,7 +8,7 @@ priv fn pages() -> Vec<Page> {
         },
         Page {
             name: "agents", path: "/agents/", title: "Agent quickstart | Vaultly",
-            description: "Connect Claude Code, Codex, Cursor or another MCP client to Vaultly. 43 tools with a policy check, none of which returns a stored value. Machine-readable docs at llms.txt.",
+            description: "Connect Claude Code, Codex, Cursor or another MCP client to Vaultly. 43 released tools with a policy check, none of which returns a stored value. Machine-readable docs at llms.txt.",
         },
         Page {
             name: "docs", path: "/docs/", title: "Vaultly CLI quickstart | Vaultly",

@@ -113,8 +113,9 @@ pub fn page(query: str) -> Option<Page> {
         let n: u64 = 0
         for c in parts[1].chars() {
             if c < '0' || c > '9' { return .None }
-            n = n * 10 + (c - '0').to_u64()
-            if n > MAX_SAFE_INTEGER { return .None }
+            let digit = (c - '0').to_u64()
+            if n > (MAX_SAFE_INTEGER - digit) / 10 { return .None }
+            n = n * 10 + digit
         }
         if key == "limit" {
             if has_limit { return .None }

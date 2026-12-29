@@ -222,7 +222,7 @@ limit, malformed calls, and calls during the pause do not count.
 | `VAULTLY_PLATFORM_TOKEN` | Platform token for `vaultly platform login` instead of the hidden prompt (prefer the prompt or `--token-stdin`) |
 | `VAULTLY_COMPLETIONS_DIR` | Base directory for `vaultly completions <shell> --install` |
 | `NO_COLOR` | Disable colored output (same as `--no-color`) |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The Blood CLI and MCP server make direct HTTP connections to providers and the Platform in every mode. The Rust release honours these settings in the owner's MCP client configuration and human-mode shell. Agent-mode CLI requests ignore them in both builds. |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The Blood CLI and MCP server make direct HTTP connections to providers and the Platform in every mode and ignore these settings. Agent-mode CLI requests ignore them in both builds. |
 
 The master password is never persisted in `config.json`, passed to builds, or
 returned through MCP.
@@ -256,7 +256,7 @@ What differs in protection, and what does not work, is in the
 
 ## Linux desktop auto-unlock
 
-Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.
+Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Published builds are produced with the pinned Blood toolchain (see `workspace.blood`); the archived Rust reference is not used to build releases.
 
 The owner runs `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in a desktop terminal (after `init`) and enters the existing vault's master password at Vaultly's hidden prompt. A custom store also needs its exact `VAULTLY_DIR` and the explicit `VAULTLY_ALLOW_KEYCHAIN=1` opt-in on that command and subsequent CLI/MCP launches. This does not change the master password, recreate the vault, or grant deployment/maintenance permissions.
 

@@ -74,13 +74,23 @@ async function read(request, action) {
   }
 }
 
+// The Durable Object log is authoritative; the D1 audit_events table is a
+// derived index. A mirror failure therefore never fails the client request
+// (the event is already committed), but it is retried briefly so a transient
+// D1 error does not silently drop the row: ON CONFLICT DO NOTHING means a
+// later retry of the same event would not repair a missed insert.
 async function mirror(db, events) {
   if (!db || !events.length) return;
-  try {
-    await db.prepare(sql.indexEvents).bind(JSON.stringify(events)).run();
-  } catch {
-    console.error("audit index write failed");
+  for (const delay of [0, 50, 150]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      await db.prepare(sql.indexEvents).bind(JSON.stringify(events)).run();
+      return;
+    } catch {
+      // Retry; reported once below if all attempts fail.
+    }
   }
+  console.error("audit index write failed after retries");
 }
 
 async function dispatch(request, env) {

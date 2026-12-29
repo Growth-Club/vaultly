@@ -80,10 +80,17 @@ priv struct Index {
 }
 
 @derive(std.Json)
+priv struct Check {
+    name: str
+    sql: str
+}
+
+@derive(std.Json)
 priv struct Table {
     name: str
     columns: Vec<Column>
     indices: Vec<Index> = []
+    checks: Vec<Check> = []
 }
 
 priv fn tables() -> Vec<Table> {
@@ -99,6 +106,7 @@ priv fn tables() -> Vec<Table> {
                 Column { name: "role", defaultSql: "'member'" }, created.clone(),
             ],
             indices: [Index { name: "accounts_team_email_unique", columns: ["team_id", "email"], unique: true }],
+            checks: [Check { name: "accounts_role_check", sql: "role in ('owner', 'admin', 'member')" }],
         },
         Table {
             name: "audit_events",
@@ -159,4 +167,44 @@ pub fn baseline() -> str {
         }
     }
     std.text.join(statements, "--> statement-breakpoint\n")
+}
+
+// SQLite cannot add a CHECK constraint in place, so 0001 rebuilds
+// `accounts`. The 0000 baseline above is immutable; this is the only
+// migration that renders the role check, byte-for-byte.
+pub fn migration_role_check() -> str {
+    let .Some(table) = find_table("accounts") else { return "" }
+    let parts: Vec<str> = []
+    for field in table.columns { parts.push(column_sql(field)) }
+    for field in table.columns {
+        if field.reference is .Some(fk) {
+            parts.push("FOREIGN KEY (`${field.name}`) REFERENCES `${fk.table}`(`${fk.column}`) ON UPDATE ${fk.onUpdate} ON DELETE ${fk.onDelete}")
+        }
+    }
+    for check in table.checks {
+        parts.push("CONSTRAINT \"${check.name}\" CHECK(${check.sql})")
+    }
+    let columns = std.text.join(parts, ",\n\t")
+    let quoted_parts: Vec<str> = []
+    for field in table.columns { quoted_parts.push("\"${field.name}\"") }
+    let quoted = std.text.join(quoted_parts, ", ")
+    let statements: Vec<str> = [
+        "PRAGMA foreign_keys=OFF;",
+        "CREATE TABLE `__new_accounts` (\n\t$columns\n);",
+        "INSERT INTO `__new_accounts`($quoted) SELECT $quoted FROM `accounts`;",
+        "DROP TABLE `accounts`;",
+        "ALTER TABLE `__new_accounts` RENAME TO `accounts`;",
+        "PRAGMA foreign_keys=ON;",
+    ]
+    for index in table.indices {
+        let kind = if index.unique { "UNIQUE " } else { "" }
+        let index_names = std.text.join(index.columns, "`,`")
+        statements.push("CREATE ${kind}INDEX `${index.name}` ON `accounts` (`$index_names`);")
+    }
+    std.text.join(statements, "--> statement-breakpoint\n")
+}
+
+priv fn find_table(name: str) -> Option<Table> {
+    for table in tables() { if table.name == name { return .Some(table.clone()) } }
+    .None
 }

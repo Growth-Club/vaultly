@@ -15,7 +15,7 @@
     "priceCurrency": "USD"
   },
   "featureList": [
-    "MCP server with 43 agent tools",
+    "MCP server with 43 released agent tools",
     "AES-256-GCM local vaults",
     "Policy-scoped operations",
     "Cloudflare Pages and Workers deployment",

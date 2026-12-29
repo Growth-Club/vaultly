@@ -57,3 +57,15 @@ test "render the baseline D1 migration byte-for-byte" {
         assert baseline() == migration
     }
 }
+
+test "render the role-check migration byte-for-byte" {
+    provide { std.sys.Host } {
+        let prefix = ""
+        for _ in 0..6 {
+            if (std.sys.Fs.exists("${prefix}workspace.blood") ?? false) { break }
+            prefix.push("../")
+        }
+        let migration = std.sys.Fs.read_text("${prefix}packages/db/migrations/0001_role_check.sql")?
+        assert migration_role_check() == migration
+    }
+}

@@ -75,6 +75,6 @@ if __name__ == "__main__":
     expected = snapshot(args.binary.resolve(strict=True), args.schemas)
     if args.check:
         if dest.read_text() != expected:
-            raise SystemExit("Blood registry is stale, run sync_contract.py with the current Rust binary")
+            raise SystemExit("Blood registry is stale, run sync_contract.py with the current MCP binary")
     else:
         dest.write_text(expected)
