@@ -15,17 +15,6 @@ priv struct Health {
     usedBy: Vec<Dependent> = []
 }
 
-priv fn usage_for(targets: Vec<Target>, copies: Vec<KnownCopy>, vault: str, key: str) -> Vec<Dependent> {
-    let used: Vec<Dependent> = []
-    for t in targets {
-        if t.vault == vault && has_name(target_keys(t), key) {
-            used.push(Dependent { kind: "target", name: t.id.clone() })
-        }
-    }
-    for c in copies { if c.vault == vault && c.key == key { used.push(c.dest.clone()) } }
-    used
-}
-
 priv fn urgency(state: str) -> u64 {
     match state { "expired" => 0, "expiring_soon" => 1, "valid" => 2, _ => 3 }
 }
@@ -49,6 +38,27 @@ priv fn health_item(vault: str, m: Metadata, now: Now) -> Health {
     item
 }
 
+priv fn append_health(mut result: Vec<Health>, vault: str, rows: Vec<Metadata>,
+                      targets: Vec<Target>, copies: Vec<KnownCopy>, now: Now) {
+    // Before the final urgency sort the rows share the metadata index.
+    // Visit each dependency once per vault, keeping targets before copies.
+    if rows.is_empty() { return }
+    let start = result.len()
+    for row in rows { result.push(health_item(vault, row, now)) }
+    for t in targets {
+        if t.vault != vault { continue }
+        for key in target_keys(t) {
+            let .Some(i) = metadata_index(rows, key) else { continue }
+            result[start + i].usedBy.push(Dependent { kind: "target", name: t.id.clone() })
+        }
+    }
+    for c in copies {
+        if c.vault != vault { continue }
+        let .Some(i) = metadata_index(rows, c.key) else { continue }
+        result[start + i].usedBy.push(c.dest.clone())
+    }
+}
+
 priv fn health_report(mut e: Engine, vault: Option<str>, now: Now) -> Vec<Health>
     needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     let vaults: Vec<str> = []
@@ -61,11 +71,8 @@ priv fn health_report(mut e: Engine, vault: Option<str>, now: Now) -> Vec<Health
     let copies = known_copies(e, vaults)
     let result: Vec<Health> = []
     for v in vaults {
-        for m in vault_metadata(s, session_key(e.session), v, now)? {
-            let item = health_item(v, m, now)
-            item.usedBy = usage_for(targets, copies, v, m.key)
-            result.push(item)
-        }
+        let rows = vault_metadata(s, session_key(e.session), v, now)?
+        append_health(mut result, v, rows, targets, copies, now)
     }
     result.sort_by { a, b =>
         if a.state != b.state { urgency(a.state).cmp(urgency(b.state)) }
@@ -158,28 +165,40 @@ priv struct CopyStatus {
     sourceChangedAt: Option<str> = .None
 }
 
+priv fn copy_report(s: Store, key: [u8], copies: Vec<KnownCopy>, now: Now) -> Vec<CopyStatus>
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    // Group positions by source vault to preserve destination order. Open
+    // each vault once and release its metadata before reading the next.
+    let groups = std.Map.new<str, Vec<u64>>()
+    let out: Vec<CopyStatus> = []
+    for copy in copies {
+        let i = out.len()
+        let _ = groups.update_or_insert_str(copy.vault, { => [i] }, { mut indices => indices.push(i) })
+        out.push(CopyStatus { vault: copy.vault.clone(), key: copy.key.clone(), destination: copy.dest.clone(),
+                              state: "source_missing", lastCopiedAt: copy.copied.clone() })
+    }
+    for vault in groups.keys_view() {
+        let .Some(indices) = groups.get_view(vault) else { continue }
+        let rows = vault_metadata(s, key, vault, now)?
+        for i in indices {
+            let .Some(pos) = metadata_index(rows, copies[i].key) else { continue }
+            let updated = rows[pos].updatedAt
+            out[i].sourceChangedAt = .Some(updated.clone())
+            out[i].state = "no_record"
+            if parse_instant(copies[i].copied ?? "") is .Some(at) {
+                out[i].state = "out_of_date"
+                if parse_instant(updated) is .Some(changed) && !before(at, changed) { out[i].state = "up_to_date" }
+            }
+        }
+    }
+    out
+}
+
 priv fn copy_status(mut e: Engine, now: Now) -> Vec<CopyStatus>
     needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
     let vaults = readable_vaults(mut e, now)?
     let s = require_store(mut e)?
-    let copies = known_copies(e, vaults)
-    let out: Vec<CopyStatus> = []
-    for copy in copies {
-        let item = CopyStatus { vault: copy.vault.clone(), key: copy.key.clone(), destination: copy.dest.clone(),
-                                state: "source_missing", lastCopiedAt: copy.copied.clone() }
-        for m in vault_metadata(s, session_key(e.session), copy.vault, now)? {
-            if m.key != copy.key { continue }
-            item.sourceChangedAt = .Some(m.updatedAt.clone())
-            item.state = "no_record"
-            if parse_instant(copy.copied ?? "") is .Some(at) {
-                item.state = "out_of_date"
-                if parse_instant(m.updatedAt) is .Some(changed) && !before(at, changed) { item.state = "up_to_date" }
-            }
-            break
-        }
-        out.push(item)
-    }
-    out
+    copy_report(s, session_key(e.session), known_copies(e, vaults), now)?
 }
 
 priv fn cli_sync_status(mut e: Engine, cmd: Cli, now: Now) -> Output

@@ -1,10 +1,5 @@
 namespace vaultly
 
-priv fn has_meta(rows: Vec<Metadata>, name: str) -> bool {
-    for m in rows { if m.key == name { return true } }
-    false
-}
-
 priv fn report_credential(mut e: Engine, t: Target, mut r: Preflight, now: Now) -> bool
     needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
     let store = require_store(mut e)?
@@ -26,18 +21,17 @@ priv fn report_credential(mut e: Engine, t: Target, mut r: Preflight, now: Now) 
     let expiring: Vec<str> = []
     let keys: Vec<str> = if netlify { [NETLIFY_TOKEN] } else { cf_keys() }
     for key in keys {
-        for m in rows {
-            if key != m.key { continue }
-            let state = expiry_state(m, now, 14)
-            if state == "expired" {
-                let when = if m.expiresAt is .Some(at) { " on $at" } else { "" }
-                let reason = "'$key' in vault '$vault' expired$when. Replace it with a new one from the provider; updating only the date does not renew it there"
-                blocked(mut r, "credential", reason,
-                        "Owner: create a new one at $provider, then store it with `VAULTLY_HUMAN_MODE=1 vaultly add $vault $key`", .Expired)
-                return false
-            }
-            if state == "expiring_soon" { expiring.push("$key expires on ${m.expiresAt ?? ""}") }
+        let .Some(i) = metadata_index(rows, key) else { continue }
+        let m = rows[i]
+        let state = expiry_state(m, now, 14)
+        if state == "expired" {
+            let when = if m.expiresAt is .Some(at) { " on $at" } else { "" }
+            let reason = "'$key' in vault '$vault' expired$when. Replace it with a new one from the provider; updating only the date does not renew it there"
+            blocked(mut r, "credential", reason,
+                    "Owner: create a new one at $provider, then store it with `VAULTLY_HUMAN_MODE=1 vaultly add $vault $key`", .Expired)
+            return false
         }
+        if state == "expiring_soon" { expiring.push("$key expires on ${m.expiresAt ?? ""}") }
     }
     if !netlify {
         if !scoped && limits_for(e.policy, e.caller).forbid_global {

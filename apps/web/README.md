@@ -5,6 +5,12 @@ quickstarts, and the security, compare, pricing and changelog pages. The site
 is a native Blood package that exports static HTML, CSS and browser assets to
 `build/blood/site` for Cloudflare Pages.
 
+## Browser preferences
+
+Theme changes apply to other tabs on the same origin. The homepage demo
+stops automatic playback when the browser requests reduced motion. You can
+still choose a specific example or press Play to run the animation.
+
 ## Guide progress
 
 The docs, self-hosted and Cloudflare setup guides each have a checklist.
@@ -43,8 +49,8 @@ CHROME_BIN=/usr/bin/google-chrome npm --prefix scripts/browser test -- \
   "$PWD/build/blood/site"
 ```
 
-The browser test checks route renders, the security headers, theme persistence,
-clipboard fallback, guide progress sync and the homepage demo.
+The browser test checks route renders, the security headers, theme persistence
+and sync, clipboard fallback, guide progress sync and reduced-motion playback.
 
 For a local Pages preview, install the pinned Wrangler once with
 `npm ci --prefix ../platform`. Run `npm --prefix ../platform exec -- wrangler

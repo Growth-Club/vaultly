@@ -12,7 +12,7 @@ priv struct Event {
 
 priv struct Scan {
     rows: Vec<platform.ListedEvent> = []
-    known: std.Set<str> = std.Set.new<str>()
+    pending: std.Set<str> = std.Set.new<str>()
     count: u64 = 0
 }
 
@@ -37,15 +37,19 @@ priv fn visit(mut result: Scan, bytes: [u8], page: Option<platform.Page>) -> boo
         }
         return result.rows.len() < p.limit
     }
-    if event.sent_id is .Some(id) { let _ = result.known.insert(id) }
+    if event.sent_id is .Some(id) { let _ = result.pending.remove(id) }
     true
 }
 
 // Only newlines commit records. An unfinished final line is ignored during
 // reads. A malformed *complete* line must be reported even on skipped pages.
-priv fn scan(fd: std.os.Fd, page: Option<platform.Page>) -> Scan
+priv fn scan(fd: std.os.Fd, request: platform.Decision) -> Scan
     needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let page: Option<platform.Page> = if request.action == "list" { .Some(request.page) } else { .None }
     let result = Scan {}
+    // Track at most one batch of IDs, regardless of the length of the log.
+    // Even when they all match, validate every remaining committed record.
+    for sent in request.events { let _ = result.pending.insert(sent.id.clone()) }
     let partial = std.bytes.Bytes.new()
     let block = std.bytes.Bytes.new()
     while true {
@@ -53,13 +57,17 @@ priv fn scan(fd: std.os.Fd, page: Option<platform.Page>) -> Scan
         if std.sys.Fs.read_some(fd, mut block)? == 0 { break }
         let data = block.view_of()
         let start: u64 = 0
-        for i in 0..data.len {
-            if data[i] == '\n' {
+        while start < data.len {
+            let i = std.bytes.find_byte(data, start, data.len, '\n')
+            if i == data.len { break }
+            if partial.len() == 0 {
+                if !visit(mut result, data[start..i], page)? { return result }
+            } else {
                 partial.push_bytes(data[start..i])
                 if !visit(mut result, partial.view_of(), page)? { return result }
                 partial.clear()
-                start = i + 1
             }
+            start = i + 1
         }
         partial.push_bytes(data[start..])
     }
@@ -81,7 +89,7 @@ priv fn tail(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError 
     0
 }
 
-priv fn lines(batch: platform.Decision, mut known: std.Set<str>) -> (str, u64) needs { std.sys.Clock } {
+priv fn lines(batch: platform.Decision, mut pending: std.Set<str>) -> (str, u64) needs { std.sys.Clock } {
     if batch.action == "record" {
         let event = Event { ts: now(), label: batch.text.clone() }
         return ("${std.json.encode(event)}\n", 1)
@@ -89,7 +97,8 @@ priv fn lines(batch: platform.Decision, mut known: std.Set<str>) -> (str, u64) n
     let count: u64 = 0
     let text = ""
     for sent in batch.events {
-        if known.insert(sent.id.clone()) {
+        // Keep the first occurrence of each new ID in submission order.
+        if pending.remove(sent.id) {
             let event = Event { ts: sent.ts, label: sent.label.clone(), sent_id: .Some(sent.id.clone()) }
             text.push(std.json.encode(event))
             text.push("\n")
@@ -108,7 +117,7 @@ priv fn store(dir: str, request: platform.Decision) -> platform.Decision
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.lock(fd, .Shared)?
-        let page = scan(fd, .Some(request.page))?
+        let page = scan(fd, request)?
         return platform.json(std.json.encode(page.rows))
     }
     if request.action != "receipts" && request.action != "record" { fail Corrupt {} }
@@ -118,8 +127,8 @@ priv fn store(dir: str, request: platform.Decision) -> platform.Decision
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 384)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.lock(fd, .Exclusive)?
-    let result = if request.action == "receipts" { scan(fd, .None)? } else { Scan {} }
-    let (text, count) = lines(request, mut result.known)
+    let result = if request.action == "receipts" { scan(fd, request)? } else { Scan {} }
+    let (text, count) = lines(request, mut result.pending)
     if count > 0 {
         let offset = tail(fd)?
         if offset < std.sys.Fs.size(fd)? { std.sys.Fs.truncate(fd, offset)? }

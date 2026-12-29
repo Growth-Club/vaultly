@@ -39,6 +39,15 @@ test "time zones, fractions, leap years and carry-forward expiry" {
 
 test "raw entry ranges preserve escapes and order with surrounding whitespace" {
     let src = r#" { "Z": [1, 2] ,  "Q\u0058" : {"n":1} , "A" : "text"  } "#
+    let ranges = index_object(src)?
+    for name in ["A", "QX", "Z"] {
+        let .Some(chunk) = locate(ranges, name) else { fail Invalid {} }
+        assert chunk.start < chunk.end && chunk.end <= src.len()
+    }
+    let .Some(escaped) = locate(ranges, "QX") else { fail Invalid {} }
+    assert src[escaped.start..escaped.end] == r#"{"n":1}"#
+    for absent in ["0", "Q", "ZZ"] { assert locate(ranges, absent).is_none() }
+    assert locate([], "A").is_none()
     let doc = amend_object(src, "M", "false")?
     defer std.crypto.Secret.wipe(move doc)
     assert std.bytes.eq(doc.expose_bytes(), r#"{"A":"text","M":false,"QX":{"n":1},"Z":[1, 2]}"#)

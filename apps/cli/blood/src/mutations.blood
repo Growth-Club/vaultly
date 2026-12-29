@@ -38,10 +38,10 @@ priv fn entry_ranges(vault: str, src: [u8]) -> Vec<NamedChunk> fails { Fault } {
 }
 
 priv fn locate(ranges: Vec<NamedChunk>, name: str) -> Option<Chunk> {
-    for entry in ranges {
-        if entry.name == name { return .Some(entry.range) }
-    }
-    .None
+    // index_map sorts by decoded name and rejects duplicates.
+    let i: Option<u64> = try ranges.view_of().binary_search_by { entry => entry.name.cmp(name) }
+    let .Some(index) = i else { return .None }
+    .Some(ranges[index].range)
 }
 
 priv fn amendment(vault: str, src: [u8], name: str, raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault } {

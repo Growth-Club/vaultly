@@ -65,7 +65,7 @@ priv fn describe_entry(name: str, d: Dates, now: std.time.Timestamp) -> Metadata
     let expired = false
     let invalid = false
     if d.expires is .Some(text) {
-        if parse_instant(text) is .Some(at) { expired = before(at, instant(now)) }
+        if parse_instant(text) is .Some(at) { expired = !before(instant(now), at) }
         else { expired = true; invalid = true }
     }
     Metadata {

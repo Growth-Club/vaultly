@@ -210,8 +210,8 @@ repeating any operation with an unknown outcome.
   the provider that issued it. `secret_rotate_provider` does, at Neon.
 - An expiry is `ttlSeconds` (a non-negative whole number) or `expiresAt`
   (RFC 3339), never both. A rotated credential keeps its lifetime unless the
-  call passes a new one. Expired credentials are refused where Vaultly uses
-  them itself (`credential_expired`).
+  call passes a new one. At the exact expiry time, Vaultly marks the credential
+  expired and refuses operations that need to use it (`credential_expired`).
 - `vault_import` accepts one JSON object of strings: at most 1,000 entries and
   8 MiB.
 - Encrypted exports and imports take a plain file name in

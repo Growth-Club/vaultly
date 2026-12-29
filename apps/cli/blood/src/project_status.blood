@@ -71,16 +71,13 @@ priv fn compare_required(s: Store, key: [u8], required: Vec<str>, mut status: En
     needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
     let stored = vault_metadata(s, key, status.vault, now)?
     for name in required {
-        let found = false
-        for meta in stored {
-            if meta.key != name { continue }
-            found = true
-            let state = expiry_state(meta, now, 14)
-            if state == "expired" { status.expired.push(name.clone()) }
-            if state == "expiring_soon" { status.expiringSoon.push(name.clone()) }
-            break
+        let .Some(i) = metadata_index(stored, name) else {
+            status.missing.push(name.clone())
+            continue
         }
-        if !found { status.missing.push(name.clone()) }
+        let state = expiry_state(stored[i], now, 14)
+        if state == "expired" { status.expired.push(name.clone()) }
+        if state == "expiring_soon" { status.expiringSoon.push(name.clone()) }
     }
     status.complete = status.missing.is_empty() && status.expired.is_empty()
 }

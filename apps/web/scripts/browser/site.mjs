@@ -301,6 +301,74 @@ async function interactions(root) {
   await blocked.close();
 }
 
+async function preferenceChanges() {
+  const context = await serve(site, { colorScheme: "light" });
+  context.setDefaultTimeout(4000);
+  const page = await context.newPage();
+  const other = await context.newPage();
+  await Promise.all([visit(page, "/docs/"), visit(other, "/docs/")]);
+  const boxes = ".guide-progress input";
+  await page.locator(boxes).first().check();
+  await other.getByText("1 of 4 complete", { exact: true }).waitFor();
+  await page.locator(".theme-toggle").click();
+  await other.locator('html[data-theme="dark"]').waitFor();
+  await other.locator(".theme-toggle").click();
+  await page.locator("html:not([data-theme])").waitFor();
+  assert(await page.locator(boxes).first().isChecked());
+
+  // Simulate a restored page whose first storage read fails. It should
+  // retain the previous selection and accept the next successful sync.
+  await page.evaluate(() => {
+    const original = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+      if (key.startsWith("vaultly-guide:")) {
+        Storage.prototype.getItem = original;
+        throw new DOMException("Storage unavailable", "SecurityError");
+      }
+      return original.call(this, key);
+    };
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+  });
+  assert(await page.locator(boxes).first().isChecked());
+  await other.locator(boxes).nth(1).check();
+  await page.getByText("2 of 4 complete", { exact: true }).waitFor();
+  await other.locator(".theme-toggle").click();
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await other.evaluate(() => localStorage.clear());
+  await page.locator("html:not([data-theme])").waitFor();
+  await page.getByText("0 of 4 complete", { exact: true }).waitFor();
+  await other.close();
+
+  await page.clock.install();
+  await visit(page, "/");
+  const control = page.locator(".demo-play");
+  await page.locator('.hero-stage[data-playing="true"]').waitFor();
+  await page.clock.fastForward(3600);
+  assert.equal(await control.getAttribute("aria-label"), "Play the animation");
+  assert.equal(await page.locator(".hero-stage").getAttribute("data-playing"), "false");
+  // An explicit Play works with reduced motion. A hidden tab pauses its timer.
+  await control.click();
+  const setHidden = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+  await setHidden(true);
+  await page.clock.fastForward(4000);
+  assert.equal(await page.locator(".demo-call code").textContent(), "cf_health");
+  await setHidden(false);
+  await page.clock.fastForward(3600);
+  assert.equal(await page.locator(".demo-call code").textContent(), "deploy_target");
+  // A subsequent change to reduced motion stops playback on a complete example.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.locator('.demo-play[aria-label="Play the animation"]').waitFor();
+  assert.equal(await page.locator(".demo-steps .shown").count(), 4);
+  await page.clock.fastForward(4000);
+  assert.equal(await page.locator(".demo-call code").textContent(), "deploy_target");
+  await context.close();
+}
+
 try {
   if (reference) {
     await compareSites(reference, site);
@@ -308,6 +376,7 @@ try {
   }
   await checkPages(site);
   await interactions(site);
+  await preferenceChanges();
   console.log("Theme, clipboard, storage, guide sync and demo interactions passed");
   assert.deepEqual(issues, []);
 } finally {

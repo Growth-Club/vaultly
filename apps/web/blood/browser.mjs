@@ -3,12 +3,36 @@ import * as ui from "./controls.mjs";
 
 const fragment = (id) => document.getElementById(id).content.cloneNode(true);
 
+// A page restored from the back/forward cache may have missed changes
+// made in another tab. A null storage key means the origin was cleared.
+function watchStorage(key, refresh) {
+  window.addEventListener("storage", (event) => {
+    if (event.key === key || event.key === null) refresh();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) refresh();
+  });
+}
+
+function applyTheme(theme) {
+  const { dataset } = document.documentElement;
+  if (theme === "light" || theme === "dark") dataset.theme = theme;
+  else delete dataset.theme;
+}
+
+watchStorage("theme", () => {
+  try {
+    applyTheme(localStorage.getItem("theme"));
+  } catch {
+    // Keep the current choice when the browser blocks storage.
+  }
+});
+
 document.querySelector(".theme-toggle").addEventListener("click", () => {
   const root = document.documentElement;
   const themes = [undefined, "light", "dark"];
   const next = themes[ui.theme(themes.indexOf(root.dataset.theme), +matchMedia("(prefers-color-scheme: dark)").matches)];
-  if (next) root.dataset.theme = next;
-  else delete root.dataset.theme;
+  applyTheme(next);
   try {
     if (next) localStorage.setItem("theme", next);
     else localStorage.removeItem("theme");
@@ -39,26 +63,14 @@ function guide(panel) {
   const ids = Array.from(panel.querySelectorAll("ol a"), (a) => a.hash.slice(1));
   const boxes = Array.from(panel.querySelectorAll("input"));
   const key = panel.dataset.progressKey;
-  const changed = "vaultly:guide-progress";
   const reset = panel.querySelector("button");
   const countNode = panel.querySelector("[data-count]");
   const storage = panel.querySelector(".guide-storage");
-  let temporary = null;
+  let unsaved = false;
   let marked = 0;
 
-  function refresh() {
-    let value = temporary;
-    if (value === null) {
-      try {
-        value = localStorage.getItem(key) ?? "";
-      } catch {
-        value = null;
-      }
-    }
-    const saved = (value ?? "").split(",");
-    marked = 0;
+  function render(saved) {
     boxes.forEach((box, i) => {
-      if (saved.includes(ids[i])) marked = ui.toggle(marked, i);
       box.checked = !!ui.checked(marked, i);
       box.disabled = false;
     });
@@ -66,7 +78,26 @@ function guide(panel) {
     countNode.textContent = String(count);
     reset.disabled = count === 0;
     panel.querySelector("progress").value = count;
-    storage.textContent = value !== null && temporary === null ? storage.dataset.saved : storage.dataset.temporary;
+    storage.textContent = saved ? storage.dataset.saved : storage.dataset.temporary;
+  }
+
+  function refresh() {
+    // Preserve local edits after a failed write. A failed read alone should
+    // allow the next notification to bring the page back in sync.
+    if (unsaved) return;
+    let value;
+    try {
+      value = localStorage.getItem(key);
+    } catch {
+      render(false);
+      return;
+    }
+    const saved = (value ?? "").split(",");
+    marked = 0;
+    ids.forEach((id, i) => {
+      if (saved.includes(id)) marked = ui.toggle(marked, i);
+    });
+    render(true);
   }
 
   function save(mask, changedIndex = ids.length) {
@@ -79,17 +110,16 @@ function guide(panel) {
     try {
       if (value) localStorage.setItem(key, value);
       else localStorage.removeItem(key);
-      temporary = null;
-      window.dispatchEvent(new Event(changed));
+      unsaved = false;
     } catch {
-      temporary = value;
-      refresh();
+      unsaved = true;
     }
+    marked = mask;
+    render(!unsaved);
   }
   boxes.forEach((box, i) => box.addEventListener("change", () => save(ui.toggle(marked, i), i)));
   reset.addEventListener("click", () => save(0));
-  window.addEventListener("storage", refresh);
-  window.addEventListener(changed, refresh);
+  watchStorage(key, refresh);
   refresh();
 }
 
@@ -108,12 +138,13 @@ function demo(stage) {
   let frame = ui.choose(0);
   let visible = false;
   let playing = true;
+  let manual = false;
   let timer;
 
   function render() {
     clearTimeout(timer);
     const index = ui.example(frame);
-    const delay = ui.delay(frame, +playing, +visible);
+    const delay = ui.delay(frame, +playing, +(visible && !document.hidden));
     stage.dataset.playing = String(delay > 0);
     if (tabs[index].getAttribute("aria-pressed") !== "true") {
       tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(i === index)));
@@ -131,8 +162,8 @@ function demo(stage) {
     permission.querySelector("circle").setAttribute("cx", allowed ? "32" : "14");
     panel.querySelector(".demo-result").classList.toggle("shown", !!ui.finished(frame));
     if (delay) timer = setTimeout(() => {
-      const next = ui.advance(frame, +still.matches);
-      if (next === frame) return;
+      const next = ui.advance(frame, +(still.matches && !manual));
+      if (next === frame) playing = false;
       frame = next;
       render();
     }, delay);
@@ -143,7 +174,18 @@ function demo(stage) {
     playing = false;
     render();
   }));
-  play.addEventListener("click", () => { playing = !playing; render(); });
+  play.addEventListener("click", () => {
+    playing = !playing;
+    manual = playing;
+    render();
+  });
+  still.addEventListener("change", () => {
+    if (!still.matches) return;
+    playing = false;
+    frame = ui.choose(ui.example(frame));
+    render();
+  });
+  document.addEventListener("visibilitychange", render);
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting;
     render();

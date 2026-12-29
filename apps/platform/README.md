@@ -35,16 +35,19 @@ hand? See [Self-hosted](#self-hosted) below.
 ## Cloudflare Workers
 
 The Worker implements the same six core HTTP endpoints as the Docker service,
-plus a list of vault names in D1. One SQLite-backed Durable Object per Worker
-environment stores the audit log; a new deployment starts with an empty
-log. CLI vaults stay local.
+plus a list of vault names in D1. Each Worker environment stores the audit log
+in one SQLite-backed Durable Object. Upgrades and rollbacks that keep the same
+Durable Object namespace preserve the log and receipt IDs. CLI vaults stay local.
 
 The D1 database (`vaultly-platform`, binding `DB`) holds team/account metadata,
 registered vault names, and an index of audit events. The instance tokens
-only list and register vaults in the `self-hosted` team. D1 never holds vault
-contents, secret values, master passwords, or provider tokens. Wrangler
-provisions the database from the binding name on first deploy, then the release
-script applies the Drizzle migrations in `packages/db/migrations`.
+only list and register vaults in the `self-hosted` team. Registration creates
+the team if needed and saves the vault name in a single D1 transaction.
+The events API reads from the Durable Object even if a write to the D1 index
+fails. D1 never holds vault contents, secret values, master passwords or
+provider tokens. Wrangler provisions the database from the binding name on
+first deploy, then the release script applies the Drizzle migrations in
+`packages/db/migrations`.
 
 ```sh
 npm run db:migrate:local     # local Wrangler D1
@@ -65,8 +68,9 @@ npm run check:worker
 
 `test:worker` builds the module and runs the bundled Worker in workerd with
 isolated SQLite storage. It exercises the migrations, overlapping vault names
-in two teams and concurrent receipt batches. `check:worker` checks the adapter
-and Blood package, builds the module and runs Wrangler locally in dry-run mode.
+in two teams, concurrent receipt batches and recovery from failed writes.
+`check:worker` checks the adapter and Blood package, builds the module and
+runs Wrangler locally in dry-run mode.
 Keep the compatibility date and workerd version in step.
 
 To verify the exact JavaScript and WASM files from a local build, use a
@@ -187,7 +191,7 @@ The service exposes:
 | `GET /health` | public | liveness/version probe |
 | `GET /v1/me` | viewer or admin | identity, plan, and role |
 | `GET /v1/status` | viewer or admin | service status |
-| `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` (stored as JSONL) |
+| `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` |
 | `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
 | `POST /v1/admin/receipts` with `{"events":[{"id","ts","label"}]}` | admin only | add finished operations, each id once; answers `{"recorded","known"}` |
 | `GET /v1/vaults` | viewer or admin | list registered vault names (Worker + D1 only) |
@@ -205,7 +209,10 @@ what is not.
   most 256 bytes, as for `/v1/admin/record`.
 - **Any other field is refused** (`400 invalid events`), not ignored. Then no event
   of the request is recorded.
-- An `id` that is already in the log counts as `known` and is not recorded again.
+- Each new `id` is recorded once, in request order. Existing IDs and later
+  occurrences in the same batch count as `known`. On Docker, each submission
+  scans the log for the IDs in that batch. Memory used for duplicate detection
+  depends on the batch size.
 - The service cannot judge what a label says. The CLI checks it for stored values
   before it sends it.
 
@@ -284,9 +291,10 @@ VAULTLY_HUMAN_MODE=1 vaultly platform send --preview   # needs the admin token w
 | `PLATFORM_PORT` | no | `8080` | Bind port |
 | `RUST_LOG` | no | `info` | One log level: `error`, `warn`, `info`, `debug`, `trace` or `off` |
 
-At `info` the service logs startup, rejected requests (401/403, with method,
-path and peer address) and the causes of internal errors; `debug` adds one
-line per request. It never logs the `Authorization` header or request bodies.
+At `info` the service logs startup, the method, path and status of rejected
+requests (401/403), and a reference for each failed event store operation.
+`debug` and `trace` currently log the same details as `info`. The service
+omits the `Authorization` header and request bodies from these logs.
 
 The container health check runs `vaultly-platform healthcheck`, which probes
 `/health` on the configured `PLATFORM_BIND`/`PLATFORM_PORT`.

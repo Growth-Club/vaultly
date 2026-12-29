@@ -236,9 +236,10 @@ vaultly receipts show <OPERATION_ID>
 vaultly audit --verify
 ```
 
-`health` shows a credential that expires within 14 days as expiring soon.
-Vaultly replaces its own copy only: get the new value from the provider, store
-it, sync the copies again and revoke the old value at the provider.
+`health` shows a credential as expiring soon when it has 14 days or less
+remaining. At the exact expiry time, Vaultly marks it expired. To replace
+it, get a new value from the provider, store it, sync the copies again and
+revoke the old value at the provider.
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly scan                        # or: scan <DIRECTORY> --json

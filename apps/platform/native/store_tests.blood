@@ -1,0 +1,41 @@
+namespace native
+
+test "receipt lookup retains only pending IDs and commits each new ID once in request order" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("vaultly-receipts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("events.jsonl")?
+        let history = ""
+        for i in 0..1024 {
+            history.push("{\"ts\":1,\"label\":\"déploy\",\"sent_id\":\"previous_$i\"}\n")
+        }
+        // An interrupted append has no effect on duplicate detection.
+        std.sys.write_text(path, "$history{\"ts\":2,\"label\":\"partial\",\"sent_id\":\"new_first\"}")?
+        let batch = platform.Decision { action: "receipts", events: [
+            platform.SentEvent { id: "previous_0", ts: 2, label: "known" },
+            platform.SentEvent { id: "new_first", ts: 3, label: "first" },
+            platform.SentEvent { id: "previous_1023", ts: 4, label: "known" },
+            platform.SentEvent { id: "new_second", ts: 5, label: "second" },
+            platform.SentEvent { id: "new_first", ts: 6, label: "duplicate" },
+        ] }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let result = scan(fd, batch)?
+        assert result.pending.len() == 2
+        assert result.pending.contains("new_first") && result.pending.contains("new_second")
+        assert store(dir.path(), batch)?.text == platform.receipts(5, 2).text
+        assert store(dir.path(), batch)?.text == platform.receipts(5, 0).text
+        let list = platform.Decision { action: "list", page: platform.Page { after: .Some(1024) } }
+        let rows = std.json.decode<Vec<platform.ListedEvent>>(store(dir.path(), list)?.text)?
+        assert rows.len() == 2 && rows[0].label == "first" && rows[0].ts == 3 && rows[1].label == "second"
+        // Finding every requested ID must not suppress a later parse error.
+        let committed = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "$committed{broken}\n")?
+        let corrupt = false
+        try { let _ = store(dir.path(), batch)? } catch {
+            Corrupt {} => { corrupt = true },
+            _ => ?,
+        }
+        assert corrupt && std.sys.Fs.read_text(path)? == "$committed{broken}\n"
+    }
+}

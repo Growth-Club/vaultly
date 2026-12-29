@@ -6,6 +6,22 @@ function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+async function checkReceiptRollback(audit) {
+  // Fail the second insert after claiming both ids and inserting the first row.
+  const batch = [{ id: "rollback-1", ts: 1, label: "first" }, { id: "rollback-2", ts: 2, label: "second" }];
+  let failed = false;
+  try {
+    await audit.appendSent([batch[0], { ...batch[1], label: null }]);
+  } catch {
+    failed = true;
+  }
+  check(failed, "invalid receipt aborts the storage transaction");
+  check((await audit.list(10, { offset: 0 })).length === 0, "failed batch leaves the log empty");
+  check(!await audit.hasEvents(), "status ignores rolled back appends");
+  const added = await audit.appendSent(batch);
+  check(added.length === 2 && added[0].id === 1 && await audit.hasEvents(), "retry reuses both receipt ids");
+}
+
 const securityHeaders = {
   "Cache-Control": "no-store",
   "X-Content-Type-Options": "nosniff",
@@ -151,19 +167,35 @@ export default {
     const register = (name, token = admin, config = withDb) =>
       call("/v1/admin/vaults", token, { method: "PUT", body: JSON.stringify({ name }) }, config);
     check((await register("cf-production", viewer)).status === 403, "viewer cannot register a vault");
+    if (env.CHECK_ROLLBACK) {
+      await checkReceiptRollback(env.AUDIT.getByName("rollback"));
+      // Force a conflict with the other team's row during the first registration.
+      await db.prepare("CREATE UNIQUE INDEX test_conflict ON vaults(name)").run();
+      check((await register("cf-production")).status === 503, "failed registration reports unavailability");
+      await db.prepare("DROP INDEX test_conflict").run();
+      const team = await db.prepare("SELECT id FROM teams WHERE id = ?").bind("self-hosted").first();
+      check(!team, "failed registration rolls back team creation");
+    }
     const created = await register("cf-production");
     const createdVault = await created.json();
     check(
       created.status === 200 &&
         createdVault.vault.name === "cf-production" &&
+        createdVault.vault.teamId === "self-hosted" &&
         typeof createdVault.vault.id === "string" &&
-        typeof createdVault.vault.createdAt === "number",
+        Number.isInteger(createdVault.vault.createdAt) &&
+        Number.isInteger(createdVault.vault.updatedAt),
       "register vault",
     );
     const listed = await (await call("/v1/vaults", viewer, {}, withDb)).json();
     check(listed.length === 1 && listed[0].name === "cf-production" && listed[0].teamId === "self-hosted", "list vaults");
+    check(Object.keys(listed[0]).every(key => listed[0][key] === createdVault.vault[key]),
+      "registration returns the stored vault fields");
+    // Move the timestamp back so an update within the same second is observable.
+    await db.prepare("UPDATE vaults SET updated_at = 1 WHERE id = ?").bind(listed[0].id).run();
     const repeated = await (await register("cf-production")).json();
-    check(repeated.vault.id === createdVault.vault.id, "vault registration is idempotent");
+    check(repeated.vault.id === listed[0].id && repeated.vault.createdAt === listed[0].createdAt &&
+      repeated.vault.updatedAt > 1, "repeat registration refreshes the existing row");
     const other = await db.prepare("SELECT id, name FROM vaults WHERE team_id = ?").bind("other").first();
     check(other.id === "other-vault" && other.name === "cf-production", "the other team's row is unchanged");
     const attemptedTeamSwitch = await call("/v1/vaults?teamId=other", admin, {}, withDb);
@@ -239,5 +271,9 @@ export default {
     check(persisted.length === 104 && log.length === persisted.length &&
       log.every(({ id, ts, label }, i) => id === persisted[i].eventId && ts === persisted[i].ts && label === persisted[i].label),
       "the Durable Object and SQLite index agree after concurrent replay");
+
+    check((await record("index offline", admin, offline)).status === 201, "append survives an index outage");
+    const next = (await page("after=" + log.at(-1).id)).body;
+    check(next.length === 1 && next[0].label === "index offline", "committed events remain readable");
   },
 };

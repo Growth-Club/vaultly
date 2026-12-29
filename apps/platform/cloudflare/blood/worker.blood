@@ -68,15 +68,13 @@ priv struct Settings {
     ensureTeam: str = registry.ENSURE_TEAM
     listVaults: str = registry.LIST_VAULTS
     upsertVault: str = registry.UPSERT_VAULT
-    selectVault: str = registry.SELECT_VAULT
     indexEvents: str = registry.INDEX_EVENTS
     createEvents: str = "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, label TEXT NOT NULL)"
     createSentIds: str = "CREATE TABLE IF NOT EXISTS sent_ids (id TEXT PRIMARY KEY) WITHOUT ROWID"
     hasEvents: str = "SELECT EXISTS(SELECT 1 FROM events) AS present"
     after: str = "SELECT id, ts, label FROM events WHERE id > ? ORDER BY id LIMIT ?"
     offset: str = "SELECT id, ts, label FROM events ORDER BY id LIMIT ? OFFSET ?"
-    insert: str = "INSERT INTO events (ts, label) VALUES (?, ?)"
-    last: str = "SELECT last_insert_rowid() AS id"
+    insert: str = "INSERT INTO events (ts, label) VALUES (?, ?) RETURNING id, ts, label"
     sent: str = "INSERT OR IGNORE INTO sent_ids (id) VALUES (?) RETURNING id"
 }
 
