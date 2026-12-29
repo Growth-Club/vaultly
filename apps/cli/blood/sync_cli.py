@@ -140,6 +140,14 @@ def check_dispatch(schema):
                 if path in seen:
                     raise SystemExit(f"duplicate CLI handler for {path!r}")
                 seen.add(path)
+    # cli_store dispatches a few paths with an early `return` before the
+    # match in cli_execute (the emergency `kill` stop must bypass
+    # transactions, policy refresh and unlock). Count those guards too.
+    store = source.split("priv fn cli_store(", 1)[1].split("\n}", 1)[0]
+    for path in re.findall(r'cmd\.path == "([^"]+)"\s*\{\s*return\b', store):
+        if path in seen:
+            raise SystemExit(f"duplicate CLI handler for {path!r}")
+        seen.add(path)
     expected = {cmd["path"] for cmd in schema["commands"] if not cmd["required"]}
     if seen != expected:
         raise SystemExit(f"missing CLI handlers {sorted(expected - seen)}, extra {sorted(seen - expected)}")
