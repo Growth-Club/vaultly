@@ -1,0 +1,12 @@
+name: Vaultly release tool
+description: Build vaultly-release from this checkout with the pinned Blood SDK and put it on PATH
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        command -v clang >/dev/null || { sudo apt-get update && sudo apt-get install -y clang; }
+        # Keep this SDK apart from the one other steps install.
+        python3 scripts/blood/sdk.py "$RUNNER_TEMP/release-sdk"
+        bash scripts/blood/release-tool.sh "$RUNNER_TEMP/release-sdk" "$RUNNER_TEMP/release-tool/vaultly-release"
+        echo "$RUNNER_TEMP/release-tool" >> "$GITHUB_PATH"

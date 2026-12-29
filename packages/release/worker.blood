@@ -1,0 +1,116 @@
+// Deploy the tested Worker with Wrangler, then hold the live service to the
+// answers this source expects. An empty optional admin input means that the
+// binding will be removed. A live Worker with a present but empty admin
+// binding instead fails closed.
+namespace release
+
+priv const WORKER_NAME: str = "vaultly-platform"
+priv const WORKER_ENTRY: str = "cloudflare/blood.mjs"
+priv const ATTEMPTS: u64 = 6
+
+priv fn configured(viewer: str, admin: str) -> bool {
+    if !platform.usable(viewer) { return false }
+    admin.is_empty() || (platform.usable(admin) && !std.crypto.ct_eq(viewer, admin))
+}
+
+priv fn matches(data: std.json.Value, field: str, expected: str) -> bool { text_at(data, [field.clone()]) == expected }
+
+// Each path and whether it needs the viewer token.
+priv fn worker_probes() -> Vec<(str, bool)> {
+    [("/health", false), ("/v1/me", true), ("/v1/status", true), ("/v1/vaults", true)]
+}
+
+priv fn probe(path: str, bytes: [u8]) -> bool {
+    let data = std.json.Value.parse_bytes(bytes) ?? return false
+    match path {
+        "/health" | "/v1/status" => matches(data, "status", "ok") && matches(data, "version", platform.VERSION),
+        "/v1/me" => matches(data, "role", "viewer"),
+        "/v1/vaults" => {
+            let .List { items } = data else { return false }
+            for i in 0..items.len() {
+                let .Some(name) = items.get(i).get_view("name") else { return false }
+                if name.as_str_view().is_none() { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// Never include a response body in a message. A redirect counts as a failure,
+// and the token is read from a private file, not from curl's arguments.
+priv fn check_live(env: Vars, work: str, origin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    for item in worker_probes() {
+        let (path, authenticated) = item
+        let answer = "$work/answer"
+        let argv: Vec<str> = ["curl", "-q", "-sS", "--proto", "=https", "--max-time", "5", "--max-filesize", "67108864",
+                              "-o", "$answer", "-w", "%{http_code}"]
+        if authenticated { append(mut argv, ["-H", "@$work/viewer"]) }
+        argv.push("$origin$path")
+        let done = start(env, work, argv, .None, false, true, 30)?
+        let status = std.text.from_utf8(done.output) ?? ""
+        if !done.ok { fail Refused { reason: "$path did not answer" } }
+        if status.len() != 3 || !status.starts_with("2") { fail Refused { reason: "$path returned HTTP $status" } }
+        let bytes = if is_file(answer) { read(answer)? } else { [] }
+        discard(answer)
+        if !probe(path, bytes) { fail Refused { reason: "Unexpected response from $path" } }
+    }
+}
+
+priv fn verify_live(env: Vars, work: str, origin: str, pause_ms: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    for attempt in 1..ATTEMPTS + 1 {
+        let checked: Result<(), Refused> = try check_live(env, work, origin)
+        match checked {
+            .Ok(_) => return,
+            .Err(e) => { if attempt == ATTEMPTS { fail Refused { reason: e.reason.clone() } } },
+        }
+        std.sys.Clock.sleep(std.time.millis(pause_ms.to_i64()))
+    }
+}
+
+priv fn bindings(env: Vars, app: str, enabled: bool, final_check: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let listed = output(env, app, ["wrangler", "secret", "list", "--format", "json"])?
+    let check = check_bindings(listed, enabled, final_check)
+    if !check.problem.is_empty() { fail Refused { reason: check.problem.clone() } }
+    check.remove_admin
+}
+
+priv fn release_worker() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let app = "${checkout()?}/apps/platform"
+    let viewer = std.sys.Env.var("PLATFORM_TOKEN") ?? ""
+    let admin = std.sys.Env.var("PLATFORM_ADMIN_TOKEN") ?? ""
+    if !configured(viewer, admin) {
+        fail Refused { reason: "Set PLATFORM_TOKEN to a random printable bearer token. The optional admin token must be distinct. Example values are refused." }
+    }
+    if !matches(read_json("$app/package.json")?, "version", platform.VERSION) { fail Refused { reason: "The Worker version differs from package.json." } }
+    if !is_file("$app/target/blood/worker.wasm") { fail Refused { reason: "Build the Worker module first." } }
+    let env = without(inherited(), ["PLATFORM_TOKEN", "PLATFORM_ADMIN_TOKEN"])
+    let work = scratch(temporary(), "vaultly-release-")?
+    defer discard(work)
+    let secrets: Vec<(str, std.json.Value)> = [("PLATFORM_TOKEN", jstr(viewer))]
+    if !admin.is_empty() { secrets.push(("PLATFORM_ADMIN_TOKEN", jstr(admin))) }
+    write_new("$work/secrets.json", jobject(secrets).encode(), 0o600)?
+    write_new("$work/viewer", "Authorization: Bearer $viewer\n", 0o600)?
+    let report = "$work/deployment.jsonl"
+    // npm puts the repository's locked Wrangler on PATH for this command.
+    run(with(env, [("WRANGLER_OUTPUT_FILE_PATH", report.clone())]), app, ["wrangler", "deploy", WORKER_ENTRY, "--secrets-file", "$work/secrets.json"])?
+    remove("$work/secrets.json")?
+    // The deploy provisions the D1 database from the binding name on first run.
+    // Apply the Drizzle-generated migrations before verifying the new Worker.
+    say("Applying D1 migrations to $WORKER_NAME.")?
+    run_unattended(env, app, ["wrangler", "d1", "migrations", "apply", WORKER_NAME, "--remote"])?
+    // `wrangler deploy --secrets-file` keeps secrets the file omits, so an admin
+    // token removed from the release environment must be deleted explicitly.
+    if admin.is_empty() && bindings(env, app, false, false)? {
+        say("Removing the unused PLATFORM_ADMIN_TOKEN binding.")?
+        run_unattended(env, app, ["wrangler", "secret", "delete", "PLATFORM_ADMIN_TOKEN"])?
+    }
+    let _ = bindings(env, app, !admin.is_empty(), true)?
+    let origin = deployment_origin(read_text(report)?)
+    if origin.is_empty() { fail Refused { reason: "Wrangler finished without reporting the Platform workers.dev hostname." } }
+    say("Deployed $origin. Checking viewer access.")?
+    verify_live(env, work, origin, 3000)?
+    let state = if admin.is_empty() { "disabled" } else { "enabled" }
+    say("Verified health, viewer identity, authenticated status, and the D1 vault registry at $origin. Admin endpoints $state.")?
+}

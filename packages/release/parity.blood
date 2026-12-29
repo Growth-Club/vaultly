@@ -1,0 +1,42 @@
+// Check the exact commit for CLI, Pages and Worker builds without importing
+// prior artifacts.
+namespace release
+
+priv const PARITY: str = ".github/workflows/blood-parity.yml"
+
+priv fn text_at(value: std.json.Value, path: Vec<str>) -> str {
+    let found = value.clone()
+    for name in path { found = found.get(name) ?? .Null }
+    found.as_str() ?? ""
+}
+
+// Treat a missing run or an unfinished evaluation as unverified. A reply that
+// does not describe the requested push stops the caller instead.
+priv fn verified(reply: std.json.Value, repository: str, commit: str) -> bool fails { Refused } {
+    if !is_hex(commit, 40) { fail Refused { reason: "Expected an exact Git commit" } }
+    let unexpected = Refused { reason: "Unexpected parity workflow response" }
+    let .Some(field) = reply.get_view("total_count") else { fail unexpected }
+    let .Some(count) = field.as_u64() else { fail unexpected }
+    let .List { items } = reply.get("workflow_runs") ?? .Null else { fail unexpected }
+    if items.len() != std.num.min(count, 1) { fail unexpected }
+    if items.len() == 0 { return false }
+    let run = items.get(0)
+    if text_at(run, ["event"]) != "push" || text_at(run, ["head_branch"]) != "main" || text_at(run, ["head_sha"]) != commit
+        || text_at(run, ["path"]) != PARITY || text_at(run, ["repository", "full_name"]) != repository
+        || text_at(run, ["head_repository", "full_name"]) != repository {
+        fail Refused { reason: "Parity evidence does not belong to the requested repository and commit" }
+    }
+    let .Some(status) = run.get_view("status") else { fail unexpected }
+    let .Some(conclusion) = run.get_view("conclusion") else { fail unexpected }
+    status.as_str() is .Some("completed") && conclusion.as_str() is .Some("success")
+}
+
+priv fn parity(repository: str, commit: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    if !is_hex(commit, 40) { fail Refused { reason: "Expected an exact Git commit" } }
+    let reply = output_bytes(inherited(), ".", [
+        "gh", "api", "--method", "GET", "repos/$repository/actions/workflows/blood-parity.yml/runs",
+        "-f", "branch=main", "-f", "event=push", "-f", "head_sha=$commit", "-F", "per_page=1",
+    ], 60)?
+    let parsed = std.json.Value.parse_bytes(reply) ?? fail Refused { reason: "GitHub returned invalid JSON" }
+    verified(parsed, repository, commit)?
+}

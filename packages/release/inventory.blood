@@ -1,0 +1,163 @@
+// Describe a packaged executable's actual build inputs as a CycloneDX SBOM,
+// and collect the notices that ship beside it.
+namespace release
+
+// Data tables and ported code, not linked Rust libraries.
+priv struct Ported { name: str, version: str, license: str, notice: str }
+
+priv fn ported() -> Vec<Ported> {
+    [
+        Ported { name: "mime_guess", version: "2.0.5", license: "MIT", notice: "mime-NOTICE.txt" },
+        Ported { name: "qrcodegen", version: "1.8.0", license: "MIT", notice: "qr-NOTICE.txt" },
+        Ported { name: "unicode-normalization", version: "0.1.26", license: "Unicode-3.0", notice: "unicode-NOTICE.txt" },
+        Ported { name: "unicode-width", version: "0.2.3", license: "MIT", notice: "unicode-width-NOTICE.txt" },
+    ]
+}
+
+priv fn end_trimmed(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == ' ' || text.byte(end - 1) == '\t' || text.byte(end - 1) == '\r') { end -= 1 }
+    text[0..end]
+}
+
+priv fn notices(tools: Tools, sdk: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let files: Vec<(str, str)> = [("Vaultly", "${tools.root}/LICENSE")]
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] { files.push(("Blood $name", "$sdk/$name")) }
+    for item in ported() { files.push((item.name.clone(), "${tools.root}/apps/cli/blood/${item.notice}")) }
+    for item in sources(tools.root, tools.target)? { files.push(("${item.name} ${item.version}", "${tools.prefix}/licenses/${item.name}.txt")) }
+    let parts: Vec<str> = []
+    for pair in files {
+        let (title, path) = pair
+        let rule = ""
+        for _ in title.chars() { rule.push("=") }
+        parts.push("$title\n$rule\n\n${end_trimmed(read_text(path)?)}\n")
+    }
+    std.text.join(parts, "\n")
+}
+
+// One Blood package: where it came from and which packages it uses.
+priv struct Package {
+    name: str
+    version: str
+    workspace: bool
+    url: str = ""
+    commit: str = ""
+    path: str = ""
+    hash: str = ""
+    deps: Vec<str> = []
+}
+
+priv fn find_package(packages: Vec<Package>, name: str) -> Option<Package> {
+    for item in packages { if item.name == name { return .Some(item.clone()) } }
+    .None
+}
+
+priv fn digest(algorithm: str, value: str) -> std.json.Value {
+    jlist([jobject([("alg", jstr(algorithm)), ("content", jstr(value))])])
+}
+
+@derive(Copy)
+priv enum Role { Application, Library, Data }
+
+priv fn component(name: str, version: str, license: str, role: Role) -> Vec<(str, std.json.Value)> {
+    let kind = match role { .Application => "application", .Library => "library", .Data => "data" }
+    [("bom-ref", jstr(name)), ("type", jstr(kind)), ("name", jstr(name)), ("version", jstr(version)),
+     ("licenses", jlist([jobject([("expression", jstr(license))])]))]
+}
+
+priv struct Part { name: str, row: std.json.Value, uses: Vec<str> }
+
+// Follow runtime dependencies from the CLI, excluding build and test programs.
+priv fn inventory(from: Origin, checksum: str, packages: Vec<Package>) -> std.json.Value
+    needs { std.sys.Fs } fails { Refused } {
+    let program = component("vaultly", from.tag[1..from.tag.len()].clone(), "MIT", .Application)
+    program.push(("hashes", digest("SHA-256", checksum)))
+    let parts: Vec<Part> = [Part { name: "blood", row: jobject(component("blood", toolchain(from.root)?, "MIT", .Library)), uses: [] }]
+    let own: Vec<str> = ["blood"]
+    let seen: Vec<str> = ["vaultly"]
+    let at: u64 = 0
+    while at < seen.len() {
+        let name = seen[at].clone()
+        at += 1
+        let .Some(node) = find_package(packages, name) else { fail Refused { reason: "Unexpected package metadata" } }
+        for dep in node.deps { if dep != "blood" && !seen.contains(dep) { seen.push(dep.clone()) } }
+        if name == "vaultly" { append(mut own, node.deps); continue }
+        let row = component(name, node.version, "MIT", .Library)
+        if !node.workspace {
+            if !node.hash.starts_with("blake3:") { fail Refused { reason: "Unexpected package hash" } }
+            row.push(("hashes", digest("BLAKE3", node.hash[7..node.hash.len()])))
+            let base = if node.url.ends_with(".git") { node.url[0..node.url.len() - 4].clone() } else { node.url.clone() }
+            row.push(("externalReferences", jlist([jobject([("type", jstr("vcs")), ("url", jstr("$base/tree/${node.commit}/${node.path}"))])])))
+        }
+        let uses: Vec<str> = ["blood"]
+        append(mut uses, node.deps)
+        parts.push(Part { name, row: jobject(row), uses: move uses })
+    }
+    for item in sources(from.root, from.target)? {
+        let row = component(item.name, item.version, item.license, .Library)
+        row.push(("externalReferences", jlist([jobject([("type", jstr("distribution")), ("url", jstr(item.url)),
+                                                        ("hashes", digest("SHA-256", item.sha256))])])))
+        own.push(item.name.clone())
+        parts.push(Part { name: item.name.clone(), row: jobject(row), uses: if item.name == "curl" { ["openssl"] } else { [] } })
+    }
+    for item in ported() {
+        let row = component(item.name, item.version, item.license, if item.name == "qrcodegen" { .Library } else { .Data })
+        row.push(("properties", jlist([jobject([("name", jstr("vaultly:notice")), ("value", jstr(item.notice))])])))
+        own.push(item.name.clone())
+        parts.push(Part { name: item.name.clone(), row: jobject(row), uses: [] })
+    }
+    let order: Vec<str> = ["vaultly"]
+    for part in parts { order.push(part.name.clone()) }
+    order.sort()
+    let components: Vec<std.json.Value> = []
+    let graph: Vec<std.json.Value> = []
+    for name in order {
+        let uses: Vec<str> = own.clone()
+        for part in parts {
+            if part.name != name { continue }
+            components.push(part.row.clone())
+            uses = part.uses.clone()
+        }
+        uses.sort()
+        let unique: Vec<std.json.Value> = []
+        for i in 0..uses.len() { if i == 0 || uses[i] != uses[i - 1] { unique.push(jstr(uses[i])) } }
+        graph.push(jobject([("ref", jstr(name)), ("dependsOn", jlist(unique))]))
+    }
+    jobject([
+        ("$$schema", jstr("http://cyclonedx.org/schema/bom-1.6.schema.json")),
+        ("bomFormat", jstr("CycloneDX")), ("specVersion", jstr("1.6")), ("version", jnum(1)),
+        ("metadata", jobject([("component", jobject(program)),
+                              ("properties", jlist([jobject([("name", jstr("vaultly:target")), ("value", jstr(from.target))])]))])),
+        ("components", jlist(components)), ("dependencies", jlist(graph)),
+    ])
+}
+
+// Ask the pinned compiler which packages the CLI resolves to.
+priv fn resolved_packages(root: str, sdk: str) -> Vec<Package> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    check_sdk(root, sdk)?
+    let found: Vec<Package> = []
+    let wanted: Vec<str> = ["vaultly"]
+    let at: u64 = 0
+    while at < wanted.len() {
+        let name = wanted[at].clone()
+        at += 1
+        let reply = output_bytes(inherited(), "$root/apps/cli/blood", ["$sdk/blood", "pkg", "info", "$name", "--frozen", "--json"], 300)?
+        let row = std.json.Value.parse_bytes(reply) ?? fail Refused { reason: "The compiler returned invalid package metadata" }
+        let source = row.get("source") ?? .Null
+        let origin = text_at(source, ["kind"])
+        let direct = (row.get("test_only") ?? .Null).as_bool() is .Some(false)
+        if text_at(row, ["name"]) != name || !direct || (origin != "workspace" && origin != "git") {
+            fail Refused { reason: "Unexpected package metadata" }
+        }
+        let deps: Vec<str> = []
+        let .List { items } = row.get("deps") ?? .Null else { fail Refused { reason: "Unexpected package metadata" } }
+        for i in 0..items.len() {
+            let .Some(dep) = items.get(i).as_str() else { fail Refused { reason: "Unexpected package metadata" } }
+            if !wanted.contains(dep) { wanted.push(dep.clone()) }
+            deps.push(dep)
+        }
+        found.push(Package { name, version: text_at(row, ["version"]), workspace: origin == "workspace", url: text_at(source, ["url"]),
+                             commit: text_at(source, ["commit"]), path: text_at(source, ["path"]), hash: text_at(source, ["hash"]), deps: move deps })
+    }
+    found
+}

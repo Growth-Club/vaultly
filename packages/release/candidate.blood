@@ -1,0 +1,60 @@
+// Build a private release candidate and parity probes. Does not install or publish.
+namespace release
+
+// Private parity executables. Never copy these into a release archive.
+priv fn probes() -> Vec<(str, str)> {
+    [("vaultly-mcp", "mcp"), ("sim-cli", "cli_simulator"), ("sim-mcp", "simulator"), ("broker-sim", "broker_simulator"),
+     ("phone-sim", "phone_simulator"), ("snapshot-demo", "snapshot_demo")]
+}
+
+priv fn prepare(root: str, env: Vars, sdk: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    check_sdk(root, sdk)?
+    // A clean SDK must populate the package store first. Refuse any
+    // resolution drift before allowing the compiler to build a target.
+    let before = read("$root/package.lock")?
+    run(env, root, ["$sdk/blood", "pkg", "fetch"])?
+    if !std.bytes.eq(read("$root/package.lock")?, before) { fail Refused { reason: "The Blood lock changed during fetch" } }
+    run(env, root, ["$sdk/blood", "pkg", "fetch", "--frozen"])?
+}
+
+priv fn build_environment(sdk: str, cc: str) -> Vars needs { std.sys.Env } {
+    let env = inherited()
+    with(env, [("PATH", "$sdk:${value_of(env, "PATH")}"), ("GIT_TERMINAL_PROMPT", "0"), ("BLOOD_CC", cc.clone())])
+}
+
+priv fn candidate(a: CandidateArgs)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let target = a.target.clone()
+    check_target(target)?
+    let root = checkout()?
+    let (system, _) = host()?
+    if is_mac(target) != (system == "Darwin") { fail Refused { reason: "Use a Linux host for Linux builds and a Mac with Xcode for macOS builds" } }
+    let sdk = resolve(a.sdk)?
+    let env = build_environment(sdk, program(inherited(), a.cc)?)
+    let work = absolute(a.workspace)?
+    new_dir(work, 0o700)?
+    let cache = if a.cache.is_empty() { "$work/downloads" } else { absolute(a.cache)? }
+    prepare(root, env, sdk)?
+    let sysroot = if is_mac(target) { "" } else { "$work/sysroot" }
+    if !sysroot.is_empty() { build_sysroot(root, env, target, sysroot, cache)? }
+    let tools = toolset(root, target, env, "$work/native", sysroot, a.cc, job_count(a.jobs))?
+    let out = "$work/candidate"
+    if !a.cli_only {
+        compile_entry(tools, "native.main", "$out/vaultly-platform")?
+        // Test machines without a Blood compiler run this program itself.
+        compile_entry(tools, "release.main", "$out/vaultly-release")?
+    }
+    build_native(tools, cache)?
+    compile_entry(tools, "vaultly.main", "$out/vaultly")?
+    if !a.cli_only {
+        compile_entry(tools, "benchmark.main", "$out/vaultly-bench")?
+        for pair in probes() {
+            let (name, entry) = pair
+            compile_entry(tools, "$entry.main", "$out/tests/$name")?
+        }
+    }
+    let bill = inventory(Origin { root: "$root", target: "$target", tag: "v${cli_version(root)?}" }, sha256(read("$out/vaultly")?), resolved_packages(root, sdk)?)?
+    write("$out/$NOTICES", notices(tools, sdk)?)?
+    write("$out/vaultly.cdx.json", document(bill, true)?)?
+    if !a.cli_only { say("Private candidate ready at $out. Only publish files that vaultly-release verify accepted.")? }
+}

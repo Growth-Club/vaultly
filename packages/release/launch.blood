@@ -1,0 +1,146 @@
+// Configure missing Actions secrets and deploy the Vaultly website and Platform.
+namespace release
+
+priv const ACCOUNT: str = "CLOUDFLARE_ACCOUNT_ID"
+priv const API_TOKEN: str = "CLOUDFLARE_API_TOKEN"
+priv const VIEWER: str = "PLATFORM_TOKEN"
+
+priv fn valid_repository(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let word = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !word && c != '_' && c != '.' && c != '-' && c != '/' { return false }
+    }
+    true
+}
+
+priv fn check_secret(key: str, value: str) fails { Refused } {
+    let printable = !value.is_empty()
+    let hex_digits = value.len() == 32
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '!' || c > '~' { printable = false }
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') { hex_digits = false }
+    }
+    if !printable { fail Refused { reason: "$key must contain printable characters without spaces." } }
+    if key == ACCOUNT && !hex_digits { fail Refused { reason: "Expected a 32-character hexadecimal Cloudflare account ID." } }
+}
+
+priv fn listed_names(reply: str) -> Vec<str> fails { Refused } {
+    let wrong = Refused { reason: "GitHub returned an unexpected list of secret names" }
+    let .List { items } = std.json.Value.parse(reply) ?? .Null else { fail wrong }
+    let found: Vec<str> = []
+    for i in 0..items.len() {
+        let name = text_at(items.get(i), ["name"])
+        if name.is_empty() { fail wrong }
+        found.push(name)
+    }
+    found
+}
+
+priv fn secret_names(repo: str, production: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    let argv: Vec<str> = ["gh", "secret", "list", "--repo", "$repo"]
+    if production { append(mut argv, ["--env", "production"]) }
+    append(mut argv, ["--json", "name"])
+    listed_names(output(inherited(), ".", argv)?)?
+}
+
+// Read one line with echo off. The shell puts the terminal back when it ends,
+// also after Ctrl-C. The value is never an argument of any program.
+priv const HIDDEN: str = r#"saved=$(stty -g) || exit 1
+trap 'stty "$saved"' EXIT
+trap 'exit 130' INT TERM HUP
+stty -echo || exit 1
+printf '%s (hidden): ' "$0" >&2
+IFS= read -r value || exit 1
+printf '\n' >&2
+printf '%s' "$value""#
+
+priv fn prompt(key: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    if !std.sys.Stdio.is_tty(0) { fail Refused { reason: "Run in your desktop terminal to supply $key." } }
+    if key == VIEWER { say("Use a viewer token saved in your password manager for later CLI login.")? }
+    let done = start(inherited(), ".", ["sh", "-c", HIDDEN, "$key"], .None, true, true, LONGEST)?
+    if !done.ok { fail Refused { reason: "No value was entered for $key." } }
+    let value = std.text.from_utf8(done.output) ?? ""
+    check_secret(key, value)?
+    value
+}
+
+// Deployment credentials live only in the `production` environment, which both
+// deploy workflows use. Repository-level secrets are readable by a workflow
+// pushed to any branch, so they are never written here.
+priv fn configure(repo: str, vault: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let present = secret_names(repo, true)?
+    let missing: Vec<str> = []
+    for key in [ACCOUNT, API_TOKEN, VIEWER] { if !present.contains(key) { missing.push(key.clone()) } }
+    let shared = secret_names(repo, false)?
+    for key in [ACCOUNT, API_TOKEN] {
+        if shared.contains(key) {
+            std.sys.Stdio.eprintln("Warning: repository-level secret $key bypasses the production environment. Delete it with: gh secret delete $key --repo $repo")
+        }
+    }
+    let stored: Vec<str> = []
+    if !missing.is_empty() && !vault.is_empty() {
+        let reply = std.json.Value.parse(output(inherited(), ".", ["vaultly", "list", "$vault", "--json"])?) ?? .Null
+        let .List { items } = reply.get("keys") ?? .Null else { fail Refused { reason: "Vaultly returned an unexpected key list" } }
+        for i in 0..items.len() { stored.push(items.get(i).as_str() ?? "") }
+        for key in missing {
+            if key != VIEWER && !stored.contains(key) { fail Refused { reason: "$key is missing from the selected vault $vault." } }
+        }
+    }
+    // Collect any owner input before changing remote configuration.
+    let supplied: Vec<str> = []
+    for key in missing { supplied.push(if stored.contains(key) { "" } else { prompt(key)? }) }
+    for i in 0..missing.len() {
+        let key = missing[i].clone()
+        if stored.contains(key) {
+            run(inherited(), ".", ["vaultly", "cf", "sync-github-secret", "--from-vault", "$vault", "--from-key", "$key",
+                                   "--repo", "$repo", "--secret", "$key", "--env", "production"])?
+        } else {
+            let argv: Vec<str> = ["gh", "secret", "set", "$key", "--repo", "$repo", "--env", "production"]
+            if !start(inherited(), ".", argv, .Some(supplied[i].clone()), false, false, 120)?.ok { fail Refused { reason: "GitHub did not store $key" } }
+        }
+        say("Configured $repo $key")?
+    }
+}
+
+priv fn run_address(reply: str, repo: str) -> Option<str> {
+    let base = "https://github.com/$repo/actions/runs/"
+    let start = (reply.find(base) ?? return .None) + base.len()
+    let end = start
+    while end < reply.len() && reply.byte(end) >= '0' && reply.byte(end) <= '9' { end += 1 }
+    if end == start { return .None }
+    .Some(reply[start..end].clone())
+}
+
+priv fn dispatch(repo: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let runs: Vec<str> = []
+    let whole = true
+    for workflow in ["deploy-web.yml", "deploy-worker.yml"] {
+        let reply: Option<str> = try output(inherited(), ".", ["gh", "workflow", "run", "$workflow", "--repo", "$repo", "--ref", "main"])
+        let .Some(text) = reply else { whole = false; continue }
+        let .Some(id) = run_address(text, repo) else {
+            std.sys.Stdio.eprintln("Dispatched $workflow. Check https://github.com/$repo/actions/workflows/$workflow for its result.")
+            whole = false
+            continue
+        }
+        say("https://github.com/$repo/actions/runs/$id")?
+        runs.push(id)
+    }
+    for id in runs {
+        let argv: Vec<str> = ["gh", "run", "watch", "$id", "--repo", "$repo", "--exit-status", "--interval", "10"]
+        if !start(inherited(), ".", argv, .None, true, false, LONGEST)?.ok { whole = false }
+    }
+    whole
+}
+
+priv fn launch(chosen: str, vault: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let repo = if !chosen.is_empty() { chosen.clone() } else {
+        output(inherited(), ".", ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"])?.trim()
+    }
+    if !valid_repository(repo) { fail Refused { reason: "Expected --repo OWNER/NAME, got $repo." } }
+    configure(repo, vault)?
+    dispatch(repo)?
+}

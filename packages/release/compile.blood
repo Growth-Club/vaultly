@@ -1,0 +1,205 @@
+// Compile portable candidates without changing the installed CLI. Blood emits
+// the target's LLVM modules and declares the required C adapters. Compile them
+// in a fresh directory and link the pinned native archives by absolute path.
+// This also allows an Apple Silicon builder to target Intel.
+namespace release
+
+priv struct Module { path: str, size: u64, options: Vec<str> }
+
+// Rebind only imports of the emitted modules, never the adapters themselves
+// or any of the third-party archives.
+priv fn darwin_bindings(target: str) -> Vec<(str, str)> {
+    let names: Vec<(str, str)> = [
+        ("os_sync_wait_on_address", "vaultly_wait"),
+        ("os_sync_wait_on_address_with_timeout", "vaultly_wait_for"),
+        ("os_sync_wake_by_address_any", "vaultly_wake_one"),
+        ("os_sync_wake_by_address_all", "vaultly_wake_all"),
+    ]
+    if target == MAC_X64 {
+        names.push(("posix_spawn_file_actions_addchdir_np", "vaultly_spawn_chdir"))
+        names.push(("posix_spawn_file_actions_destroy", "vaultly_spawn_destroy"))
+        names.push(("posix_spawn", "vaultly_spawn"))
+        names.push(("posix_spawnp", "vaultly_spawnp"))
+    }
+    names
+}
+
+// Replace the deployment target in the compiler's command line. The emitted
+// LLVM target triple itself carries no minimum OS version.
+priv fn darwin_options(options: Vec<str>, target: str, arch: str) -> Vec<str> fails { Refused } {
+    let platform = "--target=$arch-apple-macosx"
+    let changed: Vec<str> = []
+    let selected: u64 = 0
+    for flag in options {
+        if !flag.starts_with("--target=") { changed.push(flag.clone()); continue }
+        selected += 1
+        let version = if flag.starts_with(platform) { flag[platform.len()..flag.len()] } else { "" }
+        if !is_version(version) && !is_version("$version.0") { fail Refused { reason: "Unexpected Darwin compiler target $flag" } }
+        changed.push("$platform${macos_minimum(target)}")
+    }
+    if selected != 1 { fail Refused { reason: "Expected one Darwin compiler target" } }
+    changed
+}
+
+priv fn plain_name(name: str, extension: str) -> bool {
+    if !name.ends_with(extension) || name.len() == extension.len() { return false }
+    for i in 0..name.len() - extension.len() {
+        let c = name.byte(i)
+        if c != '_' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn manifest_flags(line: str) -> Vec<str> fails { Refused } {
+    // The compiler quotes a flag only when it contains spaces. None should.
+    if line.contains("'") || line.contains("\"") || line.contains("\\") { fail Refused { reason: "Unexpected quoted compiler flag" } }
+    let flags: Vec<str> = []
+    for flag in line.split(" ") { if !flag.is_empty() { flags.push(flag.clone()) } }
+    flags
+}
+
+// Module paths are relative to the directory that holds the manifest.
+priv fn modules(manifest: str, entry: str, target: str) -> Vec<Module> fails { Refused } {
+    let lines = manifest.lines()
+    if lines.len() < 3 || lines[0] != "schema: b2.seed.ir.v1" || lines[1] != "entry: $entry" || lines[2] != "target: $target" {
+        fail Refused { reason: "Unexpected Blood build manifest" }
+    }
+    let found: Vec<Module> = []
+    let ir_flags: Vec<str> = []
+    let c_flags: Vec<str> = []
+    for line in lines {
+        if line.starts_with("cflags: ") { ir_flags = manifest_flags(line[8..line.len()].clone())?; continue }
+        if line.starts_with("native-cflags: ") { c_flags = manifest_flags(line[15..line.len()].clone())?; continue }
+        let native = line.starts_with("native-src: ")
+        if !native && !(line.len() > 5 && digits(line[0..4]) && line.byte(4) == '-') { continue }
+        let record = line[(if native { 12 } else { 0 })..line.len()].clone()
+        let words = record.split(" ")
+        if words.len() != 3 { fail Refused { reason: "Unexpected module record" } }
+        let name = words[0].clone()
+        let parts = name.split("/")
+        let valid = if native {
+            parts.len() == 3 && parts[0] == "native" && parts[1].starts_with("p") && digits(parts[1][1..parts[1].len()]) && plain_name(parts[2], ".c")
+        } else {
+            plain_name(name[5..name.len()], ".ll")
+        }
+        if !valid { fail Refused { reason: "Unexpected module path" } }
+        let size = std.num.parse_u64(words[1]) ?? fail Refused { reason: "Unexpected module size" }
+        found.push(Module { path: name, size, options: if native { c_flags.clone() } else { ir_flags.clone() } })
+    }
+    found
+}
+
+// The benchmark reports whether its modules were optimized.
+priv fn optimized(items: Vec<Module>) -> bool fails { Refused } {
+    let plain: u64 = 0
+    let fast: u64 = 0
+    for item in items {
+        if !item.path.ends_with(".ll") { continue }
+        for flag in item.options {
+            match flag {
+                "-O0" => plain += 1,
+                "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" => fast += 1,
+                _ => { if flag.starts_with("-O") { fail Refused { reason: "Unexpected LLVM optimization flags" } } },
+            }
+        }
+    }
+    if (plain == 0) == (fast == 0) { fail Refused { reason: "Unexpected LLVM optimization flags" } }
+    fast > 0
+}
+
+priv fn check_sizes(ir: str, items: Vec<Module>) needs { std.sys.Fs } fails { Refused } {
+    for item in items {
+        let stat = try { std.sys.Fs.stat("$ir/${item.path}")? } catch { e => fail broken(item.path, e) }
+        if stat.len != item.size { fail Refused { reason: "Incomplete module ${item.path}" } }
+    }
+}
+
+priv fn append(mut to: Vec<str>, more: Vec<str>) { for item in more { to.push(item.clone()) } }
+
+priv fn link_entry(tools: Tools, entry: str, dest: str, work: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let ir = "$work/ir"
+    let items = modules(read_text("$ir/MANIFEST.txt")?, entry, tools.target)?
+    let release_level = optimized(items)?
+    check_sizes(ir, items)?
+    let adapters = "${tools.root}/apps/cli/blood/release"
+    let objects: Vec<str> = []
+    let compile: Vec<Vec<str>> = []
+    let rebind: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let c = item.path.ends_with(".c")
+        let object = "$work/$i.o"
+        let argv: Vec<str> = [tools.cc.clone()]
+        append(mut argv, if tools.macos { darwin_options(item.options, tools.target, tools.arch)? } else { item.options.clone() })
+        append(mut argv, tools.flags)
+        if c {
+            append(mut argv, ["-I", "${tools.prefix}/include", "-fPIC", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2",
+                              "-fvisibility=hidden", "-ffile-prefix-map=$ir=vaultly"])
+            if tools.target == MAC_X64 && item.path.ends_with("/process.c") { append(mut argv, ["-DVAULTLY_INTEL_SPAWN", "-I", "$adapters"]) }
+            if entry == "benchmark.main" { argv.push(if release_level { "-DVAULTLY_BENCH_OPT=1" } else { "-DVAULTLY_BENCH_OPT=0" }) }
+        }
+        append(mut argv, ["-c", "$ir/${item.path}", "-o", "$object"])
+        compile.push(move argv)
+        if tools.macos && !c {
+            let change: Vec<str> = ["llvm-objcopy"]
+            for pair in darwin_bindings(tools.target) {
+                let (from, to) = pair
+                change.push("--redefine-sym=_$from=_$to")
+            }
+            change.push(object.clone())
+            rebind.push(move change)
+        }
+        objects.push(object)
+    }
+    run_all(tools.env, work, compile, tools.jobs)?
+    if !rebind.is_empty() { run_all(tools.env, work, rebind, tools.jobs)? }
+
+    // The Platform and this tool use no third-party archives.
+    let plain = entry == "native.main" || entry == "release.main"
+    let libraries: Vec<str> = if plain { [] } else { ["crypto", "brotlidec", "brotlicommon", "yaml"] }
+    let system: Vec<str> = []
+    if tools.macos {
+        let shims: Vec<str> = ["darwin_wait"]
+        if tools.arch == "x86_64" { shims.push("darwin_spawn") }
+        for name in shims {
+            let argv: Vec<str> = [tools.cc.clone()]
+            append(mut argv, tools.flags)
+            append(mut argv, ["-O2", "-fPIC", "-fstack-protector-strong", "-fvisibility=hidden",
+                              "-Werror=unguarded-availability", "-c", "$adapters/$name.c", "-o", "$work/$name.o"])
+            run(tools.env, work, argv)?
+            objects.push("$work/$name.o")
+        }
+        system.push("-Wl,-dead_strip")
+        if !plain { append(mut system, ["-lcurl", "-lz", "-framework", "Security", "-framework", "CoreFoundation"]) }
+    } else {
+        if !plain { libraries = ["curl", "ssl", "crypto", "brotlidec", "brotlicommon", "yaml", "z"] }
+        append(mut system, ["-pthread", "-ldl", "-pie", "-Wl,-z,relro,-z,now,-z,noexecstack,--gc-sections"])
+    }
+    let argv: Vec<str> = [tools.cc.clone()]
+    append(mut argv, tools.flags)
+    append(mut argv, objects)
+    for name in libraries { argv.push("${tools.prefix}/lib/lib$name.a") }
+    append(mut argv, system)
+    append(mut argv, ["-lm", "-o", "$work/program"])
+    run(tools.env, work, argv)?
+    rename("$work/program", dest)?
+}
+
+priv fn compile_entry(tools: Tools, entry: str, dest: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    say("Compiling $entry for ${tools.target}")?
+    let folder = std.path.parent(dest) ?? "/"
+    make_dirs(folder)?
+    let work = scratch(folder, ".build-")?
+    defer discard(work)
+    run(with(tools.env, [("BLOOD_CPU", "generic"), ("BLOOD_CC", tools.cc.clone())]), tools.root,
+        ["blood", "build", "$entry", "--release", "--frozen", "--emit", "ir", "--target", "${tools.target}", "-o", "$work/ir"])?
+    link_entry(tools, entry, dest, work)?
+}

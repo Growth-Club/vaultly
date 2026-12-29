@@ -1,0 +1,252 @@
+// Check an entire release offline. Never run a program from a downloaded archive.
+namespace release
+
+priv fn word(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+// Read both Darwin load command encodings, including on the Linux verifier.
+priv fn check_macos_version(data: [u8], target: str) fails { Refused } {
+    if data.len < 32 { fail Refused { reason: "Truncated Mach-O header" } }
+    let count = word(data, 16)
+    let size = word(data, 20)
+    let at: u64 = 32
+    let end = at + size
+    if end > data.len || count > size / 8 { fail Refused { reason: "Truncated Mach-O commands" } }
+    let versions: Vec<u64> = []
+    for _ in 0..count {
+        if at + 8 > end { fail Refused { reason: "Missing Mach-O command" } }
+        let code = word(data, at)
+        let length = word(data, at + 4)
+        if length < 8 || length % 8 != 0 || at + length > end { fail Refused { reason: "Inconsistent Mach-O command length" } }
+        if code == 0x24 { // LC_VERSION_MIN_MACOSX
+            if length != 16 { fail Refused { reason: "Invalid macOS version command" } }
+            versions.push(word(data, at + 8))
+        } else if code == 0x32 { // LC_BUILD_VERSION
+            if length < 24 || word(data, at + 8) != 1 { fail Refused { reason: "Expected a macOS build command" } }
+            versions.push(word(data, at + 12))
+        }
+        at += length
+    }
+    let minimum = macos_minimum(target)
+    let parts = minimum.split(".")
+    let wanted = ((std.num.parse_u64(parts[0]) ?? 0) << 16) | ((std.num.parse_u64(parts[1]) ?? 0) << 8)
+    if at != end || versions.len() != 1 || versions[0] != wanted { fail Refused { reason: "Expected a macOS $minimum deployment target" } }
+}
+
+priv fn check_program(data: [u8], target: str, cli: bool) fails { Refused } {
+    check_target(target)?
+    if cli && !contains(data, "Usage: vaultly") { fail Refused { reason: "Missing embedded CLI help" } }
+    if contains(data, "VAULTLY_TEST_") { fail Refused { reason: "The executable contains a test hook" } }
+    if data.len < 32 { fail Refused { reason: "Truncated executable" } }
+    let arm = target.starts_with("aarch64-")
+    if is_mac(target) {
+        let cpu: u64 = if arm { 0x100000C } else { 0x1000007 }
+        if word(data, 0) != 0xFEEDFACF || word(data, 4) != cpu || word(data, 12) != 2 {
+            fail Refused { reason: "Expected a Mach-O executable of the selected architecture" }
+        }
+        check_macos_version(data, target)?
+    } else {
+        // Position independent ELF64, little endian. 62 is x86-64, 183 is ARM64.
+        let shape: u64 = if arm { 183 << 16 | 3 } else { 62 << 16 | 3 }
+        if word(data, 0) != 0x464C457F || data[4] != 2 || data[5] != 1 || word(data, 16) != shape {
+            fail Refused { reason: "Expected a position independent Linux executable of the selected architecture" }
+        }
+    }
+}
+
+priv fn occurrences(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+// Read the flat dependency records independently of the build machine's SDK.
+priv fn parse_lock(lock: str) -> Vec<Package> fails { Refused } {
+    let wrong = Refused { reason: "Unexpected Blood lock format" }
+    let found: Vec<Package> = []
+    let open = false
+    let fields = Map.new<str, str>()
+    let deps: Vec<str> = []
+    for raw in lock.lines() {
+        let line = raw.trim()
+        if line == "LockedDep {" {
+            if open { fail wrong }
+            open = true
+            fields = Map.new<str, str>()
+            deps = []
+            continue
+        }
+        if !open { continue }
+        if line == "}" {
+            open = false
+            let item = Package { name: (fields.get("name") ?? ""), version: (fields.get("version") ?? ""), workspace: false, url: (fields.get("url") ?? ""),
+                                 commit: (fields.get("commit") ?? ""), path: (fields.get("path") ?? ""), hash: (fields.get("hash") ?? ""), deps: move deps }
+            deps = []
+            let whole = item.hash.starts_with("blake3:") && is_hex(item.hash[7..item.hash.len()].clone(), 64) && is_hex(item.commit, 40)
+            if item.name.is_empty() || item.version.is_empty() || item.url.is_empty() || item.path.is_empty() || !whole || find_package(found, item.name).is_some() {
+                fail Refused { reason: "Invalid or duplicate Blood lock record" }
+            }
+            found.push(move item)
+            continue
+        }
+        let colon = line.find(": ") ?? fail wrong
+        let name = line[0..colon].clone()
+        let value = line[colon + 2..line.len()].clone()
+        if name == "caps" { continue }
+        if fields.contains(name) { fail Refused { reason: "Duplicate field in Blood lock" } }
+        if name == "deps" {
+            let .List { items } = std.json.Value.parse(value) ?? .Null else { fail wrong }
+            for i in 0..items.len() { deps.push(items.get(i).as_str() ?? fail wrong) }
+            fields.insert(name, "listed")
+        } else {
+            fields.insert(name, std.json.decode<str>(value) ?? fail wrong)
+        }
+    }
+    if open || found.is_empty() || found.len() != occurrences(lock, "LockedDep") { fail wrong }
+    found
+}
+
+priv fn parse_manifest(manifest: str) -> Package fails { Refused } {
+    let wrong = Refused { reason: "Invalid workspace record" }
+    // The package's own name comes before the names of its dependencies.
+    let start = (manifest.find("name: \"") ?? fail wrong) + 7
+    let end = manifest.find_from("\"", start) ?? fail wrong
+    let deps: Vec<str> = []
+    let parts = manifest.split("Dep {")
+    for i in 1..parts.len() {
+        let rest = parts[i].trim()
+        if !rest.starts_with("name: \"") { fail wrong }
+        deps.push(rest[7..rest.find_from("\"", 7) ?? fail wrong].clone())
+    }
+    let first = manifest.find("deps:") ?? manifest.len()
+    if start > first { fail wrong }
+    let version = quoted(manifest[0..first].clone(), "version: \"", "\"") ?? "0.1.0"
+    Package { name: manifest[start..end].clone(), version, workspace: true, deps: move deps }
+}
+
+priv fn locked_packages(root: str) -> Vec<Package> needs { std.sys.Fs } fails { Refused } {
+    let found = parse_lock(read_text("$root/package.lock")?)?
+    for folder in ["apps/cli/blood", "apps/cli/phone", "packages/wire"] {
+        let item = parse_manifest(read_text("$root/$folder/package.blood")?)?
+        if find_package(found, item.name).is_some() { fail Refused { reason: "Duplicate workspace record" } }
+        found.push(move item)
+    }
+    found
+}
+
+priv fn check_bill(from: Origin, path: str, binary: [u8]) needs { std.sys.Fs } fails { Refused } {
+    let expected = inventory(from, sha256(binary), locked_packages(from.root)?)?
+    if read_text(path)? != document(expected, true)? {
+        fail Refused { reason: "SBOM differs from the executable, target, version or locked dependency graph" }
+    }
+}
+
+// The notices of one checked archive.
+priv fn check_archive(from: Origin, folder: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let name = "vaultly-${from.target}-${from.tag}"
+    let packed = read("$folder/$name.tar.gz")?
+    if read_text("$folder/$name.sha256")? != "${sha256(packed)}  $name.tar.gz\n" { fail Refused { reason: "Wrong archive checksum" } }
+    let files = unarchive(name, packed)?
+    check_program(files.binary, from.target, true)?
+    check_bill(from, "$folder/$name.cdx.json", files.binary)?
+    let wanted: Vec<str> = ["Blood LICENSE", "Blood THIRD-PARTY-NOTICES.md", "Blood UNICODE-LICENSE.txt"]
+    wanted.push(end_trimmed(read_text("${from.root}/LICENSE")?).clone())
+    for item in sources(from.root, from.target)? { wanted.push("${item.name} ${item.version}") }
+    for item in ported() { wanted.push(end_trimmed(read_text("${from.root}/apps/cli/blood/${item.notice}")?).clone()) }
+    for text in wanted { if !files.notices.contains(text) { fail Refused { reason: "Incomplete archive notices" } } }
+    files.notices.clone()
+}
+
+// Read the tool contract from the source instead of from a built program.
+priv fn check_tools(root: str, path: str) needs { std.sys.Fs } fails { Refused } {
+    let source = read_text("$root/apps/cli/blood/src/contract.blood")?
+    let wrong = Refused { reason: "The capability catalog differs from the source contract" }
+    let definitions = source[0..source.find("priv fn definition_rows()") ?? fail wrong].clone()
+    let tools: Vec<std.json.Value> = []
+    let prints: Vec<(str, std.json.Value)> = []
+    let names: Vec<str> = []
+    for line in definitions.lines() {
+        if !line.starts_with("        r##\"") || !line.ends_with("\"##,") { continue }
+        let tool = std.json.Value.parse(line[12..line.len() - 4].clone()) ?? fail wrong
+        let name = text_at(tool, ["tool"])
+        if name.is_empty() || names.contains(name) { fail wrong }
+        prints.push((name.clone(), jstr(text_at(tool, ["fingerprint"]))))
+        names.push(name)
+        tools.push(tool)
+    }
+    if tools.is_empty() { fail wrong }
+    let fingerprint = "sha256:${sha256(sorted(jobject(prints)).encode())}"
+    let expected = sorted(jobject([("fingerprint", jstr(fingerprint)), ("tools", jlist(tools)), ("version", jstr(contract_version(source)?))]))
+    if read_text(path)? != document(expected, false)? { fail wrong }
+}
+
+priv fn check_contents(folder: str, expected: Vec<str>, folders: bool) needs { std.sys.Fs } fails { Refused } {
+    let wanted = expected.clone()
+    wanted.sort()
+    let found = names(folder)?
+    let whole = found.len() == wanted.len()
+    for i in 0..found.len() {
+        let path = "$folder/${found[i]}"
+        whole = whole && found[i] == wanted[i] && (if folders { is_dir(path) } else { is_file(path) })
+    }
+    if !whole { fail Refused { reason: "Unexpected or missing release files" } }
+}
+
+// The archive checksums, in the order of `targets`.
+priv fn check_set(root: str, folder: str, tag: str, grouped: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    if tag != "v${cli_version(root)?}" { fail Refused { reason: "Tag differs from the workspace version" } }
+    let catalog = "vaultly-tools-$tag.json"
+    let all: Vec<str> = []
+    let groups: Vec<str> = []
+    // Validate each upload before the signing job merges the directories.
+    for target in targets() { groups.push("checked-blood-$target") }
+    if grouped { check_contents(folder, groups, true)? }
+    for target in targets() {
+        let files: Vec<str> = []
+        for extension in ["tar.gz", "sha256", "cdx.json"] { files.push("vaultly-$target-$tag.$extension") }
+        if target == LINUX_X64 { files.push(catalog.clone()) }
+        if grouped { check_contents("$folder/checked-blood-$target", files, false)? }
+        append(mut all, files)
+    }
+    if !grouped { check_contents(folder, all, false)? }
+    check_tools(root, if grouped { "$folder/checked-blood-$LINUX_X64/$catalog" } else { "$folder/$catalog" })?
+    let checksums: Vec<str> = []
+    for target in targets() {
+        let place = if grouped { "$folder/checked-blood-$target" } else { "$folder" }
+        let _ = check_archive(Origin { root: "$root", target: "$target", tag: "$tag" }, place)?
+        checksums.push(read_text("$place/vaultly-$target-$tag.sha256")?[0..64].clone())
+    }
+    say("Verified ${all.len()} files for $tag on ${targets().len()} targets.")?
+    checksums
+}
+
+// Prepare the next tap change for review without updating the published formula.
+priv fn formula(tag: str, checksums: Vec<str>) -> str fails { Refused } {
+    let known = targets()
+    if checksums.len() != known.len() { fail Refused { reason: "Missing target digest" } }
+    let repo = "https://github.com/Growth-Club/vaultly"
+    let version = tag[1..tag.len()].clone()
+    let text = "class Vaultly < Formula\n  desc \"Agent-first encrypted credential manager with Cloudflare integration\"\n  homepage \"$repo\"\n  version \"$version\"\n  license \"MIT\"\n"
+    for system in ["macos", "linux"] {
+        text.push("\n  on_$system do\n")
+        for arch in ["arm", "intel"] {
+            let cpu = if arch == "arm" { "aarch64" } else { "x86_64" }
+            let target = if system == "macos" { "$cpu-apple-darwin" } else { "$cpu-unknown-linux-gnu" }
+            let digest = ""
+            for i in 0..known.len() { if known[i] == target { digest = checksums[i].clone() } }
+            if !is_hex(digest, 64) { fail Refused { reason: "Missing target digest" } }
+            if arch == "intel" { text.push("\n") }
+            text.push("    on_$arch do\n      url \"$repo/releases/download/$tag/vaultly-$target-$tag.tar.gz\"\n      sha256 \"$digest\"\n    end\n")
+        }
+        text.push("  end\n")
+    }
+    text.push(r##"
+  def install
+    bin.install "vaultly"
+    doc.install "THIRD-PARTY-NOTICES.txt"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/vaultly version").strip
+  end
+end
+"##)
+    text
+}

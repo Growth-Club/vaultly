@@ -1,0 +1,46 @@
+namespace release
+
+priv fn jstr(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn jnum(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+priv fn jobject(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let obj = std.json.object()
+    for pair in fields {
+        let (name, value) = pair
+        obj.push(name, value)
+    }
+    obj.finish()
+}
+
+priv fn jlist(values: Vec<std.json.Value>) -> std.json.Value { .List { items: values.items.clone() } }
+
+// The published files use two spaces and end with a newline.
+priv fn document(value: std.json.Value, ascii: bool) -> str fails { Refused } {
+    let options = std.json.PrettyOptions { escape_non_ascii: ascii }
+    let text = std.json.format_pretty_with(value.encode(), options) ?? fail Refused { reason: "Cannot format JSON" }
+    "${text.trim()}\n"
+}
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Refused } {
+    std.json.Value.parse_bytes(read(path)?) ?? fail Refused { reason: "$path: expected JSON" }
+}
+
+// Sort the keys of every object, however deep.
+priv fn sorted(value: std.json.Value) -> std.json.Value {
+    match value {
+        .List { items } => {
+            let list: Vec<std.json.Value> = []
+            for i in 0..items.len() { list.push(sorted(items.get(i))) }
+            jlist(list)
+        },
+        .Object { keys, .. } => {
+            let order: Vec<str> = []
+            for i in 0..keys.len() { order.push(keys.get(i).clone()) }
+            order.sort()
+            let fields: Vec<(str, std.json.Value)> = []
+            for name in order { fields.push((name.clone(), sorted(value.get(name) ?? .Null))) }
+            jobject(fields)
+        },
+        _ => value.clone(),
+    }
+}
