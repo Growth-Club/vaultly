@@ -167,9 +167,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
         with:
           toolchain: stable
+      # The reference build downloads the same locked crates on every run.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ github.workspace }}/.cargo-cache
+          key: rust-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            rust-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Point Cargo at the cached registry
+        run: echo "CARGO_HOME=$GITHUB_WORKSPACE/.cargo-cache" >> "$GITHUB_ENV"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/web/scripts/browser/package-lock.json
+            packages/db/package-lock.json
+            apps/platform/package-lock.json
       - name: Prepare isolated fixtures
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
