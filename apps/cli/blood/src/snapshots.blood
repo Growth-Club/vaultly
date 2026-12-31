@@ -1,0 +1,140 @@
+namespace vaultly
+
+// The store lock protects the entire operation. Publish the state file last.
+// Until then a snapshot is incomplete and no live file can have changed.
+priv struct RestorePoint {
+    dir: str
+    rekey: bool
+    manifest: RestoreManifest
+}
+
+priv fn snapshot_dirs(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = []
+    for e in std.sys.Fs.list(root)? {
+        if e.kind == .Dir && (e.name.starts_with(REKEY_PREFIX) || e.name.starts_with(RESTORE_PREFIX)) {
+            dirs.push(e.name.clone())
+        }
+    }
+    dirs.sort()
+    dirs
+}
+
+priv fn snapshot_remove(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail file_error(dir) }
+    std.sys.Fs.remove_tree(dir)?
+    sync_parent(dir)?
+}
+
+priv fn finish_point(point: RestorePoint, success: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let state = if success { "committed\n" } else { "rolled_back\n" }
+    publish(fs_join(point.dir, "state"), state, false)?
+    snapshot_remove(point.dir) ?? ()
+}
+
+priv fn save_aux(root: str, dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = fs_join(root, name)
+    if std.sys.Fs.exists(file)? {
+        publish(fs_join(dir, name), read_text(file)?, true)?
+    } else {
+        publish(fs_join(dir, "$name.absent"), "", true)?
+    }
+}
+
+priv fn file_plan(root: str, rekey: bool, targets: Vec<str>, removed: Vec<str>) -> RestoreManifest
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = RestoreManifest { targets: targets.clone() }
+    for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+        for name in file_names(root, kind)? {
+            if rekey || kind == .Vault || has_name(removed, name) { plan.saved.push(FileRef { kind, name: name.clone() }) }
+        }
+    }
+    plan
+}
+
+priv fn save_point(root: str, cfg: StoreConfig, rekey: bool, targets: Vec<str>, removed: Vec<str>)
+    -> RestorePoint needs { VaultFiles, std.sys.Random, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let manifest = file_plan(root, rekey, targets, removed)?
+    let prefix = if rekey { REKEY_PREFIX } else { RESTORE_PREFIX }
+    let suffix = hex(std.sys.Random.bytes(16) catch { _ => fail recovery_issue("Cannot allocate a unique snapshot.") })
+    let dir = fs_join(root, "$prefix$suffix")
+    std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?
+    errdefer snapshot_remove(dir) ?? ()
+    prepare_store(dir)?
+    publish(config_path(dir), read_text(config_path(root))?, true)?
+    for file in manifest.saved {
+        let src = kind_path(root, file.kind, file.name)?
+        publish(kind_path(dir, file.kind, file.name)?, read_text(src)?, true)?
+    }
+    if !rekey { publish(fs_join(dir, "manifest.txt"), render_manifest(manifest), true)? }
+    save_aux(root, dir, POLICY_SEAL_FILE)?
+    if rekey { save_aux(root, dir, PIN_FILE)? }
+    publish(fs_join(dir, "generation"), generation_id(cfg), true)?
+    publish(fs_join(dir, "state"), "in_progress\n", true)?
+    sync_parent(dir)?
+    RestorePoint { dir, rekey, manifest }
+}
+
+priv struct FileUpdate {
+    path: str
+    contents: Option<str> = .None
+}
+
+priv fn install_updates(updates: Vec<FileUpdate>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for change in updates {
+        if change.contents is .Some(text) { publish(change.path, text, false)? }
+        else if std.sys.Fs.exists(change.path)? {
+            if std.sys.Fs.lstat(change.path)?.kind != .File { fail file_error(change.path) }
+            remove_durable(change.path)?
+        }
+    }
+}
+
+priv fn snapshot_copies(root: str, point: RestorePoint) -> Vec<FileUpdate>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let changes: Vec<FileUpdate> = []
+    let saved = std.Set.new<str>()
+    for item in point.manifest.saved {
+        let src = kind_path(point.dir, item.kind, item.name)?
+        if std.sys.Fs.lstat(kind_dir(point.dir, item.kind))?.kind != .Dir { fail file_error(src) }
+        let path = kind_path(root, item.kind, item.name)?
+        if !saved.insert(path.clone()) { fail recovery_issue("Duplicate file in restore snapshot.") }
+        changes.push(FileUpdate { path, contents: .Some(read_text(src)?) })
+    }
+    if point.rekey {
+        for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+            if std.sys.Fs.lstat(kind_dir(point.dir, kind))?.kind != .Dir { fail recovery_issue("Missing rekey directory.") }
+            for name in file_names(root, kind)? {
+                let path = kind_path(root, kind, name)?
+                if !saved.contains(path) { changes.push(FileUpdate { path }) }
+            }
+        }
+        for name in [POLICY_SEAL_FILE, PIN_FILE] {
+            let path = fs_join(root, name)
+            let src = fs_join(point.dir, name)
+            if std.sys.Fs.exists(src)? { changes.push(FileUpdate { path, contents: .Some(read_text(src)?) }) }
+            else if std.sys.Fs.exists("$src.absent")? { changes.push(FileUpdate { path }) }
+        }
+    } else {
+        for name in point.manifest.targets {
+            let path = kind_path(root, .Vault, name)?
+            if !saved.contains(path) { changes.push(FileUpdate { path }) }
+        }
+    }
+    if point.rekey || std.sys.Fs.exists(config_path(point.dir))? {
+        let raw = read_text(config_path(point.dir))?
+        let cfg = std.json.decode<StoreConfig>(raw) catch { _ => fail recovery_issue("Snapshot configuration corrupt.") }
+        if !point.rekey && generation_id(cfg) != generation_id(load_config(root)?) {
+            fail recovery_issue("Snapshot configuration belongs to another generation.")
+        }
+        changes.push(FileUpdate { path: config_path(root), contents: .Some(raw) })
+    }
+    changes
+}
+
+priv fn roll_back(root: str, point: RestorePoint) needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    // Read and validate the entire plan before the first live write.
+    let copies = snapshot_copies(root, point)?
+    prepare_store(root)?
+    install_updates(copies)?
+    finish_point(point, false)?
+}

@@ -1,0 +1,146 @@
+namespace vaultly
+
+priv fn dns_lower(text: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    while lower.ends_with(".") { lower = lower[..lower.len() - 1].clone() }
+    lower
+}
+
+priv fn dns_name(name: str, apex_name: str) -> str fails { Fault } {
+    let apex = dns_lower(apex_name)
+    let lower = std.text.ascii_lower_str(name.trim())
+    let absolute = lower.ends_with(".")
+    let bare = if absolute { lower[..lower.len() - 1].clone() } else { lower }
+    if bare.is_empty() || bare.starts_with(".") || bare.contains("..") { fail bad_request("invalid DNS record name") }
+    if bare == "@" { return apex }
+    if bare == apex || bare.ends_with(".$apex") { return bare }
+    if absolute { fail bad_request("DNS record name '$name' is outside zone '$apex'") }
+    "$bare.$apex"
+}
+
+priv fn dns_unquote(text: [u8]) -> [u8] from {text} {
+    let start: u64 = 0
+    let end = text.len
+    while start < end && text[start] == 34 { start += 1 }
+    while start < end && text[end - 1] == 34 { end -= 1 }
+    text[start..end]
+}
+
+priv fn dns_record_id(data: std.json.Value, kind: str, fqdn: str, content: [u8]) -> Option<str> fails { Fault } {
+    let ids: Vec<str> = []
+    let count: u64 = 0
+    let selected: Option<str> = .None
+    for row in response_items(data) {
+        if field(row, "type") != kind || dns_lower(field(row, "name")) != fqdn { continue }
+        count += 1
+        let id = get_text(row, "id")
+        if id is .Some(value) { ids.push(value.clone()) }
+        if get_text(row, "content") is .Some(value) {
+            if std.bytes.eq(dns_unquote(value), dns_unquote(content)) { return id }
+        }
+        selected = id
+    }
+    if count > 1 {
+        fail bad_request("$count $kind records are named '$fqdn' and none has this content, so it is not clear which one to replace; nothing was changed. Delete the one that is out of date first. Record ids: ${std.text.join(ids, ", ")}")
+    }
+    selected
+}
+
+priv fn validate_dns(kind: str, name: str, content: [u8], ttl: Option<u64>) fails { Fault } {
+    if !has_name(["A", "AAAA", "CAA", "CNAME", "MX", "NS", "PTR", "SRV", "TXT", "TLSA", "SSHFP", "HTTPS",
+                  "SVCB", "NAPTR", "DS", "DNSKEY"], kind) {
+        fail bad_request("unsupported DNS record type '$kind'")
+    }
+    if name.trim().is_empty() || name.len() > 253 || !key_name_ok(name) { fail bad_request("invalid DNS record name") }
+    if !ascii_name(name, 253, ".-_*@") { fail bad_request("DNS record name contains unsupported characters") }
+    let bad = bad_request("invalid DNS record content")
+    let text = false
+    if content.len > 4096 { fail bad }
+    for b in content {
+        if b == 10 || b == 13 { fail bad }
+        if b > 32 { text = true }
+    }
+    if !text { fail bad }
+    if ttl is .Some(t) {
+        if t != 1 && (t < 30 || t > 86400) { fail bad_request("DNS TTL must be 1 (automatic) or between 30 and 86400") }
+    }
+}
+
+priv fn dns_update(mut e: Engine, cmd: Cli, content: [u8], now: Now) -> ApiResult
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let vault = cf_vault(arg(cmd, "account"))
+    gate(mut e, "cf_write", vault, now.time, now.tick)?
+    let zone = resource_id(arg(cmd, "zone"), "zone id")?
+    let route = "/zones/$zone/dns_records"
+    let changed = false
+    if cmd.path == "cf dns delete" {
+        let id = resource_id(arg(cmd, "record_id"), "record id")?
+        return cf_send(mut e, vault, .Delete, "$route/$id", "", mut changed)?
+    }
+    let name = arg(cmd, "name")
+    let kind = std.text.ascii_upper_str(arg(cmd, "record_type").trim())
+    let ttl = opt_num(cmd, "ttl")
+    validate_dns(kind, name, content, ttl)?
+    let zone_info = cf_read(mut e, vault, "/zones/$zone")?
+    if !success_status(zone_info.status) { return zone_info }
+    let .Some(apex) = get_text(zone_info.data.get("result") ?? .Null, "name") else { fail cf_error("zone lookup returned no zone name") }
+    let fqdn = dns_name(name, apex)?
+    let listed = cf_read(mut e, vault, "$route?type=$kind&name=${url_encode(fqdn)}&per_page=50")?
+    if !success_status(listed.status) { return listed }
+    let existing = dns_record_id(listed.data.get("result") ?? .Null, kind, fqdn, content)?
+    let body = std.bytes.Bytes.with_capacity((content.len + fqdn.len()) * 6 + 256)
+    defer std.bytes.Bytes.zeroize(mut body)
+    body.push_str("{\"content\":")
+    std.json.push_str_bytes(mut body, content)
+    if existing.is_none() {
+        body.push_str(",\"name\":")
+        std.json.push_str(mut body, fqdn)
+        body.push_str(",\"type\":")
+        std.json.push_str(mut body, kind)
+    }
+    if ttl is .Some(seconds) { body.push_str(",\"ttl\":$seconds") }
+    if has(cmd, "proxied") { body.push_str(",\"proxied\":true") }
+    if has(cmd, "no_proxied") { body.push_str(",\"proxied\":false") }
+    body.push_str("}")
+    if existing is .Some(id) {
+        let record = resource_id(id, "record id")?
+        return cf_send(mut e, vault, .Patch, "$route/$record", body.view_of(), mut changed, [], content)?
+    }
+    cf_send(mut e, vault, .Post, route, body.view_of(), mut changed, [], content)?
+}
+
+priv fn cli_dns_write(mut e: Engine, cmd: Cli, words: Vec<str>) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let deleting = cmd.path == "cf dns delete"
+    let id = arg(cmd, "record_id")
+    if deleting && !has(cmd, "yes") && !owner_confirm(mut e, "Delete DNS record '$id' from zone '${arg(cmd, "zone")}'?")? {
+        return print_out("Cancelled.")
+    }
+    let response = dns_update(mut e, cmd, cli_input(cmd, words, "content"), clock_now()) catch {
+        Fault { message, .. } => return print_error("Failed: $message"),
+        std.sys.IoError { .. } => return print_error("Failed: ${io_fault().message}"),
+    }
+    if has(cmd, "json") {
+        let output = print_doc(response.data)
+        if !success_status(response.status) { output.code = 1 }
+        return output
+    }
+    if !success_status(response.status) { return print_error("Cloudflare error (HTTP ${response.status})") }
+    if deleting { return print_out("✓ Deleted DNS record $id") }
+    let record = shown(response.data.get("result") ?? .Null, "id")
+    print_out("✓ DNS record ${arg(cmd, "record_type")} ${arg(cmd, "name")} (id $record)")
+}
+
+test "DNS updates resolve the apex, reject unrelated zones and never guess among multiple matches" {
+    assert dns_name("@", "Example.Org.")? == "example.org"
+    assert dns_name("Test", "EXAMPLE.ORG")? == "test.example.org"
+    assert dns_name("_srv.Test.Example.Org.", "example.org")? == "_srv.test.example.org"
+    assert (try dns_name("elsewhere.invalid.", "example.org")).is_err()
+    assert (try validate_dns("A", "name", "192.0.2.1", .Some(29))).is_err()
+    assert (try validate_dns("A", "name", "192.0.2.1", .Some(86400))).is_ok()
+    let rows = json_value("[{\"type\":\"TXT\",\"name\":\"example.org\",\"id\":\"one\",\"content\":\"test1\"},{\"type\":\"TXT\",\"name\":\"example.org.\",\"id\":\"two\",\"content\":\"test2\"}]")
+    assert dns_record_id(rows, "TXT", "example.org", "\"test2\"")? == .Some("two")
+    assert (try dns_record_id(rows, "TXT", "example.org", "different")).is_err()
+}

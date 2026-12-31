@@ -1,0 +1,97 @@
+namespace vaultly
+
+// Verify that current and recovery files can still be read and resealed
+// before requesting a remote reset. Preserve labels and creation dates.
+priv fn check_rotation(mut e: Engine, m: Material, now: Now)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let s = require_store(mut e)?
+    let key = session_key(e.session)
+    let .Some(file) = load_file(s, .Vault, m.vault)? else { fail missing_vault(m.vault) }
+    let history = read_entries(s, .History, m.vault, key)?
+    defer std.crypto.Secret.wipe(move history)
+    if !versions(m.vault, history.expose_bytes(), .History)?.is_empty() {
+        save_side(mut s, key, .History, m.vault, history.expose_bytes(), now.time)?
+    }
+    save_entries(mut s, .Vault, m.vault, key, m.data.expose_bytes(), file.label, now.time)?
+}
+
+priv fn has_history(s: Store, key: [u8], vault: str, name: str, old: [u8]) -> bool
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let data = read_entries(s, .History, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let groups = versions(vault, src, .History)?
+    let .Some(i) = group_index(groups, name) else { return false }
+    let items = groups[i].items
+    if items.is_empty() { return false }
+    let range = items[items.len() - 1].range
+    let earlier = src[range.start..range.end]
+    let a = entry_dates(vault, earlier)?
+    let b = entry_dates(vault, old)?
+    if a.updated != b.updated || a.created != b.created || a.expires != b.expires { return false }
+    let value = entry_bytes(vault, earlier)?
+    defer std.crypto.Secret.wipe(move value)
+    let expected = entry_bytes(vault, old)?
+    defer std.crypto.Secret.wipe(move expected)
+    std.crypto.ct_eq(value.expose_bytes(), expected.expose_bytes())
+}
+
+// Publish every replacement in the same authenticated vault generation.
+// Record each original at most once if a transient disk error causes retries.
+priv fn store_rotated(mut e: Engine, m: Material, places: Vec<Place>, password: [u8], now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let s = require_store(mut e)?
+    let key = session_key(e.session)
+    let vault = m.vault
+    let .Some(file) = load_file(s, .Vault, vault)? else { fail missing_vault(vault) }
+    let plain = open_file(s, .Vault, vault, key, file)?
+    defer std.crypto.Secret.wipe(move plain)
+    let src = plain.expose_bytes()
+    let index = entry_ranges(vault, src)?
+    let entries = std.crypto.Secret.new(src.to_vec())
+    defer std.crypto.Secret.wipe(move entries)
+    for p in places {
+        let name = p.key
+        let .Some(r) = locate(index, name) else { fail missing_item(vault, name) }
+        let raw = src[r.start..r.end]
+        let old = entry_dates(vault, raw)?
+        let previous = credential(m, name)?
+        defer std.crypto.Secret.wipe(move previous)
+        let new = inject_password(p, previous.expose_bytes(), password)
+        defer std.crypto.Secret.wipe(move new)
+        let expiry = carried_expiry("$vault/$name", old, now.time) catch { Fault { .. } => .None }
+        let updated = Dates { created: old.created.clone(), updated: iso(now.time), expires: expiry }
+        let entry = make_entry(new.expose_bytes(), updated)?
+        defer std.crypto.Secret.wipe(move entry)
+        let next = amendment(vault, entries.expose_bytes(), name, entry.expose_bytes())?
+        std.crypto.Secret.wipe(std.mem.replace(mut entries, move next))
+        if !has_history(s, key, vault, name, raw)? {
+            remember(mut s, key, vault, name, raw, old, false, now.time)?
+        }
+    }
+    save_entries(mut s, .Vault, vault, key, entries.expose_bytes(), file.label, now.time)?
+    for p in places {
+        let wrote: Option<()> = try audit_simple(e.root, "ROTATE", "$vault/${p.key}", now.time)
+        if wrote.is_none() { e.warnings.push(AUDIT_WARNING.clone()) }
+    }
+}
+
+priv fn save_rotation(mut e: Engine, m: Material, places: Vec<Place>, password: [u8])
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { Fault } {
+    for delay in [200i64, 400, 800, 0] {
+        store_rotated(mut e, m, places, password, clock_now()) catch {
+            Fault { code, message } => {
+                if delay == 0 { fail Fault { code, message } }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                continue
+            },
+            std.sys.IoError { .. } => {
+                if delay == 0 { fail io_fault() }
+                std.sys.Clock.sleep(std.time.millis(delay))
+                continue
+            },
+        }
+        return
+    }
+    fail io_fault()
+}

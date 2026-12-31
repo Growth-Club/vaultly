@@ -1,0 +1,53 @@
+namespace vaultly
+
+priv fn bench_resource(relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let dir = std.path.resolve(".")?
+    loop {
+        let script = fs_join(dir, relative)
+        if std.sys.Fs.exists(fs_join(dir, "workspace.blood"))? && std.sys.Fs.exists(script)? { return script }
+        let parent = fs_parent(dir) catch { std.NotFound {} => break }
+        if parent == dir { break }
+        dir = parent.clone()
+    }
+    fail fault("bench", "Run the benchmark inside the Vaultly workspace.")
+}
+
+priv fn bench_numeric(data: std.json.Value, key: str) -> f64 { (data.get(key) ?? .Null).as_f64() ?? 0.0 }
+
+priv fn bench_platform(setup: BenchSetup) -> Scenario
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Fault } {
+    let s = Scenario {
+        id: "B10", title: "Self-hosted Platform",
+        fixture: "The Platform contract runs on fresh local instances and checks health, sign-in, roles, event pages, concurrent writes, bad input, allowed response fields, security headers and a restart."
+    }
+    if setup.platforms.is_empty() { bench_note(mut s, "No `--platform` was given, so nothing ran.") }
+    for platform in setup.platforms {
+        let kind = platform.clone()
+        let value = ""
+        if (try std.text.split_once(platform, "=")) is .Ok(pair) {
+            kind = pair.before.clone()
+            value = pair.after.clone()
+        }
+        if !has_name(["binary", "image", "worker"], kind) { fail usage_error("Expected binary, image or worker.") }
+        let cmd = std.sys.command("node")
+        cmd.args = [bench_resource("apps/platform/scripts/contract-test.mjs")?, kind.clone(), "--json"]
+        if !value.is_empty() { cmd.args.push(value.clone()) }
+        cmd.timeout_ns = NS_MINUTE * 5
+        let out = std.sys.Process.run_status(cmd)?
+        let result = json_value(out.stdout)
+        let count = bench_numeric(result, "checks")
+        let ok = out.status is .Code { code: 0 } && count > 0.0 && field(result, "implementation") == kind
+        expect(mut s, "The contract for `$kind`", "holds", if ok { "holds" } else { "failed" })
+        measure(mut s, "$kind: checks", count)
+        measure(mut s, "$kind: start until ready", bench_numeric(result, "startMs"), "ms")
+        let requests = result.get("requests") ?? .Null
+        let routes = keys_of(requests)
+        routes.sort()
+        for name in routes {
+            let median = bench_numeric(requests.get(name) ?? .Null, "medianMs")
+            measure(mut s, "$kind: `$name`, median", median, "ms")
+        }
+        if kind == "worker" { bench_note(mut s, "The Worker used a local D1 database.") }
+    }
+    s
+}

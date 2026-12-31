@@ -1,0 +1,194 @@
+// Build, check and release Vaultly. The workflows and docs/engineering/15-blood-port.md
+// show how the commands fit together.
+namespace release
+
+@derive(cli.Command)
+priv struct ParityArgs {
+    @cli.Command(positional: true, help: "GitHub repository as OWNER/NAME")
+    repository: str
+    @cli.Command(positional: true, help: "Exact commit")
+    commit: str
+}
+
+@derive(cli.Command)
+priv struct CandidateArgs {
+    @cli.Command(positional: true, help: "Target triple")
+    target: str
+    @cli.Command(help: "Directory of the pinned Blood SDK")
+    sdk: str
+    @cli.Command(help: "Unused private build directory")
+    workspace: str
+    @cli.Command(help: "Checksummed public sources and sysroot packages", default: "")
+    cache: str
+    @cli.Command(help: "Clang compiler", default: "clang")
+    cc: str
+    @cli.Command(help: "Build just the source installer payload")
+    cli_only: bool
+    @cli.Command(short: "j", help: "Build jobs, by default one per processor up to 8", default: "0")
+    jobs: u64
+}
+
+@derive(cli.Command)
+priv struct WindowsArgs {
+    @cli.Command(help: "Directory of the pinned Blood SDK")
+    sdk: str
+    @cli.Command(help: "Unused private build directory")
+    workspace: str
+    @cli.Command(help: "Checksummed public sources", default: "")
+    cache: str
+    @cli.Command(help: "Clang compiler", default: "clang")
+    cc: str
+    @cli.Command(short: "j", help: "Build jobs, by default one per processor up to 8", default: "0")
+    jobs: u64
+}
+
+@derive(cli.Command)
+priv struct VerifyArgs {
+    @cli.Command(help: "Candidate with metadata and private probes")
+    source: str
+    @cli.Command(help: "Directory containing the Rust CLI and MCP")
+    reference: str
+    @cli.Command(help: "Separate Rust build with test-hooks")
+    providers: str
+    @cli.Command(help: "New output directory for passing archives")
+    dist: str
+    @cli.Command(help: "Include sandboxed Chrome with a virtual passkey")
+    phone: bool
+}
+
+@derive(cli.Command)
+priv struct AssetsArgs {
+    @cli.Command(positional: true, help: "Directory with the four targets' files")
+    folder: str
+    @cli.Command(help: "Release tag, by default the workspace version", default: "")
+    tag: str
+    @cli.Command(help: "Check separate per-target artifact directories")
+    grouped: bool
+    @cli.Command(help: "Write the proposed Homebrew formula to a new file", default: "")
+    formula: str
+}
+
+@derive(cli.Command)
+priv struct RejectArgs {
+    @cli.Command(positional: true, help: "The x86_64 Linux output of verify alone")
+    folder: str
+    @cli.Command(positional: true, help: "The corresponding unarchived build")
+    candidate: str
+}
+
+@derive(cli.Command)
+priv struct ArchiveArgs {
+    @cli.Command(positional: true, help: "Directory with the program and its notices")
+    folder: str
+}
+
+@derive(cli.Command)
+priv struct ImageArgs {
+    @cli.Command(positional: true, help: "Platform executable")
+    program: str
+    @cli.Command(help: "Directory of the pinned Blood SDK")
+    sdk: str
+    @cli.Command(help: "New directory for the two image inputs", default: "")
+    context: str
+    @cli.Command(help: "New standalone Docker Compose project", default: "")
+    compose: str
+    @cli.Command(help: "Build and verify with local Docker")
+    r#test: bool
+    @cli.Command(help: "Run B10 on the same local image")
+    benchmark: bool
+}
+
+@derive(cli.Command, Copy)
+priv struct WorkerArgs {
+    @cli.Command(help: "Required: release the verified Blood entry")
+    blood: bool
+}
+
+@derive(cli.Command)
+priv struct LaunchArgs {
+    @cli.Command(help: "Existing local Vaultly vault for write-only secret sync", default: "")
+    vault: str
+    @cli.Command(help: "GitHub repository as OWNER/NAME, by default this checkout's", default: "")
+    repo: str
+}
+
+priv const HELP: str = "usage: vaultly-release COMMAND [--help]
+
+  parity         Check that Blood parity passed on main for one commit
+  candidate      Build a private release candidate and its test programs
+  windows        Cross-build the experimental Windows executable
+  verify         Test a candidate through the real archive and installer
+  assets         Check a complete release offline
+  reject-assets  Show that the offline checks refuse altered files
+  archive        Pack a program and its notices reproducibly
+  image          Prepare or test the portable Platform image
+  worker         Deploy the tested Worker and check it
+  launch         Set missing deployment secrets and start both deployments
+"
+
+priv fn job_count(jobs: u64) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if jobs == 0 { processors() } else { jobs }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = std.os.args()
+        if words.is_empty() || words[0] == "--help" || words[0] == "-h" {
+            std.sys.Stdio.eprintln(HELP)
+            return if words.is_empty() { 2 } else { 0 }
+        }
+        let rest = words.slice(1, words.len())
+        try {
+            match words[0] {
+                "parity" => {
+                    let a = cli.parse<ParityArgs>(rest)?
+                    say(if parity(a.repository, a.commit)? { "true" } else { "false" })?
+                },
+                "candidate" => {
+                    let a = cli.parse<CandidateArgs>(rest)?
+                    candidate(a)?
+                },
+                "windows" => {
+                    let a = cli.parse<WindowsArgs>(rest)?
+                    windows(a)?
+                },
+                "verify" => {
+                    let a = cli.parse<VerifyArgs>(rest)?
+                    verify(a)?
+                },
+                "assets" => {
+                    let a = cli.parse<AssetsArgs>(rest)?
+                    let root = checkout()?
+                    let tag = if a.tag.is_empty() { "v${cli_version(root)?}" } else { a.tag.clone() }
+                    let checksums = check_set(root, resolve(a.folder)?, tag, a.grouped)?
+                    if !a.formula.is_empty() { write_new(a.formula, formula(tag, checksums)?, 0o644)? }
+                },
+                "reject-assets" => {
+                    let a = cli.parse<RejectArgs>(rest)?
+                    reject_assets(resolve(a.folder)?, resolve(a.candidate)?)?
+                },
+                "archive" => archive(cli.parse<ArchiveArgs>(rest)?.folder)?,
+                "image" => {
+                    let a = cli.parse<ImageArgs>(rest)?
+                    image(a)?
+                },
+                "worker" => {
+                    if !cli.parse<WorkerArgs>(rest)?.blood { fail Refused { reason: "Usage: npm run release:worker -- --blood" } }
+                    release_worker()?
+                },
+                "launch" => {
+                    let a = cli.parse<LaunchArgs>(rest)?
+                    if !launch(a.repo, a.vault)? { return 1 }
+                },
+                _ => {
+                    std.sys.Stdio.eprintln(HELP)
+                    return 2
+                },
+            }
+            0
+        } catch {
+            Refused { reason } => { std.sys.Stdio.eprintln(reason); 1 },
+            u => cli.report(u),
+        }
+    }
+}

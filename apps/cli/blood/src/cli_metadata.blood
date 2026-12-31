@@ -1,0 +1,118 @@
+namespace vaultly
+
+priv fn cli_history(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = arg(cmd, "vault_name")
+    let name = arg(cmd, "secret_key")
+    let versions = read_history(mut e, vault, name, now)?
+    if has(cmd, "json") { return print_doc(json_value(std.json.encode(versions))) }
+    if versions.is_empty() { return print_out("${yellow("⚠", cmd.color)} No version history for $vault/$name.") }
+    let out = "${versions.len()} versions for $vault/$name:\n"
+    for i in 0..versions.len() {
+        let m = versions[i]
+        out.push("  [$i] created=${m.createdAt} updated=${m.updatedAt} expired=${m.expired}\n")
+    }
+    Output { out }
+}
+
+priv fn cli_diff(mut e: Engine, cmd: Cli, a: str, b: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let left = read_keys(mut e, a, .None, false, now)?
+    let right = read_keys(mut e, b, .None, false, now)?
+    let a_only: Vec<str> = []
+    let b_only: Vec<str> = []
+    let a_expired: Vec<str> = []
+    let b_expired: Vec<str> = []
+    let common: u64 = 0
+    let flags = std.Map.new<str, bool>()
+    for m in right { flags.insert(m.key.clone(), m.expired) }
+    let seen = std.Set.new<str>()
+    for m in left {
+        let _ = seen.insert(m.key.clone())
+        if (try flags.get(m.key)) is .Ok(expired) {
+            common += 1
+            if expired { b_expired.push(m.key.clone()) }
+            if m.expired { a_expired.push(m.key.clone()) }
+        } else { a_only.push(m.key.clone()) }
+    }
+    for m in right { if !seen.contains(m.key) { b_only.push(m.key.clone()) } }
+    if has(cmd, "json") {
+        return print_doc(jobject([("vaultA", jstr(a)), ("vaultB", jstr(b)), ("countA", jnum(left.len())),
+                                  ("countB", jnum(right.len())), ("onlyInA", strings(a_only)), ("onlyInB", strings(b_only)),
+                                  ("common", jnum(common)), ("expiredInA", strings(a_expired)), ("expiredInB", strings(b_expired))]))
+    }
+    let c = cmd.color
+    let out = "${bold(a, c)} vs ${bold(b, c)}  (${left.len()} keys vs ${right.len()} keys)\n"
+    let matched = true
+    let warn = yellow("⚠", c)
+    let sections = [("${yellow("Only in $a", c)} (${a_only.len()})", a_only),
+                    ("${yellow("Only in $b", c)} (${b_only.len()})", b_only),
+                    ("$warn expired in $a", a_expired), ("$warn expired in $b", b_expired)]
+    for section in sections {
+        let (title, keys) = section
+        if keys.is_empty() { continue }
+        matched = false
+        out.push("\n$title:\n")
+        for name in keys { out.push("  - $name\n") }
+    }
+    if matched { out.push("${green("✓ Key sets match; no expired credentials in common.", c)}\n") }
+    Output { out }
+}
+
+priv fn cli_trash(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = opt(cmd, "vault")
+    let vaults: Vec<str> = []
+    if vault is .Some(name) { vaults.push(name.clone()) }
+    else {
+        for name in list_vaults(mut e, now.time, now.tick)? {
+            if decide(e.policy, e.caller, "read_keys", name, .None, now.time).allowed { vaults.push(name.clone()) }
+        }
+    }
+    let scan = scan_vaults(mut e, vaults, "trash", now)
+    let denied = vault.is_some() && scan.hidden > 0
+    let out = ""
+    let rows: Vec<std.json.Value> = []
+    for vault in scan.rows {
+        if vault.trash.is_empty() { continue }
+        out.push("${bold(vault.name, cmd.color)}:\n")
+        let items: Vec<std.json.Value> = []
+        for entry in vault.trash {
+            items.push(jobject([("key", jstr(entry.key)), ("deletedAt", jstr(entry.deletedAt)), ("createdAt", jstr(entry.createdAt))]))
+            out.push("  ${entry.key}  deleted=${entry.deletedAt}\n")
+        }
+        rows.push(jobject([("vault", jstr(vault.name)), ("items", values_json(items))]))
+    }
+    let gone: Vec<str> = if e.caller.agent.is_none() && vault.is_none() { deleted_names(e.root)? } else { [] }
+    let fields: Vec<(str, std.json.Value)> = [("vaults", values_json(rows))]
+    if !gone.is_empty() {
+        fields.push(("deletedVaults", strings(gone)))
+        out = "Deleted vaults (vaultly trash restore <VAULT>): ${std.text.join(gone, ", ")}\n$out"
+    } else if rows.is_empty() && scan.errors.is_empty() && !denied { out.push("${green("✓", cmd.color)} Trash is empty.\n") }
+    let result = if has(cmd, "json") { scan_document(scan, fields) } else { scan_output(scan, out, cmd.color) }
+    if denied { result.code = 1 }
+    result
+}
+
+priv fn cli_restore_key(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { std.sys.IoError } {
+    let vault = arg(cmd, "vault_name")
+    let key = arg(cmd, "secret_key")
+    let result = jobject([("vault", jstr(vault)), ("key", jstr(key))])
+    let json = has(cmd, "json")
+    let changed = restore(mut e, vault, key, .None, now) catch {
+        Fault { message, .. } => {
+            if !json { return print_error(message) }
+            result = changed_field(result, "status", .Some(jstr("failed")))
+            result = changed_field(result, "error", .Some(jstr(message)))
+            return Output { out: "${format_doc(result, false)}\n", code: 1 }
+        },
+        _ => ?,
+    }
+    if json {
+        result = changed_field(result, "status", .Some(jstr(if changed { "restored" } else { "not_found" })))
+        return Output { out: "${format_doc(result, false)}\n", code: if changed { 0 } else { 1 } }
+    }
+    if !changed { return print_error("No trashed secret $vault/$key.") }
+    print_out("✓ $vault/$key restored from trash")
+}

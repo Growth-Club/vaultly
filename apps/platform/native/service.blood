@@ -1,0 +1,107 @@
+namespace native
+
+priv struct Config {
+    viewer: str
+    admin: str = ""
+    dir: str
+    verbosity: u8 = 3
+}
+
+priv fn response(reply: platform.Decision) -> http.Response {
+    // The local Axum API uses empty 404/405 bodies and a compact Allow value.
+    let missing = reply.status == 404 || reply.status == 405
+    let base = if missing {
+        http.Response.empty(reply.status.to_u16())
+    } else {
+        http.Response.text(reply.status.to_u16(), reply.text.clone())
+            .with_content_type(if reply.json { "application/json" } else { "text/plain; charset=utf-8" })
+    }
+    let r = base
+    for header in platform.response_headers() {
+        let (name, value) = header
+        r = r.with_header(name, value)
+    }
+    if !reply.challenge.is_empty() { return r.with_header("WWW-Authenticate", reply.challenge) }
+    if !reply.allow.is_empty() { return r.with_header("Allow", std.text.replace(reply.allow, " ", "")) }
+    r
+}
+
+priv fn internal_error(config: Config, kind: str) -> platform.Decision
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_hex(now(), 1, .Lower)
+    bytes.push_byte('-')
+    bytes.push_hex(std.sys.Clock.now(), 1, .Lower)
+    let reference = bytes.to_str() ?? "unknown"
+    if config.verbosity >= 1 {
+        std.sys.Stdio.eprintln("event store $kind failed (reference $reference)")
+    }
+    platform.error(500, "internal error (reference $reference)")
+}
+
+priv fn route(config: Config, req: http.Request) -> platform.Decision
+    needs { std.sys.Stdio } {
+    let role = platform.authenticate(config.viewer, config.admin, req.header("authorization") ?? "")
+    let method = req.method().name()
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let plan = platform.route(method, path, query, role, .Local)
+    if plan.status == 401 || plan.status == 403 {
+        // The path at this point is one of the known endpoints. Never log
+        // the raw URI, authentication header, submitted label, or body.
+        if config.verbosity >= 2 {
+            std.sys.Stdio.eprintln("request rejected $method $path status=${plan.status}")
+        }
+    }
+    plan
+}
+
+// Decide access before reading an upload or answering Expect: 100-continue.
+// The handler enforces the same limit on the decoded length of chunked bodies.
+priv layer Uploads(config: Config): http.HeadGate needs { std.sys.Stdio } {
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if req.head.chunked || req.head.content_length > 0 {
+            let plan = route(config, req)
+            if plan.action == "reply" { return .Reply(response(plan)) }
+            if req.head.content_length > platform.MAX_BODY {
+                return .Reply(response(platform.error(413, "request body too large")))
+            }
+        }
+        http.HeadVerdict.for_head(req.head)
+    }
+}
+
+priv fn dispatch(config: Config, req: http.Request) -> platform.Decision
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let plan = route(config, req)
+    if plan.readBody {
+        plan = platform.body(plan.action, req.body_bytes(), false)
+    }
+    if plan.action == "reply" { return plan }
+    let result: Option<platform.Decision> = try store(config.dir, plan)
+    if result is .Some(reply) { return reply }
+    internal_error(config, plan.action)
+}
+
+// Reading, locking and syncing the event log can take a while. These routes run
+// on the worker pool, so that other connections are still answered meanwhile.
+priv layer Storage(config: Config): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(response(dispatch(config, req)))
+    }
+}
+
+priv layer Api(config: Config): http.App needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/v1/me", 1)?
+        b.add(.Get, "/v1/status", 2)?
+        b.add_with_plan(.Get, "/v1/admin/events", 3, .Worker {})?
+        b.add_with_plan(.Post, "/v1/admin/record", 4, .Worker {})?
+        b.add_with_plan(.Post, "/v1/admin/receipts", 5, .Worker {})?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        response(dispatch(config, req))
+    }
+}

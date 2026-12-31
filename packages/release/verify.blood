@@ -1,0 +1,130 @@
+// Test the candidate through the real archive and installer, without publishing.
+namespace release
+
+priv fn host_target() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    let (system, machine) = host()?
+    match "$system $machine" {
+        "Linux x86_64" => LINUX_X64,
+        "Linux aarch64" => LINUX_ARM,
+        "Darwin arm64" => MAC_ARM,
+        "Darwin x86_64" => MAC_X64,
+        _ => fail Refused { reason: "No release target for $system on $machine" },
+    }
+}
+
+// Bundle the tested executable with the metadata that describes it.
+priv fn assemble(from: Origin, env: Vars, source: str, dist: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let binary = "$source/vaultly"
+    let bill = "$source/vaultly.cdx.json"
+    let report = read_json(bill)?.get("metadata") ?? fail Refused { reason: "Unexpected SBOM" }
+    let part = report.get("component") ?? .Null
+    if text_at(part, ["name"]) != "vaultly" || "v${text_at(part, ["version"])}" != from.tag { fail Refused { reason: "Unexpected program version" } }
+    let properties = jlist([jobject([("name", jstr("vaultly:target")), ("value", jstr(from.target))])])
+    if (report.get("properties") ?? .Null).encode() != properties.encode() { fail Refused { reason: "Unexpected program architecture" } }
+    if (part.get("hashes") ?? .Null).encode() != digest("SHA-256", sha256(read(binary)?)).encode() {
+        fail Refused { reason: "The SBOM does not describe this binary" }
+    }
+    run(env, from.root, ["${from.root}/apps/cli/scripts/package-release.sh", "$binary", "${from.target}", "${from.tag}", "$dist", "$source/$NOTICES"])?
+    copy(bill, "$dist/vaultly-${from.target}-${from.tag}.cdx.json")?
+}
+
+priv fn install(from: Origin, env: Vars, source: str, home: str, dist: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    for name in ["vaultly", "tests/vaultly-mcp", "vaultly-platform"] {
+        let path = "$source/$name"
+        check_program(read(path)?, from.target, name == "vaultly")?
+        if is_mac(from.target) {
+            for line in output(env, home, ["nm", "-ju", path])?.lines() {
+                if line.starts_with("_os_sync_") { fail Refused { reason: "The program still requires macOS 15 address waits" } }
+            }
+        }
+    }
+    assemble(from, env, source, dist)?
+    if check_archive(from, dist)? != read_text("$source/$NOTICES")? { fail Refused { reason: "Packaged notices differ" } }
+    let bin = "$home/bin"
+    let settings = with(env, [("VAULTLY_RELEASE_DIR", dist.clone()), ("VAULTLY_BIN_DIR", bin.clone())])
+    if !start(settings, home, ["${from.root}/apps/cli/scripts/install-release.sh", "${from.tag}"], .None, false, false, 60)?.ok {
+        fail Refused { reason: "The installer failed" }
+    }
+    if !std.bytes.eq(read("$bin/vaultly")?, read("$source/vaultly")?) { fail Refused { reason: "Installed binary differs" } }
+    // The scratch home never contains a quote.
+    write_new("$bin/vaultly-mcp", "#!/bin/sh\nexec '$bin/vaultly' mcp \"$$@\"\n", 0o700)?
+}
+
+priv struct Comparison { name: str, reference: str, blood: str, more: str = "" }
+
+priv fn verify(a: VerifyArgs)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let root = checkout()?
+    let source = resolve(a.source)?
+    let reference = resolve(a.reference)?
+    let providers = resolve(a.providers)?
+    if providers == reference { fail Refused { reason: "Keep test-hooks separate from the reference" } }
+    let target = host_target()?
+    let tag = "v${cli_version(root)?}"
+    let dest = absolute(a.dist)?
+    if kind(dest).is_some() { fail Refused { reason: "Choose an unused output directory" } }
+    let parent = std.path.parent(dest) ?? "/"
+    make_dirs(parent)?
+    let home = scratch(temporary(), "vl-test-")?
+    defer discard(home)
+    let stage = scratch(parent, ".verify-")?
+    defer discard(stage)
+    let own = try { std.sys.Process.self_path()? } catch { e => fail broken("vaultly-release", e) }
+    let env = vars([
+        ("PATH", std.sys.Env.var("PATH") ?? ""), ("HOME", home.clone()), ("XDG_CONFIG_HOME", home.clone()),
+        ("PYTHONDONTWRITEBYTECODE", "1"), ("LC_ALL", "C"), ("PYTHONUTF8", "1"), ("VAULTLY_RELEASE_TOOL", own),
+        // /tmp is a link on macOS, and the project tests compare resolved paths.
+        ("TMPDIR", resolve(temporary())?),
+    ])
+    if std.sys.Env.var("CHROME_BIN") is .Some(chrome) { env = with(env, [("CHROME_BIN", chrome.clone())]) }
+    let dist = "$stage/archive"
+    install(Origin { root: "$root", target: "$target", tag: "$tag" }, env, source, home, dist)?
+    let cli = "$home/bin/vaultly"
+    let mcp = "$home/bin/vaultly-mcp"
+    let tests = "$source/tests"
+    let checks = with(env, [("VAULTLY_BROKER_FIXTURE", "$tests/broker-sim")])
+    let rust = "$reference/vaultly"
+    let server = "$reference/vaultly-mcp"
+    let plan = [
+        Comparison { name: "parity", reference: "$rust", blood: "$cli", more: "$tests/snapshot-demo" },
+        Comparison { name: "cli_parity", reference: "$rust", blood: "$cli" },
+        Comparison { name: "desktop_parity", reference: "$rust", blood: "$cli" },
+        Comparison { name: "mcp_parity", reference: "$server", blood: "$mcp" },
+        Comparison { name: "migration_parity", reference: "$server", blood: "$mcp" },
+        Comparison { name: "mcp_parity", reference: "$server", blood: "$tests/vaultly-mcp" },
+        Comparison { name: "demo_parity", reference: "$rust", blood: "$cli" },
+        Comparison { name: "tui_parity", reference: "$rust", blood: "$cli" },
+        Comparison { name: "broker_parity", reference: "$rust", blood: "$cli" },
+        Comparison { name: "provider_parity", reference: "$providers/vaultly-mcp", blood: "$tests/sim-mcp" },
+        Comparison { name: "cli_provider_parity", reference: "$providers/vaultly", blood: "$tests/sim-cli" },
+        Comparison { name: "deployment_parity", reference: "$providers/vaultly-mcp", blood: "$tests/sim-mcp" },
+        Comparison { name: "cli_deployment_parity", reference: "$providers/vaultly", blood: "$tests/sim-cli" },
+    ]
+    let scripts = "$root/apps/cli/blood"
+    let failures: Vec<str> = []
+    // Run every comparison, then report all that failed.
+    for item in plan {
+        say("Checking ${item.name}")?
+        let argv: Vec<str> = ["python3", "-u", "$scripts/${item.name}.py", item.reference.clone(), item.blood.clone()]
+        if !item.more.is_empty() { argv.push(item.more.clone()) }
+        let done: Result<Finished, Refused> = try start(checks, scripts, argv, .None, false, false, 900)
+        if done is .Ok(finished) { if finished.ok { continue } }
+        failures.push("${item.name} (${std.path.file_name(item.blood) ?? ""})")
+        say("Failed: ${item.name}")?
+    }
+    if a.phone && !start(checks, scripts, ["node", "$root/apps/web/scripts/browser/phone.mjs", "$tests/phone-sim"],
+                       .None, false, false, 120)?.ok {
+        fail Refused { reason: "The phone browser test failed" }
+    }
+    if !failures.is_empty() { fail Refused { reason: "Failed comparisons: ${std.text.join(failures, ", ")}" } }
+    if target == LINUX_X64 {
+        let catalog = "$dist/vaultly-tools-$tag.json"
+        write_bytes(catalog, output_bytes(checks, home, [cli.clone(), "capabilities", "--json"], 15)?)?
+        check_tools(root, catalog)?
+    }
+    let checksum = sha256(read(cli)?)
+    rename(dist, dest)?
+    say("$target $tag passed $checksum")?
+}

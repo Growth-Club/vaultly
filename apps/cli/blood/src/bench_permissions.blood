@@ -1,0 +1,103 @@
+namespace vaultly
+
+priv const BENCH_AGENT: str = "bench-agent"
+
+priv fn bench_time(now: Now, seconds: i64) -> Now {
+    Now { time: std.time.Timestamp { ns: now.time.ns + seconds * 1000000000 }, tick: now.tick }
+}
+
+priv fn bench_verdict(p: Policies, op: str, now: Now, target: Option<str> = .None, why: bool = true) -> str {
+    let d = decide(p, Caller { agent: .Some(BENCH_AGENT) }, op, DEMO_STAGING, target, now.time)
+    let verdict = if d.allowed { "allowed" } else { "denied" }
+    if why { "$verdict (${d.basis})" } else { verdict }
+}
+
+// Exercise restrictions and expiry against the decision function, with no
+// policy files, user configuration or clock changes.
+priv fn bench_permissions() -> Scenario
+    needs { std.sys.Clock, std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B03", title: "Permissions and their lifetime",
+        fixture: "Four profiles limited to staging are evaluated on every operation in staging and production. A fixed clock drives the grant and expiry cases."
+    }
+    let now = clock_now()
+    let profiles: Vec<(str, Vec<str>)> = [
+        ("read-only", ["list", "read_keys", "cf_api"]),
+        ("developer", ["list", "read_keys", "write", "delete", "cf_api"]),
+        ("deployer", ["list", "read_keys", "cf_api", "deploy"]),
+        ("ci", ["list", "read_keys", "cf_api", "deploy", "run"]),
+    ]
+    let p = Policies { base: baseline(true, 60, now.time) }
+    let right: u64 = 0
+    let total: u64 = 0
+    for pair in profiles {
+        let (name, allowed) = pair
+        let (ops, _) = profile_details(name)?
+        let actor = Caller { agent: .Some(name.clone()) }
+        p.entries.push(AgentPolicy { name: name.clone(), vaults: Allowed { list: [DEMO_STAGING] },
+                                     ops: Allowed { list: ops }, created: iso(now.time) })
+        for op in operations() {
+            for vault in [DEMO_STAGING, DEMO_PRODUCTION] {
+                let expected = vault == DEMO_STAGING && has_name(allowed, op)
+                let actual = decide(p, actor, op, vault, .None, now.time)
+                total += 1
+                if actual.allowed == expected { right += 1 }
+                else { bench_note(mut s, "$name $op $vault expected $expected") }
+            }
+        }
+    }
+    expect(mut s, "Decisions for the profiles that match the table", "$total", "$right")
+    expect(mut s, "An agent without an entry: write", "allowed (built_in_default)", bench_verdict(p, "write", now))
+    expect(mut s, "An agent without an entry: deploy", "denied (not_granted)", bench_verdict(p, "deploy", now))
+    let target: Option<str> = .Some("acme-web-staging")
+    let grant = Grant { operation: "deploy", vault: DEMO_STAGING, targets: ["acme-web-staging"],
+                        expires_at: .Some(iso(bench_time(now, 1800).time)) }
+    p.entries = [AgentPolicy { name: BENCH_AGENT, ops: Allowed {}, grants: [grant], created: iso(now.time) }]
+    expect(mut s, "Grant for one target and 30 minutes: that target", "allowed (scoped_grant)", bench_verdict(p, "deploy", now, target))
+    expect(mut s, "The same grant: another target", "denied (target_not_covered)", bench_verdict(p, "deploy", now, .Some("other")))
+    let later = bench_time(now, 1801)
+    expect(mut s, "The same grant after 30 minutes", "denied (grant_expired)", bench_verdict(p, "deploy", later, target))
+    let deploy = Assigned { name: DEMO_STAGING, ops: Allowed { list: ["deploy"] } }
+    p.entries[0].by_vault = [deploy.clone()]
+    expect(mut s, "A grant for the vault", "allowed (vault_grant)", bench_verdict(p, "deploy", later))
+    p.entries[0].denied_ops = [deploy.clone()]
+    expect(mut s, "A deny rule next to the grant", "denied (deny_rule)", bench_verdict(p, "deploy", later))
+    p.entries[0].denied_ops = []
+    p.entries[0].blocked = true
+    expect(mut s, "A blocked agent: list", "denied (blocked)", bench_verdict(p, "list", later))
+    p.entries[0].blocked = false
+    expect(mut s, "Unblocked: the grant is back", "allowed (vault_grant)", bench_verdict(p, "deploy", later))
+    let actor = Caller { agent: .Some(BENCH_AGENT) }
+    let rounds: u64 = 20000
+    let started = std.sys.Clock.now()
+    let count: u64 = 0
+    for _ in 0..rounds {
+        if decide(p, actor, "deploy", DEMO_STAGING, .None, later.time).allowed { count += 1 }
+    }
+    if count != rounds { fail fault("bench", "Decisions were inconsistent.") }
+    measure(mut s, "One decision", bench_ms(started) * 1000.0 / rounds.to_f64(), "µs")
+    p.entries[0].by_vault = []
+    p.entries[0].grants = []
+    expect(mut s, "The grant revoked", "denied (not_granted)", bench_verdict(p, "deploy", later))
+    let d = decide(p, actor, "deploy", DEMO_STAGING, target, later.time)
+    expect(mut s, "The next deploy", "policy_denied", if d.allowed { "ok" } else { decision_error(d).code })
+    p.entries[0].by_vault = [deploy]
+    let layer = AgentPolicy { name: BENCH_AGENT, ops: Allowed { list: ["list"] }, created: iso(now.time) }
+    p.layers = [Restrictions { kind: .Environment, entries: [layer] }]
+    expect(mut s, "Local override without a granted operation", "denied", bench_verdict(p, "deploy", later, .None, false))
+    p.layers[0].entries[0].ops = Allowed { all: true }
+    expect(mut s, "Local override that claims everything: a granted operation", "allowed", bench_verdict(p, "deploy", later, .None, false))
+    expect(mut s, "Local override that claims everything: one never granted", "denied", bench_verdict(p, "cf_write", later, .None, false))
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-policy")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let e = new_engine(temp.path(), actor, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    publish(fs_join(temp.path(), "killswitch"), "", true)?
+    let result = "ok"
+    let _: Vec<str> = list_vaults(mut e, now.time, now.tick) catch {
+        Fault { code, .. } => { result = code; [] },
+        _ => ?,
+    }
+    expect(mut s, "After the emergency stop: list vaults", "policy_denied", result)
+    s
+}

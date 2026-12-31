@@ -1,0 +1,74 @@
+namespace vaultly
+
+@derive(Copy, Eq)
+priv enum TuiKey {
+    Char, Paste, Up, Down, Left, Right, Home, Last, Delete, Enter, Tab, Backspace,
+    EraseWord, EraseLeft, EraseRight, Cancel, Interrupt, End, Other
+}
+
+priv struct Stroke {
+    key: TuiKey
+    text: str = ""
+}
+
+priv struct Draft {
+    text: str = ""
+    cursor: u64 = 0
+}
+
+priv fn draft_text(text: str) -> Draft { Draft { text: text.clone(), cursor: text.len } }
+
+priv fn edit_span(mut draft: Draft, start: u64, end: u64, text: str) {
+    draft.text = "${draft.text[..start]}$text${draft.text[end..]}"
+    draft.cursor = start + text.len
+}
+
+priv fn edit_draft(mut draft: Draft, input: Stroke) {
+    let cursor = draft.cursor
+    let prev = previous_char(draft.text, cursor)
+    let next = next_char(draft.text, cursor)
+    let end = draft.text.len
+    match input.key {
+        .Char | .Paste => edit_span(mut draft, cursor, cursor, input.text),
+        .Left => draft.cursor = prev,
+        .Right => draft.cursor = next,
+        .Home => draft.cursor = 0,
+        .Last => draft.cursor = end,
+        .Backspace => edit_span(mut draft, prev, cursor, ""),
+        .EraseWord => {
+            let start = draft.text[..cursor].trim_end().len
+            while start > 0 {
+                let at = previous_char(draft.text, start)
+                if white(tui_char(draft.text, at)) { break }
+                start = at
+            }
+            edit_span(mut draft, start, cursor, "")
+        },
+        .EraseLeft => edit_span(mut draft, 0, cursor, ""),
+        .EraseRight => edit_span(mut draft, cursor, end, ""),
+        .Delete => edit_span(mut draft, cursor, next, ""),
+        _ => (),
+    }
+}
+
+priv fn show_draft(draft: Draft, width: u64) -> str {
+    if draft.text.is_empty() { return fit_width("Type a Vaultly command, or / to browse", width) }
+    let budget = tui_sub(width, 1)
+    let used: u64 = 0
+    let start = draft.cursor
+    while start > 0 {
+        let prev = previous_char(draft.text, start)
+        let w = columns(tui_char(draft.text, prev))
+        if used + w > budget { break }
+        start = prev
+        used += w
+    }
+    let end = draft.cursor
+    while end < draft.text.len {
+        let w = columns(tui_char(draft.text, end))
+        if used + w > budget { break }
+        used += w
+        end = next_char(draft.text, end)
+    }
+    "${draft.text[start..draft.cursor]}▏${draft.text[draft.cursor..end]}"
+}

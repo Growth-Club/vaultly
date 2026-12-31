@@ -1,0 +1,96 @@
+// Exercise the offline release checks with a real, locally verified Linux
+// package. Each altered input has to be refused.
+namespace release
+
+priv fn refused(what: str, outcome: Result<(), Refused>) fails { Refused } {
+    if outcome.is_ok() { fail Refused { reason: "The release checks accepted $what" } }
+}
+
+priv fn accepts_archive(root: str, folder: str, tag: str) needs { std.sys.Fs } fails { Refused } {
+    let _ = check_archive(Origin { root: "$root", target: LINUX_X64, tag: "$tag" }, folder)?
+}
+
+priv fn accepts_set(root: str, folder: str, tag: str) needs { std.sys.Fs, std.sys.Stdio } fails { Refused } {
+    let _ = check_set(root, folder, tag, false)?
+}
+
+priv fn replaced_once(text: str, from: str, to: str) -> str fails { Refused } {
+    let at = text.find(from) ?? fail Refused { reason: "The check no longer finds $from" }
+    "${text[0..at]}$to${text[at + from.len()..text.len()]}"
+}
+
+priv fn reject_assets(folder: str, build: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let root = checkout()?
+    let tag = "v${cli_version(root)?}"
+    let name = "vaultly-$LINUX_X64-$tag"
+    accepts_archive(root, folder, tag)?
+    let binary = read("$build/vaultly")?
+    check_program(binary, LINUX_X64, true)?
+    refused("another architecture", try check_program(binary, LINUX_ARM, true))?
+    refused("another system", try check_program(binary, MAC_X64, true))?
+    let hooked = binary.clone()
+    let marker = "VAULTLY_TEST_"
+    for i in 0..marker.len() { hooked.push(marker.byte(i)) }
+    refused("a test hook", try check_program(hooked, LINUX_X64, true))?
+    let programs = ["$build/vaultly-bench", "$build/vaultly-platform"]
+    let others: Vec<str> = []
+    for path in programs { others.push(path.clone()) }
+    for file in names("$build/tests")? { others.push("$build/tests/$file") }
+    for path in others { refused(path, try check_program(read(path)?, LINUX_X64, true))? }
+    refused("an incomplete set", try accepts_set(root, folder, tag))?
+    refused("another tag", try accepts_set(root, folder, "$tag.0"))?
+
+    let work = scratch(temporary(), "vaultly-assets-")?
+    defer discard(work)
+    let catalog = "vaultly-tools-$tag.json"
+    check_tools(root, "$folder/$catalog")?
+    let tools = read_text("$folder/$catalog")?
+    for change in [("\"tools\":", "\"tools\": [], \"tools\":"), ("\"allowedByDefault\": true", "\"allowedByDefault\": false")] {
+        let (from, to) = change
+        write("$work/$catalog", replaced_once(tools, from, to)?)?
+        refused("a changed catalog", try check_tools(root, "$work/$catalog"))?
+    }
+
+    let bill = "$work/$name.cdx.json"
+    let original = read_text("$folder/$name.cdx.json")?
+    write(bill, original)?
+    let origin = Origin { root: "$root", target: LINUX_X64, tag: "$tag" }
+    check_bill(origin, bill, binary)?
+    refused("another program", try check_bill(origin, bill, binary[0..binary.len() - 1]))?
+    refused("another version", try check_bill(Origin { root: "$root", target: LINUX_X64, tag: "${tag}0" }, bill, binary))?
+    refused("another target", try check_bill(Origin { root: "$root", target: LINUX_ARM, tag: "$tag" }, bill, binary))?
+    let packages = locked_packages(root)?
+    let .Some(io) = find_package(packages, "tls.io") else { fail Refused { reason: "Missing locked package" } }
+    let ssl = sources(root, LINUX_X64)?[0].url.clone()
+    for change in [("\"name\": \"curl\"", "\"name\": \"other\""), ("        \"html\",\n", ""), (ssl, "https://example.invalid"),
+                   ("\"version\": \"${toolchain(root)?}\"", "\"version\": \"0.0.0\""), (io.hash[7..io.hash.len()].clone(), "0"),
+                   ("\"components\": [", "\"components\": [\n    {},")] {
+        let (from, to) = change
+        write(bill, replaced_once(original, from, to)?)?
+        refused("a changed SBOM", try check_bill(origin, bill, binary))?
+    }
+    write(bill, original)?
+
+    let archive = "$work/$name.tar.gz"
+    let packed = read("$folder/$name.tar.gz")?
+    write_bytes(archive, packed)?
+    write("$work/$name.sha256", "")?
+    refused("a missing checksum", try accepts_archive(root, work, tag))?
+    // Even a consistent checksum must fail on links and extra members.
+    let whole = std.compress.gzip.decompress(packed, 512 * 1024 * 1024) ?? fail Refused { reason: "Invalid candidate archive" }
+    for alter in ["link", "duplicate", "extra", "owner"] {
+        let data = whole.clone()
+        let end = data.len() - 1024
+        match alter {
+            "link" => data[512 + 156] = '2',
+            "duplicate" => for i in 0..512 { data[end + i] = whole[512 + i] },
+            "extra" => { let row = header("$name/probe", 0o644, 0, false); for i in 0..512 { data[end + i] = row[i] } },
+            _ => data[512 + 114] = '1',
+        }
+        let changed = std.compress.gzip.compress_level(data, 1)
+        write("$work/$name.sha256", "${sha256(changed)}  $name.tar.gz\n")?
+        write_bytes(archive, changed)?
+        refused("a changed archive", try accepts_archive(root, work, tag))?
+    }
+    say("Release checks rejected mismatched archives, inventories, tools and test programs.")?
+}

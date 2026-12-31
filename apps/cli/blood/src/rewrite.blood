@@ -1,0 +1,142 @@
+namespace vaultly
+
+@derive(Copy, Eq)
+priv enum RewriteMode { Migrate, Rekey, Reseal }
+
+priv struct Revision {
+    updates: Vec<FileUpdate> = []
+    floors: Vec<Record> = []
+    vaults: u64 = 0
+}
+
+priv fn wrong_password() -> Fault { fault("wrong_password", "Wrong master password.") }
+
+priv fn canonical_entries(vault: str, raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    let ranges = entry_ranges(vault, raw)?
+    let out = std.bytes.Bytes.with_capacity(raw.len + 2)
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    out.push_str("{")
+    for item in ranges {
+        let entry = raw[item.range.start..item.range.end]
+        let value = entry_bytes(vault, entry)?
+        defer std.crypto.Secret.wipe(move value)
+        let bytes = make_entry(value.expose_bytes(), entry_dates(vault, entry)?)?
+        defer std.crypto.Secret.wipe(move bytes)
+        reserve_private(mut out, item.name.len() * 6 + bytes.expose_bytes().len + 8)
+        push_member(mut out, item.name, bytes.expose_bytes())
+    }
+    reserve_private(mut out, 1)
+    out.push_str("}")
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn stage_revision(mut rev: Revision, s: Store, kind: Kind, name: str, old_key: [u8], new_key: [u8],
+                       mode: RewriteMode, now: std.time.Timestamp)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let path = kind_path(s.root, kind, name)?
+    let file = if mode == .Reseal {
+        std.json.decode<VaultFile>(read_text(path)?) catch { _ => fail corrupt_file(name) }
+    } else {
+        let .Some(saved) = load_file(s, kind, name)? else { fail corrupt_file(name) }
+        saved
+    }
+    let plain = open_file(s, kind, name, old_key, file)?
+    defer std.crypto.Secret.wipe(move plain)
+    let generation = next_generation(s, kind, name, file.generation ?? 0, now)?
+    let encrypted = if kind == .Vault {
+        let entries = canonical_entries(name, plain.expose_bytes())?
+        defer std.crypto.Secret.wipe(move entries)
+        rev.vaults += 1
+        encrypt_file(new_key, kind, name, file.label, iso(now), generation, entries.expose_bytes()) catch { _ => fail corrupt_file(name) }
+    } else {
+        encrypt_file(new_key, kind, name, .None, iso(now), generation, plain.expose_bytes()) catch { _ => fail corrupt_file(name) }
+    }
+    let text = std.json.format_pretty(std.json.encode(encrypted)) catch { _ => fail corrupt_file(name) }
+    rev.updates.push(FileUpdate { path, contents: .Some(text) })
+    rev.floors.push(Record { path: record_name(kind, name), generation, deleted: false })
+}
+
+// Changing the master password must not confer authority on an unsigned
+// policy or a pin set which failed verification under the previous key.
+priv fn renew_seals(root: str, old_key: [u8], new_key: [u8])
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let file = fs_join(root, "agent-policy.json")
+    let mac = fs_join(root, POLICY_SEAL_FILE)
+    if std.sys.Fs.exists(mac)? && std.sys.Fs.exists(file)? {
+        let lock = locked_state(fs_join(root, "agent-policy.lock"))?
+        defer std.sys.Fs.close_quiet(move lock)
+        let bytes = read_text(file)?
+        if valid_owner_mac(old_key, "agent-policy", bytes, read_text(mac)?) {
+            let signature = owner_mac(new_key, "agent-policy", bytes) catch { _ => fail fault("crypto", "Could not seal the policy.") }
+            publish(mac, signature, false)?
+        }
+    }
+    if std.sys.Fs.exists(pin_path(root))? {
+        let pins = read_pins(root, old_key) catch {
+            Fault { .. } => return,
+            _ => ?,
+        }
+        write_pins(root, new_key, pins)?
+    }
+}
+
+priv fn apply_revision(s: Store, rev: Revision, config: StoreConfig, old_key: [u8], new_key: [u8],
+                       mode: RewriteMode, now: std.time.Timestamp)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let count = rev.vaults
+    let sides = rev.updates.len() - count
+    let (action, detail) = match mode {
+        .Migrate => ("FORMAT_MIGRATION", "$count vault(s) re-encrypted into the authenticated format $STORE_VERSION"),
+        .Rekey => ("REKEY", "$count vault(s) re-encrypted under a new master password"),
+        .Reseal => ("INTEGRITY_ACCEPT", "owner accepted the current files: $count vault(s) and $sides sidecar(s) re-sealed under a fresh salt"),
+    }
+    audit_simple(s.root, action, detail, now)?
+    prepare_store(s.root)?
+    install_updates(rev.updates)?
+    renew_seals(s.root, old_key, new_key)?
+    // New verifier is the commit point. Nothing below it may restore old
+    // ciphertext on an otherwise successful password change.
+    save_config(s.root, config, false)?
+}
+
+priv fn rewrite_files(mut e: Engine, old_password: [u8], new_password: [u8], mode: RewriteMode, now: std.time.Timestamp)
+    -> u64 needs { VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let root = e.root.clone()
+    if new_password.len == 0 { fail denied("the new master password must not be empty") }
+    let _ = recover_pending(root, old_password, now, true)?
+    let cfg = load_config(root)?
+    let old = config_key(cfg, old_password) catch { _ => fail wrong_password() }
+    defer std.crypto.Secret.wipe(move old)
+    if mode == .Migrate && cfg.version == STORE_VERSION { return 0 }
+    let s = Store { root: root.clone(), config: cfg.clone(), records: [] }
+    if mode == .Reseal {
+        if cfg.vaultSet is .Some(seal) {
+            s.records = read_records(std.json.Cursor.new(seal.entries.encode())) catch { _ => fail corrupt_file("config.json") }
+        }
+    } else {
+        s.records = records_for(cfg, old.expose_bytes()) catch { _ => fail integrity("the vault-set seal in config.json does not verify") }
+        verify_files(s, old.expose_bytes())?
+    }
+    let salt = hex(std.sys.Random.bytes(32) catch { _ => fail fault("crypto", "Cannot generate a new salt.") })
+    let kdf = standard_kdf()
+    let key = derive_key(new_password, salt, kdf.algorithm, kdf.iterations) catch { _ => fail fault("crypto", "Key derivation failed.") }
+    defer std.crypto.Secret.wipe(move key)
+    let rev = Revision {}
+    for kind in [Kind.Vault, Kind.History, Kind.Trash] {
+        for name in file_names(root, kind)? { stage_revision(mut rev, s, kind, name, old.expose_bytes(), key.expose_bytes(), mode, now)? }
+    }
+    let config = new_config(salt, key.expose_bytes(), cfg.createdAt, cfg.autoLockMinutes) catch { _ => fail corrupt_file("config.json") }
+    config.backup = cfg.backup.clone()
+    config.vaultSet = .Some(signed_set(key.expose_bytes(), cfg.autoLockMinutes, rev.floors) catch { _ => fail corrupt_file("config.json") })
+    let point = save_point(root, cfg, true, [], [])?
+    apply_revision(s, rev, config, old.expose_bytes(), key.expose_bytes(), mode, now) catch {
+        _ => {
+            roll_back(root, point) catch { _ => fail recovery_issue("Rekey and rollback both failed. Snapshot retained.") }
+            fail recovery_issue("Could not apply the replacement vault files. The original files were restored.")
+        },
+    }
+    let anchored: Option<()> = try reanchor(root, key.expose_bytes())
+    if anchored.is_none() { e.warnings.push("⚠ Vaultly: could not re-anchor the audit log.") }
+    finish_point(point, true)?
+    rev.vaults
+}

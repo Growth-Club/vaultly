@@ -2,9 +2,9 @@
 
 Every operation an agent can reach over MCP, with what authorizes it and what
 it leaves behind. The table is generated from
-`apps/cli/rust/crates/vaultly-core/src/capability.rs`, the registry the server
-itself runs from, and a test fails when it is out of date
-(`apps/cli/rust/crates/vaultly/src/docs.rs`).
+the tool registry. The server runs from the same definitions in
+`apps/cli/blood/src/contract.blood`, and `scripts/blood/check_sources.py` fails
+when either one is out of date.
 
 Columns: **Default** is whether an agent may use the tool in a store as
 `vaultly init` makes it. "In older stores" means only in a store without a policy
@@ -68,6 +68,10 @@ Every tool can also return: `policy_denied`, `rate_limit`, `locked`, `session_ex
 <!-- end: matrix -->
 
 ## What keeps the matrix true
+
+The Rust files below belong to the pinned reference in Git history.
+The parity suites in `apps/cli/blood` compare the Blood program's answers with
+the reference's.
 
 | Claim | Checked by |
 |---|---|

@@ -1,0 +1,61 @@
+namespace vaultly
+
+test "in-process agent metadata, rotation, deletion and recovery never return supplied data" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-mcp-tools")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = Now { time: std.time.parse_rfc3339("2026-01-01T00:00:00Z")?, tick: 0 }
+        let key: [u8; 32] = [7; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, Caller { agent: .Some(MCP_AGENT) }, 120, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let raw = r#"{"vaultName":"app","key":"A","value":"test-marker","expiresAt":"2025-12-29T00:00:00Z"}"#
+        let args = arguments("vault_add", raw)?
+        assert args.get_view("value").is_none()
+        let added = add_reply(mut e, args, raw, false, now)?
+        assert !added.text.contains("test-marker") && !added.data.encode().contains("test-marker")
+        let auto = r#"{"vaultName":"app","key":"B","length":16.0,"symbols":true}"#
+        let made = add_reply(mut e, arguments("vault_generate", auto)?, auto, true, now)?
+        assert number(made.data, "length") == .Some(16)
+        let params = arguments("vault_rotate", r#"{"vaultName":"app","key":"A","ttlSeconds":3600}"#)?
+        let change = rotate_reply(mut e, params, now)?
+        assert field(change.data, "expiresAt") == "2026-01-01T01:00:00.000Z"
+        let rollback = arguments("vault_rollback", r#"{"vaultName":"app","key":"A","version":0}"#)?
+        let _ = restore_reply(mut e, rollback, true, now)?
+        let history = history_reply(mut e, "app", "A", now)?
+        assert !history.data.encode().contains("test-marker")
+        let _ = delete_reply(mut e, args, now)?
+        let trash = trash_reply(mut e, "app", now)?
+        assert !trash.text.contains("test-marker")
+        let _ = restore_reply(mut e, args, false, now)?
+        let status = status_reply(mut e, now)?
+        assert number(status.data, "expired") == .Some(1)
+        let token = r#"{"vaultName":"app","key":"VERCEL_TOKEN","value":"test-marker","expiresAt":"2025-12-01T00:00:00Z"}"#
+        let _ = add_reply(mut e, arguments("vault_add", token)?, token, false, now)?
+        let all = arguments("vault_rotate", r#"{"vaultName":"app","expired":true,"ttlSeconds":7200}"#)?
+        let renewal = rotate_reply(mut e, all, now)?
+        assert renewal.data.get("renewAtProvider")? == strings(["VERCEL_TOKEN"])
+        let keys = keys_reply(mut e, "app", false, now)?
+        assert !keys.text.contains("test-marker") && !keys.data.encode().contains("test-marker")
+        assert verify_audit(root, session_key(e.session))?.is_empty()
+        assert !read_text(audit_path(root, 0))?.contains("test-marker")
+        let _ = lock_session(mut e, now.time)?
+        let entries = audit_entries(mut e, AuditQuery {}, now)?
+        for item in entries { assert field(item, "detail") == "(withheld while locked)" }
+    }
+}
+
+test "reject unknown MCP inputs and retired operations" {
+    for name in ["vault_run", "cf_deploy", "cf_pages_deploy", "unknown"] {
+        assert (try arguments(name, "{}")).is_err()
+    }
+    assert (try arguments("vault_add", r#"{"extra":true}"#)).is_err()
+    let bad = arguments("vault_generate", r#"{"length":15}"#)?
+    assert (try arg_generation(bad)).is_err()
+    let bad_number = arguments("vault_generate", r#"{"length":25.5}"#)?
+    assert (try arg_generation(bad_number)).is_err()
+}

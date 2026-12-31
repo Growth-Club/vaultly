@@ -3,10 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Drizzle schema and D1 migrations for Vaultly Platform metadata.",
+  "description": "Blood registry and D1 migrations for Vaultly Platform metadata.",
   "scripts": {
-    "generate": "drizzle-kit generate",
-    "check": "drizzle-kit check",
+    "generate": "drizzle-kit generate --dialect sqlite --schema ./schema.cjs --out migrations",
+    "check": "drizzle-kit check --dialect sqlite --out migrations",
+    "check:registry": "node --experimental-sqlite test/registry.test.mjs",
     "test": "node --experimental-sqlite test/schema.test.mjs"
   },
   "dependencies": {

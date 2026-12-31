@@ -1,0 +1,164 @@
+namespace vaultly
+
+// Command handlers build both channels before anything reaches the terminal.
+// Even failure messages pass through the same per-session output boundary.
+priv struct Output {
+    out: str = ""
+    err: str = ""
+    code: u8 = 0
+}
+
+priv fn print_out(text: str) -> Output { Output { out: "$text\n" } }
+priv fn print_error(text: str, color: bool = false) -> Output { Output { err: "${red("✗", color)} $text\n", code: 1 } }
+
+priv fn format_doc(doc: std.json.Value, indented: bool = true) -> str {
+    let raw = canonical(doc, false) ?? doc.encode()
+    if indented { return std.json.format_pretty(raw) ?? raw }
+    raw
+}
+
+priv fn print_doc(doc: std.json.Value, indented: bool = true) -> Output {
+    print_out(format_doc(doc, indented))
+}
+
+priv fn json_value(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn cli_failure(error: Fault, color: bool = false) -> Output {
+    if error.code == "usage" {
+        // Application usage errors start with a cross. Parser diagnostics
+        // already carry the formatting chosen for their destination stream.
+        if color && error.message.starts_with("✗ ") {
+            return Output { code: 2, err: "${red("✗", color)}${error.message["✗".len()..]}\n" }
+        }
+        return Output { code: 2, err: "${error.message}\n" }
+    }
+    print_error(error.message, color)
+}
+
+priv fn cli_fails(e: Engine, cmd: Cli, error: Fault) -> Output {
+    if error.code == "usage" || error.code == "cli" { return cli_failure(error, cmd.color) }
+    if e.caller.agent.is_none() && !has(cmd, "json") { return print_error(error.message, cmd.color) }
+    let doc = jobject([("status", jstr("failed")), ("error", jstr(error.message)), ("code", jstr(error.code))])
+    Output { out: "${format_doc(doc, false)}\n", code: 1 }
+}
+
+priv fn cli_emit(output: Output) -> u8 needs { std.sys.Stdio } {
+    if !output.err.is_empty() { std.sys.Stdio.write_err_bytes(output.err) catch { std.sys.IoError { .. } => return 1 } }
+    if !output.out.is_empty() {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(output.out) catch { std.sys.IoError { .. } => return 1 }
+    }
+    output.code
+}
+
+priv fn cli_scrub(mut result: Output, set: PatternSet) {
+    result.out = scrub_output(set, result.out)
+    result.err = scrub_output(set, result.err)
+}
+
+priv fn cli_colors(cmd: Cli) -> bool needs { std.sys.Env, Desktop } {
+    // Command output follows the colored crate's stdout preference. Help and
+    // parse errors have their own stream-dependent rules in cli_parser_color.
+    if has(cmd, "no_color") || std.sys.Env.var("NO_COLOR").is_some() { return false }
+    if std.sys.Env.var("CLICOLOR_FORCE") is .Some(force) {
+        if force != "0" { return true }
+    }
+    std.sys.Env.var("CLICOLOR") != .Some("0") && Desktop.is_terminal(1) == 1
+}
+
+priv fn paint(s: str, code: str, enabled: bool) -> str {
+    if enabled { return "\u{1b}[${code}m$s\u{1b}[0m" }
+    s.clone()
+}
+
+// Text from a provider could hold escape sequences for the terminal.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if misleading(c) { out.push(" ") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+priv fn bold(s: str, color: bool) -> str { paint(s, "1", color) }
+priv fn dim(s: str, color: bool) -> str { paint(s, "2", color) }
+priv fn red(s: str, color: bool) -> str { paint(s, "31", color) }
+priv fn green(s: str, color: bool) -> str { paint(s, "32", color) }
+priv fn yellow(s: str, color: bool) -> str { paint(s, "33", color) }
+priv fn cyan(s: str, color: bool) -> str { paint(s, "36", color) }
+
+priv fn cli_utc(time: std.time.Timestamp) -> str {
+    let base = std.time.format_rfc3339(time)
+    let prefix = base[..19]
+    let rest = time.ns % 1000000000
+    if rest < 0 { rest += 1000000000 }
+    if rest == 0 { return "$prefix+00:00" }
+    let digits = "${1000000000 + rest}"
+    let count: u64 = if rest % 1000000 == 0 { 3 } else if rest % 1000 == 0 { 6 } else { 9 }
+    "$prefix.${digits[1..count + 1]}+00:00"
+}
+
+priv fn cli_kib(size: u64) -> str {
+    let n = size / 1024 * 10 + size % 1024 * 10 / 1024
+    let rem = size % 1024 * 10 % 1024
+    if rem > 512 || (rem == 512 && n % 2 == 1) { n += 1 }
+    "${n / 10}.${n % 10}"
+}
+
+priv fn cli_list(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let quiet = has(cmd, "quiet")
+    let json = has(cmd, "json")
+    let color = cmd.color
+    let vault = opt(cmd, "vault_name")
+    let names: Vec<str> = []
+    if vault is .Some(name) {
+        for row in read_keys(mut e, name, .None, true, now)? { names.push(row.key.clone()) }
+        if json { return print_doc(jobject([("vault", jstr(name)), ("keys", strings(names))]), false) }
+    } else {
+        names = list_vaults(mut e, now.time, now.tick)?
+        if json { return print_doc(jobject([("vaults", strings(names))]), false) }
+    }
+    if names.is_empty() {
+        if quiet { return Output {} }
+        if vault is .Some(name) { return print_out(dim("Vault '$name' is empty or doesn't exist.", color)) }
+        let lead = dim("No vaults yet. Create one:", color)
+        return print_out("$lead\n${cyan("  vaultly add my-first-vault KEY", color)}")
+    }
+    let out = ""
+    if !quiet {
+        let title = if vault is .Some(v) { "\n🔑 Keys in '$v':\n" } else { "\n📦 Vaults:\n" }
+        out.push("${bold(title, color)}\n")
+    }
+    let style = if vault.is_some() { "32" } else { "36" }
+    for name in names { out.push("  ${paint(name, style, color)}\n") }
+    if !quiet { out.push("\n") }
+    Output { out }
+}
+
+priv fn cli_inspect(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = arg(cmd, "vault_name")
+    let names: Vec<str> = []
+    for row in read_keys(mut e, vault, .None, true, now)? { names.push(row.key.clone()) }
+    let path = kind_path(e.root, .Vault, vault)?
+    let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return print_error("Vault '$vault' does not exist.", cmd.color) }
+    let date = cli_utc(meta.modified)
+    if has(cmd, "json") {
+        return print_doc(jobject([("vault", jstr(vault)), ("path", jstr(path)), ("bytes", jnum(meta.len)),
+                                  ("modified", jstr(date)), ("keys", strings(names))]))
+    }
+    let c = cmd.color
+    let out = "${bold("Vault:", c)} ${cyan(vault, c)}\n"
+    out.push("${bold("Path:  ", c)} ${dim(path, c)}\n")
+    out.push("${bold("Size:  ", c)} ${cli_kib(meta.len)} KiB\n")
+    out.push("${bold("Modified:", c)} $date\n${bold("Keys:", c)} ${names.len()}\n")
+    for name in names { out.push("  ${green(name, c)}\n") }
+    Output { out }
+}
+
+priv fn cli_issue(e: Engine, cmd: Cli, error: Fault) -> Output {
+    if has_name(["health", "scan", "trap list", "phone list", "policy validate", "sync status", "receipts", "receipts show", "project check", "project init",
+                 "project diff", "agent list", "agent inspect", "policy explain", "approvals", "approvals list",
+                 "approvals show", "approvals cancel", "approvals request"], cmd.path) {
+        return cli_fails(e, cmd, error)
+    }
+    cli_failure(error, cmd.color)
+}

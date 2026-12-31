@@ -1,0 +1,171 @@
+namespace vaultly
+
+priv const HISTORY_LIMIT: u64 = 2000
+priv const VERSIONS_PER_KEY: u64 = 100
+priv const TRASH_LIMIT: u64 = 500
+
+priv struct VersionRef {
+    range: Chunk
+    stamp: str
+    added: bool = false
+}
+
+priv struct Bucket {
+    name: str
+    items: Vec<VersionRef> = []
+}
+
+priv fn side_index(src: [u8], kind: Kind) -> Vec<Bucket> fails { Invalid, std.json.Bad } {
+    let time_key = if kind == .History { "updatedAt" } else { "deletedAt" }
+    let groups: Vec<Bucket> = []
+    for entry in index_object(src)? {
+        let offset = entry.range.start
+        let list = src[offset..entry.range.end]
+        let cursor = std.json.Cursor.new(list)
+        let group = Bucket { name: entry.name.clone() }
+        loop {
+            let .Some(item) = cursor.next_elem()? else { break }
+            let raw = item.raw()?
+            let range = extent(src, offset + cursor.offset(), raw)?
+            let stamp = item.str_or(time_key, "")?
+            group.items.push(VersionRef { range, stamp })
+        }
+        groups.push(move group)
+    }
+    groups
+}
+
+priv fn group_index(groups: Vec<Bucket>, name: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+// Prefer the oldest non-initial version, comparing by timestamp and then
+// key. Only discard an initial version once no other candidates are left.
+priv fn oldest(groups: Vec<Bucket>, position: u64) -> Option<u64> {
+    let chosen: Option<u64> = .None
+    for i in 0..groups.len() {
+        // Never evict the version this write is adding.
+        if groups[i].items.len() <= position || groups[i].items[position].added { continue }
+        if chosen is .Some(j) {
+            let a = groups[i].items[position].stamp
+            let b = groups[j].items[position].stamp
+            if a > b || (a == b && groups[i].name >= groups[j].name) { continue }
+        }
+        chosen = .Some(i)
+    }
+    chosen
+}
+
+priv fn trim_side(mut groups: Vec<Bucket>, limit: u64, keep_first: bool) fails { Invalid } {
+    let total: u64 = 0
+    for group in groups { total += group.items.len() }
+    while total > limit {
+        let position: u64 = if keep_first { 1 } else { 0 }
+        let found = oldest(groups, position)
+        if found.is_none() {
+            position = 0
+            found = oldest(groups, 0)
+        }
+        let .Some(i) = found else { fail Invalid {} }
+        let _ = groups[i].items.remove(position) catch { std.NotFound {} => fail Invalid {} }
+        total -= 1
+    }
+}
+
+priv fn side_bytes(src: [u8], groups: Vec<Bucket>, extra: [u8]) -> std.crypto.Secret<Vec<u8>> {
+    let capacity = src.len + extra.len + 16
+    for group in groups { capacity += group.name.len() * 6 + 8 }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.push_str("{")
+    for group in groups {
+        if group.items.is_empty() { continue }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, group.name)
+        out.push_str(":[")
+        for i in 0..group.items.len() {
+            if i > 0 { out.push_str(",") }
+            let ref = group.items[i]
+            if ref.added { out.push_bytes(extra) }
+            else { out.push_bytes(src[ref.range.start..ref.range.end]) }
+        }
+        out.push_str("]")
+    }
+    out.push_str("}")
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn push_side(src: [u8], kind: Kind, name: str, previous: [u8], stamp: str)
+    -> std.crypto.Secret<Vec<u8>> fails { Invalid, std.json.Bad } {
+    let groups = side_index(src, kind)?
+    let pos = group_index(groups, name) ?? groups.len()
+    if pos == groups.len() { groups.push(Bucket { name: name.clone() }) }
+    groups[pos].items.push(VersionRef { stamp: stamp.clone(), added: true, range: Chunk { start: 0, end: 0 } })
+    if kind == .History {
+        while groups[pos].items.len() > VERSIONS_PER_KEY {
+            let _ = groups[pos].items.remove(1) catch { std.NotFound {} => fail Invalid {} }
+        }
+    }
+    groups.sort_by { a, b => a.name.cmp(b.name) }
+    trim_side(mut groups, if kind == .History { HISTORY_LIMIT } else { TRASH_LIMIT }, kind == .History)?
+    side_bytes(src, groups, previous)
+}
+
+priv fn trash_item(name: str, entry: [u8], at: str) -> std.crypto.Secret<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(entry.len + 6 * (name.len() + at.len()) + 128)
+    out.push_str("{\"key\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"entry\":")
+    out.push_bytes(entry)
+    out.push_str(",\"deletedAt\":")
+    std.json.push_str(mut out, at)
+    out.push_str("}")
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn save_side(mut s: Store, key: [u8], kind: Kind, vault: str, src: [u8], now: std.time.Timestamp)
+    needs { Crypto, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if kind == .Vault { fail bad_request("expected history or trash") }
+    if std.bytes.eq(src, "{}") {
+        let _ = remove_entries(mut s, kind, vault, key)?
+    } else {
+        save_entries(mut s, kind, vault, key, src, .None, now)?
+    }
+}
+
+// A history or trash file which no longer decrypts would block every later
+// change to its vault. Keep it aside under another name and start again. An
+// older copy is tampering, not damage, and still fails.
+priv fn writable_side(mut s: Store, key: [u8], kind: Kind, vault: str, now: std.time.Timestamp)
+    -> std.crypto.Secret<Vec<u8>> needs { Crypto, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    read_entries(s, kind, vault, key) catch {
+        Fault { code, message } => {
+            let path = kind_path(s.root, kind, vault)?
+            if code != "vault_corrupt" || std.sys.Fs.lstat(path)?.kind != .File { fail fault(code, message) }
+            let aside = "$path.corrupt-${millis(now)}"
+            if std.sys.Fs.exists(aside)? { fail fault(code, message) }
+            audit_simple(s.root, "SIDECAR_QUARANTINE", "${kind_name(kind)} $vault.vault moved aside: $message", now)?
+            let generation = disk_generation(s, kind, vault)?
+            std.sys.Fs.rename(path, aside)?
+            sync_parent(path)?
+            record_generation(mut s, key, kind, vault, generation, true)?
+            std.crypto.Secret.new(std.bytes.of_str("{}"))
+        },
+        _ => ?,
+    }
+}
+
+priv fn append_side(mut s: Store, key: [u8], kind: Kind, vault: str, name: str, previous: [u8],
+                    stamp: str, now: std.time.Timestamp)
+    needs { Crypto, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let plain = writable_side(mut s, key, kind, vault, now)?
+    defer std.crypto.Secret.wipe(move plain)
+    let updated = push_side(plain.expose_bytes(), kind, name, previous, stamp) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+    defer std.crypto.Secret.wipe(move updated)
+    save_side(mut s, key, kind, vault, updated.expose_bytes(), now)?
+}

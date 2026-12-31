@@ -1,0 +1,177 @@
+namespace vaultly
+
+// Compare only inside the temporary fixture. Never send values to a report.
+priv fn bench_equal(mut e: Engine, vault: str, key: str, expected: [u8], now: Now) -> bool
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let data = material(mut e, vault, [], now)?
+    defer clear_material(move data)
+    let value = credential(data, key)?
+    defer std.crypto.Secret.wipe(move value)
+    expected.len > 0 && std.crypto.ct_eq(value.expose_bytes(), expected)
+}
+
+priv fn bench_upgrade(mut s: Scenario, root: str, now: Now)
+    needs { std.sys.Clock, VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    // These inputs are the public, made-up examples from the fixture's
+    // README. Copy only the fixed files of that release into the scratch dir.
+    let old = bench_resource("apps/cli/blood/fixtures/store-1.2.4")?
+    prepare_store(root)?
+    for file in ["config.json", "audit.log", "audit.anchor", "vaults/cf-old.vault", "vaults/demo.vault",
+                 "trash/demo.vault", "history/demo.vault"] {
+        let input = read_text(fs_join(old, file), 1048576)?
+        let to = fs_join(root, file)
+        private_dir(fs_parent(to) ?? root)?
+        publish(to, input, true)?
+    }
+    let e = new_engine(root, Caller { agent: .Some(BENCH_AGENT) }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    unlock_session(mut e, "container-only-password", now.time, now.tick)?
+    expect(mut s, "A store written by 1.2.4: unlock", "ok", if e.session.unlocked { "ok" } else { "locked" })
+    bench_ok(mut s, "Its current value matches the fixture", bench_equal(mut e, "demo", "DEPLOY_TOKEN", "old-value-2", now)?)
+    let expired: Vec<str> = []
+    let store = require_store(mut e)?
+    for row in vault_metadata(store, session_key(e.session), "demo", now)? {
+        if row.expired { expired.push(row.key.clone()) }
+    }
+    expect(mut s, "Its expired credential", "SHORT_LIVED", std.text.join(expired, " "))
+    let restored = restore(mut e, "demo", "DEPLOY_TOKEN", .Some(0), now)?
+    expect(mut s, "Its history", "ok", if restored { "ok" } else { "missing" })
+    bench_ok(mut s, "Its previous value matches the fixture", bench_equal(mut e, "demo", "DEPLOY_TOKEN", "old-value-1", now)?)
+    let _ = restore(mut e, "demo", "REMOVED", .None, now)?
+    bench_ok(mut s, "Its trash matches the fixture", bench_equal(mut e, "demo", "REMOVED", "old-value-4", now)?)
+    let problems = verify_audit(root, session_key(e.session))?
+    expect(mut s, "Its audit chain", "0", "${problems.len()}")
+}
+
+priv fn bench_backup(mut s: Scenario, mut e: Engine, dest: str, private: PatternSet, now: Now)
+    needs { std.sys.Clock, VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let store = require_store(mut e)?
+    let doc = backup_snapshot(store, session_key(e.session), now.time)?
+    let raw = doc.encode()
+    expect(mut s, "Stored values readable in the backup", "0", if artifact_contains(private, raw) { "1" } else { "0" })
+    let bundle = parse_backup(raw)?
+    let guard = store_lock(dest, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let plan = restore_preview(dest, bundle, false)?
+    let wrong = bench_secret()?
+    defer std.crypto.Secret.wipe(move wrong)
+    let attempt: Option<RestoreResult> = try restore_backup(dest, bundle, plan, false, wrong.expose_bytes(), "", now.time)
+    let safe = attempt.is_none() && !std.sys.Fs.exists(config_path(dest))?
+    expect(mut s, "Restore with a wrong password", "refused", if safe { "refused" } else { "accepted" })
+    let password = e.session.password.expose_bytes()
+    let result = restore_backup(dest, bundle, plan, false, password, "", now.time)?
+    expect(mut s, "Restore into an empty store", "ok", if result.count == 2 { "ok" } else { "incomplete" })
+    let copy = new_engine(dest, Caller { agent: .Some(BENCH_AGENT) }, MCP_MINUTES, now.time)
+    defer close_engine(move copy)
+    unlock_session(mut copy, password, now.time, now.tick)?
+    let same = true
+    for pair in [(DEMO_PRODUCTION, BENCH_KEY), (DEMO_STAGING, "DATABASE_URL")] {
+        let (vault, key) = pair
+        let material = material(mut e, vault, [], now)?
+        defer clear_material(move material)
+        let source = credential(material, key)?
+        defer std.crypto.Secret.wipe(move source)
+        if !bench_equal(mut copy, vault, key, source.expose_bytes(), now)? { same = false }
+    }
+    bench_ok(mut s, "The restored values are the same", same)
+}
+
+priv fn bench_life_state(mut e: Engine, now: Now) -> str
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let store = require_store(mut e)?
+    for row in vault_metadata(store, session_key(e.session), DEMO_PRODUCTION, now)? {
+        if row.key == BENCH_KEY { return expiry_state(row, now, 14) }
+    }
+    "missing"
+}
+
+priv fn bench_life_replace(mut s: Scenario, mut e: Engine, mut private: PatternSet, now: Now)
+    needs { std.sys.Clock, VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let original = material(mut e, DEMO_PRODUCTION, [], now)?
+    defer clear_material(move original)
+    let first = credential(original, BENCH_KEY)?
+    defer std.crypto.Secret.wipe(move first)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    absorb(mut private, value.expose_bytes())
+    let _ = write_credential(mut e, DEMO_PRODUCTION, BENCH_KEY, value.expose_bytes(), Mutation {}, now)?
+    bench_ok(mut s, "The replacement was stored", bench_equal(mut e, DEMO_PRODUCTION, BENCH_KEY, value.expose_bytes(), now)?)
+    let _ = restore(mut e, DEMO_PRODUCTION, BENCH_KEY, .Some(0), now)?
+    bench_ok(mut s, "After a rollback the first value is back", bench_equal(mut e, DEMO_PRODUCTION, BENCH_KEY, first.expose_bytes(), now)?)
+    let _ = write_credential(mut e, DEMO_PRODUCTION, BENCH_KEY, "", Mutation { change: .Delete }, now)?
+    let remaining = read_keys(mut e, DEMO_PRODUCTION, .None, true, now)?
+    expect(mut s, "Deleted: still listed", "false", "${has_meta(remaining, BENCH_KEY)}")
+    let _ = restore(mut e, DEMO_PRODUCTION, BENCH_KEY, .None, now)?
+    bench_ok(mut s, "Restored from the trash", bench_equal(mut e, DEMO_PRODUCTION, BENCH_KEY, first.expose_bytes(), now)?)
+    let yesterday = iso(bench_time(now, -86400).time)
+    let next = Mutation { expiry: .Some(yesterday) }
+    let token = credential(original, CF_TOKEN)?
+    defer std.crypto.Secret.wipe(move token)
+    let _ = write_credential(mut e, DEMO_PRODUCTION, CF_TOKEN, token.expose_bytes(), next, now)?
+}
+
+priv fn bench_life_reopen(mut s: Scenario, mut e: Engine, now: Now)
+    needs { std.sys.Clock, VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let source = material(mut e, DEMO_PRODUCTION, [], now)?
+    defer clear_material(move source)
+    let expected = credential(source, BENCH_KEY)?
+    defer std.crypto.Secret.wipe(move expected)
+    let path = kind_path(e.root, .Vault, DEMO_PRODUCTION)?
+    publish("$path.tmp-1", "{\"half", true)?
+    let again = new_engine(e.root, Caller { agent: .Some(BENCH_AGENT) }, MCP_MINUTES, now.time)
+    defer close_engine(move again)
+    start_transaction(mut again)?
+    defer end_transaction(mut again)
+    unlock_session(mut again, e.session.password.expose_bytes(), now.time, now.tick)?
+    bench_ok(mut s, "After an interrupted write the vault opens", bench_equal(mut again, DEMO_PRODUCTION, BENCH_KEY, expected.expose_bytes(), now)?)
+    let issues = verify_audit(e.root, session_key(again.session))?
+    expect(mut s, "The audit chain is intact", "0", "${issues.len()}")
+}
+
+priv fn bench_lifecycle() -> Scenario
+    needs { std.sys.Clock, VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B05", title: "Credential lifecycle and recovery",
+        fixture: "Test expiry, replacement, rollback, trash, encrypted backup and restoration into an empty store, including compatibility with the 1.2.4 release fixture."
+    }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-lifecycle")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let _ = bench_workspace(mut e, mut private, root, bench_allowed(clock_now()))?
+    let now = clock_now()
+    expect(mut s, "Nine days before its expiry", "expiring_soon", bench_life_state(mut e, now)?)
+    expect(mut s, "Twenty days before", "valid", bench_life_state(mut e, bench_time(now, -11 * 86400))?)
+    expect(mut s, "A day after", "expired", bench_life_state(mut e, bench_time(now, 10 * 86400))?)
+    bench_life_replace(mut s, mut e, mut private, now)?
+    expect(mut s, "A deploy with an expired token", "credential_expired", bench_deploy(mut e, "acme-web", now)?)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    let rotated = "ok"
+    {
+        start_transaction(mut e)?
+        defer end_transaction(mut e)
+        let _: Written = write_credential(mut e, DEMO_PRODUCTION, CF_TOKEN, value.expose_bytes(), Mutation { change: .Rotate, carry: true }, now) catch {
+            Fault { code, .. } => { rotated = code; Written { changed: false } },
+            _ => ?,
+        }
+        bench_backup(mut s, mut e, fs_join(root, "restored"), private, now)?
+    }
+    expect(mut s, "A random value in place of a provider's token", "invalid_request", rotated)
+    bench_life_reopen(mut s, mut e, now)?
+    bench_upgrade(mut s, fs_join(root, "legacy"), now)?
+    bench_note(mut s, "The interrupted-write test leaves an incomplete staging file. It does not simulate power loss.")
+    s
+}

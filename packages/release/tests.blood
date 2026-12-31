@@ -1,0 +1,211 @@
+namespace release
+
+priv const SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+priv fn run_record(changes: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let repo = jobject([("full_name", jstr("example/project"))])
+    let fields = [("event", jstr("push")), ("head_branch", jstr("main")), ("head_sha", jstr(SHA)), ("path", jstr(PARITY)),
+                  ("repository", repo.clone()), ("head_repository", repo), ("status", jstr("completed")), ("conclusion", jstr("success"))]
+    let row: Vec<(str, std.json.Value)> = []
+    for field in fields {
+        let (name, value) = field
+        let chosen = value.clone()
+        for change in changes {
+            let (key, other) = change
+            if key == name { chosen = other.clone() }
+        }
+        row.push((name.clone(), chosen))
+    }
+    jobject(row)
+}
+
+priv fn reply(count: u64, runs: Vec<std.json.Value>) -> std.json.Value {
+    jobject([("total_count", jnum(count)), ("workflow_runs", jlist(runs))])
+}
+
+priv fn choose(changes: Vec<(str, std.json.Value)>) -> Option<bool> {
+    try verified(reply(1, [run_record(changes)]), "example/project", SHA)
+}
+
+test "only a completed push to main can qualify" {
+    assert choose([]) == .Some(true)
+    assert verified(reply(0, []), "example/project", SHA)? == false
+    assert verified(reply(7, [run_record([])]), "example/project", SHA)?
+    for status in ["in_progress", "queued", "waiting", "requested", "pending"] {
+        assert choose([("status", jstr(status)), ("conclusion", .Null)]) == .Some(false)
+    }
+    for result in ["failure", "skipped", "cancelled", "neutral", "timed_out"] {
+        assert choose([("conclusion", jstr(result))]) == .Some(false)
+    }
+    assert choose([("conclusion", .Null)]) == .Some(false)
+}
+
+test "a reply about another push stops the selection" {
+    let other = jobject([("full_name", jstr("other/project"))])
+    assert choose([("head_branch", jstr("other"))]).is_none()
+    assert choose([("head_sha", jstr(SHA.replace("a", "b")))]).is_none()
+    assert choose([("event", jstr("pull_request"))]).is_none()
+    assert choose([("event", jstr("workflow_dispatch"))]).is_none()
+    assert choose([("path", jstr(".github/workflows/other.yml"))]).is_none()
+    assert choose([("repository", other.clone())]).is_none()
+    assert choose([("head_repository", other)]).is_none()
+    let one = run_record([])
+    for bad in [reply(1, []), reply(0, [one.clone()]), reply(2, [one.clone(), one.clone()]), jobject([]), .Null] {
+        let outcome: Option<bool> = try verified(bad, "example/project", SHA)
+        assert outcome.is_none()
+    }
+    for commit in ["main", "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+        let outcome: Option<bool> = try verified(reply(0, []), "example/project", commit)
+        assert outcome.is_none()
+    }
+}
+
+priv fn version_of(text: str) -> str { contract_version(text) ?? "refused" }
+
+test "the CLI version has to be one plain number" {
+    let row = "priv const VERSION: str = r##\"1.2.3\"##"
+    assert version_of("$row\n") == "1.2.3"
+    for bad in ["", "$row\n$row\n", row.replace("1.2.3", "v1.2.3"), row.replace("1.2.3", "1..3"),
+                row.replace("1.2.3", "1.2.3-preview"), "$row // note"] {
+        assert version_of(bad) == "refused"
+    }
+}
+
+test "an archive holds exactly two files with neutral metadata" {
+    let name = "vaultly-example-v1.2.3"
+    let binary = Vec.filled<u8>(700, 7)
+    let text = std.bytes.of_str("notices\n")
+    let data = tar(name, binary, text)
+    assert data.len() % RECORD == 0
+    let packed = std.compress.gzip.compress(data)
+    let files = unarchive(name, packed)?
+    assert std.bytes.eq(files.binary, binary) && files.notices == "notices\n"
+    // Other names, owners, dates, links, members and trailing bytes all fail.
+    for change in [0u64, 512 + 109, 512 + 115, 512 + 140, 512 + 156, 512 + 157, 2560 + 10, 4096] {
+        let altered = data.clone()
+        altered[change] = altered[change] ^ 1
+        let outcome: Option<Unpacked> = try unarchive(name, std.compress.gzip.compress(altered))
+        assert outcome.is_none()
+    }
+    let longer = data.clone()
+    longer.push(0)
+    let outcome: Option<Unpacked> = try unarchive(name, std.compress.gzip.compress(longer))
+    assert outcome.is_none()
+}
+
+priv fn commands(rows: Vec<Vec<u64>>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for row in rows { for item in row { body.push_u32_le(item.to_u32()) } }
+    let out = std.bytes.Bytes.new()
+    for _ in 0..4 { out.push_u32_le(0) }
+    out.push_u32_le(rows.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mac_ok(data: Vec<u8>, target: str) -> bool {
+    let outcome: Option<()> = try check_macos_version(data, target)
+    outcome.is_some()
+}
+
+test "both macOS version commands are read and must match the target" {
+    let old: Vec<u64> = [0x24, 16, 0x0A0C00, 0]
+    let current: Vec<u64> = [0x32, 24, 1, 0x0B0000, 0, 0]
+    assert mac_ok(commands([old.clone()]), MAC_X64) && mac_ok(commands([current.clone()]), MAC_ARM)
+    assert !mac_ok(commands([current.clone()]), MAC_X64) && !mac_ok(commands([old.clone()]), MAC_ARM)
+    for target in [MAC_X64, MAC_ARM] {
+        assert !mac_ok(commands([]), target)
+        assert !mac_ok(commands([old.clone(), current.clone()]), target)
+        assert !mac_ok(commands([[0x32, 24, 1, 0x0F0000, 0, 0]]), target)
+        assert !mac_ok(commands([[0x32, 24, 2, 0x0B0000, 0, 0]]), target)
+        assert !mac_ok(commands([[0x24, 0]]), target)
+        let short = commands([current.clone()])
+        let _ = short.pop()?
+        assert !mac_ok(short, target)
+    }
+}
+
+test "the compiler's module list is read strictly" {
+    let start = "schema: b2.seed.ir.v1\nentry: a.main\ntarget: t\n"
+    let flags = "cflags: -O3 --target=arm64-apple-macosx15.0\nnative-cflags: -O2\n"
+    let items = modules("$start${flags}0000-entry.ll 12 x\nnative-src: native/p0/host.c 5 x\n", "a.main", "t")?
+    assert items.len() == 2 && items[0].path == "0000-entry.ll" && items[0].size == 12 && items[1].options[0] == "-O2"
+    assert optimized(items)?
+    assert darwin_options(items[0].options, MAC_ARM, "arm64")? == ["-O3", "--target=arm64-apple-macosx11.0"]
+    for bad in ["", "schema: other\nentry: a.main\ntarget: t\n", "${start}0000-../a.ll 1 x\n", "${start}native-src: ../p0/a.c 1 x\n",
+                "${start}cflags: '-O2 x'\n", "${start}0000-a.ll many x\n"] {
+        let outcome: Option<Vec<Module>> = try modules(bad, "a.main", "t")
+        assert outcome.is_none()
+    }
+    for options in [["-O2"], ["--target=x86_64-apple-macosx15.0"], ["--target=arm64-apple-macosx"]] {
+        let outcome: Option<Vec<str>> = try darwin_options([options[0].clone()], MAC_ARM, "arm64")
+        assert outcome.is_none()
+    }
+}
+
+test "lock records are complete and unique" {
+    let hash = "blake3:$SHA${SHA[0..24]}"
+    let row = "    LockedDep {\n      name: \"html\"\n      url: \"https://example.invalid/a.git\"\n      version: \"0.1.0\"\n      commit: \"$SHA\"\n      hash: \"$hash\"\n      path: \"pkg/html\"\n      deps: [\"tls\", \"tls.io\"]\n      caps: [.Fs]\n    }\n"
+    let found = parse_lock("Lock {\n  deps: [\n$row  ]\n}\n")?
+    assert found.len() == 1 && found[0].name == "html" && found[0].deps == ["tls", "tls.io"]
+    for bad in ["", "$row$row", row.replace(SHA, "abc"), row.replace("      path: \"pkg/html\"\n", ""),
+                row.replace("deps:", "name:"), row.replace("LockedDep {", "LockedDep{")] {
+        let outcome: Option<Vec<Package>> = try parse_lock(bad)
+        assert outcome.is_none()
+    }
+    let own = parse_manifest("Package {\n name: \"a\"\n deps: [\n Dep { name: \"b\", caps: [] }\n Dep { name: \"http\", source: .Blood }\n ]\n}")?
+    assert own.name == "a" && own.version == "0.1.0" && own.deps == ["b", "http"]
+}
+
+test "deployment input is checked before it is used" {
+    assert valid_repository("Example-Org/pro.ject_1")
+    for bad in ["", "a", "a/", "/b", "a/b/c", "a b/c", "a/b;c", "a/$$b"] { assert !valid_repository(bad) }
+    check_secret(ACCOUNT, "0123456789abcdefABCDEF0123456789")?
+    check_secret(API_TOKEN, "simulated-token!")?
+    for pair in [(ACCOUNT, "0123"), (ACCOUNT, "zz23456789abcdefABCDEF0123456789"), (VIEWER, ""), (VIEWER, "with space"), (VIEWER, "tab\t")] {
+        let (key, value) = pair
+        let outcome: Option<()> = try check_secret(key, value)
+        assert outcome.is_none()
+    }
+    assert run_address("ok https://github.com/a/b/actions/runs/123\n", "a/b") == .Some("123")
+    assert run_address("https://github.com/a/other/actions/runs/123", "a/b").is_none()
+    assert run_address("https://github.com/a/b/actions/runs/", "a/b").is_none()
+}
+
+test "a secret prompt leaves the terminal as it was" {
+    assert HIDDEN.contains("trap 'stty \"$$saved\"' EXIT") && HIDDEN.contains("stty -echo")
+}
+
+test "children get exactly the environment they are given" {
+    provide { std.sys.Host } {
+        let env = vars([("PATH", "/usr/bin:/bin"), ("KEPT", "yes")])
+        assert output(env, "/", ["sh", "-c", "printf '%s' \"$${KEPT-none}$${HOME-none}\""])? == "yesnone"
+        assert output(without(env, ["KEPT"]), "/", ["sh", "-c", "printf '%s' \"$${KEPT-none}\""])? == "none"
+        let echoed = start(env, "/", ["cat"], .Some("over standard input"), false, true, 10)?
+        assert std.text.from_utf8(echoed.output)? == "over standard input"
+        assert !start(env, "/", ["false"], .None, false, false, 10)?.ok
+        let slow: Option<Finished> = try start(env, "/", ["sleep", "30"], .None, false, true, 1)
+        assert slow.is_none()
+        run_all(env, "/", [["true"], ["true"]], 2)?
+        let broken: Option<()> = try run_all(env, "/", [["true"], ["false"]], 2)
+        assert broken.is_none()
+        assert find_program(env, "no-such-program").is_none()
+    }
+}
+
+test "written files can be read by other users, and secrets cannot" {
+    provide { std.sys.Host } {
+        let folder = scratch(temporary(), "vaultly-release-test-")?
+        defer discard(folder)
+        write("$folder/notices", "first, longer")?
+        write("$folder/notices", "second")?
+        write_new("$folder/secret", "value", 0o600)?
+        assert read_text("$folder/notices")? == "second"
+        assert output(inherited(), folder, ["find", ".", "-type", "f", "-perm", "-004"])? == "./notices\n"
+        let again: Option<()> = try write_new("$folder/secret", "other", 0o600)
+        assert again.is_none()
+    }
+}

@@ -1,0 +1,119 @@
+namespace vaultly
+
+test "linear session wipes idle keys and preserves the first-unlock deadline" {
+    let s = new_session(5)
+    defer close_session(move s)
+    assert session_key(s).len == 0
+    assert install_key(mut s, cleared_key(), "fixture", .Some(1), true, 0)
+    assert session_key(s).len == 32 && remaining(s, 0) == 60
+    assert !install_key(mut s, cleared_key(), "fixture", .Some(1), true, 55 * NS_SECOND)
+    assert remaining(s, 55 * NS_SECOND) == 5
+    assert expire(mut s, NS_MINUTE)
+    assert session_key(s).len == 0 && s.password.expose_bytes().len == 0
+    assert install_key(mut s, cleared_key(), "fixture", .None, true, NS_MINUTE)
+    assert remaining(s, NS_MINUTE) == 240
+    assert expire(mut s, 5 * NS_MINUTE + 1)
+    assert lifetime_over(s, 6 * NS_MINUTE)
+}
+
+test "server rate windows follow the agent across connections and expire at one minute" {
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-server-budget")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let e = new_engine(temp.path(), Caller { agent: .Some(MCP_AGENT) }, MCP_MINUTES, at)
+        defer close_engine(move e)
+        e.rate_scope = .Process
+        let now = Now { time: at, tick: 0 }
+        let limit = limits_for(e.policy, e.caller).max_ops
+        assert limit == 60
+        for _ in 0..limit { charge_agent(mut e, now)? }
+        e.caller = Caller { agent: .Some("second") }
+        charge_agent(mut e, now)?
+        e.caller = Caller { agent: .Some(MCP_AGENT) }
+        now.tick = NS_MINUTE - 1
+        assert (try charge_agent(mut e, now)).is_err()
+        now.tick = NS_MINUTE
+        charge_agent(mut e, now)?
+        assert e.rates.len() == 2 && e.rates[0].hits.len() == 1
+        assert !std.sys.Fs.exists(fs_join(e.root, "rate-limit.json"))?
+    }
+}
+
+priv fn startup_attempt(mut e: Engine, cfg: StoreConfig) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { std.sys.IoError } {
+    let key = startup_key(mut e, cfg, "session-test") catch {
+        Fault { code, .. } => return code,
+        _ => ?,
+    }
+    std.crypto.Secret.wipe(move key)
+    "ok"
+}
+
+test "MCP startup rechecks the live store and killswitch before accepting a key" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let key = derive_key("session-test", SALT, "pbkdf2-sha256", MIN_ROUNDS)?
+        defer std.crypto.Secret.wipe(move key)
+        let e = new_engine(root, Caller { agent: .Some(MCP_AGENT) }, MCP_MINUTES, std.sys.Clock.wall())
+        defer close_engine(move e)
+        e.rate_scope = .Process
+        start_transaction(mut e)?
+        let cfg = seed_test_store(root, key.expose_bytes())?.config
+        end_transaction(mut e)
+        assert try_unlock(mut e, "session-test")?
+        assert e.session.unlocked && e.rates.len() == 1 && e.rates[0].hits.len() == 1
+        start_transaction(mut e)?
+        defer end_transaction(mut e)
+        lock_session(mut e, std.sys.Clock.wall())?
+        let changed = cfg.clone()
+        changed.autoLockMinutes = .Some(1)
+        changed.vaultSet = .Some(signed_set(key.expose_bytes(), changed.autoLockMinutes, [])?)
+        save_config(root, changed, false)?
+        assert startup_attempt(mut e, cfg)? == "stale_key"
+        assert !e.session.unlocked
+        let replacement: [u8; 32] = [12; 32]
+        save_config(root, new_config(SALT, replacement, cfg.createdAt, changed.autoLockMinutes)?, false)?
+        assert startup_attempt(mut e, changed)? == "stale_key"
+        assert !e.session.unlocked
+        publish(fs_join(root, "killswitch"), "killswitch\n", true)?
+        assert startup_attempt(mut e, changed)? == "policy_denied"
+        assert !e.session.unlocked
+    }
+}
+
+test "engine refuses a stale session and stops on a killswitch" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-session")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let key = derive_key("session-test", SALT, "pbkdf2-sha256", MIN_ROUNDS)?
+        defer std.crypto.Secret.wipe(move key)
+        let _ = seed_test_store(root, key.expose_bytes())?
+        let engine = new_engine(root, cli_agent(), 60, at)
+        defer close_engine(move engine)
+        unlock_session(mut engine, "session-test", at, 0)?
+        gate(mut engine, "write", "app", at, 1)?
+        let s = require_store(mut engine)?
+        save_entries(mut s, .Vault, "app", session_key(engine.session), "{}", .None, at)?
+        assert list_vaults(mut engine, at, 2)?.len() == 1
+        let refusal: Option<()> = try gate(mut engine, "deploy", "app", at, 3)
+        assert refusal.is_none() && engine.last_denial.is_some()
+        assert verify_audit(root, key.expose_bytes())?.is_empty()
+        let replacement: [u8; 32] = [12; 32]
+        let cfg = new_config(SALT, replacement, iso(at), .None)?
+        save_config(root, cfg, false)?
+        let stale: Option<Store> = try require_store(mut engine)
+        assert stale.is_none() && !engine.session.unlocked
+        let current = std.crypto.Secret.from_mut(mut replacement)
+        let _ = install_key(mut engine.session, move current, "", .None, true, 4)
+        publish(fs_join(root, "killswitch"), "killswitch\n", true)?
+        let stopped: Option<()> = try gate(mut engine, "list", "app", at, 5)
+        assert stopped.is_none() && !engine.session.unlocked
+    }
+}

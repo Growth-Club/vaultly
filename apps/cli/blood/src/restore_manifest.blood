@@ -1,0 +1,82 @@
+namespace vaultly
+
+priv const MANIFEST_V2: str = "vaultly-restore-manifest v2"
+priv const REKEY_PREFIX: str = ".rekey-backup-"
+priv const RESTORE_PREFIX: str = ".restore-backup-"
+priv const POLICY_SEAL_FILE: str = "agent-policy.json.mac"
+priv const PIN_FILE: str = "executable-pins.json"
+
+priv struct FileRef {
+    kind: Kind
+    name: str
+}
+
+priv struct RestoreManifest {
+    saved: Vec<FileRef> = []
+    targets: Vec<str> = []
+}
+
+priv fn render_manifest(manifest: RestoreManifest) -> str {
+    let body = "$MANIFEST_V2\n"
+    for file in manifest.saved {
+        let tag = if file.kind == .Vault { "saved" } else { "saved-${kind_name(file.kind)}" }
+        body.push("$tag ${file.name}.vault\n")
+    }
+    for name in manifest.targets { body.push("target $name.vault\n") }
+    let count = manifest.saved.len() + manifest.targets.len()
+    let hash = hex(std.crypto.sha256(body))
+    body.push("end $count $hash\n")
+    body
+}
+
+priv fn recovery_issue(message: str) -> Fault { fault("recovery_pending", message) }
+
+priv fn parse_manifest(raw: str) -> RestoreManifest fails { Fault } {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 10 { end -= 1 }
+    let start = end
+    while start > 0 && raw.byte(start - 1) != 10 { start -= 1 }
+    if start == 0 { fail recovery_issue("manifest has no trailer") }
+    let parts = std.text.split(raw[start..end].clone(), " ")
+    if parts.len() != 3 || parts[0] != "end" { fail recovery_issue("manifest trailer is missing or malformed") }
+    if hex(std.crypto.sha256(raw[0..start])) != parts[2] { fail recovery_issue("manifest hash does not match its contents") }
+    let lines = std.text.split(raw[0..start - 1].clone(), "\n")
+    if lines.is_empty() || lines[0] != MANIFEST_V2 { fail recovery_issue("manifest header is missing") }
+    let manifest = RestoreManifest {}
+    for i in 1..lines.len() {
+        let pair = std.text.split(lines[i], " ")
+        if pair.len() != 2 || !pair[1].ends_with(".vault") || pair[1].len() <= 6 {
+            fail recovery_issue("malformed manifest line")
+        }
+        let name = pair[1][0..pair[1].len() - 6].clone()
+        if (safe_name(name) ?? "") != name { fail recovery_issue("invalid vault file name in manifest") }
+        if pair[0] == "target" { manifest.targets.push(move name); continue }
+        let kind = match pair[0] {
+            "saved" => Kind.Vault,
+            "saved-history" => Kind.History,
+            "saved-trash" => Kind.Trash,
+            _ => fail recovery_issue("unknown manifest entry"),
+        }
+        manifest.saved.push(FileRef { kind, name })
+    }
+    if (std.num.parse_u64(parts[1]) ?? std.u64.MAX) != manifest.saved.len() + manifest.targets.len() {
+        fail recovery_issue("manifest entry count does not match")
+    }
+    manifest
+}
+
+test "restore manifest preserves kinds, names and destinations and rejects a torn write" {
+    let manifest = RestoreManifest {
+        saved: [FileRef { kind: .Vault, name: "one" }, FileRef { kind: .History, name: "one" },
+                FileRef { kind: .Trash, name: "two" }],
+        targets: ["three", "one"],
+    }
+    let raw = render_manifest(manifest)
+    let parsed = parse_manifest(raw)?
+    assert parsed.targets == manifest.targets
+    assert parsed.saved[1].kind == .History
+    assert render_manifest(parsed) == raw
+    assert (try parse_manifest(raw[0..raw.len() - 2])).is_err()
+    let bad = RestoreManifest { targets: ["../outside"] }
+    assert (try parse_manifest(render_manifest(bad))).is_err()
+}

@@ -1,0 +1,130 @@
+namespace platform
+
+@derive(Copy, Eq)
+pub enum Storage { Local, Worker, MissingD1 }
+
+// Both hosts apply these to every response, including errors and HEAD.
+pub fn response_headers() -> Vec<(str, str)> {
+    [
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+    ]
+}
+
+@derive(std.Json)
+pub struct Decision {
+    pub action: str = "reply"
+    pub readBody: bool = false
+    pub status: u32 = 200
+    pub text: str = ""
+    pub json: bool = false
+    pub allow: str = ""
+    pub challenge: str = ""
+    pub page: Page = Page {}
+    @std.Json(omit_empty)
+    pub events: Vec<SentEvent> = []
+}
+
+pub fn error(status: u32, text: str) -> Decision {
+    Decision { status, text: text.clone(), challenge: if status == 401 { "Bearer" } else { "" } }
+}
+
+pub fn unavailable() -> Decision {
+    error(503, "Platform temporarily unavailable")
+}
+
+pub fn json(move body: str) -> Decision {
+    Decision { text: move body, json: true }
+}
+
+pub fn status(present: bool) -> Decision {
+    json("{\"status\":\"ok\",\"version\":\"$VERSION\",\"persistence\":$present}")
+}
+
+pub fn recorded() -> Decision {
+    Decision { status: 201, text: "recorded" }
+}
+
+pub fn receipts(total: u64, recorded: u64) -> Decision {
+    if recorded > total { return unavailable() }
+    let known = total - recorded
+    json("{\"recorded\":$recorded,\"known\":$known}")
+}
+
+pub fn route(method: str, path: str, query: str, role: Role, storage: Storage) -> Decision {
+    let vaults = path == "/v1/vaults" || path == "/v1/admin/vaults"
+    if vaults && storage == .Local { return error(404, "Not found") }
+    let expected = match path {
+        "/health" | "/v1/me" | "/v1/status" | "/v1/vaults" | "/v1/admin/events" => "GET",
+        "/v1/admin/vaults" => "PUT",
+        "/v1/admin/record" | "/v1/admin/receipts" => "POST",
+        _ => return error(404, "Not found"),
+    }
+    if expected != method && !(expected == "GET" && method == "HEAD") {
+        let allow = if expected == "GET" { "GET, HEAD" } else { expected }
+        return Decision { status: 405, text: "Method not allowed", allow }
+    }
+    if role == .Misconfigured { return error(503, "Platform configuration incomplete") }
+    if path == "/health" { return json("{\"status\":\"ok\",\"version\":\"$VERSION\"}") }
+    if role == .Anonymous { return error(401, "Unauthorized") }
+    if path == "/v1/me" {
+        let name = if role == .Admin { "admin" } else { "viewer" }
+        return json("{\"user\":\"self-hosted\",\"plan\":\"community\",\"role\":\"$name\"}")
+    }
+    if path == "/v1/status" { return Decision { action: "status" } }
+    if path.starts_with("/v1/admin/") && role != .Admin { return error(403, "Admin access required") }
+    if vaults && storage == .MissingD1 { return error(503, "Platform database not configured") }
+    match path {
+        "/v1/vaults" => Decision { action: "vaults" },
+        "/v1/admin/vaults" => Decision { action: "register", readBody: true },
+        "/v1/admin/receipts" => Decision { action: "receipts", readBody: true },
+        "/v1/admin/record" => Decision { action: "record", readBody: true },
+        "/v1/admin/events" => {
+            let .Some(p) = page(query) else { return error(400, "Invalid pagination") }
+            Decision { action: "list", page: p }
+        },
+        _ => error(404, "Not found"),
+    }
+}
+
+// The host calls this only after route() authenticates the request and
+// authorizes the action. The raw body is never included in an error.
+pub fn body(action: str, bytes: [u8], worker: bool) -> Decision {
+    if bytes.len > MAX_BODY { return error(413, "request body too large") }
+    if !wire.valid_unicode(bytes) { return error(400, "invalid JSON body") }
+    let data: Option<std.json.Value> = try std.json.Value.parse_bytes(bytes)
+    let .Some(value) = data else { return error(400, "invalid JSON body") }
+    if action == "register" && worker {
+        let .Some(item) = value.get_view("name") else { return error(400, "invalid vault name") }
+        let name = item.as_str() ?? ""
+        if !valid_name(name) { return error(400, "invalid vault name") }
+        return Decision { action: "register", text: name }
+    }
+    if action == "record" {
+        if !worker {
+            // The native host deserializes a record struct. Serde refuses
+            // duplicate known fields, including escaped spellings.
+            let .Object { keys, .. } = value else { return error(400, "invalid JSON body") }
+            let found = false
+            for i in 0..keys.len() {
+                if keys.get(i) == "label" {
+                    if found { return error(400, "invalid JSON body") }
+                    found = true
+                }
+            }
+        }
+        let .Some(item) = value.get_view("label") else { return error(400, "invalid label") }
+        if !worker && !item.is_null() && item.as_str_view().is_none() { return error(400, "invalid JSON body") }
+        let label = item.as_str() ?? ""
+        if !valid_label(label) { return error(400, "invalid label") }
+        return Decision { action: "record", text: label }
+    }
+    if action == "receipts" {
+        let .Some(events) = sent_events(value, worker) else { return error(400, "invalid events") }
+        return Decision { action: "receipts", events }
+    }
+    error(400, "invalid request")
+}

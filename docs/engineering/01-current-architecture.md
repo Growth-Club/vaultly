@@ -1,5 +1,8 @@
 # 01. Current architecture
 
+> This snapshot documents the earlier Rust and TypeScript tree. See the
+> [Blood package map](15-blood-port.md#what-runs-where) for the current layout.
+
 State of the source tree on 23 December 2026: release 1.2.4 plus the unreleased
 work in this checkout. The inside of the CLI (modules, call flow, tests) is
 described in [ARCHITECTURE.md](../../apps/cli/ARCHITECTURE.md); this page shows how

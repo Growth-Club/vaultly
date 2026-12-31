@@ -1,0 +1,122 @@
+namespace vaultly
+
+priv fn build_inputs(mut e: Engine, t: Target, now: Now) -> Vec<(str, str)>
+    needs { std.sys.Fs, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if t.provider == "netlify" {
+        let token = netlify_token(mut e, t.vault, now)?
+        defer std.crypto.Secret.wipe(move token)
+        let config = netlify_config(t)?
+        return config.env
+    }
+    check_bound_account(mut e, t, now)?
+    []
+}
+
+priv fn authorize_again(mut e: Engine, op: Operation, vault: str, now: Now)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    enter(mut e, .Some(vault.clone()), now.time, now.tick)?
+    e.vault = .Some(vault.clone())
+    authorize_step(e, op, op.scope.operation, vault, now) catch {
+        Fault { code, message } => {
+            let error = fault(code, message)
+            record_denial(mut e, op.scope.operation, vault, error, now.time, now.tick)?
+            fail error
+        },
+        _ => ?,
+    }
+    charge_call(mut e, op.scope.operation, vault, now.time, now.tick)?
+}
+
+// The owner may have changed the policy while the store lock was released.
+// Check again before the next provider change. The operation is not charged
+// twice, and a long upload does not end because the session went idle.
+priv fn authorize_resumed(mut e: Engine, op: Operation, step: str, vault: str, now: Now)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    check_kill(mut e)?
+    refresh_policy(mut e, now.time)?
+    authorize_step(e, op, step, vault, now) catch {
+        Fault { code, message } => {
+            let error = fault(code, message)
+            record_denial(mut e, step, vault, error, now.time, now.tick)?
+            e.vault = .Some(vault.clone())
+            fail error
+        },
+        _ => ?,
+    }
+}
+
+priv fn deploy_local(mut e: Engine, mut op: Operation, t: Target, allow: bool, now: Now) -> Deployment
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let netlify = t.provider == "netlify"
+    if !netlify { authorize_step(e, op, "cf_api", t.vault, now)? }
+    validate_agent_target(e, t)?
+    if t.worker_package_deploy || netlify { verify_package(e, t)? }
+    let env = build_inputs(mut e, t, now)?
+    let dir = canonical_path(t.project_dir)?
+    local_build(mut e, t, dir, env)?
+    let after = clock_now()
+    authorize_again(mut e, op, t.vault, after)?
+    validate_agent_target(e, t)?
+    if !netlify && resolve_account(mut e, t.vault, after)? != t.account_id {
+        fail denied("Deployment account changed during build")
+    }
+    verify_config(t)?
+    if netlify {
+        verify_package(e, t)?
+        return deploy_netlify(mut e, mut op, t, output_dir(t)?, allow)?
+    }
+    if t.provider == "worker" { return deploy_worker(mut e, mut op, t, dir)? }
+    deploy_pages(mut e, mut op, t, output_dir(t)?, allow)?
+}
+
+priv fn deploy_received(mut e: Engine, mut op: Operation, target: Target, repo: Repository, now: Now) -> Deployment
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if repo.root.is_none() { let _ = received_target(target, repo)? }
+    check_registered(e, target)?
+    if target.provider != "netlify" {
+        authorize_step(e, op, "cf_api", target.vault, now)?
+        check_bound_account(mut e, target, now)?
+    }
+    audit(e, "BUILD_RECEIVED", "target=${target.id} files=${repo.files} bytes=${repo.bytes} digest=${repo.digest}", now.time)?
+    let t = received_target(target, repo)?
+    verify_config(t)?
+    check_storage(t)?
+    let dir = output_dir(t)?
+    if t.provider == "netlify" { return deploy_netlify(mut e, mut op, t, dir, false)? }
+    deploy_pages(mut e, mut op, t, dir, false)?
+}
+
+priv fn deploy_target(mut e: Engine, t: Target, repo: Repository, allow: bool, now: Now) -> Deployment
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() && allow { fail denied("Only the owner (human mode) can publish a build the secret scan flagged") }
+    let scope = deploy_scope(mut e, t, repo, now)?
+    if !repo.broker { verify_config(t)? }
+    let op = begin_operation(mut e, scope, false, now)?
+    let result = try {
+        if repo.broker { deploy_received(mut e, mut op, t, repo, now)? }
+        else { deploy_local(mut e, mut op, t, allow, now)? }
+    } catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            if repo.root is .Some(here) { fail fault(code, message.replace(here, handover_base(t))) }
+            fail fault(code, message)
+        },
+        _ => {
+            fail_operation(mut e, op, "io", clock_now())
+            fail io_fault()
+        },
+    }
+    finish_operation(mut e, op, deployment_outcome(result), clock_now())
+    result
+}
+
+priv fn deploy_reply(mut e: Engine, args: std.json.Value, repo: Repository, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let target = tool_target(e, required(args, "targetId")?, now)?
+    let result = deploy_target(mut e, target, repo, false, now)?
+    result_reply("deployment", std.json.Value.parse(std.json.encode(result)) ?? .Null)
+}

@@ -1,0 +1,181 @@
+namespace vaultly
+
+priv struct CopyPlan {
+    service: Service
+    token: str
+    place: str
+    scope: Scope
+}
+
+priv fn plan_copy(source: CredentialRef, dest: str, name: str, env: Option<str>) -> CopyPlan fails { Fault } {
+    let scope = service_scope(source, dest, name, env)?
+    let (id, place) = destination(dest)?
+    let service: Service = match id {
+        "gitlab" => .GitLab, "render" => .Render, "supabase" => .Supabase, _ => fail bad_request("unknown provider"),
+    }
+    CopyPlan { service, token: service_credential(id)?, place, scope }
+}
+
+priv fn plan_vercel(source: CredentialRef, project: str, name: str, env: str, team: Option<str>) -> CopyPlan
+    fails { Fault } {
+    let place = project.trim()
+    let scope = vercel_scope(source, place, name, env.trim(), team)?
+    CopyPlan { service: .Vercel, token: "VERCEL_TOKEN", place, scope }
+}
+
+priv fn copy_body(prefix: str, value: [u8], suffix: str) -> std.crypto.Secret<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + value.len * 6 + suffix.len() + 2)
+    out.push_str(prefix)
+    std.json.push_str_bytes(mut out, value)
+    out.push_str(suffix)
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn send_copy(remote: Providers, plan: CopyPlan, headers: [u8], value: [u8]) -> HttpReply
+    needs { std.sys.Clock, Desktop, std.sys.Fs } fails { Fault } {
+    let name = param(plan.scope, "name") ?? ""
+    let env = param(plan.scope, "environment") ?? "*"
+    let place = url_encode(plan.place)
+    let name_json = std.json.encode(name)
+    let env_json = std.json.encode(env)
+    match plan.service {
+        .GitLab => {
+            let variables = "/api/v4/projects/$place/variables"
+            let body = copy_body("{\"filter\":{\"environment_scope\":$env_json},\"raw\":true,\"value\":", value, "}")
+            defer std.crypto.Secret.wipe(move body)
+            let update = http_request(remote, .GitLab, .Put, "$variables/${url_encode(name)}", headers, body.expose_bytes(), true)?
+            if update.status != 404 { return move update }
+            wipe_http(move update)
+            let create = copy_body("{\"environment_scope\":$env_json,\"key\":$name_json,\"masked_and_hidden\":true,\"protected\":true,\"raw\":true,\"value\":", value, "}")
+            defer std.crypto.Secret.wipe(move create)
+            http_request(remote, .GitLab, .Post, variables, headers, create.expose_bytes(), false)?
+        },
+        .Render => {
+            let body = copy_body("{\"value\":", value, "}")
+            defer std.crypto.Secret.wipe(move body)
+            let path = "/v1/services/$place/env-vars/${url_encode(name)}"
+            http_request(remote, .Render, .Put, path, headers, body.expose_bytes(), true)?
+        },
+        .Supabase => {
+            let body = copy_body("[{\"name\":$name_json,\"value\":", value, "}]")
+            defer std.crypto.Secret.wipe(move body)
+            http_request(remote, .Supabase, .Post, "/v1/projects/$place/secrets", headers, body.expose_bytes(), true)?
+        },
+        .Vercel => {
+            let path = "/v10/projects/$place/env?upsert=true"
+            if param(plan.scope, "team") is .Some(id) { path.push("&teamId=${url_encode(id)}") }
+            let body = copy_body("{\"key\":$name_json,\"target\":[$env_json],\"type\":\"encrypted\",\"value\":", value, "}")
+            defer std.crypto.Secret.wipe(move body)
+            http_request(remote, .Vercel, .Post, path, headers, body.expose_bytes(), true)?
+        },
+        _ => fail bad_request("unknown provider"),
+    }
+}
+
+priv fn copy_authorized(mut e: Engine, mut op: Operation, plan: CopyPlan, now: Now) -> str
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let key = param(plan.scope, "key") ?? ""
+    let dest = param(plan.scope, "destination") ?? ""
+    let name = param(plan.scope, "name") ?? ""
+    let env = param(plan.scope, "environment") ?? "-"
+    let vault = plan.scope.vault
+    let vercel = plan.service == .Vercel
+    let m = material(mut e, vault, [], now)?
+    defer clear_material(move m)
+    if vercel { check_expiry(m, [key.clone()], now)? }
+    let value = credential(m, key)?
+    defer std.crypto.Secret.wipe(move value)
+    let token = credential(m, plan.token)?
+    defer std.crypto.Secret.wipe(move token)
+    if vercel {
+        if token.expose_bytes().len == 0 { fail missing_item(vault, plan.token) }
+        if value.expose_bytes().len == 0 { fail bad_request("source credential is empty") }
+    } else if value.expose_bytes().len == 0 || token.expose_bytes().len == 0 {
+        fail bad_request("the credential or the service's token is empty")
+    }
+    check_expiry(m, [key.clone(), plan.token.clone()], now)?
+    let action = if vercel { "VERCEL_SYNC" } else { "SECRET_COPY" }
+    let subject = if vercel { "vault=$vault key=$key project=${plan.place} env=$name target=$env" }
+                  else { "vault=$vault key=$key destination=$dest name=$name environment=$env" }
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    header(mut headers, "Authorization: Bearer ", token.expose_bytes())?
+    json_header(mut headers)?
+    check_kill(mut e)?
+    spend(mut e, mut op, clock_now())?
+    audit(e, action, subject, std.sys.Clock.wall())?
+    op.provider_change = true
+    let res = send_copy(e.remote, plan, headers.view_of(), value.expose_bytes()) catch {
+        Fault { code, message } => {
+            audit_result(mut e, "${action}_RESULT", "$subject status=error (request failed)", std.sys.Clock.wall())
+            fail Fault { code, message }
+        },
+    }
+    defer wipe_http(move res)
+    let done = success_status(res.status)
+    if vercel && done {
+        let data = std.json.Value.parse_bytes(res.body.expose_bytes()) ?? .Null
+        if !response_items(data.get("failed") ?? .Null).is_empty() { done = false }
+    }
+    let status = if done { "success" } else { "failed" }
+    audit_result(mut e, "${action}_RESULT", "$subject status=$status http=${res.status}", std.sys.Clock.wall())
+    if !done {
+        let set = patterns(.Output)
+        defer clear_patterns(move set)
+        absorb(mut set, value.expose_bytes())
+        absorb(mut set, token.expose_bytes())
+        let detail = prefix_chars(scrub_output(set, res.body.expose_bytes()), 400)
+        let what = if vercel { "environment sync" } else { "the copy" }
+        fail service_error(plan.service, "$what failed (HTTP ${res.status}): $detail")
+    }
+    if vercel { return "Synced '$key' from vault '$vault' to Vercel project '${plan.place}' env '$name' ($env) — value never shown" }
+    let suffix = if param(plan.scope, "environment").is_some() { " ($env)" } else { "" }
+    "Copied '$key' from vault '$vault' to $dest as '$name'$suffix — value never shown"
+}
+
+priv fn copy_credential(mut e: Engine, plan: CopyPlan, now: Now) -> str
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let op = begin_operation(mut e, plan.scope, false, now)?
+    let message = copy_authorized(mut e, mut op, plan, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            fail Fault { code, message }
+        },
+        std.sys.IoError { .. } => {
+            fail_operation(mut e, op, "io", clock_now())
+            fail io_fault()
+        },
+    }
+    finish_operation(mut e, op, Outcome { verification: .Some("accepted") }, clock_now())
+    message
+}
+
+priv fn copied_reply(status: str, dest: str, name: str, env: Option<str>) -> Reply {
+    let obj = jobject([("destination", jstr(dest)), ("name", jstr(name))])
+    if env is .Some(s) { obj = changed_field(obj, "environment", .Some(jstr(s))) }
+    Reply { text: status.clone(), data: obj }
+}
+
+priv fn copy_reply(mut e: Engine, args: std.json.Value, vercel: bool, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let vault = required(args, "sourceVault")?
+    let key = required(args, "sourceKey")?
+    if vercel {
+        let project = required(args, "project")?
+        let env = required(args, "target")?
+        let name = arg_text(args, "env")? ?? key
+        let team = arg_text(args, "teamId")?
+        if !has_name(["production", "preview", "development"], env) {
+            fail invalid_argument("target must be one of production, preview, development.")
+        }
+        let plan = plan_vercel(credential_ref(vault, key), project, name, env, team)?
+        return copied_reply(copy_credential(mut e, plan, now)?, "vercel:$project", name, .Some(env))
+    }
+    let dest = required(args, "destination")?
+    let name = arg_text(args, "name")? ?? key
+    let env = arg_text(args, "environment")?
+    let plan = plan_copy(credential_ref(vault, key), dest, name, env)?
+    copied_reply(copy_credential(mut e, plan, now)?, dest, name, env)
+}

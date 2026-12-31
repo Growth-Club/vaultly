@@ -1,0 +1,15 @@
+namespace migration
+
+// Keep the Worker registry pure. Only the local schema exporter writes to stdout.
+priv fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    let result: Option<()> = try std.sys.Stdio.write_out(text)
+    if result.is_some() { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { emit(registry.baseline()) }
+}
+
+pub fn drizzle.main() -> u8 {
+    provide { std.sys.Host } { emit(registry.schema_json()) }
+}

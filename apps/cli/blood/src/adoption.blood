@@ -1,0 +1,108 @@
+namespace vaultly
+
+priv fn provider_label(provider: str) -> str {
+    match provider { "worker" => "Worker", "pages" => "Pages", "netlify" => "Netlify", _ => provider.clone() }
+}
+
+priv fn same_target(a: Target, b: Target) -> bool {
+    a.provider == b.provider && a.vault == b.vault && a.account_id == b.account_id &&
+    a.project == b.project && a.site_id == b.site_id && a.project_dir == b.project_dir &&
+    a.build_command == b.build_command && a.output_dir == b.output_dir && a.branch == b.branch &&
+    a.worker_package_deploy == b.worker_package_deploy
+}
+
+// The caller holds the store's exclusive lock across the read, compare and publish.
+// A new configuration may refresh discovery fields, never the identity or
+// owner decisions. Only the owner can replace existing package file pins.
+priv fn register_adopted(mut e: Engine, t: Target, provisioning: bool, now: Now) -> Target
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    validate_target(t)?
+    let label = provider_label(t.provider)
+    let details = "target=${t.id} provider=$label project=${t.project} vault=${t.vault}"
+    audit(e, "TARGET_ADOPT_REQUEST", "$details allow_create=${t.allow_create}", now.time)?
+    let rows = load_targets(e.root)?
+    for i in 0..rows.len() {
+        if rows[i].id != t.id { continue }
+        if !same_target(rows[i], t) {
+            fail denied("target '${t.id}' already exists with different deployment metadata; the owner can remove it (`vaultly target remove`) and adopt it again")
+        }
+        let next = rows[i].clone()
+        next.config_path = t.config_path.clone()
+        next.config_digest = t.config_digest.clone()
+        next.compatibility_date = t.compatibility_date.clone()
+        next.compatibility_flags = t.compatibility_flags.clone()
+        next.allow_create = next.allow_create || t.allow_create
+        let drift = !drifted_files(next.pinned_files)?.is_empty()
+        let agent = e.caller.agent.is_some()
+        if !agent { next.pinned_files = t.pinned_files.clone() }
+        let status = "already_registered"
+        if next != rows[i] {
+            rows[i] = next.clone()
+            save_targets(e.root, rows)?
+            status = "refreshed"
+        }
+        let changed = drift && agent
+        audit_result(mut e, "TARGET_ADOPT", "target=${t.id} status=$status allow_create=${next.allow_create} pinned=${next.pinned_files.len()} pins_drifted=$changed", now.time)
+        return next
+    }
+    rows.push(t.clone())
+    save_targets(e.root, rows)?
+    audit_result(mut e, "TARGET_ADOPT", "$details provisioning=$provisioning allow_create=${t.allow_create} pinned=${t.pinned_files.len()}", now.time)
+    t.clone()
+}
+
+priv fn resolve_account(mut e: Engine, vault: str, now: Now) -> str
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let m = material(mut e, vault, cf_keys(), now)?
+    defer clear_material(move m)
+    cf_account(m)?
+}
+
+priv fn workspace_join(root: str, config: str) -> str {
+    if fs_absolute(config) { return config.clone() }
+    fs_join(root, config)
+}
+
+priv fn adopt_cloudflare(mut e: Engine, vault: str, config: str, create: bool, now: Now) -> Target
+    needs { std.sys.Env, VaultFiles, std.os.Libc, std.sys.Clock, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let account = resolve_account(mut e, vault, now)?
+    let workspace = current_workspace(e)?
+    let spec = discover(workspace_join(workspace, config), workspace)?
+    check_account(spec.path, spec.config, account)?
+    gate(mut e, "cf_api", vault, now.time, now.tick)?
+    if resolve_account(mut e, vault, now)? != account {
+        fail denied("Cloudflare account identity changed during target adoption")
+    }
+    let pages = spec.provider == "pages"
+    let exists = if pages {
+        let path = "/pages/projects/${path_segment(spec.project)?}"
+        let res = cf_read(mut e, vault, "/accounts/$account$path")?
+        if !success_status(res.status) && res.status != 404 {
+            fail cf_error("Pages discovery failed: ${cf_failure(path, res)}")
+        }
+        success_status(res.status)
+    } else { has_name(cf_workers(mut e, vault, now)?, spec.project) }
+    if !exists && !create {
+        let kind = if pages { "Pages project" } else { "Worker" }
+        fail denied("Cloudflare $kind '${spec.project}' was not found in the selected account")
+    }
+    let t = adopted_target(spec, vault, account, create, clock_now())?
+    verify_config(t)?
+    register_adopted(mut e, t, !exists, clock_now())?
+}
+
+priv fn adopt_target(mut e: Engine, vault: str, path: str, create: bool, now: Now) -> Target
+    needs { std.sys.Env, VaultFiles, std.os.Libc, std.sys.Clock, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    gate(mut e, "deploy", vault, now.time, now.tick)?
+    if (fs_name(path) ?? "") == "netlify.toml" { return adopt_netlify(mut e, vault, path, create)? }
+    adopt_cloudflare(mut e, vault, path, create, now)?
+}
+
+priv fn adopt_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, std.sys.Clock, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let path = required(args, "configPath")?
+    let target = target_json(adopt_target(mut e, vault, path, arg_flag(args, "allowCreate")?, now)?)
+    let pairs: Vec<(str, std.json.Value)> = [("status", jstr("adopted")), ("target", target.clone())]
+    Reply { text: canonical(target, false) ?? "null", data: jobject(pairs), legacy: pairs }
+}

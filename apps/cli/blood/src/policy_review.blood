@@ -1,0 +1,128 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct PolicyFinding {
+    severity: str
+    agent: str
+    message: str
+}
+
+priv fn review_covers(a: AgentPolicy, op: str, vault: str) -> bool {
+    if covers(a.ops, op) { return true }
+    for v in a.by_vault { if (vault.is_empty() || v.name == vault) && covers(v.ops, op) { return true } }
+    for g in a.grants { if (vault.is_empty() || g.vault == vault) && g.operation == op { return true } }
+    false
+}
+
+priv fn review_names(a: AgentPolicy, vaults: Vec<str>, targets: Vec<Target>, mut warnings: Vec<str>) {
+    let refs = a.vaults.list.clone()
+    for value in a.by_vault { refs.push(value.name.clone()) }
+    for pair in a.vault_roles { let (vault, _) = pair; refs.push(vault.clone()) }
+    for rule in a.denied_ops { refs.push(rule.name.clone()) }
+    for grant in a.grants { refs.push(grant.vault.clone()) }
+    for rule in a.rules { refs.push(rule.vault.clone()) }
+    for name in unique_names(refs) {
+        if name != "*" && !has_name(vaults, name) {
+            warnings.push("there is no vault '$name'; a vault created with that name later would be covered")
+        }
+    }
+    for grant in a.grants {
+        if grant.operation == "provider_rotate" { continue }
+        for id in grant.targets {
+            let found = false
+            for target in targets {
+                if id != target.id { continue }
+                found = true
+                if target.vault != grant.vault {
+                    warnings.push("the grant for target '$id' names vault '${grant.vault}', but the target uses '${target.vault}', so it allows nothing")
+                }
+                break
+            }
+            if !found { warnings.push("there is no deployment target '$id'") }
+        }
+    }
+}
+
+priv fn review_scope(a: AgentPolicy, now: std.time.Timestamp, mut warnings: Vec<str>, mut notes: Vec<str>) {
+    if a.ops.all {
+        warnings.push("every operation is granted, including ones added in later versions; name the needed ones instead")
+    } else if a.vaults.all {
+        let wide: Vec<str> = []
+        for op in ["deploy", "run", "cf_write", "export_encrypted", "delete_vault"] {
+            if covers(a.ops, op) { wide.push(op.clone()) }
+        }
+        if !wide.is_empty() {
+            warnings.push("granted on every vault, including later ones: ${std.text.join(wide, ", ")}. `vaultly policy grant --vault` limits it to one")
+        }
+    }
+    for grant in a.grants {
+        if grant.expires_at is .Some(at) && !active(grant, now) {
+            notes.push("the ${grant.operation} grant on '${grant.vault}' ended on $at")
+        }
+    }
+    if assigned(a.denied_ops, "*") is .Some(denied) {
+        let cancelled: Vec<str> = []
+        for op in operations() { if covers(denied, op) && covers(a.ops, op) { cancelled.push(op.clone()) } }
+        if !cancelled.is_empty() { notes.push("granted, but a deny rule wins: ${std.text.join(cancelled, ", ")}") }
+    }
+    if a.rules.is_empty() && !a.ops.all {
+        let granted: Vec<str> = []
+        for op in ["github_sync", "secret_sync"] { if review_covers(a, op, "") { granted.push(op.clone()) } }
+        if !granted.is_empty() {
+            warnings.push("granted without a sync rule, so every copy still needs your approval: ${std.text.join(granted, ", ")}")
+        }
+    }
+    for rule in a.rules {
+        if !review_covers(a, "github_sync", rule.vault) && !review_covers(a, "secret_sync", rule.vault) {
+            warnings.push("the rule for ${rule.vault}/${rule.key} has no github_sync or secret_sync grant, so every copy still needs your approval")
+        }
+    }
+}
+
+priv fn review_policy(doc: PolicyDocument, identities: Vec<str>, vaults: Vec<str>, targets: Vec<Target>,
+                      now: std.time.Timestamp) -> Vec<PolicyFinding> {
+    let results: Vec<PolicyFinding> = []
+    let notes: Vec<PolicyFinding> = []
+    for a in doc.entries {
+        let warn: Vec<str> = []
+        let info: Vec<str> = []
+        if !known_identity(identities, a.name) {
+            warn.push("no caller has this identity yet; it takes effect once an MCP server runs with `vaultly mcp --agent ${a.name}`")
+        }
+        if a.blocked { info.push("blocked: its grants have no effect until it is unblocked") }
+        if has_name(doc.unscoped, a.name) { warn.push("allowed_vaults is missing, so only its per-vault grants apply") }
+        review_names(a, vaults, targets, mut warn)
+        review_scope(a, now, mut warn, mut info)
+        for message in warn { results.push(PolicyFinding { severity: "warning", agent: a.name.clone(), message: message.clone() }) }
+        for message in info { notes.push(PolicyFinding { severity: "note", agent: a.name.clone(), message: message.clone() }) }
+    }
+    for note in notes { results.push(note.clone()) }
+    results
+}
+
+priv fn cli_validate_policy(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let json = has(cmd, "json")
+    if opt(cmd, "file") is .Some(path) {
+        let n = policy_document(named_text(path)?, path, now.time)?.entries.len()
+        if json { return print_doc(jobject([("valid", jbool(true)), ("file", jstr(path)), ("agents", jnum(n))])) }
+        return print_out("✓ $path is a valid policy file with $n entries.")
+    }
+    let path = fs_join(e.root, "agent-policy.json")
+    let doc = load_policy_document(path, session_key(e.session), false, now.time)?
+    let findings = review_policy(doc, configured_identities(e.root), list_vaults(mut e, now.time, now.tick)?, load_targets(e.root)?, now.time)
+    let warning = owner_policy_warning(e.policy)
+    if json {
+        return print_doc(jobject([("valid", jbool(true)), ("sealWarning", json_value(std.json.encode(warning))),
+                                  ("findings", json_value(std.json.encode(findings)))]))
+    }
+    let out = ""
+    if warning is .Some(note) { out.push("! $note\n") }
+    for f in findings {
+        let mark = if f.severity == "warning" { "!" } else { "·" }
+        out.push("$mark ${f.agent}: ${f.message}\n")
+    }
+    if out.is_empty() { out.push("✓ The policy loads, is sealed, and has nothing to point out.\n") }
+    Output { out }
+}

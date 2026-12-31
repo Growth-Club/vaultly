@@ -1,0 +1,31 @@
+namespace vaultly
+
+priv struct ApprovedScript {
+    name: str
+    description: str
+    confirmation: Option<str> = .None
+    publishes: bool = false
+    backup_keys: bool = false
+}
+
+priv fn approved_scripts() -> Vec<ApprovedScript> {
+    [
+        ApprovedScript { name: "check:migrations", description: "Verify migration safety rules (read-only; receives the scoped Cloudflare credentials)" },
+        ApprovedScript { name: "backup:d1", confirmation: .Some("BACKUP"), backup_keys: true,
+            description: "Encrypted production D1 backup to R2 (writes backup objects only)" },
+        ApprovedScript { name: "backup:verify", backup_keys: true, description: "Verify a D1 backup (read-only)" },
+        ApprovedScript { name: "migrate:apply", confirmation: .Some("APPLY"), backup_keys: true,
+            description: "Guarded production migration apply: safety check, backup, apply, verify" },
+        ApprovedScript { name: "watchdog", backup_keys: true, description: "Data-loss watchdog against latest backup (read-only)" },
+        ApprovedScript { name: "smoke", description: "Production smoke checks (read-only)" },
+        ApprovedScript { name: "purge:test-accounts", confirmation: .Some("PURGE"),
+            description: "Delete the repository's synthetic check identities behind their own assertions (Cloudflare credentials only; run backup:d1 first)" },
+        ApprovedScript { name: "wrangler:pages-deploy", confirmation: .Some("DEPLOY"), publishes: true,
+            description: "Deploy an already built Pages project with the repository's own Wrangler script instead of Vaultly's upload; Vaultly scans the build first. Agents need `deploy` as well as `run`" }
+    ]
+}
+
+priv fn approved_script(name: str) -> Option<ApprovedScript> {
+    for item in approved_scripts() { if item.name == name { return .Some(item.clone()) } }
+    .None
+}

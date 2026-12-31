@@ -1,0 +1,107 @@
+namespace vaultly
+
+@derive(Copy)
+priv struct ImportMember {
+    key: Chunk
+    value: Chunk
+}
+
+priv fn compact_import_json(mut out: std.bytes.Bytes, src: [u8], depth: u64)
+    fails { Invalid, std.json.Bad } {
+    if depth > 128 { fail Invalid {} }
+    let cursor = std.json.Cursor.new(src)
+    match cursor.kind()? {
+        .Str => {
+            let data = decode_secret(cursor.as_str_raw()?)?
+            defer std.crypto.Secret.wipe(move data)
+            reserve_private(mut out, data.expose_bytes().len * 6 + 2)
+            std.json.push_str_bytes(mut out, data.expose_bytes())
+        },
+        .Array => {
+            reserve_private(mut out, 1)
+            out.push_byte('[')
+            let first = true
+            loop {
+                let .Some(item) = cursor.next_elem()? else { break }
+                if !first { reserve_private(mut out, 1); out.push_byte(',') }
+                first = false
+                compact_import_json(mut out, item.raw()?, depth + 1)?
+            }
+            reserve_private(mut out, 1)
+            out.push_byte(']')
+        },
+        .Object => {
+            let names = std.bytes.Bytes.new()
+            defer std.bytes.Bytes.zeroize(mut names)
+            let members: Vec<ImportMember> = []
+            loop {
+                let .Some(pair) = cursor.next_field()? else { break }
+                let name = decode_secret(pair.key_raw)?
+                defer std.crypto.Secret.wipe(move name)
+                let pos = names.len()
+                reserve_private(mut names, name.expose_bytes().len)
+                names.push_bytes(name.expose_bytes())
+                members.push(ImportMember { key: Chunk { start: pos, end: names.len() },
+                                            value: extent(src, cursor.offset(), pair.value.raw()?)? })
+            }
+            members.sort_by { a, b =>
+                std.bytes.cmp(names.view_of()[a.key.start..a.key.end], names.view_of()[b.key.start..b.key.end])
+            }
+            reserve_private(mut out, 1)
+            out.push_byte('{')
+            for i in 0..members.len() {
+                let item = members[i]
+                let key = names.view_of()[item.key.start..item.key.end]
+                reserve_private(mut out, key.len * 6 + 4)
+                if i > 0 {
+                    let previous = members[i - 1].key
+                    if std.bytes.eq(key, names.view_of()[previous.start..previous.end]) { fail Invalid {} }
+                    out.push_byte(',')
+                }
+                std.json.push_str_bytes(mut out, key)
+                out.push_byte(':')
+                compact_import_json(mut out, src[item.value.start..item.value.end], depth + 1)?
+            }
+            reserve_private(mut out, 1)
+            out.push_byte('}')
+        },
+        _ => {
+            let bytes = cursor.raw()?
+            reserve_private(mut out, bytes.len)
+            out.push_bytes(bytes)
+        },
+    }
+}
+
+priv fn import_json_rows(mut rows: ImportRows, src: [u8]) fails { Fault, Invalid, std.json.Bad } {
+    let docs = std.json.Cursor.new(src)
+    let .Some(cursor) = docs.next_doc()? else { fail Invalid {} }
+    if docs.next_doc()?.is_some() || cursor.kind()? != .Object { fail Invalid {} }
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let name = decode_secret(field.key_raw)?
+        defer std.crypto.Secret.wipe(move name)
+        let span = trimmed_range(name.expose_bytes(), 0, name.expose_bytes().len, false)
+        let key = name.expose_bytes()[span.start..span.end]
+        if field.value.kind()? == .Str {
+            let value = decode_secret(field.value.as_str_raw()?)?
+            defer std.crypto.Secret.wipe(move value)
+            add_import(mut rows, key, value.expose_bytes(), 0)?
+        } else {
+            let data = std.bytes.Bytes.new()
+            defer std.bytes.Bytes.zeroize(mut data)
+            compact_import_json(mut data, field.value.raw()?, 0)?
+            add_import(mut rows, key, data.view_of(), 0)?
+        }
+    }
+}
+
+priv fn import_json(mut rows: ImportRows, src: [u8]) fails { Fault } {
+    let msg = "Invalid JSON or not a key/value object"
+    if !wire.valid_unicode(src) { fail fault("cli", msg) }
+    import_json_rows(mut rows, src) catch {
+        std.json.Bad { at, .. } => fail parse_fault(msg, src, at),
+        Invalid {} => fail fault("cli", msg),
+        _ => ?,
+    }
+}

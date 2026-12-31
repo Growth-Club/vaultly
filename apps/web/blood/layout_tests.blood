@@ -1,0 +1,39 @@
+namespace website
+
+test "release tags select the public CLI installer exactly" {
+    for tag in ["v1.3.0", "v01.02.003", "v1234.0.0"] { assert released(tag) }
+    for tag in ["", "v", "1.3.0", "v..", "v1..3", "v1.3.0.", "v1.3.", "v1.3.0-rc", "v1.3.0\n"] {
+        assert !released(tag)
+    }
+    assert docs_guide(false).steps[0].code.contains("apps/cli/install.sh")
+    assert docs_guide(true).steps[0].code.contains("/install.sh")
+}
+
+test "trusted markup and escaped command contents remain separate" {
+    assert escape("<>&\"'") == "&lt;&gt;&amp;&quot;&#x27;"
+    let safe = command("<button>", "hello\n</code> &")?
+    assert safe.contains("hello\n&lt;/code&gt; &amp;")
+    assert safe.contains("&lt;button&gt;")
+    let bad: Option<str> = try render("{{unknown}}", "")
+    assert bad.is_none()
+}
+
+test "routes and guide identities are unique" {
+    let routes = pages()
+    let paths = std.Set.new<str>()
+    for page in routes { assert paths.insert(page.path.clone()) }
+    assert routes.len() == 10
+    let ids = std.Set.new<str>()
+    for data in [docs_guide(false), self_hosted_guide(), cloudflare_guide()] {
+        let key = guide_key(data)?
+        assert ids.insert(key.clone())
+        assert guide(data)?.contains("data-progress-key=\"$key\"")
+    }
+    assert guide_key(docs_guide(false))? == "vaultly-guide:v1:install/initialize/sample-key/connect"
+    assert guide_key(docs_guide(true))? == guide_key(docs_guide(false))?
+    let tools_seen = std.Set.new<str>()
+    for group in tool_groups() {
+        for tool in group.tools { assert tools_seen.insert(tool.clone()) }
+    }
+    assert tools_seen.len() == 43
+}

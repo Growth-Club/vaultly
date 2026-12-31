@@ -1,0 +1,258 @@
+namespace vaultly
+
+// Damage to one file must stay limited to that file: the owner still needs a
+// session, a restore and an emergency stop.
+test "a damaged vault does not block the unlock, is recorded, and can be restored over" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-damage")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let password = "damage-test"
+        initialize_files(root, password, now)?
+        let k = config_key(load_config(root)?, password)?
+        defer std.crypto.Secret.wipe(move k)
+        let key = k.expose_bytes()
+        let s = open_store(root, key)?
+        let _ = mutate(mut s, key, "app", "A", "first", Mutation {}, now.time)?
+        let _ = mutate(mut s, key, "gone", "B", "first", Mutation {}, now.time)?
+        let backup = parse_backup(format_doc(backup_snapshot(s, key, now.time)?))?
+        save_entries(mut s, .Vault, "extra", key, "{}", .None, now.time)?
+        for name in ["app", "extra"] { publish(kind_path(root, .Vault, name)?, "not a vault", false)? }
+        remove_durable(kind_path(root, .Vault, "gone")?)?
+        let e = new_engine(root, Caller { agent: .None }, 60, now.time)
+        defer close_engine(move e)
+        unlock_session(mut e, password, now.time, now.tick)?
+        assert e.session.unlocked && e.warnings.len() == 3
+        assert read_text(audit_path(root, 0))?.contains("INTEGRITY_ALERT")
+        let plan = restore_preview(root, backup, true)?
+        let result = restore_backup(root, backup, plan, true, password, "", now.time)?
+        assert result.count == 2 && result.removed == ["extra"]
+        let restored = open_store(root, key)?
+        verify_files(restored, key)?
+        assert vault_metadata(restored, key, "app", now)?.len() == 1
+        assert verify_audit(root, key)?.is_empty()
+    }
+}
+
+test "a deleted vault comes back when the newer file under its name has vanished" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-vanished")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [21; 32]
+        let s = seed_test_store(root, key)?
+        let _ = mutate(mut s, key, "test", "FIRST", "one", Mutation {}, now.time)?
+        let _ = keep_copy(s, "test", now.time)?
+        assert delete_vault(mut s, key, "test", now.time)?
+        let _ = mutate(mut s, key, "test", "SECOND", "two", Mutation {}, now.time)?
+        remove_durable(kind_path(root, .Vault, "test")?)?
+        restore_deleted_files(mut s, key, "test", now)?
+        let opened = open_store(root, key)?
+        verify_files(opened, key)?
+        assert vault_metadata(opened, key, "test", now)?[0].key == "FIRST"
+    }
+}
+
+test "stray names in the vault directory are left alone" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-stray")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [22; 32]
+        let s = seed_test_store(root, key)?
+        save_entries(mut s, .Vault, "app", key, "{}", .None, now.time)?
+        publish(fs_join(kind_dir(root, .Vault), "copy of app.vault"), "x", true)?
+        private_dir(fs_join(kind_dir(root, .Vault), "folder.vault"))?
+        assert file_names(root, .Vault)? == ["app"]
+        verify_files(open_store(root, key)?, key)?
+    }
+}
+
+test "an unreadable history file is moved aside, an older one is refused" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-quarantine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [23; 32]
+        let s = seed_test_store(root, key)?
+        for value in ["one", "two"] { let _ = mutate(mut s, key, "app", "A", value, Mutation {}, now.time)? }
+        let path = kind_path(root, .History, "app")?
+        let older = read_text(path)?
+        let _ = mutate(mut s, key, "app", "A", "three", Mutation {}, now.time)?
+        let current = read_text(path)?
+        publish(path, older, false)?
+        let refused: Option<Written> = try mutate(mut s, key, "app", "A", "four", Mutation {}, now.time)
+        assert refused.is_none() && read_text(path)? == older
+        publish(path, current, false)?
+        publish(path, "not a vault", false)?
+        assert mutate(mut s, key, "app", "A", "five", Mutation {}, now.time)?.changed
+        assert history_list(s, key, "app", "A", now.time)?.len() == 1
+        assert std.sys.Fs.exists("$path.corrupt-${millis(now.time)}")?
+        verify_files(open_store(root, key)?, key)?
+        assert read_text(audit_path(root, 0))?.contains("SIDECAR_QUARANTINE")
+        assert verify_audit(root, key)?.is_empty()
+    }
+}
+
+test "the version being added is never the one evicted" {
+    // The clock went back: the new item has the oldest date.
+    let groups = side_index(r#"{"a":[{"deletedAt":"5"}],"b":[{"deletedAt":"6"}]}"#, .Trash)?
+    groups[0].items[0].added = true
+    trim_side(mut groups, 1, false)?
+    assert groups[0].items.len() == 1 && groups[1].items.is_empty()
+}
+
+test "the emergency stop needs no store lock" {
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-stop")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        // Another process works on the store.
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        stop_store(root)?
+        assert killed(root)?
+    }
+}
+
+test "a session that expires during a call keeps the patterns for its answer" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-expiry")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [24; 32]
+        let s = seed_test_store(root, key)?
+        let value = "synthetic-value-0123456789"
+        let _ = mutate(mut s, key, "app", "A", value, Mutation {}, now.time)?
+        let e = new_engine(root, cli_agent(), 1, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let r = redactor()
+        defer close_redactor(move r)
+        refresh_redactor(mut r, mut e, now)
+        let none = patterns(.Mcp)
+        defer clear_patterns(move none)
+        assert !redact_text(r.known, none, "echo $value").text.contains(value)
+        refresh_after(mut r, mut e, Now { time: now.time, tick: now.tick + minute_ns(600) })
+        assert !e.session.unlocked
+        assert !redact_text(r.known, none, "echo $value").text.contains(value)
+    }
+}
+
+test "one agent's refusals do not hide another's from the audit log" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-throttle")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [25; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, Caller { agent: .Some("first") }, 60, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        for i in 0..40 { record_denial(mut e, "deploy", "app$i", denied("no"), now.time, now.tick)? }
+        e.caller.agent = .Some("second")
+        record_denial(mut e, "deploy", "app0", denied("no"), now.time, now.tick)?
+        assert e.last_denial.is_some()
+        assert read_text(audit_path(root, 0))?.contains("second")
+    }
+}
+
+test "an agent can give up an approval it has not used" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-give-up")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let key: [u8; 32] = [26; 32]
+        let s = Scope { operation: "export_encrypted", vault: "app" }
+        let (first, _) = add_request(root, "bot", s, .None, now)?
+        let granted = approve_request(root, key, first, "once", 5, now)?
+        let other: Option<Approval> = try end_request(root, granted.id, .Some("another"), "cancel", .None, now)
+        assert other.is_none()
+        let ended = end_request(root, granted.id, .Some("bot"), "cancel", .None, now)?
+        assert ended.status == "revoked" && ended.mac.is_none()
+        assert find_approval(root, key, "bot", s, now)?.record.is_none()
+        let again: Option<Approval> = try end_request(root, granted.id, .Some("bot"), "cancel", .None, now)
+        assert again.is_none()
+    }
+}
+
+test "characters that a reader cannot see count as misleading" {
+    for c in [0x2028u32, 0x2029, 0x61c, 0xad, 0xe0041, 0xfe0f, 0x202e, 27] { assert misleading(c) }
+    for c in [32u32, 'a', 0xe9, 0x4e2d, 0x1f600] { assert !misleading(c) }
+    assert plain("a\u{1b}[31mb") == "a [31mb"
+}
+
+test "migration names may be string literals and unreadable tables are never guarded" {
+    let guard = "CREATE TEMP TRIGGER _migration_guard_abort BEFORE UPDATE ON logs BEGIN SELECT RAISE(ABORT,'x'); END;"
+    for sql in ["ALTER TABLE 'users' DROP email;", "DROP TABLE 'users';", "DELETE FROM main.'users';", "DROP TABLE ?;"] {
+        assert !migration_verdict("a", sql).safe
+        assert !migration_verdict("b", "$guard $sql").safe
+    }
+    assert migration_verdict("c", "$guard DROP TABLE 'logs';").safe
+    assert migration_verdict("d", "INSERT INTO x VALUES ('drop table users');").safe
+}
+
+test "nested YAML strings keep the quotes that decide their type" {
+    provide { Desktop } {
+        let rows = import_rows()
+        defer std.bytes.Bytes.zeroize(mut rows.data)
+        load_import_rows(mut rows, "in.yml", "A:\n  on1: \"true\"\n  zip: \"01234\"\n  note: \"\"\n  name: \"plain\"\n  real: true\nB: !!str null\nC: [!!str 12]\n")?
+        assert std.bytes.eq(rows.data.view_of(),
+            r#"{"A":"on1: 'true'\nzip: '01234'\nnote: ''\nname: plain\nreal: true\n","B":"null","C":"- '12'\n"}"#)
+    }
+}
+
+test "an import keeps an entry whose old expiry date cannot be read" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-old-date")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [27; 32]
+        let s = seed_test_store(root, key)?
+        let input = r#"{"A":{"value":"x","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","expiresAt":"someday"}}"#
+        assert import_values(mut s, key, "app", input, true, false, now.time)? == 1
+        assert vault_metadata(s, key, "app", now)?[0].expiresAt == .Some("someday")
+    }
+}
+
+test "an export that cannot be written leaves no successful receipt" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-export")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let now = clock_now()
+        let key: [u8; 32] = [28; 32]
+        let e = new_engine(root, Caller { agent: .None }, 60, now.time)
+        defer close_engine(move e)
+        start_transaction(mut e)?
+        defer end_transaction(mut e)
+        let s = seed_test_store(root, key)?
+        let _ = mutate(mut s, key, "app", "A", "x", Mutation {}, now.time)?
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let failed: Option<EncryptedExport> = try protected_export(mut e, "app", now, fs_join(root, "missing/dir/file"))
+        assert failed.is_none()
+        if e.last_receipt is .Some(r) { assert r.state != "succeeded" } else { assert false }
+    }
+}

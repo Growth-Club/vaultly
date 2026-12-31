@@ -1,0 +1,110 @@
+namespace phone_ui
+
+pub const MEDIA_TYPE: str = "application/vnd.vaultly.phone+json"
+pub const PAIR_MARKER: str = "#pair="
+pub const PAIR_BYTES: u64 = 32
+pub const PAIR_CHARS: u64 = (PAIR_BYTES * 8 + 5) / 6
+
+// This code runs on the serving computer. The document policy permits
+// same-origin scripts but forbids dynamic code compilation in the browser.
+@derive(std.Json)
+priv struct Screen {
+    view: Vec<Element> = []
+    actions: Vec<str> = []
+    poll: bool = false
+    keepLink: bool = false
+}
+
+@derive(std.Json)
+priv struct Screens {
+    locked: Screen
+    unsupported: Screen
+    invalid: Screen
+    pair: Screen
+    paired: Screen
+    inbox: Screen
+    retry: Screen
+}
+
+@derive(std.Json)
+priv struct Actions {
+    unlock: Plan
+    pair: Plan
+    approve: Plan
+    deny: Plan
+    revoke: Plan
+    refresh: Plan
+}
+
+@derive(std.Json)
+priv struct Messages {
+    offline: str = "Your computer does not answer. Is `vaultly phone serve` still running?"
+    failed: str = "Something went wrong."
+    reload: str = "Reload the page."
+    cancelled: str = "Not confirmed. Nothing was changed."
+}
+
+@derive(std.Json)
+priv struct Interface {
+    screens: Screens
+    actions: Actions
+    messages: Messages = Messages {}
+    passkeys: Passkeys = Passkeys {}
+    mediaType: str = MEDIA_TYPE
+    pairMarker: str = PAIR_MARKER
+    pairChars: u64 = PAIR_CHARS
+    feed: str = "requests"
+    pollMs: u32 = 5000
+    dismissMs: u32 = 4000
+    maxName: u32 = 40
+}
+
+// A completed decision followed by a failed refresh must not leave the
+// previous decision buttons on screen. Only a fresh feed restores them.
+priv fn phone_screens() -> Screens {
+    Screens {
+        locked: Screen { view: screen("locked", "", ""), actions: ["unlock"] },
+        unsupported: Screen { view: screen("unsupported", "", "") },
+        invalid: Screen { view: screen("invalid", "", "") },
+        pair: Screen { view: screen("pair", "", ""), actions: ["pair"], keepLink: true },
+        paired: Screen {},
+        inbox: Screen { view: screen("empty", "", ""), actions: ["approve", "deny", "revoke"], poll: true },
+        retry: Screen { view: screen("retry", "", ""), actions: ["refresh"], poll: true },
+    }
+}
+
+pub fn bootstrap() -> str {
+    let actions = Actions {
+        unlock: flow("unlock"), pair: flow("pair"), approve: flow("approve"),
+        deny: flow("deny"), revoke: flow("revoke"), refresh: flow("refresh"),
+    }
+    std.json.encode(Interface { screens: phone_screens(), actions })
+}
+
+@derive(std.Json)
+priv struct Card {
+    id: str
+    seen: str
+    view: Vec<Element>
+}
+
+@derive(std.Json)
+priv struct Cards { cards: Vec<Card> }
+
+pub fn cards(data: std.json.Value) -> str {
+    let result: Vec<Card> = []
+    if (data.get("requests") ?? .Null) is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let request = item.get("request") ?? .Null
+            result.push(Card {
+                id: field(request, "id"), seen: field(item, "seen"), view: request_card(request)
+            })
+        }
+    }
+    std.json.encode(Cards { cards: result })
+}
+
+pub fn paired(name: str, origin: str) -> str {
+    std.json.encode(screen("paired", name, origin))
+}

@@ -1,0 +1,199 @@
+namespace vaultly
+
+priv const CF_TOKEN: str = "CLOUDFLARE_API_TOKEN"
+priv const CF_EMAIL: str = "CLOUDFLARE_EMAIL"
+priv const CF_GLOBAL: str = "CLOUDFLARE_API_KEY"
+priv const CF_ACCOUNT: str = "CLOUDFLARE_ACCOUNT_ID"
+priv const CF_MAX_PAGES: u64 = 50
+
+priv fn cf_keys() -> Vec<str> { [CF_TOKEN, CF_EMAIL, CF_GLOBAL, CF_ACCOUNT] }
+priv fn cf_error(issue: str) -> Fault { fault("cloudflare_error", "Invalid Cloudflare response: $issue") }
+
+priv fn cf_invalid(vault: str, issue: str) -> Fault {
+    fault("cf_credentials", "No valid Cloudflare credentials in vault '$vault': $issue")
+}
+
+priv fn cf_account(m: Material) -> str fails { Fault } {
+    if !has_credential(m, CF_ACCOUNT) {
+        fail fault("cf_missing_account_id", "Missing CLOUDFLARE_ACCOUNT_ID in vault '${m.vault}'. Store the account id as CLOUDFLARE_ACCOUNT_ID")
+    }
+    let id = credential(m, CF_ACCOUNT)?
+    defer std.crypto.Secret.wipe(move id)
+    url_encode(id.expose_bytes())
+}
+
+priv fn account_path(mut e: Engine, vault: str, suffix: str, now: Now) -> str
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let m = material(mut e, vault, cf_keys(), now)?
+    defer clear_material(move m)
+    let id = cf_account(m)?
+    "/accounts/$id$suffix"
+}
+
+priv fn require_scoped_cf(mut e: Engine, m: Material, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if has_credential(m, CF_TOKEN) || !limits_for(e.policy, e.caller).forbid_global { return }
+    let agent = e.caller.agent ?? "unknown"
+    let error = denied("🚫 Permission denied: the owner policy forbids agent '$agent' the Cloudflare global API key (forbid_global_key), and vault '${m.vault}' has no scoped CLOUDFLARE_API_TOKEN. The owner can add one with: VAULTLY_HUMAN_MODE=1 vaultly add ${m.vault} CLOUDFLARE_API_TOKEN")
+    record_denial(mut e, "cf_api", m.vault, error, now.time, now.tick)?
+    fail error
+}
+
+priv fn cf_headers(mut out: std.bytes.Bytes, m: Material) fails { Fault } {
+    let invalid = cf_invalid(m.vault, "a stored credential contains characters that are not valid in an HTTP header")
+    if has_credential(m, CF_TOKEN) {
+        auth_header(mut out, m, CF_TOKEN, "Authorization: Bearer ") catch { _ => fail invalid }
+        return
+    }
+    let email = has_credential(m, CF_EMAIL)
+    if email && has_credential(m, CF_GLOBAL) {
+        auth_header(mut out, m, CF_EMAIL, "X-Auth-Email: ") catch { _ => fail invalid }
+        auth_header(mut out, m, CF_GLOBAL, "X-Auth-Key: ") catch { _ => fail invalid }
+        return
+    }
+    let found: Vec<str> = []
+    for name in cf_keys() { if has_credential(m, name) { found.push(name.clone()) } }
+    let keys = if found.is_empty() { "(empty)" } else { std.text.join(found, ", ") }
+    let need = if email { "Need CLOUDFLARE_API_KEY (email present but key missing)" } else { "Need CLOUDFLARE_API_TOKEN" }
+    fail cf_invalid(m.vault, "$need Found: $keys")
+}
+
+priv struct ApiResult {
+    status: i32
+    data: std.json.Value
+}
+
+priv fn cf_send(mut e: Engine, vault: str, method: Method, path: str, body: [u8],
+                mut changed: bool, extra: Vec<(str, str)> = [], submitted: [u8] = "") -> ApiResult
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    check_kill(mut e)?
+    let now = clock_now()
+    let m = material(mut e, vault, cf_keys(), now)?
+    defer clear_material(move m)
+    require_scoped_cf(mut e, m, now)?
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    cf_headers(mut headers, m)?
+    if body.len > 0 { json_header(mut headers)? }
+    for pair in extra {
+        let (name, value) = pair
+        header(mut headers, "$name: ", value)?
+    }
+    let mutating = method != .Get
+    let intent = "${method_name(method)} $path (vault=$vault)"
+    audit(e, "CF_API", intent, now.time)?
+    if mutating && !path.ends_with("/query") { changed = true }
+    // A lost answer to a POST, PATCH or DELETE may still have taken effect.
+    // Vaultly's own D1 queries only read.
+    let repeatable = method == .Get || method == .Put || path.ends_with("/query")
+    let res = http_request(e.remote, .Cloudflare, method, path, headers.view_of(), body, repeatable) catch {
+        Fault { code, message } => {
+            if mutating { audit_result(mut e, "CF_API_RESULT", "$intent status=error", std.sys.Clock.wall()) }
+            fail Fault { code, message }
+        },
+    }
+    defer wipe_http(move res)
+    if mutating { audit_result(mut e, "CF_API_RESULT", "$intent status=${res.status}", std.sys.Clock.wall()) }
+    let raw = res.body.expose_bytes()
+    let empty = for b in raw { if b != 32 && b != 9 && b != 10 && b != 13 { break false } } else { true }
+    if empty { return ApiResult { status: res.status, data: .Null } }
+    let data = std.json.Value.parse_bytes(raw) catch {
+        std.json.Bad { at, found, .. } => {
+            let route = std.text.split(path, "?")[0]
+            fail cf_error("${method_name(method)} $route returned HTTP ${res.status} with a non-JSON body: ${json_diagnostic(raw, at, found == .End)}")
+        },
+    }
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    for name in [CF_TOKEN, CF_EMAIL, CF_GLOBAL] { include_credential(mut set, m, name)? }
+    if submitted.len > 0 { absorb(mut set, submitted) }
+    ApiResult { status: res.status, data: scrub_data(set, data) }
+}
+
+priv fn cf_read(mut e: Engine, vault: str, path: str) -> ApiResult
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let changed = false
+    cf_send(mut e, vault, .Get, path, "", mut changed)?
+}
+
+priv fn cf_failure(path: str, response: ApiResult) -> str {
+    let messages: Vec<str> = []
+    for item in response_items(response.data.get("errors") ?? .Null) {
+        if get_text(item, "message") is .Some(text) { messages.push(text) }
+    }
+    let message = "GET $path failed with HTTP ${response.status}"
+    if !messages.is_empty() { message.push(": ${std.text.join(messages, ", ")}") }
+    message
+}
+
+priv struct Paged {
+    rows: Vec<std.json.Value> = []
+    truncated: bool = false
+}
+
+priv fn cf_items(data: std.json.Value) -> Vec<std.json.Value> {
+    let result = data.get("result") ?? .Null
+    if result.is_object() {
+        for key in ["buckets", "databases", "namespaces", "items"] {
+            let v = result.get(key) ?? .Null
+            if v is .List { .. } { return response_items(v) }
+        }
+    }
+    response_items(result)
+}
+
+priv fn cf_pages(mut e: Engine, vault: str, route: str, size: u64, label: str = "") -> Paged
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let page = Paged {}
+    let sep = if route.contains("?") { "&" } else { "?" }
+    let r2 = route.contains("/r2/buckets")
+    let cursor = ""
+    for i in 1..CF_MAX_PAGES + 1 {
+        let path = "$route${sep}per_page=$size"
+        if !cursor.is_empty() { path.push("&cursor=${url_encode(cursor)}") }
+        else if !r2 { path.push("&page=$i") }
+        let res = cf_read(mut e, vault, path)?
+        if !success_status(res.status) {
+            let detail = cf_failure(std.text.split(route, "?")[0], res)
+            if !label.is_empty() { fail cf_error("$label discovery failed: $detail") }
+            fail cf_error(detail)
+        }
+        let items = cf_items(res.data)
+        for item in items { page.rows.push(item.clone()) }
+        let info = res.data.get("result_info") ?? .Null
+        let next = field(info, "cursor")
+        if !next.is_empty() {
+            if next == cursor || items.is_empty() { return page }
+            cursor = next
+        } else if r2 || !cursor.is_empty() { return page }
+        else if number(info, "total_pages") is .Some(n) { if i >= n { return page } }
+        else if items.len() < size { return page }
+    }
+    if !label.is_empty() { fail cf_error("$label discovery returned more than $CF_MAX_PAGES pages; listing incomplete") }
+    page.truncated = true
+    page
+}
+
+// Do not echo a malformed body. Match the public JSON diagnostic's byte
+// positions even when the response starts with whitespace or a partial token.
+priv fn json_diagnostic(raw: [u8], offset: u64, end: bool) -> str {
+    let at = offset
+    while at < raw.len && (raw[at] == 32 || raw[at] == 9 || raw[at] == 13 || raw[at] == 10) { at += 1 }
+    let message = "expected value"
+    if at < raw.len {
+        let word = match raw[at] { 'n' => "null", 't' => "true", 'f' => "false", _ => "" }
+        if !word.is_empty() {
+            let i: u64 = 0
+            while i < word.len() && at < raw.len && raw[at] == word.byte(i) { at += 1; i += 1 }
+            message = if i == word.len() { "trailing characters" } else { "expected ident" }
+        }
+    }
+    if end || at >= raw.len { at = raw.len; message = "EOF while parsing a value" }
+    let line: u64 = 1
+    let column: u64 = 0
+    for i in 0..at {
+        if raw[i] == 10 { line += 1; column = 0 } else { column += 1 }
+    }
+    if at < raw.len { column += 1 }
+    "$message at line $line column $column"
+}

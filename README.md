@@ -108,9 +108,16 @@ The [changelog](apps/cli/CHANGELOG.md) has the full list, and
 
 ## This repository
 
+The source tree uses Blood for the CLI, MCP server, website, Platform and
+shared database code. The published installer stays on the last release
+until the exact source revision passes the [native parity checks](docs/engineering/15-blood-port.md#release-evidence).
+Use [the isolated demo](apps/cli/blood/README.md) to try the source build
+with made-up data.
+
 | Path | Content |
 |---|---|
-| [`apps/cli`](apps/cli/README.md) | The Rust CLI, interactive terminal and MCP server |
+| [`apps/cli`](apps/cli/README.md) | The CLI, interactive terminal and MCP server |
+| [Blood workspace](docs/engineering/15-blood-port.md) | Build the monorepo port and compare it with the production implementations |
 | [`apps/platform`](apps/platform/README.md) | An optional, self-hosted service for teams: shared activity and vault names, never values. Docker or Cloudflare Workers |
 | [`apps/web`](apps/web/README.md) | The website |
 | [`packages/db`](packages/db/README.md) | The Platform's D1 schema and migrations |

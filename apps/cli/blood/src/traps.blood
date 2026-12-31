@@ -1,0 +1,139 @@
+namespace vaultly
+
+priv fn trap_format(name: str) -> str {
+    let key = std.text.ascii_upper_str(name)
+    if key.contains("AWS") && key.contains("SECRET") { return "aws-secret" }
+    if key.contains("AWS") && key.contains("KEY") { return "aws-key-id" }
+    if key.contains("GITHUB") || key.contains("GH_TOKEN") { return "github" }
+    if key.contains("OPENAI") { return "openai" }
+    if key.contains("STRIPE") { return "stripe" }
+    if key.contains("DATABASE") || key.contains("POSTGRES") || key.contains("DB_URL") { return "postgres" }
+    "random"
+}
+
+priv fn decoy(format: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Random } fails { Fault } {
+    let out = std.bytes.Bytes.with_capacity(100)
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    if format == "aws-key-id" {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        let random = std.sys.Random.bytes(16) catch { _ => fail fault("crypto", "Secure random generator unavailable.") }
+        defer std.Vec.zeroize(mut random)
+        out.push_str("AKIA")
+        for b in random { out.push_byte(letters.byte((b & 31).to_u64())) }
+    } else {
+        let (prefix, length, suffix) = match format {
+            "github" => ("ghp_", 36u64, ""),
+            "openai" => ("sk-proj-", 48u64, ""),
+            "postgres" => ("postgresql://app:", 24u64, "@10.0.12.7:5432/app"),
+            "stripe" => ("sk_live_", 24u64, ""),
+            _ => ("", 40u64, ""),
+        }
+        let random = generated_value(length, false)?
+        defer std.crypto.Secret.wipe(move random)
+        out.push_str(prefix)
+        out.push_bytes(random.expose_bytes())
+        out.push_str(suffix)
+    }
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn unmark_copy(mut out: std.bytes.Bytes, vault: str, kind: Kind, raw: [u8]) -> bool fails { Fault } {
+    let entry = if kind == .Trash { deleted_entry(vault, raw)? } else { raw }
+    let dates = entry_dates(vault, entry)?
+    if !dates.created.ends_with("z") {
+        reserve_private(mut out, raw.len)
+        out.push_bytes(raw)
+        return false
+    }
+    let stamp = std.json.encode(trap_date(dates.created, false))
+    let item = amendment(vault, entry, "createdAt", stamp)?
+    defer std.crypto.Secret.wipe(move item)
+    if kind == .Trash {
+        let updated = amendment(vault, raw, "entry", item.expose_bytes())?
+        defer std.crypto.Secret.wipe(move updated)
+        reserve_private(mut out, updated.expose_bytes().len)
+        out.push_bytes(updated.expose_bytes())
+    } else {
+        reserve_private(mut out, item.expose_bytes().len)
+        out.push_bytes(item.expose_bytes())
+    }
+    true
+}
+
+priv fn unmark_saved(mut s: Store, key: [u8], vault: str, name: str, kind: Kind, at: std.time.Timestamp) -> bool
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let side = read_entries(s, kind, vault, key)?
+    defer std.crypto.Secret.wipe(move side)
+    let src = side.expose_bytes()
+    let groups = versions(vault, src, kind)?
+    let .Some(i) = group_index(groups, name) else { return false }
+    let array = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut array)
+    array.push_str("[")
+    let changed = false
+    for item in groups[i].items {
+        reserve_private(mut array, 1)
+        if array.len() > 1 { array.push_str(",") }
+        if unmark_copy(mut array, vault, kind, src[item.range.start..item.range.end])? { changed = true }
+    }
+    if !changed { return false }
+    reserve_private(mut array, 1)
+    array.push_str("]")
+    let doc = amendment(vault, src, name, array.view_of())?
+    defer std.crypto.Secret.wipe(move doc)
+    save_side(mut s, key, kind, vault, doc.expose_bytes(), at)?
+    true
+}
+
+priv fn update_trap(mut e: Engine, vault: str, name: str, adding: bool, value: [u8], now: Now) -> bool
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Only the owner may administer traps.") }
+    gate(mut e, if adding { "write" } else { "delete" }, vault, now.time, now.tick)?
+    validate_name(name)?
+    if adding {
+        checked_value(value)?
+        if name.trim().is_empty() || name.len() > 200 { fail bad_request("the name of a trap has 1 to 200 characters") }
+        if issuer(name) is .Some(issuer_name) {
+            fail bad_request("Vaultly itself uses '$name' for every $issuer_name call of this vault, so it cannot be a trap. Choose a name that Vaultly does not use, such as STRIPE_SECRET_KEY.")
+        }
+    }
+    let s = require_store(mut e)?
+    let key = session_key(e.session)
+    let current = read_entries(s, .Vault, vault, key)?
+    defer std.crypto.Secret.wipe(move current)
+    let bytes = current.expose_bytes()
+    let live = false
+    if locate(entry_ranges(vault, bytes)?, name) is .Some(chunk) {
+        live = entry_dates(vault, bytes[chunk.start..chunk.end])?.created.ends_with("z")
+        if !live && adding {
+            fail bad_request("'$name' already exists in vault '$vault'. A trap needs a name of its own, so that no real credential is replaced.")
+        }
+    }
+    if !adding && !live {
+        let marks: Vec<Mark> = []
+        vault_marks(mut marks, s, key, vault)?
+        let marked = false
+        for mark in marks { if mark.trap.key == name { marked = true } }
+        if !marked { return false }
+    }
+    if adding { audit(e, "ADD", "$vault/$name (value hidden)", now.time)? }
+    else { audit(e, "DELETE", "$vault/$name", now.time)? }
+    if live { let _ = mutate(mut s, key, vault, name, "", Mutation { change: .Delete }, now.time)? }
+    for kind in [Kind.History, Kind.Trash] { let _ = unmark_saved(mut s, key, vault, name, kind, now.time)? }
+    if adding { let _ = mutate(mut s, key, vault, name, value, Mutation { trap: true }, now.time)? }
+    true
+}
+
+test "a retired trap only marks calls inside its lifetime" {
+    let marks: Vec<Mark> = []
+    let real = Dates { created: "2026-03-04T12:00:00.000Z" }
+    mark_entry(mut marks, "fixture", "NAME", Dates { created: "2026-03-02T12:00:00.000z" }, .Some(real))
+    for day in ["01", "03", "05"] {
+        let entry = jobject([("ts", jstr("2026-03-${day}T12:00:00Z")), ("action", jstr("CREDENTIAL_CALL")),
+                             ("vault", jstr("fixture")), ("detail", jstr("tool=vault_rotate credential=fixture/NAME"))])
+        record_trap_use(mut marks, entry)
+    }
+    assert marks.len() == 1 && marks[0].trap.deleted
+    assert marks[0].trap.uses.len() == 1 && marks[0].trap.uses[0].tool == "vault_rotate"
+    assert marks[0].trap.uses[0].at == "2026-03-03T12:00:00Z"
+}

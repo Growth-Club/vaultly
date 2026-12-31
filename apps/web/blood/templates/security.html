@@ -1,0 +1,51 @@
+<header class="page-head">{{strip}}
+<div class="frame"><h1>Security model</h1>
+<p class="intro">What Vaultly protects against, and what it explicitly does not.</p>
+</div>
+</header>
+<div class="frame page-body"><section aria-labelledby="protections">
+<h2 id="protections">Protections</h2>
+<div class="card-grid"><article class="card">{{icon:lock-24}}<h3>Cryptography</h3>
+<p>AES-256-GCM with a 16-byte nonce, PBKDF2-SHA256 at 600k iterations. The derived vault key stays in memory and is never written to disk.</p>
+</article>
+<article class="card">{{icon:folder-lock-24}}<h3>Storage</h3>
+<p>Vault files are 0600, directory 0700. Atomic writes with fsync. Inter-process write lock. Hash-chained audit log.</p>
+</article>
+<article class="card">{{icon:bot-24}}<h3>Agent boundary</h3>
+<p>Agents cannot call get, env, plaintext export or generic run, and never receive stored values. By default they can list key names, write or delete credentials and read Cloudflare metadata. Deploys (including target adoption and preflight), maintenance scripts, Cloudflare changes, encrypted export and outbound sync each need an owner grant in the sealed agent policy. An agent-supplied policy override can only narrow it. Known secret values are scrubbed from captured subprocess output.</p>
+</article>
+<article class="card">{{icon:shield-check-24}}<h3>Owner approval</h3>
+<p>Owner commands need VAULTLY_HUMAN_MODE=1, an interactive terminal and the typed master password. An agent without a grant can ask for one exact call; you approve it once, or for up to 24 hours. Another target, revision or destination needs a new approval.</p>
+</article>
+<article class="card">{{icon:file-text-24}}<h3>Audit</h3>
+<p>Every operation appended to a hash-chained log. Tampering detected by vaultly audit --verify.</p>
+</article>
+<article class="card">{{icon:package-24}}<h3>Supply chain</h3>
+<p>Source-built releases with per-artifact SHA-256 checksums, locked dependencies, SHA-pinned GitHub Actions with minimal permissions, and signed build-provenance attestations from v1.2.4.</p>
+</article>
+</div>
+</section>
+<section class="page-section" aria-labelledby="master-password">
+<h2 id="master-password">Where the master password lives</h2>
+<p>If you store the master password in your OS credential store, the MCP server and agent-mode CLI can unlock the vault without asking you. That convenience has a cost: the credential store protects the password from other users, not from other programs running as you.</p>
+<ul class="plain-list">
+<li><strong>Linux:</strong> the password is an item in your login Secret Service keyring. While the keyring is unlocked, any process running as your user can read it over the session bus.</li>
+<li><strong>macOS:</strong> the password is an item in your login keychain under the default access list, which trusts the vaultly binary that created it. Other programs trigger a keychain prompt.</li>
+</ul>
+<p>On Linux, agent auto-unlock is therefore off until you opt in: <code>keychain store</code> shows this warning and asks you to confirm.</p>
+<p>Vaultly’s policy limits what an agent can ask Vaultly to do. It does not sandbox code the agent can run as your user, including repository build and deploy scripts. An agent running as your OS user with access to your terminal or desktop session is a trusted operator: the typed password and the sealed policy raise the bar, but they do not stop a program that can read the stored master password. If an agent can execute code, run it as a separate OS user or in a sandbox that cannot reach your keyring or <code>~/.vaultly</code>, and grant <code>deploy</code> only for repositories whose scripts you have reviewed.</p>
+</section>
+<section class="page-section" aria-labelledby="limits">
+<h2 id="limits">{{icon:triangle-exclamation-point-24}}Threat model limits</h2>
+<p>Pages builds run without credentials; Worker tooling receives scoped Cloudflare credentials. Adoption pins package.json, .npmrc and the lockfile, but not the files those scripts run, so whoever can edit the repository controls the deploy. In agent mode the CLI ignores proxy settings for provider requests. Policy allowlists reduce prompt-injection impact but do not sandbox project scripts or protect a compromised host. Releases up to v1.2.3 trust a distrusted TLS root; upgrade to v1.2.4 or newer.</p>
+</section>
+<section class="page-section" aria-labelledby="verify">
+<h2 id="verify">Verify a download</h2>
+<p>Download the <code>.tar.gz</code> archive and its matching <code>.sha256</code> file from the same GitHub Release into one directory, then check the archive. A checksum detects a corrupted download. Both files come from the same release, so it does not prove who built them.</p>{{command:linux}}{{command:macos}}
+<p>From v1.2.4, each archive and <code>install-release.sh</code> also carry a signed build-provenance attestation that proves this repository’s release workflow built them. With the GitHub CLI logged in, the installer checks it automatically; set <code>VAULTLY_REQUIRE_ATTESTATION=1</code> to make a missing check an error.</p>{{command:github}}
+</section>
+<section class="page-section" aria-labelledby="disclosure">
+<h2 id="disclosure">Disclosure</h2>
+<p>Report vulnerabilities via <a href="https://github.com/Growth-Club/vaultly/security/advisories/new">GitHub private vulnerability reporting</a>. We aim to respond within 72 hours.</p>
+</section>
+</div>

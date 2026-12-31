@@ -1,12 +1,16 @@
 name: Website CI
 
-# Pre-merge lint and build for apps/web. deploy-web.yml only builds
-# after merge, so without this a broken site would merge green.
+# Validate the untagged and release variants without production access.
 on:
   push:
     branches: [main]
     paths:
       - "apps/web/**"
+      - "packages/wasm/**"
+      - "apps/cli/blood/src/contract.blood"
+      - "scripts/blood/**"
+      - "workspace.blood"
+      - "package.lock"
       - ".github/workflows/website-ci.yml"
   # Every pull request, so that the check can be a required one.
   pull_request:
@@ -22,17 +26,24 @@ concurrency:
 # update a pin and its comment together, by hand.
 jobs:
   lint-and-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: apps/web
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with: { node-version: "22" }
-      - run: npm ci
-      - run: npm run lint -- --max-warnings 0
-      - run: npm run build
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/web/scripts/browser/package-lock.json
+      - uses: ./.github/actions/blood-wasm
+      - name: Check both site packages and browser scripts
+        run: |
+          npm ci --prefix apps/web --ignore-scripts --no-audit --no-fund
+          npm ci --prefix apps/web/scripts/browser --ignore-scripts --no-audit --no-fund
+          npm run --prefix apps/web lint
+          blood test website controls --release --frozen
+      - run: bash scripts/blood/website.sh

@@ -1,0 +1,109 @@
+// No ambient authority. The host supplies keyboard and browser events and
+// renders this flat list with createElement and textContent. Only literal
+// tags, attributes and action names come from the renderer.
+namespace phone_ui
+
+@derive(std.Json)
+priv struct Element {
+    tag: str
+    parent: u64 = 0
+    text: str = ""
+    style: str = ""
+    id: str = ""
+    labelFor: str = ""
+    value: str = ""
+    @std.Json(omit_empty)
+    field: str = ""
+    action: str = ""
+    date: str = ""
+}
+
+priv fn screen(which: str, name: str, origin: str) -> Vec<Element> {
+    match which {
+        "unsupported" => [
+            Element { tag: "h2", text: "This browser has no passkeys" },
+            Element { tag: "p", text: "Open this page over https:// in an up-to-date browser." },
+        ],
+        "invalid" => [
+            Element { tag: "h2", text: "Invalid pairing link" },
+            Element { tag: "p", text: "Open the full link or scan the QR code on your computer again." },
+        ],
+        "pair" => [
+            Element { tag: "h2", text: "Pair this phone" },
+            Element { tag: "p", text: "It makes a passkey, unlocked with your fingerprint, your face or the phone's code. With it you can approve what your agents ask for." },
+            Element { tag: "label", labelFor: "name", text: "Name of this phone" },
+            Element { tag: "input", id: "name", field: "name", value: "My phone" },
+            Element { tag: "button", action: "pair", text: "Make a passkey" },
+        ],
+        "paired" => [
+            Element { tag: "h2", text: "Paired" },
+            Element { tag: "p", text: "$name can approve requests now. On your computer, run vaultly phone serve, then open this page again without the pairing link." },
+            Element { tag: "p", text: "Tip: add $origin to your home screen.", style: "muted" },
+        ],
+        "empty" => [
+            Element { tag: "h2", text: "Nothing to decide" },
+            Element { tag: "p", style: "muted", text: "New requests appear here while this page is open." },
+        ],
+        "retry" => [
+            Element { tag: "h2", text: "Could not load requests" },
+            Element { tag: "p", text: "Refresh the list to see the latest decisions." },
+            Element { tag: "button", action: "refresh", text: "Refresh" },
+        ],
+        _ => [
+            Element { tag: "h2", text: "Approve requests" },
+            Element { tag: "p", style: "muted", text: "Unlock with the passkey of this phone to see what your agents ask for." },
+            Element { tag: "button", action: "unlock", text: "Unlock" },
+        ],
+    }
+}
+
+@derive(std.Json)
+priv struct Step {
+    endpoint: str
+    fields: Vec<str> = []
+    effect: str = ""
+}
+
+@derive(std.Json)
+priv struct Plan {
+    steps: Vec<Step> = []
+    refresh: bool = false
+    message: str = ""
+}
+
+// Only the named fields are sent on a step. Pairing data, signed decisions
+// and the current request's displayed revision have different lifetimes.
+priv fn flow(action: str) -> Plan {
+    match action {
+        "refresh" => Plan { refresh: true },
+        "unlock" => Plan {
+            steps: [
+                Step { endpoint: "start", effect: "sign" },
+                Step { endpoint: "open", fields: ["assertion"], effect: "session" },
+            ],
+            refresh: true,
+        },
+        "pair" => Plan {
+            steps: [
+                Step { endpoint: "pair", fields: ["link"], effect: "create" },
+                Step { endpoint: "paired", fields: ["link", "name", "passkey"], effect: "finish" },
+            ],
+        },
+        "approve" => Plan {
+            steps: [
+                Step { endpoint: "prepare", fields: ["id", "seen", "minutes"], effect: "sign" },
+                Step { endpoint: "approve", fields: ["id", "assertion"] },
+            ],
+            refresh: true, message: "Approved.",
+        },
+        "deny" => Plan {
+            steps: [Step { endpoint: "deny", fields: ["id"] }],
+            refresh: true, message: "Denied.",
+        },
+        "revoke" => Plan {
+            steps: [Step { endpoint: "revoke", fields: ["id"] }],
+            refresh: true, message: "Taken back.",
+        },
+        _ => Plan {},
+    }
+}

@@ -1,0 +1,142 @@
+namespace vaultly
+
+priv fn path_segment(name: str) -> str fails { Fault } {
+    if name.is_empty() || name == "." || name == ".." { fail bad_request("invalid path segment '$name'") }
+    url_encode(name)
+}
+
+priv fn wrangler(path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    wrangler_config(path, repo_text(path, "Wrangler config ")?)?
+}
+
+priv fn check_account(path: str, config: std.json.Value, account: str) fails { Fault } {
+    let named = field(config, "account_id")
+    if !named.is_empty() && std.text.ascii_lower_str(named) != std.text.ascii_lower_str(account) {
+        fail denied("Wrangler config '$path' names Cloudflare account '$named', but the vault is for '$account'; use the vault of that account, or correct or remove account_id")
+    }
+}
+
+priv fn target_config(t: Target) -> Option<str> needs { std.sys.Fs } {
+    if t.config_path.is_some() { return t.config_path.clone() }
+    let defaults = config_files(t.project_dir)
+    if defaults.len() != 1 { return .None }
+    .Some(defaults[0].clone())
+}
+
+priv fn verify_config(t: Target) needs { std.sys.Fs } fails { Fault } {
+    let .Some(path) = t.config_path else { return }
+    let .Some(expected) = t.config_digest else { return }
+    let kind = config_name(t.provider)
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => fail denied("recorded $kind '$path' is unreadable: No such file or directory (os error 2)"),
+    }
+    if hex(std.hash.blake3(raw)) != expected { fail denied("$kind '$path' changed since adoption; re-adopt the target") }
+    if t.provider != "netlify" { check_account(path, wrangler_config(path, raw)?, t.account_id)? }
+}
+
+priv fn project_slug(project: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in project.chars() {
+        if c < 128 && (alphanumeric(c.to_u8()) || c == '-' || c == '_') { out.push_byte(c.to_u8()) }
+        else if out.len() == 0 || out.view_of()[out.len() - 1] != '-' { out.push_byte('-') }
+    }
+    let name = std.text.ascii_lower_str(out.into_str_lossy())
+    let start: u64 = 0
+    let end = name.len()
+    while start < end && name.byte(start) == '-' { start += 1 }
+    while end > start && name.byte(end - 1) == '-' { end -= 1 }
+    let safe = if end == start { "project" } else { name[start..end].clone() }
+    if safe == project { return safe }
+    let hash = hex(std.hash.blake3(project))
+    "$safe-${hash[..8]}"
+}
+
+priv struct Spec {
+    provider: str
+    project: str
+    dir: str
+    build: str
+    output: str
+    package_deploy: bool
+    date: Option<str>
+    flags: Vec<str>
+    path: str
+    digest: str
+    config: std.json.Value
+}
+
+priv fn discover(path: str, workspace: str) -> Spec needs { std.sys.Fs, Desktop } fails { Fault } {
+    let .Some(config_path) = system_path(.Canonical, path) else {
+        fail denied("invalid Wrangler config '$path': No such file or directory (os error 2)")
+    }
+    let dir = fs_parent(config_path) catch { _ => fail denied("Wrangler config has no parent directory") }
+    if !under_dir(dir, workspace) { fail denied("deployment config must be inside the current workspace ($workspace)") }
+    let file = fs_name(config_path) ?? ""
+    if !has_name(default_configs(), file) {
+        let names = std.text.join(default_configs(), ", ")
+        fail denied("deployment config must be the project's default Wrangler config ($names), not '$file'")
+    }
+    if config_files(dir).len() != 1 {
+        fail denied("project directory '$dir' must contain exactly one default Wrangler config")
+    }
+    let raw = repo_text(config_path, "Wrangler config ")?
+    let obj = wrangler_config(config_path, raw)?
+    let project = field(obj, "name")
+    if project.trim().is_empty() { fail denied("Wrangler config must contain a non-empty 'name'") }
+    let output = field(obj, "pages_build_output_dir")
+    let worker = output.trim().is_empty()
+    if worker && get_text(obj, "main").is_none() {
+        fail denied("Wrangler config must describe a Worker ('main') or Pages ('pages_build_output_dir')")
+    }
+    let scripts = package_scripts(dir, true)?
+    let build = if scripts.get_view("build").is_some() { "npm run build" }
+                else if is_file(fs_join(dir, "tsconfig.json")) { "npm exec tsc -- --noEmit -p tsconfig.json" }
+                else { fail denied("target needs a package build script or tsconfig.json for a credential-free prebuild") }
+    if worker && scripts.get_view("deploy").is_none() {
+        fail denied("Worker adoption requires an npm deploy script so repository predeploy guards cannot be bypassed")
+    }
+    let flags: Vec<str> = []
+    for flag in response_items(obj.get("compatibility_flags") ?? .Null) {
+        if flag.as_str() is .Some(name) { flags.push(name) }
+    }
+    Spec { provider: if worker { "worker" } else { "pages" }, project, dir, build,
+           output: if worker { "." } else { output }, package_deploy: worker, date: get_text(obj, "compatibility_date"),
+           flags, path: config_path, digest: hex(std.hash.blake3(raw)), config: obj }
+}
+
+priv fn adopted_target(s: Spec, vault: str, account: str, create: bool, now: Now) -> Target
+    needs { std.sys.Fs, Desktop } fails { Fault } {
+    check_account(s.path, s.config, account)?
+    let id = "auto-$account-${s.provider}-${project_slug(s.project)}"
+    Target { id, provider: s.provider.clone(), vault: vault.clone(), account_id: account.clone(), project: s.project.clone(),
+             project_dir: s.dir.clone(), build_command: s.build.clone(), output_dir: s.output.clone(),
+             worker_package_deploy: s.package_deploy, compatibility_date: s.date.clone(), compatibility_flags: s.flags.clone(),
+             config_path: .Some(s.path.clone()), config_digest: .Some(s.digest.clone()), allow_create: create,
+             pinned_files: package_pins(s.dir)?, publish_source_maps: .Some(false), created_at: iso(now.time) }
+}
+
+priv fn check_registered(e: Engine, t: Target) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for known in load_targets(e.root)? { if t == known { return } }
+    fail denied("Deployment target is not registered with this exact metadata")
+}
+
+priv fn validate_agent_target(e: Engine, t: Target)
+    needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_none() { return }
+    check_registered(e, t)?
+    if t.provider == "worker" && !t.worker_package_deploy {
+        fail denied("Agent deployments require a dynamically adopted Worker target")
+    }
+    let (workspace, dir) = workspace_of(e, t)?
+    if !t.worker_package_deploy { return }
+    let configs = config_files(dir)
+    if configs.len() != 1 { fail denied("Worker target requires exactly one default Wrangler config") }
+    if t.config_path is .Some(pinned) {
+        if system_path(.Canonical, configs[0]) != .Some(pinned.clone()) {
+            fail denied("The adopted Wrangler config is not the project's default config; re-adopt the target from its default config")
+        }
+    }
+    let spec = discover(configs[0], workspace)?
+    if spec.provider != t.provider || spec.project != t.project || spec.dir != dir || spec.build != t.build_command ||
+       spec.package_deploy != t.worker_package_deploy { fail denied("Worker config no longer matches adopted target") }
+}

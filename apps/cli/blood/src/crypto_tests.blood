@@ -1,0 +1,47 @@
+namespace vaultly
+
+// A throwaway P-256 key made with Python's cryptography package.
+priv const POINT: str = "04bc7d2fc074e5d106a4bd5028f4b60e8d3cd57aa3e06ad13919e8fe975f639112e35a98ef081f278d575640344232dd44bbc30f81f3fc9d05e3e53eba58349a85"
+priv const MESSAGE: str = "457c769f39d8644199c0e5bdbcfbc85b37ce91cbde1fc1b0ea6b44f130436dd729fe69bda6"
+priv const SIGNATURE: str = "304602210091d8fffea6a1a045725f7d467837dbe124901d89bdcb1f1c6e2e6f1ba3a670f1022100d9d34aa75fa8d924bf974f124cb65563feeca5d88be6c9dfa8baf925284fffe6"
+
+priv fn accepted(key: [u8], wire: [u8]) -> bool needs { Crypto } {
+    let secret = open_bytes(key, "context", wire) catch { Invalid {} => return false }
+    std.crypto.Secret.wipe(move secret)
+    true
+}
+
+test "a real passkey signature verifies and any change is refused" {
+    provide { Crypto } {
+        let point = unhex(POINT)?
+        let message = unhex(MESSAGE)?
+        let signature = unhex(SIGNATURE)?
+        assert passkey_valid(point) && verify_passkey(point, message, signature)
+        assert !verify_passkey(point, message, "") && !passkey_valid("")
+        message[0] = message[0] ^ 1
+        assert !verify_passkey(point, message, signature)
+        message[0] = message[0] ^ 1
+        signature[10] = signature[10] ^ 1
+        assert !verify_passkey(point, message, signature)
+        point[40] = point[40] ^ 1
+        assert !passkey_valid(point)
+    }
+}
+
+test "sealed bytes open only when nothing has changed" {
+    provide { Crypto } {
+        let key: [u8; 32] = [7; 32]
+        for text in ["", "x", "exactly sixteen!", "more than one cipher block"] {
+            let wire = seal_bytes(key, "context", text)?
+            assert wire.len() == text.len() + 32
+            let plain = open_bytes(key, "context", wire)?
+            assert std.bytes.eq(plain.expose_bytes(), text)
+            std.crypto.Secret.wipe(move plain)
+            for i in 0..wire.len() {
+                wire[i] = wire[i] ^ 1
+                assert !accepted(key, wire)
+                wire[i] = wire[i] ^ 1
+            }
+        }
+    }
+}

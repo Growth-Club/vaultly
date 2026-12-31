@@ -1,0 +1,152 @@
+namespace vaultly
+
+priv fn values_json(items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(items)) ?? .Null
+}
+
+priv fn list_reply(mut e: Engine, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let names = list_vaults(mut e, now.time, now.tick)?
+    let text = if names.is_empty() { "No vaults. Use vault_add to create one." } else { "Vaults:\n${bullets(names)}" }
+    reply(text, [("vaults", strings(names))])
+}
+
+priv fn keys_reply(mut e: Engine, vault: str, meta: bool, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = read_keys(mut e, vault, .None, meta, now)?
+    if meta {
+        let names: Vec<str> = []
+        for row in rows { names.push(row.key.clone()) }
+        let path = kind_path(e.root, .Vault, vault)?
+        let exists = std.sys.Fs.exists(path)?
+        let size = if exists { std.sys.Fs.lstat(path)?.len } else { 0 }
+        let keys = if names.is_empty() { "  (none)" } else { bullets(names) }
+        return reply("Vault '$vault':\n  Exists: $exists\n  Size: $size bytes\n  Secrets: ${names.len()}\n  Keys:\n$keys",
+                     [("vault", jstr(vault)), ("exists", jbool(exists)), ("sizeBytes", jnum(size)), ("keys", strings(names))])
+    }
+    let keys: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    for row in rows {
+        let expiry = row.expiresAt ?? "null"
+        lines.push("  ${row.key}: createdAt=${row.createdAt} updatedAt=${row.updatedAt} expiresAt=$expiry expired=${row.expired}")
+        let item = jobject([("key", jstr(row.key)), ("createdAt", jstr(row.createdAt)),
+                            ("updatedAt", jstr(row.updatedAt)), ("expired", jbool(row.expired))])
+        if row.expiresAt.is_some() { item = changed_field(item, "expiresAt", .Some(jstr(expiry))) }
+        keys.push(move item)
+    }
+    let text = if keys.is_empty() { "Vault '$vault' is empty or doesn't exist." }
+               else { let out = "Keys in '$vault':\n"; out.push(std.text.join(lines, "\n")); out }
+    reply(text, [("vault", jstr(vault)), ("keys", values_json(keys))])
+}
+
+priv fn status_reply(mut e: Engine, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { std.sys.IoError } {
+    let visible: Option<Vec<str>> = try list_vaults(mut e, now.time, now.tick)
+    let vaults = visible ?? []
+    let expired: u64 = 0
+    let soon: u64 = 0
+    let store: Option<Store> = try require_store(mut e)
+    if store is .Some(s) {
+        let counts: Option<(u64, u64)> = try expiry_counts(s, e, vaults, now)
+        if counts is .Some(pair) { let (a, b) = pair; expired = a; soon = b }
+    }
+    let minutes = remaining(e.session, now.tick) / 60
+    let unlocked = if e.session.unlocked { "yes" } else { "no" }
+    let stopped = killed(e.root)?
+    let kill = if stopped { "ACTIVE: only the owner can re-open Vaultly" } else { "off" }
+    let names = if vaults.is_empty() { "none" } else { std.text.join(vaults, ", ") }
+    let text = "Vaultly $VERSION\n  Unlocked: $unlocked (expires in $minutes min)\n  Killswitch: $kill\n  Vaults: ${vaults.len()} ($names)\n  Credentials: $expired expired, $soon expiring within 14 days"
+    reply(text, [("unlocked", jbool(e.session.unlocked)), ("killswitch", jbool(stopped)),
+                 ("sessionExpiresInMinutes", jnum(minutes)), ("vaults", strings(vaults)), ("expired", jnum(expired)),
+                 ("expiringSoon", jnum(soon)), ("version", jstr(VERSION))])
+}
+
+priv fn audit_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let limit = arg_number(args, "lines")? ?? 20
+    let query = AuditQuery {
+        limit: if limit < 10000 { limit } else { 10000 }, vault: arg_text(args, "vault")?,
+        caller: arg_text(args, "caller")?, after: arg_time(args, "after")?
+    }
+    let verify = arg_flag(args, "verify")?
+    let entries = audit_entries(mut e, query, now)?
+    let problems = verify_audit(e.root, "")?
+    let intact = problems.is_empty()
+    let chain = "✓ audit chain intact"
+    if !intact {
+        chain = "⚠ audit chain tampered at ${problems.len()} line(s):"
+        for issue in problems { chain.push("\n  - line ${issue.index}: ${issue.reason}") }
+    }
+    if verify {
+        if !intact { fail fault("audit", chain) }
+        return reply(chain, [("chainIntact", jbool(true))])
+    }
+    let filtered = query.vault.is_some() || query.caller.is_some() || query.after.is_some()
+    let text = if filtered { "No audit entries match the given filters.\n$chain" } else { "No audit entries yet.\n$chain" }
+    if !entries.is_empty() {
+        text = "Audit log:"
+        for entry in entries {
+            let line = canonical(entry, false) ?? entry.encode()
+            text.push("\n$line")
+        }
+        text.push("\n\n$chain")
+    }
+    reply(text, [("entries", values_json(entries)), ("chainIntact", jbool(intact))])
+}
+
+priv fn history_reply(mut e: Engine, vault: str, name: str, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = read_history(mut e, vault, name, now)?
+    let values: Vec<std.json.Value> = []
+    let text = if rows.is_empty() { "No version history for $vault/$name." }
+               else { "${rows.len()} versions for $vault/$name:" }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        text.push("\n  [$i] created=${row.createdAt} updated=${row.updatedAt} expired=${row.expired}")
+        values.push(jobject([("version", jnum(i)), ("createdAt", jstr(row.createdAt)),
+                             ("updatedAt", jstr(row.updatedAt)), ("expired", jbool(row.expired))]))
+    }
+    reply(text, [("vault", jstr(vault)), ("key", jstr(name)), ("versions", values_json(values))])
+}
+
+priv fn trash_reply(mut e: Engine, vault: str, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let rows = read_trash(mut e, vault, now)?
+    let values: Vec<std.json.Value> = []
+    let text = if rows.is_empty() { "Trash for '$vault' is empty." }
+               else { "${rows.len()} trashed items for '$vault':" }
+    for row in rows {
+        text.push("\n  ${row.key}  deleted=${row.deletedAt}")
+        values.push(jobject([("key", jstr(row.key)), ("deletedAt", jstr(row.deletedAt))]))
+    }
+    reply(text, [("vault", jstr(vault)), ("items", values_json(values))])
+}
+
+priv fn label_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let requested = maybe_text(args, "label") catch { Invalid {} => fail invalid_argument("Argument 'label' must be a string.") }
+    let result = reply("No label set for '$vault'.", [("vault", jstr(vault))])
+    if requested is .Some(label) {
+        if label == "" {
+            account_label(mut e, vault, .None, now)?
+            result.text = "✓ Cleared label for '$vault'."
+        } else {
+            account_label(mut e, vault, .Some(label.clone()), now)?
+            result.text = "✓ Set label for '$vault' to: $label"
+            reply_field(mut result, "label", jstr(label))
+        }
+    } else {
+        gate(mut e, "read_keys", vault, now.time, now.tick)?
+        let s = require_store(mut e)?
+        if load_file(s, .Vault, vault)? is .Some(file) {
+            let data = open_file(s, .Vault, vault, session_key(e.session), file)?
+            std.crypto.Secret.wipe(move data)
+            if file.label is .Some(label) {
+                result.text = "Label for '$vault': $label"
+                reply_field(mut result, "label", jstr(label))
+            }
+        }
+    }
+    result
+}

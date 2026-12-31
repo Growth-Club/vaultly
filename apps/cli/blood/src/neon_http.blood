@@ -1,0 +1,145 @@
+namespace vaultly
+
+priv fn status_delays() -> Vec<i64> { [1, 2, 4, 8, 15, 30] }
+
+priv fn neon_plain(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if alphanumeric(b) || b == '-' || b == '_' { out.push_byte(b) }
+        if out.len() == 64 { break }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn neon_reason(res: HttpReply, set: PatternSet) -> str {
+    let body = std.json.Value.parse_bytes(res.body.expose_bytes()) ?? .Null
+    let reason = get_text(body, "message") ?? "no reason given"
+    let text = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut text)
+    let n: u64 = 0
+    for c in reason.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { continue }
+        reserve_private(mut text, 4)
+        let _ = text.push_scalar(c)
+        n += 1
+        if n == 300 { break }
+    }
+    let len = text.len()
+    while len > 0 && text.view_of()[len - 1] == '.' { len -= 1 }
+    scrub_output(set, "refused (HTTP ${res.status}): ${std.text.from_utf8_lossy(text.view_of()[..len])}")
+}
+
+priv fn neon_branch(remote: Providers, branch: str, path: str, m: Material, places: Vec<Place>,
+                    headers: [u8], set: PatternSet)
+    needs { std.sys.Clock, Desktop, std.sys.Fs } fails { Fault } {
+    let res = http_request(remote, .Neon, .Get, "$path/endpoints", headers, "", true) catch {
+        _ => fail service_error(.Neon, "no answer. Nothing was changed"),
+    }
+    defer wipe_http(move res)
+    if res.status != 200 { fail service_error(.Neon, "${neon_reason(res, set)}. Nothing was changed") }
+    let body = std.json.Value.parse_bytes(res.body.expose_bytes()) ?? .Null
+    let endpoints = response_items(body.get("endpoints") ?? .Null)
+    for p in places {
+        let .Some(r) = p.endpoint else { continue }
+        let v = credential(m, p.key)?
+        defer std.crypto.Secret.wipe(move v)
+        let id = v.expose_bytes()[r.start..r.end]
+        let ok = for endpoint in endpoints {
+            if get_text(endpoint, "id") is .Some(name) { if std.bytes.eq(id, name) { break true } }
+        } else { false }
+        if !ok {
+            fail bad_request("the host in '${p.key}' is not an endpoint of Neon branch '$branch', so the address belongs to another database. Nothing was changed")
+        }
+    }
+}
+
+priv fn neon_password(raw: [u8], reset: bool) -> std.crypto.Secret<Vec<u8>> fails { Invalid, std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let object = if reset { root.field("role")? } else { root }
+    let password = decode_secret(object.field("password")?.as_str_raw()?)?
+    errdefer std.crypto.Secret.wipe(move password)
+    if password.expose_bytes().len == 0 || has_controls(password.expose_bytes(), false) { fail Invalid {} }
+    move password
+}
+
+priv fn neon_ops(raw: [u8]) -> Vec<std.json.Value> {
+    let item = std.json.Cursor.new(raw).field("operations") catch { std.json.Bad { .. } => return [] }
+    let bytes = item.raw() catch { std.json.Bad { .. } => return [] }
+    response_items(std.json.Value.parse_bytes(bytes) ?? .Null)
+}
+
+priv fn reset_neon(remote: Providers, path: str, headers: [u8], set: PatternSet,
+                   mut operations: Vec<std.json.Value>) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Clock, Desktop, std.sys.Fs } fails { Fault } {
+    // A transport failure after a POST is ambiguous. Only 423 and 503
+    // authorize another POST. Otherwise query the current password once.
+    for delay in [200i64, 400, 800, 0] {
+        let res = http_request(remote, .Neon, .Post, "$path/reset_password", headers, "", false) catch {
+            Fault { message, .. } => {
+                if message == "Neon request failed: no connection" { fail service_error(.Neon, "no connection. Nothing was changed") }
+                return empty_secret()
+            },
+        }
+        defer wipe_http(move res)
+        let status = res.status
+        if success_status(status) {
+            let password = neon_password(res.body.expose_bytes(), true) catch { Invalid {} | std.json.Bad { .. } => return empty_secret() }
+            operations = neon_ops(res.body.expose_bytes())
+            return move password
+        }
+        if (status == 423 || status == 503) && delay > 0 {
+            std.sys.Clock.sleep(std.time.millis(delay))
+            continue
+        }
+        if status != 408 && ((status >= 400 && status < 500) || status == 503) {
+            fail service_error(.Neon, "${neon_reason(res, set)}. Nothing was changed")
+        }
+        return empty_secret()
+    }
+    empty_secret()
+}
+
+priv fn reconcile_neon(remote: Providers, path: str, headers: [u8]) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Clock, Desktop, std.sys.Fs } {
+    let res = http_request(remote, .Neon, .Get, "$path/reveal_password", headers, "", true) catch { Fault { .. } => return empty_secret() }
+    defer wipe_http(move res)
+    if !success_status(res.status) { return empty_secret() }
+    neon_password(res.body.expose_bytes(), false) catch { Invalid {} | std.json.Bad { .. } => empty_secret() }
+}
+
+priv fn poll_neon(remote: Providers, path: str, headers: [u8], operations: Vec<std.json.Value>) -> Outcome
+    needs { std.sys.Clock, Desktop, std.sys.Fs } {
+    let open = operations.clone()
+    let failed: Vec<str> = []
+    let delays = status_delays()
+    let attempt: u64 = 0
+    loop {
+        let pending: Vec<std.json.Value> = []
+        for op in open {
+            match field(op, "status") {
+                "finished" | "skipped" => (),
+                "failed" | "error" | "cancelled" => failed.push(neon_plain(get_text(op, "action") ?? "operation")),
+                _ => pending.push(op.clone()),
+            }
+        }
+        if pending.is_empty() {
+            if failed.is_empty() { return Outcome { verification: .Some("confirmed") } }
+            let actions = std.text.join(failed, ", ")
+            return Outcome { state: "unverified", verification: .Some("partial"),
+                unverified: ["Neon could not apply the new password ($actions), so the old one may still be the one that works"] }
+        }
+        if attempt >= delays.len() { return Outcome { state: "submitted", verification: .Some("pending") } }
+        if remote.loopback_port.is_none() { std.sys.Clock.sleep(std.time.millis(delays[attempt] * 1000)) }
+        attempt += 1
+        for i in 0..pending.len() {
+            let id = neon_plain(field(pending[i], "id"))
+            let res = http_request(remote, .Neon, .Get, "$path/operations/$id", headers, "", true) catch { Fault { .. } => continue }
+            defer wipe_http(move res)
+            let body = std.json.Value.parse_bytes(res.body.expose_bytes()) ?? .Null
+            let op = body.get("operation") ?? .Null
+            if get_text(op, "status").is_some() { pending[i] = move op }
+        }
+        open = move pending
+    }
+}

@@ -1,0 +1,196 @@
+namespace vaultly
+
+priv const VALUE_FOUND: str = "contains a stored value"
+priv const TOO_LARGE: str = "expands beyond the scan limit"
+priv const UNREADABLE_ASSET: str = "does not decompress"
+
+priv fn asset_compression(name: str, data: [u8]) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".br") { return "br" }
+    if lower.ends_with(".gz") || lower.ends_with(".svgz") || lower.ends_with(".tgz") { return "gzip" }
+    if data.len >= 3 && data[0] == 31 && data[1] == 139 && data[2] == 8 { return "magic" }
+    ""
+}
+
+// One attempt with a fixed amount of room. None means that more is needed.
+// Vec's own growth would leave unwiped copies, so the caller starts over.
+priv fn expand(kind: str, data: [u8], cap: u64, mut out: Vec<u8>) -> Option<bool> needs { Desktop } {
+    if kind != "br" {
+        let _ = std.compress.gzip.decompress_into(data, cap, mut out) catch {
+            std.compress.gzip.Error.OutputTooLarge => return .None
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch => return .Some(false)
+        }
+        return .Some(true)
+    }
+    if data.len == 0 { return .Some(false) }
+    // libbrotli writes the actual output size back into the capacity slot.
+    // Retry only a full buffer. The caller wipes it before growing, and
+    // reserves one extra byte to distinguish exact fits from overflows.
+    out.resize_u8(cap, 0)
+    let written: [u64; 1] = [cap]
+    let status = Desktop.unbrotli(data.len, data, mut written, mut out.items.slice_mut(0, cap))
+    if status != 1 {
+        if written[0] == cap { return .None }
+        return .Some(false)
+    }
+    if written[0] > cap { return .Some(false) }
+    out.truncate(written[0])
+    .Some(true)
+}
+
+priv fn unpack_asset(kind: str, data: [u8], limit: u64, mut out: Vec<u8>) -> str needs { Desktop } {
+    let cap: u64 = 65536
+    loop {
+        if cap > limit + 1 { cap = limit + 1 }
+        out = Vec.with_capacity<u8>(cap)
+        let done = expand(kind, data, cap, mut out)
+        if done is .Some(readable) {
+            if !readable { return UNREADABLE_ASSET }
+            if out.len() > limit { return TOO_LARGE }
+            return ""
+        }
+        std.crypto.Wipe.wipe_in_place(mut out)
+        if cap > limit { return TOO_LARGE }
+        cap *= 2
+    }
+}
+
+priv fn scan_asset(set: PatternSet, name: str, data: [u8], limit: u64 = MAX_EXPANDED) -> str needs { Desktop } {
+    if artifact_contains(set, data) { return VALUE_FOUND }
+    let kind = asset_compression(name, data)
+    if kind.is_empty() { return "" }
+    let out = Vec.new<u8>()
+    defer std.crypto.Wipe.wipe_in_place(mut out)
+    let problem = unpack_asset(kind, data, limit, mut out)
+    if problem == UNREADABLE_ASSET && kind == "magic" { return "" }
+    if !problem.is_empty() { return problem }
+    if artifact_contains(set, out.view_of()) { return VALUE_FOUND }
+    ""
+}
+
+priv fn inspect_asset(set: PatternSet, file: DeployFile, decompress: bool) -> str
+    needs { std.sys.Fs, Desktop } fails { Fault, std.sys.IoError } {
+    let data = asset_bytes(file.path)?
+    defer std.crypto.Secret.wipe(move data)
+    let raw = data.expose_bytes()
+    if asset_hash(file.relative, raw) != file.hash {
+        fail bad_request("Build output '${file.relative}' changed during the pre-publication scan")
+    }
+    if decompress { return scan_asset(set, file.relative, raw) }
+    if artifact_contains(set, raw) { return VALUE_FOUND }
+    ""
+}
+
+priv fn check_output(mut e: Engine, t: Target, upload: Upload, allow: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let refused = if t.provider == "netlify" { "Netlify deployment refused" } else { "Pages deployment refused" }
+    let s = require_store(mut e)?
+    let set = patterns(.Artifact)
+    defer clear_patterns(move set)
+    absorb_store(mut set, s, session_key(e.session), "") catch {
+        _ => fail denied("$refused: a vault could not be read for the pre-publication secret scan"),
+    }
+    let findings: Vec<str> = []
+    let hits: u64 = 0
+    for file in upload.files {
+        let why = inspect_asset(set, file, true)?
+        if why.is_empty() { continue }
+        if why == VALUE_FOUND { hits += 1 }
+        findings.push("    - ${file.relative} ($why)")
+    }
+    let extras: Vec<DeployFile> = []
+    if upload.worker is .Some(worker) { extras.push(worker.clone()) }
+    for rule in upload.rules { extras.push(rule.clone()) }
+    for file in extras {
+        let why = inspect_asset(set, file, false)?
+        if !why.is_empty() { hits += 1; findings.push("    - ${file.relative} ($why)") }
+    }
+    if findings.is_empty() { return }
+    let human = e.caller.agent.is_none()
+    let approved = human && allow
+    let status = if approved { "override" } else { "refused" }
+    let extra = if approved { " confirmed_by=owner" } else { "" }
+    let count = findings.len()
+    audit(e, "DEPLOY", "target=${t.id} provider=${t.provider} status=$status reason=secret_in_output files=$hits unscannable=${count - hits}$extra", std.sys.Clock.wall())?
+    if approved {
+        e.warnings.push("⚠ Vaultly: publishing '${t.id}' although the pre-publication scan flagged $count asset(s) (owner override):\n${std.text.join(findings, "\n")}")
+        return
+    }
+    let message = if hits > 0 {
+        "$refused: the build output contains a value stored in a Vaultly vault. Remove it from the build output (check bundled .env values, inlined environment variables and source maps) and deploy again."
+    } else {
+        "$refused: a pre-compressed asset (.gz/.br) in the build output could not be scanned for stored values (it does not decompress, or expands beyond the 64 MiB scan limit). Remove it or ship it uncompressed."
+    }
+    if human {
+        message.push("\n  Flagged assets (shown to the owner only):\n${std.text.join(findings, "\n")}\n  To publish anyway after review: VAULTLY_HUMAN_MODE=1 vaultly deploy ${t.id} --allow-secret-in-output")
+    }
+    fail denied(message)
+}
+
+priv fn check_netlify_path(name: str) fails { Fault } {
+    let bad = name.contains("\\") || name.contains("\u{fffd}")
+    for c in name.chars() { if misleading(c) { bad = true } }
+    let lower = std.text.ascii_lower_str(name)
+    let reason = if name.contains("#") || name.contains("?") { "Netlify does not accept # or ? in a file name" }
+                 else if bad { "its name has characters that cannot be sent safely" }
+                 else if lower == "netlify.toml" || lower == ".netlify" || lower.starts_with(".netlify/") {
+                     "Netlify would read it as settings"
+                 } else { return }
+    fail bad_request("the build output contains ${std.json.encode(name)}, which cannot be published: $reason")
+}
+
+priv fn netlify_digests(mut upload: Upload) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let contents = std.Map.new<str, str>()
+    for i in 0..upload.files.len() {
+        let data = scanned_bytes(upload.files[i])?
+        defer std.crypto.Secret.wipe(move data)
+        let sha = hex(std.crypto.sha1(data.expose_bytes()))
+        let digest = hex(std.hash.blake3(data.expose_bytes()))
+        if (try contents.get(sha)) is .Ok(old) {
+            if old != digest {
+                fail bad_request("the build output contains '${upload.files[i].relative}' and another file with the same SHA-1 but other contents")
+            }
+        } else { contents.insert(sha.clone(), digest) }
+        upload.files[i].sha1 = sha
+    }
+}
+
+priv fn prepare_upload(mut e: Engine, t: Target, output: str, allow: bool) -> Upload
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let pages = t.provider == "pages"
+    let upload = Upload {}
+    let bundle = false
+    if pages {
+        if !is_dir(output) { fail bad_request("Pages output directory does not exist for target '${t.id}'") }
+        upload.worker = collect_worker(output)?
+        if upload.worker is .Some(worker) { bundle = worker.relative == "worker.bundle.js" }
+    }
+    collect_files(output, pages, bundle, !(t.publish_source_maps ?? true), mut upload)?
+    if upload.skipped > 0 {
+        audit(e, "DEPLOY", "target=${t.id} provider=${t.provider} skipped_source_maps=${upload.skipped}", std.sys.Clock.wall())?
+    }
+    if upload.files.is_empty() {
+        if pages { fail bad_request("Pages output directory is empty for target '${t.id}'") }
+        fail bad_request("the build of target '${t.id}' wrote no files to '${t.output_dir}'")
+    }
+    if pages {
+        for name in ["_headers", "_redirects", "_routes.json"] {
+            if optional_asset(output, name)? is .Some(file) {
+                let data = scanned_bytes(file)?
+                defer std.crypto.Secret.wipe(move data)
+                let bytes = data.expose_bytes()
+                if !std.bytes.is_valid_utf8_range(bytes, 0, bytes.len) { fail bad_request("Pages '$name' is not valid UTF-8") }
+                upload.rules.push(file)
+            }
+        }
+        let m = material(mut e, t.vault, cf_keys(), clock_now())?
+        defer clear_material(move m)
+        check_output(mut e, t, upload, allow)?
+        require_scoped_cf(mut e, m, clock_now())?
+    } else {
+        for file in upload.files { check_netlify_path(file.relative)? }
+        check_output(mut e, t, upload, allow)?
+        netlify_digests(mut upload)?
+    }
+    upload
+}

@@ -1,0 +1,202 @@
+namespace vaultly
+
+// Separate store access from the verb. A request for owner mode proves no
+// identity. A controlling terminal is required even with a saved approval.
+@derive(Copy, Eq)
+priv enum CliAccess { Locked, Optional, Unlocked, Terminal, Confirm, Owner }
+
+priv fn cli_access(cmd: Cli) -> CliAccess {
+    match cmd.path {
+        "list" => if has(cmd, "vault_name") { .Unlocked } else { .Locked },
+        "status" => .Optional,
+        "audit" => .Locked,
+        "doctor" => if has(cmd, "fix") { .Confirm } else { .Optional },
+        "target list" | "cf list" | "policy list" | "approvals" | "approvals show" | "approvals list" |
+        "approvals cancel" | "receipts" | "receipts show" | "keychain status" | "human status" => .Locked,
+        "approvals deny" | "approvals revoke" | "keychain remove" | "phone serve" => .Confirm,
+        "mcp install" => if has(cmd, "write") { .Confirm } else { .Locked },
+        "approvals approve" | "init" | "kill" | "unlock" | "human revoke" | "restore" | "passwd" | "keychain store" => .Terminal,
+        "backup" => if has(cmd, "check") { .Terminal } else { .Owner },
+        "policy grant" => if has(cmd, "dry_run") { .Terminal } else { .Owner },
+        "policy validate" => if has(cmd, "file") { .Terminal } else { .Owner },
+        "integrity" => if has(cmd, "accept") { .Terminal } else { .Unlocked },
+        "trash restore" => if has(cmd, "secret_key") { .Unlocked } else { .Owner },
+        "target pin" => if has(cmd, "show") { .Unlocked } else { .Owner },
+        "target adopt" => if has(cmd, "source_maps") { .Owner } else { .Unlocked },
+        "deploy" => if has(cmd, "allow_secret_in_output") { .Owner } else { .Unlocked },
+        "diff" | "inspect" | "history" | "rotate" | "stats" | "health" | "expire" | "trash list" |
+        "agent list" | "agent inspect" | "approvals request" | "policy explain" | "project init" |
+        "project check" | "project diff" | "exec" | "preflight" | "sync status" | "sync copy" |
+        "cf zones" | "cf pages" | "cf pages-bindings" | "cf d1" | "cf r2" | "cf kv" | "cf versions" |
+        "cf dns list" | "cf sync-vercel-env" | "cf sync-github-secret" => .Unlocked,
+        _ => .Owner,
+    }
+}
+
+priv fn human_request() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("VAULTLY_HUMAN_MODE") ?? "") == "1" || (std.sys.Env.var("VAULTLY_AGENT_MODE") ?? "") == "0"
+}
+
+priv fn reads_stdin(cmd: Cli) -> bool {
+    has(cmd, "value_stdin") || has(cmd, "token_stdin") || has(cmd, "new_password_stdin") || has(cmd, "backup_password_stdin")
+}
+
+priv fn owner_present(cmd: Cli) -> bool needs { std.sys.Env, Desktop } {
+    human_request() && (Desktop.is_terminal(0) == 1 || (reads_stdin(cmd) && Desktop.terminal() == 1))
+}
+
+priv fn owner_label(cmd: Cli) -> str {
+    match cmd.path {
+        "target adopt" => "target adopt --source-maps",
+        "deploy" => "deploy --allow-secret-in-output",
+        "doctor" => "doctor --fix",
+        "mcp install" => "mcp install --write",
+        "trash restore" => "trash restore ${arg(cmd, "vault_name")}",
+        "completions" => "completions ${arg(cmd, "shell")} --install",
+        "integrity" => "integrity --accept",
+        "backup" => if has(cmd, "check") { "backup --check" } else { "backup" },
+        _ => cmd.path.clone(),
+    }
+}
+
+priv fn owner_only(cmd: Cli, kind: CliAccess) -> Fault needs { std.sys.Env } {
+    let verb = owner_label(cmd)
+    let reason = if human_request() {
+        "VAULTLY_HUMAN_MODE=1 is set, but there is no interactive terminal (stdin, or the controlling terminal with an option that reads stdin)."
+    } else {
+        "Agents cannot read stored values or administer Vaultly. They use `vaultly mcp`, or `vaultly deploy <target>`."
+    }
+    if kind == .Confirm || has_name(["kill", "unlock", "restore", "backup --check", "approvals approve", "policy validate",
+                                   "policy grant", "policy deny", "policy revoke", "policy seal", "agent add",
+                                   "agent block", "agent unblock", "phone list", "phone pair", "phone remove"], verb) {
+        return fault("cli", "'$verb' is blocked in agent mode. An owner runs it at a terminal:\n    VAULTLY_HUMAN_MODE=1 vaultly $verb")
+    }
+    fault("cli", "'$verb' is blocked in agent mode.\n  $reason\n  An owner runs it at a terminal, and types the master password:\n    VAULTLY_HUMAN_MODE=1 vaultly $verb")
+}
+
+priv fn terminal_text(prompt: str) -> str needs { std.sys.Env, std.sys.Stdio, Desktop } fails { Fault } {
+    let data = terminal_line(prompt, false)?
+    defer std.crypto.Secret.wipe(move data)
+    std.text.from_utf8_lossy(data.expose_bytes()).trim().clone()
+}
+
+priv fn confirm(prompt: str) -> bool needs { std.sys.Env, std.sys.Stdio, Desktop } fails { Fault } {
+    has_name(["y", "Y", "yes", "Yes", "YES"], terminal_text("$prompt [y/N] ")?)
+}
+
+priv fn cli_guard(cmd: Cli, access: CliAccess, owner: bool)
+    needs { std.sys.Env, std.sys.Stdio, Desktop } fails { Fault } {
+    if access != .Owner && access != .Terminal && access != .Confirm { return }
+    if !owner { fail owner_only(cmd, access) }
+    if access == .Confirm && !confirm("Confirm owner operation: ${owner_label(cmd)}?")? { fail fault("cli", "Cancelled.") }
+}
+
+@derive(std.Json)
+priv struct HumanApproval {
+    v: u32
+    scope: str
+    issued_at: str
+    expires_at: str
+    mac: str
+}
+
+priv fn approval_signed_data(a: HumanApproval) -> str { "v${a.v}\n${a.scope}\n${a.issued_at}\n${a.expires_at}" }
+
+priv fn human_approval(root: str) -> HumanApproval
+    needs { Desktop, std.sys.Fs, std.sys.Env } fails { Fault } {
+    let scope = keychain_scope(root)?
+    let data = keychain_read(scope, .HumanApproval, false)?
+    defer std.crypto.Secret.wipe(move data)
+    let a = std.json.decode_bytes<HumanApproval>(data.expose_bytes()) catch { _ => fail fault("legacy", "Legacy approval.") }
+    if a.v != 1 { fail fault("legacy", "Legacy approval.") }
+    if a.scope != (std.path.resolve(root) ?? root) { fail fault("other_store", "Approval for another store.") }
+    a
+}
+
+priv fn human_authorized(root: str, at: std.time.Timestamp) -> Option<HumanApproval>
+    needs { Desktop, std.sys.Fs, std.sys.Env } {
+    let a = human_approval(root) catch { Fault { .. } => return .None }
+    let .Some(deadline) = parse_instant(a.expires_at) else { return .None }
+    if !before(instant(at), deadline) { return .None }
+    .Some(a)
+}
+
+priv fn cli_unlock_error(text: str) -> Fault { fault("cli", "Non-interactive unlock unavailable. $text") }
+
+priv fn cli_candidate(mut e: Engine, password: [u8], now: Now) -> bool
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault } {
+    unlock_session(mut e, password, now.time, now.tick) catch {
+        Fault { code: "wrong_password", .. } => return false,
+        Fault { code: "policy_denied", message } => fail fault("cli", message.replace("Policy denied: ", "")),
+        _ => fail fault("cli", "Vault store could not be read or unlocked. Check its configuration and permissions with `vaultly doctor`; no password value was printed."),
+    }
+    true
+}
+
+priv fn cli_automatic(mut e: Engine, password: [u8], now: Now)
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.os.Libc, Crypto, Desktop } fails { Fault } {
+    if password.len > 0 && cli_candidate(mut e, password, now)? { return }
+    let saved = auto_password(e.root) catch { Fault { .. } | std.sys.IoError { .. } => empty_secret() }
+    defer std.crypto.Secret.wipe(move saved)
+    if saved.expose_bytes().len > 0 && cli_candidate(mut e, saved.expose_bytes(), now)? { return }
+    if password.len > 0 {
+        fail cli_unlock_error("VAULTLY_MASTER_PASSWORD was rejected for this vault. Use the original master password for the selected store.")
+    }
+    if saved.expose_bytes().len > 0 {
+        fail cli_unlock_error("The OS credential-store password was rejected for this vault. The owner must update that store's saved master password.")
+    }
+    if Desktop.empty_env() != 0 {
+        fail cli_unlock_error("VAULTLY_MASTER_PASSWORD is empty. No password was supplied; use the owner-facing hidden prompt or a configured OS credential store.")
+    }
+    fail cli_unlock_error(unlock_hint())
+}
+
+priv fn typed_unlock(mut e: Engine)
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    pause_transaction(mut e)?
+    let value = terminal_line("🔑 Master password (typed; required for this owner command): ", true) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+    }
+    defer std.crypto.Secret.wipe(move value)
+    resume_transaction(mut e)?
+    if value.expose_bytes().len == 0 {
+        fail fault("cli", "This owner command needs the master password typed at an interactive terminal.")
+    }
+    let now = clock_now()
+    unlock_session(mut e, value.expose_bytes(), now.time, now.tick)?
+}
+
+priv fn cli_unlock(mut e: Engine, cmd: Cli, access: CliAccess, password: [u8])
+    needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let initialized = std.sys.Fs.exists(config_path(e.root))?
+    let now = clock_now()
+    if (cmd.path == "list" || cmd.path == "cf list") && !initialized {
+        fail fault("cli", "Not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init")
+    }
+    if !initialized && has_name(["audit", "receipts", "receipts show"], cmd.path) {
+        fail fault("cli", "Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init")
+    }
+    if access == .Locked || access == .Terminal || access == .Confirm { return }
+    if access == .Optional {
+        if initialized { cli_automatic(mut e, password, now) catch { Fault { .. } => return } }
+        return
+    }
+    if !initialized { fail fault("cli", "Vaultly not initialized. Run: VAULTLY_HUMAN_MODE=1 vaultly init") }
+    if e.caller.agent.is_some() { cli_automatic(mut e, password, now)?; return }
+    if access == .Owner { typed_unlock(mut e)?; return }
+    if human_authorized(e.root, now.time).is_none() { typed_unlock(mut e)?; return }
+    cli_automatic(mut e, password, now) catch { _ => { typed_unlock(mut e)?; return } }
+    let .Some(a) = human_authorized(e.root, std.sys.Clock.wall()) else {
+        clear_session(mut e.session)
+        fail fault("cli", "The owner approval is no longer valid. Run: VAULTLY_HUMAN_MODE=1 vaultly human approve")
+    }
+    if !valid_owner_mac(session_key(e.session), "human-approval", approval_signed_data(a), a.mac) {
+        clear_session(mut e.session)
+        let scope = keychain_scope(e.root)?
+        let _ = keychain_action(scope, .HumanApproval, .Delete, false, "")
+        fail fault("cli", "The stored owner approval was not minted with this vault's key; it was revoked.\n  Run at a terminal: VAULTLY_HUMAN_MODE=1 vaultly human approve")
+    }
+}

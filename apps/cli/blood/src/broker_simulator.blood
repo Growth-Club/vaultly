@@ -1,0 +1,57 @@
+namespace vaultly
+
+// A deterministic repository and disposable store for relay tests. It has
+// no provider credentials. All provider traffic stays on the local simulator.
+priv fn broker_fixture(root: str, uid: u32)
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix,
+            std.sys.Poll, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let now = clock_now()
+    let e = new_engine(root, Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    e.remote = Providers { loopback_port: .Some(1) }
+    let key = phone_random(32)?
+    defer std.Vec.zeroize(mut key)
+    let fixed: [u8; 32] = [0; 32]
+    for i in 0..32 { fixed[i] = key[i] }
+    prepare_store(root)?
+    let cfg = new_config(hex(phone_random(32)?), key, iso(now.time), .None) catch { _ => fail io_fault() }
+    save_config(root, cfg, true)?
+    let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut fixed), "", .None, true, now.tick)
+    refresh_policy(mut e, now.time)?
+    let project = fs_join(root, "site")
+    private_dir(fs_join(project, ".git"))?
+    private_dir(fs_join(project, "out"))?
+    let config = fs_join(project, "wrangler.jsonc")
+    let text = "{\"name\":\"test-site\",\"pages_build_output_dir\":\"out\"}"
+    publish(config, text, true)?
+    publish(fs_join(project, "out/index.html"), "<h1>Example</h1>", true)?
+    let t = Target {
+        id: "site", provider: "pages", vault: "example", account_id: hex(phone_random(16)?), project: "test-site",
+        project_dir: project, output_dir: "out", config_path: .Some(config), config_digest: .Some(hex(std.hash.blake3(text))),
+        build_command: "true", created_at: iso(now.time)
+    }
+    let worker = t.clone()
+    worker.provider = "worker"
+    worker.id = "worker"
+    save_targets(root, [t.clone(), worker])?
+    let scope = target_scope(t, .None, true, .None)
+    let (r, _) = add_request(root, "relay-test", scope, .None, now.time)?
+    let _ = approve_request(root, key, r, "until", 5, now.time)?
+    let socket = fs_join(root, "relay.sock")
+    std.sys.Stdio.write_out("$socket\n")?
+    broker_serve(mut e, socket, [BrokerAgent { name: "relay-test", uid }])?
+}
+
+pub fn broker_simulator.main() -> u8 {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let tmp = std.test.TempDir.with_prefix("vaultly-broker") catch { std.sys.IoError { .. } => return 1 }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let .Some(uid) = std.os.current_euid() else { return 1 }
+        let other = !std.os.args().is_empty()
+        broker_fixture(tmp.path(), if other { uid ^ 1 } else { uid }) catch {
+            Fault { code, .. } => { std.sys.Stdio.eprintln(code); return 1 },
+            std.sys.IoError { .. } => return 1,
+        }
+        0
+    }
+}

@@ -1,0 +1,182 @@
+namespace vaultly
+
+priv const MCP_LATEST: str = "2025-11-25"
+priv const MCP_STATELESS: str = "2026-07-28"
+priv const MCP_META_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+priv const MCP_META_CLIENT: str = "io.modelcontextprotocol/clientCapabilities"
+priv const MCP_MAX: u64 = 16777216
+priv const MCP_TTL: u64 = 3600000
+priv const MCP_INSTRUCTIONS: str = "Vaultly lets you use credentials without seeing them. No tool returns a stored value, so never ask the owner for one, or for the master password.\n\nStart with policy_info (what you may do) and deploy_targets. Run deploy_target_preflight before a deploy.\n\nWhen a call fails with policy_denied, policy_info with that tool name explains why. approval_request asks the owner to approve that one call; you cannot approve it yourself. Report other errors with their code instead of working around them.\n\nAn operation is done only when its receipt says \"succeeded\". \"submitted\" and \"unverified\" are not success: say so. After a failure or a timeout, check receipt_list before you try again."
+
+priv struct RpcError {
+    id: str = "null"
+    code: i64
+    message: str
+    data: Option<std.json.Value> = .None
+    oversized: bool = false
+}
+
+priv fn protocol_error(id: str, code: i64, message: str) -> RpcError {
+    RpcError { id: id.clone(), code, message: message.clone() }
+}
+
+priv fn protocol_kind(error: RpcError) -> str {
+    if error.oversized { return "oversized_message" }
+    match error.code {
+        -32700 => "parse_error",
+        -32600 => "invalid_request",
+        -32601 => "method_not_found",
+        -32602 => if error.message.starts_with("Unknown tool") { "unknown_tool" } else { "invalid_params" },
+        -32002 => "resource_not_found",
+        -32022 => "unsupported_version",
+        _ => "",
+    }
+}
+
+priv fn charge_protocol(mut e: Engine, kind: str, now: Now)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, Crypto } fails { Fault, std.sys.IoError } {
+    let guard = store_lock(e.root, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let limited = (try charge_agent(mut e, now)).is_err()
+    let arr: Vec<DeniedAt> = []
+    let seen = false
+    let count: u64 = 0
+    let agent = (e.caller.agent ?? "").clone()
+    for row in e.denials {
+        if elapsed(now.tick, row.tick) >= NS_MINUTE { continue }
+        if row.agent == agent {
+            count += 1
+            if row.operation == "protocol" && row.vault == kind { seen = true }
+        }
+        arr.push(row.clone())
+    }
+    e.denials = move arr
+    if seen || count >= 30 { e.protocol_suppressed += 1 }
+    else {
+        e.vault = .None
+        let flag = if limited { "true" } else { "false" }
+        audit(e, "MCP_PROTOCOL_ERROR", "kind=$kind rate_limited=$flag suppressed_since_last=${e.protocol_suppressed}", now.time)?
+        e.protocol_suppressed = 0
+        e.denials.push(DeniedAt { agent, operation: "protocol", vault: kind.clone(), tick: now.tick })
+    }
+    if limited { fail rate_error("Too many invalid requests.") }
+}
+
+priv fn protocol_failure(mut e: Engine, error: RpcError, now: Now) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, Crypto } {
+    let kind = protocol_kind(error)
+    if !kind.is_empty() {
+        charge_protocol(mut e, kind, now) catch {
+            Fault { .. } | std.sys.IoError { .. } => return rpc_error(error.id, -32000, "Rate limit exceeded: too many invalid requests in the last minute. Slow down."),
+        }
+    }
+    if error.data is .Some(data) {
+        let message = std.json.encode(error.message)
+        return "{\"jsonrpc\":\"2.0\",\"id\":${error.id},\"error\":{\"code\":${error.code},\"message\":$message,\"data\":${data.encode()}}}"
+    }
+    rpc_error(error.id, error.code, error.message)
+}
+
+priv fn mcp_versions() -> Vec<str> { [MCP_STATELESS, MCP_LATEST, "2025-06-18", "2024-11-05"] }
+
+priv fn mcp_tool_list(broker: bool) -> std.json.Value fails { Invalid } {
+    let tools: Vec<std.json.Value> = []
+    for raw in definition_rows() {
+        let tool = std.json.Value.parse(raw) catch { _ => fail Invalid {} }
+        if broker && broker_excludes(field(tool, "name")) { continue }
+        tools.push(tool)
+    }
+    let array = values_json(tools)
+    let hash = parse_list(array.encode())?.fingerprint
+    jobject([("tools", array), ("_meta", jobject([("dev.usevaultly/toolsFingerprint", jstr(hash))]))])
+}
+
+priv fn complete(id: str, stateless: bool, value: std.json.Value, cache: Option<u64>) -> str {
+    if !stateless { return rpc_result(id, value.encode()) }
+    let result = changed_field(value, "resultType", .Some(jstr("complete")))
+    if cache is .Some(ttl) {
+        result = changed_field(result, "ttlMs", .Some(jnum(ttl)))
+        result = changed_field(result, "cacheScope", .Some(jstr("private")))
+    }
+    rpc_result(id, result.encode())
+}
+
+priv fn server_info() -> std.json.Value { jobject([("name", jstr("vaultly")), ("version", jstr(VERSION))]) }
+
+priv fn initialize_mcp(requested: str) -> std.json.Value {
+    let ver = if requested == "2025-06-18" || requested == "2024-11-05" { requested.clone() } else { MCP_LATEST }
+    let caps = jobject([("listChanged", jbool(false))])
+    jobject([("protocolVersion", jstr(ver)), ("capabilities", jobject([("tools", caps.clone()), ("resources", caps)])),
+             ("serverInfo", server_info()), ("instructions", jstr(MCP_INSTRUCTIONS))])
+}
+
+priv fn discover_mcp() -> std.json.Value {
+    jobject([("supportedVersions", strings(mcp_versions())), ("instructions", jstr(MCP_INSTRUCTIONS)),
+             ("capabilities", jobject([("tools", jobject([])), ("resources", jobject([]))])),
+             ("_meta", jobject([("io.modelcontextprotocol/serverInfo", server_info())]))])
+}
+
+// Read envelopes without constructing a DOM containing credential inputs.
+// Preserve explicit nulls, including an invalid JSON-RPC id or version.
+priv fn rpc_field(obj: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    if (obj.kind() ?? .Null) != .Object { return .None }
+    let raw = obj.raw() catch { std.json.Bad { .. } => return .None }
+    let cursor = std.json.Cursor.new(raw)
+    let pos: Option<Chunk> = .None
+    loop {
+        let .Some(item) = cursor.next_field() ?? .None else { break }
+        if std.json.key_eq(item.key_raw, name) {
+            let bytes = item.value.raw() catch { std.json.Bad { .. } => return .None }
+            pos = try extent(raw, cursor.offset(), bytes)
+        }
+    }
+    let .Some(range) = pos else { return .None }
+    .Some(std.json.Cursor.new(raw[range.start..range.end]))
+}
+
+priv fn rpc_text(obj: std.json.Cursor, name: str) -> Option<str> {
+    let .Some(cursor) = rpc_field(obj, name) else { return .None }
+    let s: Option<str> = try cursor.as_str()
+    s
+}
+
+priv fn rpc_id(value: std.json.Cursor) -> Option<str> {
+    let kind = value.kind() ?? .Null
+    if kind == .Str {
+        let text = value.as_str() catch { std.json.Bad { .. } => return .None }
+        return .Some(std.json.encode(text))
+    }
+    if kind == .Number {
+        let signed: Option<i64> = try value.as_i64()
+        if signed is .Some(n) { return .Some("$n") }
+        let unsigned: Option<u64> = try value.as_u64()
+        if unsigned is .Some(n) { return .Some("$n") }
+    }
+    .None
+}
+
+priv fn params_object(id: str, obj: std.json.Cursor, key: str) -> std.json.Cursor fails { RpcError } {
+    let .Some(value) = rpc_field(obj, key) else { return std.json.Cursor.new("{}") }
+    match value.kind() ?? .Null {
+        .Null => std.json.Cursor.new("{}"),
+        .Object => value,
+        _ => fail protocol_error(id, -32602, "Invalid params: $key must be an object"),
+    }
+}
+
+priv fn request_stateless(id: str, method: str, params: std.json.Cursor) -> bool fails { RpcError } {
+    let meta = rpc_field(params, "_meta") ?? std.json.Cursor.new("{}")
+    let version = rpc_field(meta, MCP_META_VERSION)
+    if version.is_none() && method != "server/discover" { return false }
+    let bad = protocol_error(id, -32602, "Invalid params: _meta must hold io.modelcontextprotocol/protocolVersion (a string) and io.modelcontextprotocol/clientCapabilities (an object)")
+    let .Some(v) = version else { fail bad }
+    let requested = v.as_str() catch { _ => fail bad }
+    let .Some(client) = rpc_field(meta, MCP_META_CLIENT) else { fail bad }
+    if (client.kind() ?? .Null) != .Object { fail bad }
+    if requested != MCP_STATELESS {
+        let error = protocol_error(id, -32022, "Unsupported protocol version")
+        error.data = .Some(jobject([("supported", strings(mcp_versions())), ("requested", jstr(requested))]))
+        fail error
+    }
+    true
+}

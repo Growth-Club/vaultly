@@ -1,0 +1,140 @@
+namespace vaultly
+
+priv struct DemoStage {
+    site: DemoSite
+    step: u64 = 0
+    wait: bool
+    answers: Vec<str> = []
+}
+
+priv fn demo_heading(mut stage: DemoStage, title: str)
+    needs { std.sys.Stdio, Desktop } fails { std.sys.IoError } {
+    if stage.step > 0 && stage.wait {
+        std.sys.Stdio.write_err_bytes("\n[Enter] ")?
+        let byte: [u8; 1] = [0; 1]
+        while Desktop.input(mut byte) == 1 && byte[0] != 10 {}
+    }
+    stage.step += 1
+    std.sys.Stdio.write_out("\n${stage.step}. $title\n")?
+}
+
+priv fn demo_call(mut e: Engine, mut stage: DemoStage, agent: str, tool: str, args: std.json.Value)
+    -> std.json.Value needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.root != fs_join(stage.site.root, "store") || e.remote.demo.is_none() { fail denied("Invalid demo workspace.") }
+    e.caller = Caller { agent: .Some(agent.clone()) }
+    e.remote.demo = .Some(stage.site.clone())
+    let id = stage.answers.len()
+    let params = jobject([("name", jstr(tool)), ("arguments", args.clone())])
+    let call = jobject([("jsonrpc", jstr("2.0")), ("id", jnum(id)), ("method", jstr("tools/call")), ("params", params)])
+    let r = redactor()
+    defer close_redactor(move r)
+    let tools = mcp_tool_list(false) catch { _ => fail fault("cli", "Cannot read the MCP catalog.") }
+    let response = answer(mut e, mut r, call.encode(), false, tools, Repository {})
+    let doc = json_value(response)
+    let .Some(result) = doc.get_view("result") else { fail fault("cli", "The demo received an invalid MCP reply.") }
+    stage.answers.push(response.clone())
+    let shown_args = if keys_of(args).is_empty() { "" } else { format_doc(args, false) }
+    let out = "\n  $agent  $tool $shown_args\n"
+    let count: u64 = 0
+    for item in response_items(result.get("content") ?? .Null) {
+        for line in std.text.split(field(item, "text"), "\n") {
+            if line.trim().is_empty() { continue }
+            if count < 9 { out.push("    $line\n") }
+            count += 1
+        }
+    }
+    if count > 9 { out.push("    … ${count - 9} more lines\n") }
+    std.sys.Stdio.write_out(out)?
+    result.to_owned()
+}
+
+priv fn demo_decision(mut e: Engine, mut stage: DemoStage, tool: str, args: std.json.Value)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let params = jobject([("tool", jstr(tool)), ("arguments", args.clone()), ("reason", jstr("release 2.4"))])
+    let reply = demo_call(mut e, mut stage, DEMO_AGENT, "approval_request", params)?
+    let request = (reply.get("structuredContent") ?? .Null).get("request") ?? .Null
+    let .Some(id) = get_text(request, "id") else { fail fault("cli", "The demonstration request could not be filed.") }
+    let .Some(site) = e.remote.demo else { fail denied("No demo in progress.") }
+    if e.root != fs_join(site.root, "store") { fail denied("Invalid demo workspace.") }
+    e.caller = Caller { agent: .None }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    let row = cli_approval_row(mut e, id, now)?
+    std.sys.Stdio.write_out("\n  owner  $ vaultly approvals approve $id\n${approval_description_full(row, now)}")?
+    let _ = approve_shown(mut e, row, 60, false, now)?
+    std.sys.Stdio.write_out("  ✓ Approved for one use\n")?
+}
+
+priv fn check_demo_output(stage: DemoStage, private: PatternSet, root: str)
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let issue = bad_request("A stored value was found in an answer or a log")
+    for text in stage.answers { if artifact_contains(private, text) { fail issue } }
+    for name in ["audit.log", "approvals.json"] {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(fs_join(root, name), 8388608)?
+        defer std.bytes.Bytes.zeroize(mut raw)
+        if artifact_contains(private, raw.view_of()) { fail issue }
+    }
+    if artifact_contains(private, std.json.encode(policy_summaries(demo_policy(stage.site, std.time.Timestamp { ns: 0 })))) { fail issue }
+}
+
+priv fn walkthrough_at(root: str, wait: bool)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let stage = DemoStage { site: DemoSite { root: root.clone() }, wait }
+    let store = fs_join(root, "store")
+    if std.sys.Fs.exists(store)? { fail fault("cli", "Temporary store already exists.") }
+    let e = new_engine(store, Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    std.sys.Stdio.write_out("Vaultly demo\nA made-up company, Acme, in a temporary folder: a website, an API with a database,\nand a fake Cloudflare account on this computer. Your vaults, your keychain and the\nnetwork are not used. The agents' answers are real; the owner's decisions are played.\n")?
+    let count = demo_setup(mut e, mut private, root)?
+    demo_heading(mut stage, "An agent looks around: names, never values")?
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_targets", jobject([]))?
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "project_check", jobject([]))?
+    demo_heading(mut stage, "It may not deploy yet, and learns what would allow it")?
+    let staging = jobject([("targetId", jstr("acme-web-staging"))])
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target", staging)?
+    demo_heading(mut stage, "The owner allows one target for eight hours")?
+    std.sys.Stdio.write_out("\n  owner  $ vaultly policy grant $DEMO_AGENT --op deploy --target acme-web-staging --for 8h\n")?
+    stage.site.until = .Some(ttl_expiry(std.sys.Clock.wall(), 28800)?)
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target", staging)?
+    demo_heading(mut stage, "Production: each step is asked for, read and approved on its own")?
+    let api = jobject([("targetId", jstr("acme-api"))])
+    let migrate = changed_field(api, "script", .Some(jstr("migrate:apply")))
+    demo_decision(mut e, mut stage, "deploy_target", api)?
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target_preflight", api)?
+    demo_decision(mut e, mut stage, "deploy_target_exec", migrate)?
+    let applied = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target_exec", changed_field(migrate, "confirm", .Some(jstr("APPLY"))))?
+    stage.site.migrated = !flag(applied, "isError")
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target", api)?
+    demo_heading(mut stage, "An approval works once")?
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "deploy_target", api)?
+    demo_heading(mut stage, "The owner stops the agent at once")?
+    std.sys.Stdio.write_out("\n  owner  $ vaultly agent block $DEMO_AGENT\n")?
+    stage.site.blocked = true
+    let _ = demo_call(mut e, mut stage, DEMO_AGENT, "vault_list", jobject([]))?
+    demo_heading(mut stage, "Another agent takes over from the receipts")?
+    let _ = demo_call(mut e, mut stage, "codex", "receipt_list", jobject([("limit", jnum(5))]))?
+    demo_heading(mut stage, "Did a credential leave the vault?")?
+    check_demo_output(stage, private, store)?
+    std.sys.Stdio.write_out("  ✓ Searched the ${stage.answers.len()} answers the agents got, the audit log, the approvals and the policy\n    for the $count stored values: none found.\n")?
+    std.sys.Stdio.write_out("\nNext\n  VAULTLY_HUMAN_MODE=1 vaultly init                  create your own store\n  vaultly mcp install --client claude-code --agent claude-code\n                                                     connect an agent\n")?
+}
+
+priv fn walkthrough(wait: bool) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let scratch = std.test.TempDir.with_prefix("vaultly-demo")?
+    defer std.test.TempDir.close_quiet(move scratch)
+    let path = canonical_path(scratch.path())?
+    prepare_dir(path)?
+    walkthrough_at(path, wait) catch {
+        Fault { message, .. } => fail fault("cli", "The demo stopped: $message"),
+        _ => fail fault("cli", "The demo stopped: I/O error"),
+    }
+    0
+}

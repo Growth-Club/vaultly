@@ -1,0 +1,122 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct Execution {
+    target: str
+    script: str
+    status: str = "success"
+    code: i32 = 0
+    injectedKeys: Vec<str>
+    scrubbed: bool
+}
+
+priv fn script_directory(e: Engine, t: Target, name: str) -> str
+    needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault } {
+    let dir = canonical_path(t.project_dir)?
+    if e.caller.agent.is_some() && !under_dir(dir, current_workspace(e)?) {
+        fail denied("Agent exec target directory must be inside the current workspace: $dir")
+    }
+    if get_text(package_scripts(dir, false)?, name).is_none() {
+        let path = fs_join(dir, "package.json")
+        fail denied("Script '$name' is not defined in target package.json '$path'")
+    }
+    dir
+}
+
+priv fn check_mutation(mut e: Engine, op: Operation, t: Target, script: str)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault } {
+    let rows = check_databases(mut e, op, t, .None) catch {
+        Fault { message, .. } => fail denied("Cannot verify migration safety for '${t.id}': $message. Refusing."),
+    }
+    if script == "migrate:apply" && rows.is_empty() {
+        fail denied("Refusing 'migrate:apply' on '${t.id}': the Wrangler config declares no D1 binding Vaultly can verify.")
+    }
+    let unsafe_files: Vec<str> = []
+    let issues: Vec<str> = []
+    for row in rows {
+        let db = row.report
+        let name = db.databaseName
+        if db.error is .Some(why) { issues.push("$name: $why") }
+        if !db.unclassified.is_empty() {
+            issues.push("$name: migration files not selected by the migrations pattern [${std.text.join(db.unclassified, ", ")}]")
+        }
+        if !db.appliedWithoutLocalFile.is_empty() {
+            issues.push("$name: applied remotely but missing locally [${std.text.join(db.appliedWithoutLocalFile, ", ")}]")
+        }
+        for verdict in db.verdicts { if !verdict.safe { unsafe_files.push(verdict.file.clone()) } }
+    }
+    if !unsafe_files.is_empty() || !issues.is_empty() {
+        let names = std.text.join(unsafe_files, ", ")
+        let reasons = std.text.join(issues, "; ")
+        fail denied("Refusing '$script' on '${t.id}': unsafe pending migrations [$names]; unverifiable databases [$reasons].")
+    }
+}
+
+priv fn exec_authorized(mut e: Engine, mut op: Operation, t: Target, name: str, confirm: Option<str>, now: Now) -> Execution
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    validate_agent_target(e, t)?
+    let script = target_script(t, name)?
+    if script.confirmation is .Some(expected) {
+        if confirm != script.confirmation {
+            fail bad_request("Script '$name' mutates production. Re-run with confirm=\"$expected\" to record intent.")
+        }
+    }
+    verify_package(e, t)?
+    check_bound_account(mut e, t, now)?
+    if script.publishes {
+        if t.provider != "pages" {
+            fail bad_request("Script '$name' publishes a Pages build, and '${t.id}' is not a Pages target")
+        }
+        authorize_step(e, op, "deploy", t.vault, now)?
+        let _ = prepare_upload(mut e, t, output_dir(t)?, false)?
+    }
+    let dir = script_directory(e, t, name)?
+    if script.confirmation.is_some() { check_mutation(mut e, op, t, name)? }
+    let allowed = cf_auth_names(mut e, t, script.backup_keys, clock_now())?
+    let scripts = std.text.join(resolved_scripts(dir, name) ?? [], ",")
+    audit_result(mut e, "EXEC_SCRIPTS", "target=${t.id} script=$name npm=[$scripts]", std.sys.Clock.wall())
+    check_kill(mut e)?
+    spend(mut e, mut op, clock_now())?
+    let result = run_script(mut e, mut op, t, name, dir, allowed, "EXEC_RUN", 1800000)?
+    if result.code != 0 {
+        fail command_failed("Target maintenance script '$name' for '${t.id}'", result)
+    }
+    audit_result(mut e, "EXEC", "target=${t.id} script=$name status=success", std.sys.Clock.wall())
+    Execution { target: t.id.clone(), script: name.clone(), injectedKeys: result.injected, scrubbed: result.scrubbed }
+}
+
+priv fn exec_target(mut e: Engine, t: Target, script: str, confirm: Option<str>, now: Now) -> Execution
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    validate_target(t)?
+    if t.provider == "netlify" { let _ = target_script(t, script)? }
+    verify_config(t)?
+    let scope = target_scope(t, .Some(script.clone()), false, .None)
+    let op = begin_operation(mut e, scope, false, now)?
+    let result = exec_authorized(mut e, mut op, t, script, confirm, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            fail fault(code, message)
+        },
+        _ => {
+            fail_operation(mut e, op, "io", clock_now())
+            fail io_fault()
+        },
+    }
+    finish_operation(mut e, op, Outcome { verification: .Some("exit_code_only") }, clock_now())
+    result
+}
+
+priv fn result_reply(key: str, doc: std.json.Value) -> Reply {
+    Reply { text: canonical(doc, false) ?? "null", data: jobject([(key.clone(), doc.clone())]), legacy: [(key.clone(), doc.clone())] }
+}
+
+priv fn exec_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let script = required(args, "script")?
+    let confirm = arg_text(args, "confirm")?
+    let target = tool_target(e, required(args, "targetId")?, now)?
+    let result = exec_target(mut e, target, script, confirm, now)?
+    result_reply("execution", std.json.Value.parse(std.json.encode(result)) ?? .Null)
+}

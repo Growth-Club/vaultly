@@ -1,0 +1,90 @@
+// Assemble a minimal local Docker build context and optionally exercise it.
+namespace release
+
+priv const SOURCE_BUILD: str = "    build:\n      context: ../..\n      dockerfile: apps/platform/Dockerfile\n"
+priv const RUNTIME: str = "# Run as an unprivileged user."
+
+priv fn from_lines(dockerfile: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in dockerfile.lines() { if line.starts_with("FROM ") { found.push(line.clone()) } }
+    found
+}
+
+// Both images need the same runtime, uid, volume, healthcheck and pinned base.
+priv fn check_images(source: str, portable: str) fails { Refused } {
+    let a = source.split(RUNTIME)
+    let b = portable.split(RUNTIME)
+    if a.len() < 2 || b.len() < 2 || a[a.len() - 1] != b[b.len() - 1] {
+        fail Refused { reason: "The two Platform images have different runtime settings" }
+    }
+    let wrong = Refused { reason: "The Platform container images must share the same pinned base" }
+    let stages = from_lines(source)
+    let base = from_lines(portable)
+    if base.len() != 1 || stages.len() != 2 || !base[0].starts_with("FROM debian:") { fail wrong }
+    let pin = base[0].find("@sha256:") ?? fail wrong
+    if !is_hex(base[0][pin + 8..base[0].len()].clone(), 64) || stages[0] != "${base[0]} AS builder" || stages[1] != base[0] { fail wrong }
+}
+
+// The Docker build has its own copy of this in scripts/blood/platform_build.blood.
+priv fn platform_notices(root: str, sdk: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let parts: Vec<str> = []
+    for path in ["$root/LICENSE", "$sdk/LICENSE", "$sdk/THIRD-PARTY-NOTICES.md", "$sdk/UNICODE-LICENSE.txt"] {
+        parts.push("${std.path.file_name(path) ?? ""}\n${end_trimmed(read_text(path)?)}\n")
+    }
+    std.text.join(parts, "\n")
+}
+
+priv struct Inputs { root: str, program: str, sdk: str }
+
+priv fn stage_image(from: Inputs, folder: str) needs { std.sys.Fs } fails { Refused } {
+    check_images(read_text("${from.root}/apps/platform/Dockerfile")?, read_text("${from.root}/apps/platform/Dockerfile.blood")?)?
+    new_dir(folder, 0o755)?
+    write_new("$folder/vaultly-platform", read(from.program)?, 0o755)?
+    write("$folder/$NOTICES", platform_notices(from.root, from.sdk)?)?
+}
+
+// Stage the same service with its environment and storage outside the build context.
+priv fn stage_compose(from: Inputs, folder: str) needs { std.sys.Fs } fails { Refused } {
+    let source = read_text("${from.root}/apps/platform/docker-compose.yml")?
+    if occurrences(source, SOURCE_BUILD) != 1 { fail Refused { reason: "Review the new Platform build configuration" } }
+    new_dir(folder, 0o700)?
+    stage_image(from, "$folder/image")?
+    copy("${from.root}/apps/platform/Dockerfile.blood", "$folder/image/Dockerfile")?
+    write("$folder/image/.dockerignore", "*\n!vaultly-platform\n!$NOTICES\n")?
+    write("$folder/docker-compose.yml", source.replace(SOURCE_BUILD, "    build: ./image\n"))?
+}
+
+// Only the program and its notices are copied into the image.
+priv fn exercise_image(root: str, context: str, benchmark: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    let name = "vaultly-platform:blood-check-${std.sys.Process.pid()}"
+    let app = "$root/apps/platform"
+    let env = inherited()
+    run(env, app, ["docker", "build", "--network", "none", "-t", "$name", "-f", "$app/Dockerfile.blood", "$context"])?
+    let checked: Result<(), Refused> = try check_image(env, root, name, benchmark)
+    run(env, app, ["docker", "image", "rm", "$name"])?
+    if checked is .Err(e) { fail Refused { reason: e.reason.clone() } }
+}
+
+priv fn check_image(env: Vars, root: str, name: str, benchmark: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let app = "$root/apps/platform"
+    run(env, app, ["sh", "scripts/ci-image-smoke.sh", "$name"])?
+    run(env, app, ["node", "--experimental-sqlite", "scripts/contract-test.mjs", "image", "$name"])?
+    if !benchmark.is_empty() { run(env, root, ["python3", "scripts/blood/benchmarks.py", "$benchmark", "--image", "$name"])? }
+}
+
+priv fn image(a: ImageArgs)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    if a.context.is_empty() == a.compose.is_empty() { fail Refused { reason: "Choose either --context or --compose" } }
+    if a.benchmark && !a.r#test { fail Refused { reason: "--benchmark requires --test" } }
+    let root = checkout()?
+    let program = resolve(a.program)?
+    let sdk = resolve(a.sdk)?
+    let context = absolute(a.context)?
+    let from = Inputs { root: "$root", program: "$program", sdk: "$sdk" }
+    if a.compose.is_empty() { stage_image(from, context)? } else {
+        let folder = absolute(a.compose)?
+        stage_compose(from, folder)?
+        context = "$folder/image"
+    }
+    if a.r#test { exercise_image(root, context, if a.benchmark { std.path.parent(program) ?? "" } else { "" })? }
+}

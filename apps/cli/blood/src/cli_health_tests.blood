@@ -1,0 +1,94 @@
+namespace vaultly
+
+test "health and key metadata agree at the exact expiry instant" {
+    let time = std.time.parse_rfc3339("2026-01-01T00:00:00.125Z")?
+    let expiry = Dates { expires: .Some("2026-01-01T01:00:00.125+01:00") }
+    for delta in [-1i64, 0i64, 1i64] {
+        let now = Now { time: std.time.Timestamp { ns: time.ns + delta }, tick: 0 }
+        let row = describe_entry("B", expiry, now.time)
+        assert row.expired == (delta >= 0)
+        assert row.expired == (health_item("app", row, now).state == "expired")
+    }
+}
+
+test "health links only matching vaults and lists targets before copies" {
+    let now = Now { time: std.time.parse_rfc3339("2026-01-01T00:00:00Z")?, tick: 0 }
+    let rows = list_metadata(r#"{"NETLIFY_AUTH_TOKEN":"","CLOUDFLARE_ACCOUNT_ID":"","OTHER":""}"#, now.time)?
+    let target = Target { id: "site", provider: "netlify", vault: "second", account_id: "",
+                          project: "", project_dir: "", build_command: "", output_dir: "", created_at: "" }
+    let destination = Dependent { kind: "github", name: "team/site" }
+    let copies: Vec<KnownCopy> = [
+        KnownCopy { vault: "second", key: NETLIFY_TOKEN, dest: destination.clone(), team: .None },
+        KnownCopy { vault: "first", key: CF_ACCOUNT, dest: destination.clone(), team: .None },
+        KnownCopy { vault: "first", key: "ABSENT", dest: destination.clone(), team: .None },
+    ]
+    let report: Vec<Health> = []
+    for vault in ["first", "second"] {
+        append_health(mut report, vault, rows, [target.clone()], copies, now)
+    }
+    assert report.len() == 6
+    assert report[0].key == CF_ACCOUNT && report[0].usedBy == [destination.clone()]
+    assert report[1].usedBy.is_empty() && report[2].usedBy.is_empty() && report[3].usedBy.is_empty()
+    assert report[4].key == NETLIFY_TOKEN
+    assert report[4].usedBy == [Dependent { kind: "target", name: "site" }, destination.clone()]
+    assert report[5].usedBy.is_empty()
+}
+
+test "copy reports preserve destination order and compare timestamps within each source vault" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-copy-report")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [2; 32]
+        let s = seed_test_store(root, key)?
+        let now = Now { time: std.time.parse_rfc3339("2026-01-01T00:00:00Z")?, tick: 0 }
+        let first = r#"{"Z":"","B":{"value":"","createdAt":"","updatedAt":"2025-12-20T12:00:00Z"},"A":""}"#
+        let second = r#"{"B":{"value":"","createdAt":"","updatedAt":"2025-12-21T12:00:00Z"}}"#
+        save_entries(mut s, .Vault, "first", key, first, .None, now.time)?
+        save_entries(mut s, .Vault, "second", key, second, .None, now.time)?
+        let copies: Vec<KnownCopy> = []
+        for pair in [("first", "B"), ("second", "B"), ("first", "A"), ("first", "C"), ("first", "Z"), ("first", "B")] {
+            let (vault, name) = pair.clone()
+            let index = copies.len()
+            let dest = Dependent { kind: "github", name: "team/project-$index" }
+            copies.push(KnownCopy { vault, key: name, dest, team: .None, copied: .Some("2025-12-20T13:00:00+01:00") })
+        }
+        copies[2].copied = .None
+        copies[5].copied = .Some("unreadable")
+        let report = copy_report(s, key, copies, now)?
+        let expected = ["up_to_date", "out_of_date", "no_record", "source_missing", "out_of_date", "no_record"]
+        assert report.len() == expected.len()
+        for i in 0..report.len() {
+            assert report[i].state == expected[i]
+            assert report[i].vault == copies[i].vault && report[i].key == copies[i].key
+            assert report[i].destination == copies[i].dest && report[i].lastCopiedAt == copies[i].copied
+        }
+        assert report[0].sourceChangedAt == .Some("2025-12-20T12:00:00Z")
+        assert report[1].sourceChangedAt == .Some("2025-12-21T12:00:00Z")
+        assert report[3].sourceChangedAt.is_none()
+        assert copy_report(s, key, [], now)?.is_empty()
+    }
+}
+
+test "required names match sorted metadata at either end and report all missing and expiring keys" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-required")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [3; 32]
+        let s = seed_test_store(root, key)?
+        let now = Now { time: std.time.parse_rfc3339("2026-01-01T00:00:00Z")?, tick: 0 }
+        let data = r#"{"Z":{"value":"","createdAt":"","updatedAt":"","expiresAt":"2026-01-15T00:00:00Z"},"C":"","A":{"value":"","createdAt":"","updatedAt":"","expiresAt":"bad"}}"#
+        save_entries(mut s, .Vault, "app", key, data, .None, now.time)?
+        let names: Vec<str> = ["0", "A", "B", "C", "Z", "ZZ"]
+        let status = EnvironmentStatus { environment: "dev", vault: "app", required: names.len() }
+        compare_required(s, key, names, mut status, now)?
+        assert !status.complete && status.missing == ["0", "B", "ZZ"]
+        assert status.expired == ["A"] && status.expiringSoon == ["Z"]
+        assert metadata_index([], "A").is_none()
+    }
+}

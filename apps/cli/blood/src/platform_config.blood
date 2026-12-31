@@ -1,0 +1,128 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct PlatformConfig {
+    url: str
+    @std.Json(omit_empty)
+    lastSent: Option<str> = .None
+}
+
+priv fn platform_url(raw: str) -> str fails { Fault } {
+    let u = std.url.parse(raw.trim()) catch { _ => fail fault("cli", "invalid platform URL") }
+    let scheme = std.text.ascii_lower_str(u.scheme)
+    let host = std.text.ascii_lower_str(u.host)
+    if host.is_empty() { fail fault("cli", "invalid platform URL: empty host") }
+    if scheme == "http" {
+        if !has_name(["127.0.0.1", "localhost", "::1", "[::1]"], host) {
+            fail fault("cli", "plain HTTP is only allowed for localhost/loopback; use HTTPS for remote platforms")
+        }
+    } else if scheme != "https" { fail fault("cli", "unsupported platform URL scheme: $scheme") }
+    if !u.userinfo.is_empty() || u.query.is_some() || u.fragment.is_some() || host.contains("\\") || host.contains("@") {
+        fail fault("cli", "platform URL must not contain credentials, query, or fragment")
+    }
+    for c in host.chars() { if misleading(c) || white(c) { fail fault("cli", "invalid platform URL") } }
+    let name = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+    let port = ""
+    if u.port is .Some(n) {
+        if !((scheme == "https" && n == 443) || (scheme == "http" && n == 80)) { port = ":$n" }
+    }
+    "$scheme://$name$port"
+}
+
+priv fn platform_path(root: str) -> str { fs_join(root, "platform.json") }
+
+priv fn platform_bytes(root: str) -> std.crypto.Secret<Vec<u8>> needs { std.sys.Fs } fails { Fault } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(platform_path(root), 1048576) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail fault("cli", "failed to read platform config: No such file or directory (os error 2)"),
+        _ => fail fault("cli", "failed to read platform config"),
+    }
+    std.crypto.Secret.new(raw.into_vec())
+}
+
+priv fn decode_platform(bytes: [u8]) -> PlatformConfig fails { Fault } {
+    let issue = fault("cli", "invalid platform config")
+    let index = index_object(bytes) catch { _ => fail issue }
+    let .Some(url) = locate(index, "url") else { fail issue }
+    let raw = std.json.decode_bytes<str>(bytes[url.start..url.end]) catch { _ => fail issue }
+    let config = PlatformConfig { url: platform_url(raw)? }
+    if locate(index, "lastSent") is .Some(range) {
+        config.lastSent = std.json.decode_bytes<Option<str>>(bytes[range.start..range.end]) catch { _ => fail issue }
+    }
+    config
+}
+
+priv fn read_platform(root: str) -> PlatformConfig needs { std.sys.Fs } fails { Fault } {
+    let data = platform_bytes(root)?
+    defer std.crypto.Secret.wipe(move data)
+    decode_platform(data.expose_bytes())?
+}
+
+priv fn write_platform(root: str, config: PlatformConfig)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(config)
+    publish(platform_path(root), std.json.format_pretty(text) ?? text, false)?
+}
+
+priv fn validate_platform_token(data: [u8]) fails { Fault } {
+    let error = fault("cli", "platform token must be non-empty and contain no control characters")
+    if data.len == 0 || !std.bytes.is_valid_utf8_range(data, 0, data.len) { fail error }
+    let i: u64 = 0
+    while i < data.len {
+        let c = read_scalar(data, mut i)
+        if c < 32 || (c >= 127 && c <= 159) { fail error }
+    }
+}
+
+priv fn read_platform_input(cmd: Cli, words: Vec<str>) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Env, std.sys.Stdio, Desktop } fails { Fault } {
+    if !owner_present(cmd) { fail denied("Owner required.") }
+    if has(cmd, "token_stdin") { return piped_value()? }
+    if has(cmd, "token") { return protected_copy(cli_input(cmd, words, "token")) }
+    let out = std.bytes.Bytes.new()
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    let count = Desktop.platform_env(mut out.slice_mut(0, 0))
+    if count == 0 { return terminal_line("Platform token: ", true)? }
+    if count < 0 || count > 1048576 { fail fault("cli", "Could not read platform token.") }
+    out.resize(count.to_u64(), 0)
+    let n = Desktop.platform_env(mut out.slice_mut(0, count.to_u64()))
+    if n <= 0 || n > count { fail fault("cli", "Could not read platform token.") }
+    out.truncate(n.to_u64())
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn connection_token(root: str, config: PlatformConfig) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Env, std.sys.Fs, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let raw = platform_bytes(root)?
+    defer std.crypto.Secret.wipe(move raw)
+    if decode_platform(raw.expose_bytes())?.url != config.url { fail denied("Platform connection changed.") }
+    let scope = keychain_scope(root) ?? ""
+    let bytes = raw.expose_bytes()
+    let legacy = (try std.json.Cursor.new(bytes).opt_field("token")) is .Ok(.Some(_))
+    let token = keychain_read(scope, .Platform, false) catch {
+        _ => arg_secret(bytes, "token") catch {
+            _ => fail fault("cli", "No platform token found. Run: VAULTLY_HUMAN_MODE=1 vaultly platform login --url ..."),
+        },
+    }
+    errdefer std.crypto.Secret.wipe(move token)
+    validate_platform_token(token.expose_bytes())?
+    if legacy && !scope.is_empty() {
+        let migrated: Option<()> = try keychain_write(scope, .Platform, token.expose_bytes())
+        if migrated.is_some() { write_platform(root, config)? }
+    }
+    move token
+}
+
+// Preserve a legacy embedded token until the OS store has acknowledged its
+// replacement. Never serialize that token through a string or JSON value.
+priv fn remember_send(root: str, config: PlatformConfig, last: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let raw = platform_bytes(root)?
+    defer std.crypto.Secret.wipe(move raw)
+    let bytes = raw.expose_bytes()
+    let current = decode_platform(bytes)?
+    if current.url != config.url || current.lastSent != config.lastSent { fail denied("Platform connection changed.") }
+    let next = amendment("platform", bytes, "lastSent", std.json.encode(last))?
+    defer std.crypto.Secret.wipe(move next)
+    let pretty = private_pretty(next.expose_bytes()) catch { _ => fail fault("cli", "invalid platform config") }
+    defer std.crypto.Secret.wipe(move pretty)
+    publish(platform_path(root), pretty.expose_bytes(), false)?
+}

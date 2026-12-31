@@ -1,0 +1,120 @@
+namespace vaultly
+
+priv struct FormPart {
+    name: str
+    filename: str
+    mime: str
+}
+
+priv fn start_part(mut out: std.bytes.Bytes, boundary: str, part: FormPart) {
+    let FormPart { name, filename, mime } = part
+    let start = "--$boundary\r\nContent-Disposition: form-data; name=\"$name\""
+    if !filename.is_empty() { start.push("; filename=\"$filename\"") }
+    if !mime.is_empty() { start.push("\r\nContent-Type: $mime") }
+    start.push("\r\n\r\n")
+    reserve_private(mut out, start.len())
+    out.push_str(start)
+}
+
+priv fn form_part(mut out: std.bytes.Bytes, boundary: str, name: str, bytes: [u8], filename: str = "", mime: str = "") {
+    start_part(mut out, boundary, FormPart { name: name.clone(), filename: filename.clone(), mime: mime.clone() })
+    reserve_private(mut out, bytes.len + 2)
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+}
+
+priv fn end_form(mut out: std.bytes.Bytes, boundary: str) {
+    reserve_private(mut out, boundary.len() + 6)
+    out.push_str("--$boundary--\r\n")
+}
+
+priv fn worker_bundle(mut out: std.bytes.Bytes, boundary: str, t: Target, js: [u8]) {
+    let digest = hex(std.hash.blake3(js))
+    let part = "----vaultly-worker-${digest[..16]}"
+    let meta = jobject([("main_module", jstr("index.js")),
+                        ("compatibility_date", jstr(t.compatibility_date ?? "2024-01-01")),
+                        ("compatibility_flags", strings(t.compatibility_flags))])
+    start_part(mut out, boundary, FormPart {
+        name: "_worker.bundle", filename: "worker.bundle", mime: "multipart/form-data; boundary=$part"
+    })
+    form_part(mut out, part, "metadata", canonical(meta, false) ?? "{}", "", "application/json")
+    form_part(mut out, part, "index.js", js, "index.js", "text/javascript")
+    end_form(mut out, part)
+    reserve_private(mut out, 2)
+    out.push_str("\r\n")
+}
+
+priv fn pages_form(mut out: std.bytes.Bytes, t: Target, upload: Upload) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Fault, std.sys.IoError } {
+    let boundary = new_id("----vaultly-pages")?
+    let manifest = std.json.object()
+    for file in upload.files { manifest.push("/${file.relative}", jstr(file.hash)) }
+    form_part(mut out, boundary, "manifest", manifest.finish().encode())
+    if t.branch is .Some(branch) { form_part(mut out, boundary, "branch", branch) }
+    form_part(mut out, boundary, "pages_build_output_dir", t.output_dir)
+    for file in upload.rules {
+        let data = scanned_bytes(file)?
+        defer std.crypto.Secret.wipe(move data)
+        form_part(mut out, boundary, file.relative, data.expose_bytes(), file.relative)
+    }
+    if upload.worker is .Some(worker) {
+        let data = scanned_bytes(worker)?
+        defer std.crypto.Secret.wipe(move data)
+        worker_bundle(mut out, boundary, t, data.expose_bytes())
+    }
+    end_form(mut out, boundary)
+    boundary
+}
+
+// Apply only the selected environment. Preserve existing bindings and
+// the Wrangler hash, including values for resources this project did not add.
+priv fn sync_d1(mut e: Engine, mut op: Operation, t: Target, path: str, config: std.json.Value)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let notes: Vec<str> = []
+    if d1_bindings(config)?.is_empty() { return notes }
+    let found = cf_read(mut e, t.vault, path)?
+    let lookup_failure = cf_error("Pages project lookup failed with HTTP ${found.status}")
+    if !success_status(found.status) { fail lookup_failure }
+    let project = found.data.get("result") catch { _ => fail lookup_failure }
+    let environment = pages_environment(t.branch, get_text(project, "production_branch"))
+    let options = (project.get("deployment_configs") ?? .Null).get(environment) ?? .Null
+    let databases = options.get("d1_databases") ?? .Null
+    let changed: Vec<str> = []
+    for b in pages_bindings(config, environment)? {
+        if b.id.is_empty() || placeholder_id(b.id) {
+            notes.push("D1 binding '${b.binding}' has no database_id in the Wrangler config, so it was not applied to $environment")
+            continue
+        }
+        let existing = field(databases.get(b.binding) ?? .Null, "id")
+        if existing == b.id { continue }
+        changed.push(b.binding.clone())
+        databases = changed_field(databases, b.binding, .Some(jobject([("id", jstr(b.id))])))
+    }
+    if changed.is_empty() { return notes }
+    let update = jobject([("d1_databases", databases)])
+    if get_text(options, "wrangler_config_hash") is .Some(hash) {
+        update = changed_field(update, "wrangler_config_hash", .Some(jstr(hash)))
+    }
+    let body = jobject([("deployment_configs", jobject([(environment.clone(), update)]))])
+    let res = cf_send(mut e, t.vault, .Patch, path, body.encode(), mut op.provider_change)?
+    if !success_status(res.status) {
+        fail cf_error("Pages D1 binding update failed with HTTP ${res.status}: ${cf_messages(res.data)}")
+    }
+    let line = "target=${t.id} project=${t.project} environment=$environment bindings=${std.text.join(changed, ",")}"
+    audit_result(mut e, "PAGES_BINDINGS_SYNC", line, std.sys.Clock.wall())
+    notes
+}
+
+priv fn pages_settings_update(mut e: Engine, mut op: Operation, t: Target, base: str, worker: bool)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let .Some(path) = target_config(t) else { return [] }
+    let config = wrangler(path)?
+    let notes = sync_d1(mut e, mut op, t, base, config)?
+    if worker {
+        let unset = unset_pages_settings(config)
+        if !unset.is_empty() {
+            notes.push("the Wrangler config also declares ${std.text.join(unset, ", ")}; Vaultly sets only D1 bindings, so check the others in the Pages project")
+        }
+    }
+    notes
+}

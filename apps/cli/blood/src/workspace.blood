@@ -1,0 +1,155 @@
+namespace vaultly
+
+priv fn under_dir(path: str, root: str) -> bool needs { Desktop } {
+    if path == root { return true }
+    if std.os.target() is .Windows {
+        let child = std.text.ascii_lower_str(path.replace("/", "\\"))
+        let parent = std.text.ascii_lower_str(root.replace("/", "\\"))
+        if child == parent { return true }
+        return child.starts_with(if parent.ends_with("\\") { parent.clone() } else { "$parent\\" })
+    }
+    path.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" })
+}
+
+// What a path leads to. `Fs.stat` and `Fs.exists` describe a link itself.
+priv fn follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    (follow(path)?.kind == .File) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (follow(path)?.kind == .Dir) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn workspace_root(root: str, home: Option<str>) -> str needs { std.sys.Fs, Desktop } fails { Fault } {
+    let .Some(dir) = system_path(.Canonical, root) else { fail denied("cannot resolve current workspace: $root") }
+    let parent = fs_parent(dir) ?? ""
+    let blocked = parent.is_empty() || parent == dir
+    if home is .Some(h) { if under_dir(h, dir) { blocked = true } }
+    if blocked {
+        fail denied("workspace '$dir' is the filesystem root or the home directory (or an ancestor of it); start Vaultly from the repository that owns the deployment target")
+    }
+    for marker in [".git", "package.json"] {
+        if (try std.sys.Fs.lstat(fs_join(dir, marker))).is_ok() { return dir }
+    }
+    fail denied("workspace '$dir' is not a repository root (no .git or package.json there); start Vaultly (the MCP server or agent-mode CLI) from the root of the repository that owns the deployment target")
+}
+
+priv fn current_workspace(e: Engine) -> str needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault } {
+    if e.remote.demo is .Some(site) { return workspace_root(fs_join(site.root, "project"), .None)? }
+    let home = std.sys.home_dir() ?? ""
+    workspace_root(".", system_path(.Canonical, home))?
+}
+
+priv fn workspace_of(e: Engine, t: Target) -> (str, str) needs { std.sys.Env, std.sys.Fs, Desktop } fails { Fault } {
+    let root = current_workspace(e)?
+    let .Some(dir) = system_path(.Canonical, t.project_dir) else {
+        fail denied("cannot resolve deployment target directory '${t.project_dir}': No such file or directory (os error 2)")
+    }
+    if !under_dir(dir, root) {
+        fail denied("Agent deployment target directory must be inside the current workspace: $dir. Run this command from the repository that owns '${t.project_dir}' (its root or a subdirectory).")
+    }
+    (root, dir)
+}
+
+priv fn default_configs() -> Vec<str> { ["wrangler.json", "wrangler.jsonc", "wrangler.toml"] }
+
+priv fn config_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    for name in default_configs() {
+        let path = fs_join(dir, name)
+        if is_file(path) { rows.push(path) }
+    }
+    rows
+}
+
+priv fn config_name(provider: str) -> str {
+    if provider == "netlify" { return "Netlify config" }
+    "Wrangler config"
+}
+
+priv fn repo_text(path: str, label: str) -> str needs { std.sys.Fs } fails { Fault } {
+    if !is_file(path) { fail denied("cannot read $label'$path': No such file or directory (os error 2)") }
+    std.sys.Fs.read_text(path) catch { _ => fail denied("cannot read $label'$path': invalid data") }
+}
+
+priv fn package_scripts(dir: str, discovery: bool) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let path = fs_join(dir, "package.json")
+    let raw = repo_text(path, if discovery { "" } else { "target package.json " })?
+    let obj = std.json.Value.parse(raw) catch {
+        std.json.Bad { at, found, .. } => {
+            let kind = if discovery { "" } else { "target " }
+            fail denied("invalid ${kind}package.json '$path': ${json_diagnostic(raw, at, found == .End)}")
+        },
+    }
+    let scripts = obj.get("scripts") ?? .Null
+    if !scripts.is_object() && discovery { fail denied("package.json must contain a scripts object") }
+    scripts
+}
+
+priv fn resolved_scripts(dir: str, script: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let rows: Vec<str> = []
+    let scripts = package_scripts(dir, false)?
+    for name in ["pre$script", script.clone(), "post$script"] {
+        if get_text(scripts, name) is .Some(body) {
+            let hash = hex(std.hash.blake3(body))
+            rows.push("$name#${hash[..8]}")
+        }
+    }
+    rows
+}
+
+priv fn file_pin(path: str) -> PinnedFile needs { std.sys.Fs } fails { Fault } {
+    let info = follow(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return PinnedFile { path: path.clone() },
+        _ => fail denied("cannot read '$path': I/O error"),
+    }
+    if info.kind != .File { fail denied("cannot read '$path': not a regular file") }
+    let raw = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut raw)
+    std.sys.Fs.read_into(path, mut raw) catch { _ => fail denied("cannot read '$path': I/O error") }
+    PinnedFile { path: path.clone(), digest: .Some(hex(std.hash.blake3(raw.view_of()))) }
+}
+
+priv fn package_pins(project: str) -> Vec<PinnedFile> needs { Desktop, std.sys.Fs } fails { Fault } {
+    let .Some(dir) = system_path(.Canonical, project) else { fail denied("cannot resolve deployment target directory '$project'") }
+    let package = file_pin(fs_join(dir, "package.json"))?
+    if package.digest.is_none() { fail denied("deployment target directory '$dir' has no package.json to pin") }
+    let files: Vec<PinnedFile> = [package, file_pin(fs_join(dir, ".npmrc"))?]
+    let current = dir.clone()
+    for _ in 0..16 {
+        for lock in ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"] {
+            let path = fs_join(current, lock)
+            if is_file(path) { files.push(file_pin(path)?); return files }
+        }
+        if std.sys.Fs.exists(fs_join(current, ".git")) ?? false { break }
+        let parent = fs_parent(current) ?? ""
+        if parent.is_empty() || parent == current { break }
+        current = parent
+    }
+    files
+}
+
+priv fn drifted_files(pins: Vec<PinnedFile>) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let changed: Vec<str> = []
+    for pin in pins { if file_pin(pin.path)?.digest != pin.digest { changed.push(pin.path.clone()) } }
+    changed
+}
+
+priv fn verify_package(e: Engine, t: Target) needs { Desktop, std.sys.Fs } fails { Fault } {
+    if e.caller.agent.is_none() { return }
+    let readopt = "An owner must review the repository and re-adopt the target in human mode (VAULTLY_HUMAN_MODE=1 vaultly target adopt --vault ${t.vault} --config <${config_name(t.provider)}>) to pin it; agents cannot re-pin."
+    let refused = if t.provider == "netlify" { "so an agent cannot build and publish it" }
+                  else { "so its npm scripts cannot run with credentials for an agent" }
+    let path = fs_join(canonical_path(t.project_dir)?, "package.json")
+    let pinned = false
+    for pin in t.pinned_files { if pin.path == path { pinned = true } }
+    if !pinned { fail denied("Deployment target '${t.id}' has no pinned package.json, $refused. $readopt") }
+    let changed = drifted_files(t.pinned_files)?
+    if !changed.is_empty() {
+        fail denied("Deployment target '${t.id}': ${std.text.join(changed, ", ")} changed since adoption, $refused. $readopt")
+    }
+}

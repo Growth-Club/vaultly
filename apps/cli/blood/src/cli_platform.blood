@@ -1,0 +1,160 @@
+namespace vaultly
+
+priv fn platform_login(mut e: Engine, cmd: Cli, words: Vec<str>, now: Now) -> Output
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let base = platform_url(arg(cmd, "url"))?
+    pause_transaction(mut e)?
+    let token = read_platform_input(cmd, words) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+    }
+    defer std.crypto.Secret.wipe(move token)
+    resume_transaction(mut e)?
+    let reply = platform_exchange(mut e, base, token.expose_bytes(), "/v1/me")?
+    let scope = keychain_scope(e.root)?
+    let config = PlatformConfig { url: base.clone() }
+    if (try read_platform(e.root)) is .Ok(old) {
+        if old.url == base { config.lastSent = old.lastSent.clone() }
+    }
+    let previous = keychain_read(scope, .Platform, false) catch { Fault { .. } => empty_secret() }
+    defer std.crypto.Secret.wipe(move previous)
+    keychain_write(scope, .Platform, token.expose_bytes()) catch {
+        Fault { .. } => return print_error("Failed to store the platform token in ${keychain_name()}."),
+    }
+    write_platform(e.root, config) catch {
+        _ => {
+            if previous.expose_bytes().len == 0 { let _ = keychain_action(scope, .Platform, .Delete, false, "") }
+            else { keychain_write(scope, .Platform, previous.expose_bytes()) catch { _ => fail fault("cli", "Could not restore the previous Platform connection.") } }
+            return print_error("Failed to write platform config.")
+        },
+    }
+    audit(e, "PLATFORM_LOGIN", "url=$base httpStatus=${reply.status}", now.time)?
+    print_out("✓ Connected to $base")
+}
+
+priv fn platform_logout(root: str) -> Output needs { std.sys.Fs, std.sys.Env, Desktop } {
+    let path = platform_path(root)
+    let failed = false
+    if std.sys.Fs.exists(path) ?? true { remove_durable(path) catch { std.sys.IoError { .. } => { failed = true } } }
+    if (try keychain_scope(root)) is .Ok(scope) {
+        let result = keychain_action(scope, .Platform, .Delete, false, "")
+        if result != 1 && result != -1 && result != -2 {
+            return print_error("Failed to remove the platform token from ${keychain_name()}: ${keychain_error(result).message}")
+        }
+    }
+    if failed { return print_error("Failed to remove platform config.") }
+    print_out("✓ Logged out from platform.")
+}
+
+priv fn platform_send_batch(mut e: Engine, config: PlatformConfig, token: [u8], events: Vec<ActivityEvent>, start: u64, end: u64) -> u64
+    needs { std.sys.Fs, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let data = event_batch(events, start, end)
+    let answer = platform_exchange(mut e, config.url, token, PLATFORM_RECEIPTS, data)?
+    platform_confirmed(answer.data, end - start)?
+}
+
+priv fn cli_platform_send(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Clock, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    check_kill(mut e)?
+    let preview = has(cmd, "preview")
+    let config = if preview && !std.sys.Fs.exists(platform_path(e.root))? { PlatformConfig { url: "" } } else { read_platform(e.root)? }
+    let set = store_patterns(mut e, .Output)?
+    defer clear_patterns(move set)
+    let events = pending_activity(read_logs(e.root, true)?, config.lastSent, set)?
+    let issues: Option<Vec<Violation>> = try verify_audit(e.root, session_key(e.session))
+    let verified = if issues is .Some(rows) { rows.is_empty() } else { false }
+    if !verified {
+        e.warnings.push("⚠ The audit log does not verify, so this may be incomplete or altered. Run: vaultly audit --verify")
+    }
+    if events.is_empty() { return print_out("Nothing new to send.") }
+    if preview { return event_preview(events, config.url, has(cmd, "quiet")) }
+    let token = connection_token(e.root, config)?
+    defer std.crypto.Secret.wipe(move token)
+    let sent: u64 = 0
+    let known: u64 = 0
+    while sent < events.len() {
+        let end = if events.len() - sent > 100 { sent + 100 } else { events.len() }
+        let last = events[end - 1].id.clone()
+        let time = if sent == 0 { now.time } else { std.sys.Clock.wall() }
+        audit(e, "PLATFORM_SEND", "url=${scrub_output(set, config.url)} events=${end - sent} last=$last", time)?
+        let count = platform_send_batch(mut e, config, token.expose_bytes(), events, sent, end) catch {
+            Fault { message, .. } => return print_error("$message\n  Confirmed: $sent of ${events.len()}. The next `platform send` continues there; an event that did arrive is not recorded twice."),
+            _ => ?,
+        }
+        remember_send(e.root, config, last)?
+        config.lastSent = .Some(last)
+        sent = end
+        known += count
+    }
+    let out = "✓ Sent $sent event(s) to ${config.url}"
+    if known > 0 { out.push("\n  $known of them were there already.") }
+    print_out(out)
+}
+
+priv struct ActivityPage {
+    events: Vec<ListedEvent> = []
+    after: u64 = 0
+    head: u64 = 0
+}
+
+priv fn next_activity_page(mut page: ActivityPage, rows: Vec<ListedEvent>, limit: u64) fails { Fault } {
+    for event in rows {
+        if event.id <= page.after { fail fault("cli", "The Platform returned events in the wrong order.") }
+        page.after = event.id
+        if limit == 0 { continue }
+        if page.events.len() < limit { page.events.push(event.clone()) }
+        else {
+            page.events[page.head] = event.clone()
+            page.head = (page.head + 1) % limit
+        }
+    }
+}
+
+priv fn activity_table(page: ActivityPage, json: bool) -> Output {
+    let rows: Vec<ListedEvent> = []
+    let out = ""
+    let n = page.events.len()
+    for i in 0..n {
+        let event = page.events[(page.head + n - 1 - i) % n]
+        if json { rows.push(event.clone()); continue }
+        let timestamp = format_instant(Instant { seconds: event.ts, nanos: 0 }) ?? ""
+        let at = if timestamp.len() >= 16 { timestamp[..16].clone().replace("T", " ") } else { "" }
+        let label = ""
+        for c in event.label.chars() {
+            if c >= 32 && (c < 127 || c > 159) { std.text.push_scalar(mut label, c) }
+        }
+        out.push("  ${padded(at, 16)}  $label\n")
+    }
+    if json { return print_doc(jobject([("events", json_value(std.json.encode(rows)))])) }
+    if n == 0 { return print_out("No events.") }
+    Output { out }
+}
+
+priv fn cli_platform(mut e: Engine, cmd: Cli, words: Vec<str>, now: Now) -> Output
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() || !owner_present(cmd) { fail denied("Owner required.") }
+    if cmd.path == "platform login" { return platform_login(mut e, cmd, words, now)? }
+    if cmd.path == "platform logout" { return platform_logout(e.root) }
+    if cmd.path == "platform send" { return cli_platform_send(mut e, cmd, now)? }
+    let config = read_platform(e.root)?
+    let token = connection_token(e.root, config)?
+    defer std.crypto.Secret.wipe(move token)
+    if cmd.path == "platform status" {
+        let response = platform_exchange(mut e, config.url, token.expose_bytes(), "/v1/status")?
+        audit(e, "PLATFORM_STATUS", "url=${config.url} httpStatus=${response.status}", now.time)?
+        if has(cmd, "json") { return print_doc(response.data) }
+        let status = get_text(response.data, "status") ?? "unknown"
+        let version = get_text(response.data, "version") ?? "unknown"
+        return print_out("✓ Platform: ${config.url}\n  Status: $status\n  Version: $version")
+    }
+    let page = ActivityPage {}
+    loop {
+        let path = "/v1/admin/events?limit=1000&after=${page.after}"
+        let answer = platform_exchange(mut e, config.url, token.expose_bytes(), path)?
+        let rows = std.json.decode<Vec<ListedEvent>>(answer.data.encode()) catch {
+            _ => fail fault("cli", "The Platform's answer could not be read."),
+        }
+        next_activity_page(mut page, rows, num(cmd, "limit"))?
+        if rows.len() < 1000 { break }
+    }
+    activity_table(page, has(cmd, "json"))
+}

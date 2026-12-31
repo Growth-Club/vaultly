@@ -35,48 +35,59 @@ hand? See [Self-hosted](#self-hosted) below.
 ## Cloudflare Workers
 
 The Worker implements the same six core HTTP endpoints as the Docker service,
-plus a list of vault names in D1. One SQLite-backed Durable Object per Worker
-environment stores the audit log; a new deployment starts with an empty
-log. CLI vaults stay local.
+plus a list of vault names in D1. Each Worker environment stores the audit log
+in one SQLite-backed Durable Object. Upgrades and rollbacks that keep the same
+Durable Object namespace preserve the log and receipt IDs. CLI vaults stay local.
 
 The D1 database (`vaultly-platform`, binding `DB`) holds team/account metadata,
 registered vault names, and an index of audit events. The instance tokens
-only list and register vaults in the `self-hosted` team. D1 never holds vault
-contents, secret values, master passwords, or provider tokens. Wrangler
-provisions the database from the binding name on first deploy, then the release
-script applies the Drizzle migrations in `packages/db/migrations`.
+only list and register vaults in the `self-hosted` team. Registration creates
+the team if needed and saves the vault name in a single D1 transaction.
+The events API reads from the Durable Object even if a write to the D1 index
+fails. D1 never holds vault contents, secret values, master passwords or
+provider tokens. Wrangler provisions the database from the binding name on
+first deploy, then the release script applies the Drizzle migrations in
+`packages/db/migrations`.
 
 ```sh
 npm run db:migrate:local     # local Wrangler D1
 npm run db:migrate:remote    # deployed D1 (needs CLOUDFLARE_* credentials)
 ```
 
-Use Node.js 22.19 or newer for Wrangler 4.177.0. From `apps/platform/`, run the
-following checks before a release.
+The [Worker](cloudflare/blood) uses the shared [Platform model](blood)
+and [D1 registry](../../packages/db/blood). Blood defines the bound D1
+statements and the SQL for receipt batches. The [Cloudflare adapter](cloudflare/blood.mjs)
+runs both receipt statements in one Durable Object transaction. When an ID
+occurs more than once, only its first event is recorded. Set up
+the [pinned Blood SDK and WASM linker](../../docs/engineering/15-blood-port.md#run-the-checks-locally)
+first. Use Node.js 22.19 or newer with Wrangler 4.177.0.
 
 ```sh
-npm ci
+npm ci --ignore-scripts
 npm run test:worker
 npm run check:worker
 ```
 
-The Worker in `cloudflare/worker.ts` and D1 queries in `cloudflare/registry.ts`
-use strict TypeScript. Both checks generate the D1 and Durable Object binding
-types from `wrangler.jsonc`. The runtime type package and workerd use the same
-release date as the compatibility date. Keep those dates together on upgrades.
-`test:worker` compiles the modules into a temporary directory and runs them in
-workerd with isolated SQLite storage. The test runs the Drizzle migrations
-through the local D1 binding and Miniflare service bundled with Wrangler.
-It covers overlapping names in two teams and concurrent receipt batches. `check:worker`
-type-checks and creates a local Wrangler dry run bundle.
+`test:worker` builds the module and runs the bundled Worker in workerd with
+isolated SQLite storage. It exercises the migrations, overlapping vault names
+in two teams, concurrent receipt batches and recovery from failed writes.
+The [release command](../../packages/release/worker.blood) checks the expected
+viewer and admin bindings after a deployment, selects the HTTPS origin from
+the latest report for this Worker, uses it for all four probes and refuses
+redirects.
+`check:worker` checks the adapter and Blood package, builds the module and
+runs Wrangler locally in dry-run mode.
+Keep the compatibility date and workerd version in step.
 
-To run the same tests against the exact output of a trusted local Wrangler
-build, use a new output directory. The Worker runs with disposable storage.
+To verify the exact JavaScript and WASM files from a local build, use a
+fresh directory. The bundler checks that Wrangler preserved the WASM bytes
+and leaves out source maps.
 
 ```sh
 output=$(mktemp -d)
-npm run check:worker -- --outdir "$output"
-npm run test:worker -- --bundle "$output/worker.js"
+npm run build:worker
+node scripts/bundle-worker.mjs "$output/worker"
+npm run test:worker -- --bundle "$output/worker"
 ```
 
 For a local Worker, create `.dev.vars` with a random `PLATFORM_TOKEN` and
@@ -84,7 +95,9 @@ optionally a different `PLATFORM_ADMIN_TOKEN`. Run `npm run dev` and use
 the loopback URL printed by Wrangler.
 
 To launch both the website and Platform from your desktop, sign in with the
-GitHub CLI and run this command from `apps/platform/` with Python 3.
+GitHub CLI and run this command from the checkout. Build `vaultly-release`
+first, as shown in the
+[workspace guide](../../docs/engineering/15-blood-port.md#run-the-checks-locally).
 It fills missing secrets in the `production` environment (it never writes
 repository-level secrets, which a workflow on any branch could read), starts
 both workflows, and waits for their results. It warns about any
@@ -94,16 +107,16 @@ Cloudflare account ID, scoped deployment token, and a viewer token saved in
 your password manager when prompted.
 
 ```sh
-python3 scripts/launch-cloudflare.py
+vaultly-release launch
 ```
 
-The script targets the repository of the current checkout (from `gh repo
+The command targets the repository of the current checkout (from `gh repo
 view`); pass `--repo OWNER/NAME` to choose another one, such as a fork.
 
 If the Cloudflare credentials are already in Vaultly, append
 `--vault <vault-name>` to sync them directly with `vaultly cf
 sync-github-secret`. The viewer token can also be synced from the same vault.
-Run the script at your own terminal after `VAULTLY_HUMAN_MODE=1 vaultly human
+Run the command at your own terminal after `VAULTLY_HUMAN_MODE=1 vaultly human
 approve` with `VAULTLY_HUMAN_MODE=1` set, or grant the agent-mode CLI
 `github_sync` with one sync rule per key, for example
 `VAULTLY_HUMAN_MODE=1 vaultly policy grant cli-agent --op github_sync --vault
@@ -115,7 +128,12 @@ To deploy only Platform from GitHub, set the production environment secrets
 this repository (create the `production` environment if it does not exist).
 Use a random printable viewer token and keep a copy for your
 desktop login. Set a distinct `PLATFORM_ADMIN_TOKEN` if you need admin access.
-Run **Deploy Platform to Cloudflare** from the Actions tab on `main`.
+Run **Deploy Platform to Cloudflare** from the Actions tab on `main`
+after the [parity workflow](../../.github/workflows/blood-parity.yml)
+succeeds on a push of the same commit. The deployment job verifies the
+module digest and tests the downloaded Worker with local storage. The release
+script loads that same module to validate the configuration and check the
+deployed version, viewer identity, service status and D1 registry.
 Tokens must be visible ASCII without spaces, and published example values
 (such as those starting with `replace-with-`) are refused: the release fails
 and a Worker configured with one answers every request with 503.
@@ -135,7 +153,10 @@ workers.dev URL, and verifies health, viewer identity, and authenticated status.
 
 ```sh
 npx wrangler whoami
-npm run release:worker
+npm run build:worker
+npm run test:worker -- --blood
+npm run test:contract -- worker blood
+npm run release:worker -- --blood
 ```
 
 Copy the deployed HTTPS URL from Wrangler. Check `/health`, then use the same
@@ -162,11 +183,14 @@ token contains spaces or non-ASCII characters, still has an example value
 (for example one starting with `replace-with-`), or when the two tokens are
 equal. Generate tokens with `openssl rand -hex 32`.
 
-Without Compose, publish the port on loopback only; the image already listens
-on all container interfaces (`PLATFORM_BIND=0.0.0.0`):
+The Dockerfile uses the repository root as its context. Its [allowlist](../../.dockerignore)
+keeps local environment files, data directories and build outputs out of
+the context. The builder installs the pinned Blood compiler and compiles the
+three native packages. The runtime image contains the program and notices.
+Without Compose, publish the port on loopback only.
 
 ```bash
-docker build -t vaultly-platform .
+docker build -t vaultly-platform -f Dockerfile ../..
 docker run -d --env-file .env -p 127.0.0.1:8080:8080 -v platform-data:/data vaultly-platform
 ```
 
@@ -177,7 +201,7 @@ The service exposes:
 | `GET /health` | public | liveness/version probe |
 | `GET /v1/me` | viewer or admin | identity, plan, and role |
 | `GET /v1/status` | viewer or admin | service status |
-| `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` (stored as JSONL) |
+| `GET /v1/admin/events?limit=100&after=0` | admin only | audit events, oldest first, as a JSON array of `{id, ts, label}` |
 | `POST /v1/admin/record` with `{"label":"..."}` | admin only | append an audit event (201) |
 | `POST /v1/admin/receipts` with `{"events":[{"id","ts","label"}]}` | admin only | add finished operations, each id once; answers `{"recorded","known"}` |
 | `GET /v1/vaults` | viewer or admin | list registered vault names (Worker + D1 only) |
@@ -195,7 +219,10 @@ what is not.
   most 256 bytes, as for `/v1/admin/record`.
 - **Any other field is refused** (`400 invalid events`), not ignored. Then no event
   of the request is recorded.
-- An `id` that is already in the log counts as `known` and is not recorded again.
+- Each new `id` is recorded once, in request order. Existing IDs and later
+  occurrences in the same batch count as `known`. On Docker, each submission
+  scans the log for the IDs in that batch. Memory used for duplicate detection
+  depends on the batch size.
 - The service cannot judge what a label says. The CLI checks it for stored values
   before it sends it.
 
@@ -274,9 +301,10 @@ VAULTLY_HUMAN_MODE=1 vaultly platform send --preview   # needs the admin token w
 | `PLATFORM_PORT` | no | `8080` | Bind port |
 | `RUST_LOG` | no | `info` | One log level: `error`, `warn`, `info`, `debug`, `trace` or `off` |
 
-At `info` the service logs startup, rejected requests (401/403, with method,
-path and peer address) and the causes of internal errors; `debug` adds one
-line per request. It never logs the `Authorization` header or request bodies.
+At `info` the service logs startup, the method, path and status of rejected
+requests (401/403), and a reference for each failed event store operation.
+`debug` and `trace` currently log the same details as `info`. The service
+omits the `Authorization` header and request bodies from these logs.
 
 The container health check runs `vaultly-platform healthcheck`, which probes
 `/health` on the configured `PLATFORM_BIND`/`PLATFORM_PORT`.
@@ -288,41 +316,43 @@ mapping can reach it; the audit log is stored in the `platform-data` volume.
 
 ## Development
 
-The crate declares `rust-version = "1.99"` (see `Cargo.toml`), in step with the
-Docker builder image (`rust:1.99.1-slim-trixie`). An older toolchain fails
-with a clear "requires rustc 1.99" error; use a `1.99` or newer toolchain
-(`rustup toolchain install 1.99`).
+The Blood implementation shares a [model](blood) across the
+[native service](native) and [Worker](cloudflare/blood). The
+[parity guide](../../docs/engineering/15-blood-port.md) covers local service,
+storage, D1, Worker and container tests using disposable data.
+
+After [preparing the SDK](../../docs/engineering/15-blood-port.md#run-the-checks-locally),
+run the following from `apps/platform`. The checks create their own loopback
+service, temporary data and test tokens.
 
 ```bash
-export PLATFORM_TOKEN=local-viewer-token PLATFORM_ADMIN_TOKEN=local-admin-token
-export PLATFORM_DATA_DIR=./data
-cargo run
-curl -H "Authorization: Bearer $PLATFORM_TOKEN" http://localhost:8080/v1/me
-curl -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" http://localhost:8080/v1/admin/events
-curl -X POST -H "Authorization: Bearer $PLATFORM_ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"label":"manual-check"}' http://localhost:8080/v1/admin/record
+npm ci --ignore-scripts
+npm run build:native
+python3 scripts/ci-smoke.py
+npm run test:contract -- binary
+npm run test:worker
+npm run test:contract -- worker
 ```
 
-`cargo test` runs unit tests for token handling, address parsing and
-persistence, plus in-process router tests for RBAC, security headers,
-pagination, body validation, 404/405/HEAD and error bodies. CI additionally
-builds the service and runs an HTTP smoke check covering the 401/403 paths and
-event persistence, and runs the container image under the Compose hardening
-(`scripts/ci-image-smoke.sh`) to check its health check, user and shutdown.
-`npm run test:worker` runs the Worker's own cases in workerd.
-`npm run test:contract -- binary|image|worker` holds the service, the image and
-the Worker (with a local D1 database) to one list of cases, restart included.
-Each run starts its own instance on the loopback interface with random tokens.
+The native service builds to `target/blood/vaultly-platform`. To check a
+different executable, pass its absolute path after `binary`. To check the
+local Docker image, run these commands without starting Compose.
+
+```bash
+docker build -t vaultly-platform:ci -f Dockerfile ../..
+sh scripts/ci-image-smoke.sh vaultly-platform:ci
+npm run test:contract -- image vaultly-platform:ci
+```
+
+The image check verifies the unprivileged user, health probe and clean
+shutdown under the Compose restrictions. The contract suite checks HTTP
+responses, authorization, persistence and restart behavior for each target.
 
 ## Continuous integration
 
-GitHub Actions runs Rust formatting, Clippy, tests, a locked build, and local
-HTTP smoke checks on pushes and pull requests to `main`, or by manual dispatch.
-The authoritative gate is GitHub-hosted (`ubuntu-latest`). A second job still
-runs the same checks on this repository's dedicated Linux NUC runner (labels
-`self-hosted`, `Linux`, `X64`, `nuc`, `data2`,
-`repo-growth-club-vaultly`) but is non-blocking and only runs once the runner
-is registered (repo variable `NUC_RUNNER_READY`), so a runner outage can no
-longer hold up merges. The CLI app in `apps/cli/` has separate CI and release
-workflows.
+[Platform CI](../../.github/workflows/platform-ci.yml) checks the Blood
+packages, schema, migrations, native service, source image and Worker.
+The GitHub-hosted job is the merge check. The optional NUC job runs native
+and image checks outside pull requests when `NUC_RUNNER_READY` is enabled.
+The [parity workflow](../../.github/workflows/blood-parity.yml) compares the
+implementations and tests Worker upgrades and rollbacks on shared storage.

@@ -1,0 +1,62 @@
+namespace vaultly
+
+test "private writes, exclusive publication and interoperable two-file locking" {
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-blood-files")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.join("test/data")?
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        prepare_store(root)?
+        if std.os.target() is .Windows { assert WinAccess.inspect(root, 0) == 0 }
+        else { assert (std.sys.Fs.stat(root)?.mode & 511) == 448 }
+        let path = kind_path(root, .Vault, "demo")?
+        publish(path, "first", true)?
+        assert (try publish(path, "other", true)).is_err()
+        assert read_text(path)? == "first"
+        if std.os.target() is .Windows { assert WinAccess.inspect(path, 0) == 0 }
+        else { assert (std.sys.Fs.stat(path)?.mode & 511) == 384 }
+        publish(path, "second", false)?
+        assert read_text(path)? == "second"
+        let extra = lock_file(fs_join(root, ".write.lock"))?
+        defer std.sys.Fs.close_quiet(move extra)
+        assert (try std.sys.Fs.lock(extra, .SharedNonBlocking)).is_err()
+        remove_durable(path)?
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "file names are derived from one canonical vault name" {
+    assert safe_name("Cloud / é")? == "Cloud----"
+    assert safe_name("cf-test_01")? == "cf-test_01"
+    assert (try safe_name("/")).is_err()
+    assert (try safe_name("line\nbreak")).is_err()
+    assert !key_name_ok("bad\tkey")
+    assert key_name_ok("KEY.NAME")
+}
+
+test "trust decisions use type and permissions without opening another store" {
+    provide { VaultHost } {
+        let temp = std.test.TempDir.with_prefix("vaultly-file-trust")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("marker")?
+        publish(path, "metadata", true)?
+        let info = std.sys.Fs.lstat(path)?
+        verify_controlled_file(path, info)?
+        info.kind = .Symlink
+        assert (try verify_controlled_file(path, info)).is_err()
+        info.kind = .Dir
+        assert (try verify_controlled_file(path, info)).is_err()
+        if !(std.os.target() is .Windows) {
+            info.kind = .File
+            for writable in [2u16, 16u16, 18u16] {
+                info.mode = 384 | writable
+                assert !trusted_file_permissions(path, info)
+                assert (try verify_controlled_file(path, info)).is_err()
+            }
+            info.mode = 420
+            assert trusted_file_permissions(path, info)
+        }
+        assert read_text(path)? == "metadata"
+    }
+}

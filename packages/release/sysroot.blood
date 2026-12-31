@@ -1,0 +1,38 @@
+// Extract a minimal Debian 12 Linux sysroot. Never install packages on the host.
+namespace release
+
+// Hashes and paths from the Debian archive's signed 2026-07-11 bookworm
+// indexes. The dated mirror remains usable when the live pool rotates.
+priv fn mirrors() -> Vec<str> {
+    ["https://deb.debian.org/debian", "https://snapshot.debian.org/archive/debian/20260712T000000Z"]
+}
+
+priv fn build_sysroot(root: str, env: Vars, target: str, folder: str, cache: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let arch = target.split("-")[0].clone()
+    let lock = "$root/apps/cli/blood/release/bookworm.lock.json"
+    let .List { items } = read_json(lock)? else { fail Refused { reason: "$lock: expected a list" } }
+    new_dir(folder, 0o755)?
+    for i in 0..items.len() {
+        let row = items.get(i)
+        if text_at(row, ["arch"]) != arch { continue }
+        let file = text_at(row, ["file"])
+        let urls: Vec<str> = []
+        for mirror in mirrors() { urls.push("$mirror/$file") }
+        let archive = download(env, cache, std.path.file_name(file) ?? "", urls, text_at(row, ["sha256"]))?
+        run(env, folder, ["dpkg-deb", "-x", archive, "$folder"])?
+    }
+    // The amd64 loader is an absolute symlink in the package. Resolving it
+    // against the host mixes two incompatible versions of glibc.
+    let loader = if arch == "x86_64" { "$folder/lib64/ld-linux-x86-64.so.2" } else { "$folder/lib/ld-linux-aarch64.so.1" }
+    if arch == "x86_64" {
+        let expected = "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+        let current = try { std.sys.Fs.read_link(loader)? } catch { e => fail broken(loader, e) }
+        if current != expected { fail Refused { reason: "Unexpected loader path" } }
+        remove(loader)?
+        link("..$expected", loader)?
+    }
+    if !resolve(loader)?.starts_with("${resolve(folder)?}/") {
+        fail Refused { reason: "The dynamic loader points outside the target sysroot" }
+    }
+}

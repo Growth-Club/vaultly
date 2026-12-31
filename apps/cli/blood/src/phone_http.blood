@@ -1,0 +1,112 @@
+namespace vaultly
+
+priv fn phone_response(status: u16, kind: str, data: str) -> http.Response {
+    let r = http.Response.text(status, data.clone())
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    r.content_type = kind.clone()
+    r
+}
+
+priv fn phone_error(code: str, message: str) -> http.Response {
+    let status: u16 = match code {
+        "phone_unauthorized" => 401, "phone_missing" => 404, "phone_bad_request" => 400, _ => 409,
+    }
+    phone_response(status, "application/json", jobject([("error", jstr(message))]).encode())
+}
+
+priv fn phone_reply(mut page: PhonePage, root: str, key: [u8], request: http.Request) -> http.Response
+    needs { VaultFiles, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto } {
+    let path = std.text.from_utf8_lossy(request.path())
+    if request.method() == .Get {
+        return match path {
+            "/" => phone_response(200, "text/html; charset=utf-8", PHONE_HTML),
+            "/app.js" => phone_response(200, "text/javascript; charset=utf-8", "const vaultlyPhone = ${phone_ui.bootstrap()};\n$PHONE_JS"),
+            "/app.css" => phone_response(200, "text/css; charset=utf-8", PHONE_CSS),
+            "/icon.svg" => phone_response(200, "image/svg+xml", PHONE_ICON),
+            _ => phone_response(404, "text/plain", "Not found"),
+        }
+    }
+    if request.method() != .Post || !path.starts_with("/api/") || request.header("content-type") != .Some("application/json") {
+        return phone_error("phone_missing", "Unknown request.")
+    }
+    let header = request.header("authorization") ?? ""
+    let token = if header.starts_with("Bearer ") { header[7..].clone() } else { "" }
+    let data = phone_call(mut page, root, key, path[5..], token, request.body_bytes(), clock_now()) catch {
+        Fault { code, message } => return phone_error(code, message),
+        std.sys.IoError { .. } => return phone_error("io", io_fault().message),
+    }
+    // Only our browser adapter requests the presentation. Existing API
+    // clients receive the original JSON shape irrespective of browser state.
+    if request.header("accept") == .Some(phone_ui.MEDIA_TYPE) {
+        if path == "/api/requests" { return phone_response(200, "application/json", phone_ui.cards(data)) }
+        if path == "/api/paired" {
+            if page.paired is .Some(p) { return phone_response(200, "application/json", phone_ui.paired(p.name, p.origin)) }
+        }
+    }
+    phone_response(200, "application/json", format_doc(data, false))
+}
+
+priv service PhoneState {
+    fn paired() -> Option<Phone>
+}
+
+// This layer is local to one listener. Requests are serialized by the HTTP
+// reactor. The secret key is borrowed only for the one-time pairing page.
+priv layer PhoneWeb(root: str, key: [u8], move page: std.sync.Mutex<PhonePage>): http.App, PhoneState
+    needs { VaultFiles, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto } {
+    fn paired() -> Option<Phone> {
+        std.sync.Mutex.with(page, { state => state.paired.clone() })
+    }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/app.js", 2)?
+        b.add(.Get, "/app.css", 3)?
+        b.add(.Get, "/icon.svg", 4)?
+        b.add(.Post, "/api/{call}", 5)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let state = std.sync.Mutex.with(page, { mut slot => std.mem.replace(mut slot, PhonePage {}) })
+        let reply = phone_reply(mut state, root, key, req)
+        std.sync.Mutex.with(page, { mut slot => slot = std.mem.replace(mut state, PhonePage {}) })
+        reply
+    }
+}
+
+priv fn phone_loop(listener: std.os.Fd, timeout: Option<u64>) -> Option<Phone>
+    needs { http.App, PhoneState, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let limits = http.Config { max_body: PHONE_BODY + 1, max_requests: 1, idle_ms: 20000, write_ms: 20000, queue_at_cap: true }
+    let opts = http.ServeOptions { config: limits, max_conns: 32, drain_ms: 500, tick_ms: .Some(200) }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let router = http.compile_app()?
+    let (cycle, reactor, sockets) = http.SignalCycle.open(listener, signals, opts)?
+    defer { cycle.close(mut reactor); reactor.close_sockets(sockets) }
+    while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+        let now = cycle.begin(mut reactor, mut sockets, signals)?
+        reactor.dispatch_service_sockets(sockets, router, now)?
+        let action = http.TickAction.Continue
+        if timeout is .Some(until) {
+            if std.sys.Clock.now() >= until || PhoneState.paired().is_some() { action = .Stop }
+        }
+        cycle.end(mut reactor, mut sockets, now, action)
+    }
+    PhoneState.paired()
+}
+
+priv fn phone_http(root: str, key: [u8], listener: std.os.Fd, move page: PhonePage) -> Option<Phone>
+    needs { VaultFiles, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { Fault } {
+    let timeout: Option<u64> = if page.pairing is .Some(pair) { .Some(pair.until) } else { .None }
+    let state = std.sync.Mutex.new<PhonePage>(move page)
+    provide { PhoneWeb(root, key, move state) } {
+        phone_loop(listener, timeout) catch {
+            std.sys.IoError { .. } => fail io_fault(),
+            _ => fail fault("cli", "Could not prepare the phone page."),
+        }
+    }
+}

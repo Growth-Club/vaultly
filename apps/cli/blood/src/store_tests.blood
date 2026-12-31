@@ -1,0 +1,32 @@
+namespace vaultly
+
+// Independent synthetic v4 snapshot, PBKDF2 and HMAC from Python hashlib,
+// 16-byte nonce AESGCM from cryptography, and two valid file generations.
+test "authenticate snapshot before exposing metadata and reject a stale generation" {
+    provide { Crypto } {
+        let config = r#"{"version":4,"salt":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","verifier":{"iv":"07070707070707070707070707070707","authTag":"11023a79ec088eae6142d34cfc145375","ciphertext":"9baf39569f707412fcaa"},"vaultSet":{"mac":"5f60e67e16b07d80e9ee311b5de3f4fdf8712554f300399a069891547c221d51","entries":{"vault/demo":{"generation":9}}}}"#
+        let current = std.json.decode<VaultFile>(r#"{"version":4,"updatedAt":"2025-01-01T00:00:00Z","generation":9,"iv":"13131313131313131313131313131313","authTag":"b5c103f290129c9db48887b4bb2c6fc2","data":"235653dcf8445d6f76a64bb2c14d91bdb725d1291d5149d21d54672761cfe79047a12b3841e141bd48b30fcad83ccc45667c93c6c0b91f43ca3ac52d789af249c40ab3721d6c357a91fb563b1ac6e820de19141d3899aaaed5ee0ed16cff37ea257369aaa91bc50bdd7af6e21bb121d170b2244b32b89de976bdb96efc33628aaace1034c508d661acce4691e79308d38b932f0b"}"#)?
+        let old = std.json.decode<VaultFile>(r#"{"version":4,"updatedAt":"2025-01-01T00:00:00Z","generation":8,"iv":"12121212121212121212121212121212","authTag":"dd7d61cc3a49e721a25d914bb7177e3b","data":"cc1219aeea77841baf0ecc4ab527893b68b790d039d8704668990de3a0ead9ba6cb8798dc6b7c95c4e3515e494a684b5b34982eaa114a47cafeb8a4e648de2acd8154169e6a9cf125fc8b05150a8e0ea6ba3f18cd85f79db25bd798ea5ea7f328f210fc7fe7d13c2280d44846b6216f00f419471fbebc45d2e3eb04425c996b820639f66f44799c9b2706201d7c0cecd21cdfb26"}"#)?
+        let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let password = "vaultly-known-answer-password"
+        let rows = snapshot_metadata(password, config, "demo", current, now)?
+        assert rows.len() == 1 && rows[0].key == "DEMO"
+        assert rows[0].expired && rows[0].expiryInvalid.is_none()
+        assert rows[0].createdAt == "2025-01-01T00:00:00Z"
+        assert !std.json.encode(rows).contains("value")
+        let replay: Option<Vec<Metadata>> = try snapshot_metadata(password, config, "demo", old, now)
+        assert replay.is_none()
+        let wrong: Option<Vec<Metadata>> = try snapshot_metadata("wrong", config, "demo", current, now)
+        assert wrong.is_none()
+    }
+}
+
+test "missing timestamps and invalid expiry fail closed" {
+    let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let rows = list_metadata(r#"{"B":{"value":"","updatedAt":"","createdAt":"","expiresAt":"bad"},"A":""}"#, now)?
+    assert rows.len() == 2 && rows[0].unknownTimestamps && rows[0].key == "A"
+    assert rows[1].expired && rows[1].expiryInvalid.is_some()
+    assert list_metadata("{}", now)?.is_empty()
+    let malformed: Option<Vec<Metadata>> = try list_metadata(r#"{"A":{"value":true}}"#, now)
+    assert malformed.is_none()
+}

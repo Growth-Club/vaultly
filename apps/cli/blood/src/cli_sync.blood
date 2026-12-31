@@ -1,0 +1,45 @@
+namespace vaultly
+
+priv fn cli_send_copy(mut e: Engine, cmd: Cli, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let vault = arg(cmd, "from_vault")
+    let key = arg(cmd, "from_key")
+    let env = opt(cmd, "env")
+    if cmd.path == "cf sync-github-secret" {
+        return github_sync(mut e, credential_ref(vault, key), arg(cmd, "repo"), arg(cmd, "secret"), env, now)?
+    }
+    let plan = if cmd.path == "cf sync-vercel-env" {
+        plan_vercel(credential_ref(vault, key), arg(cmd, "project"), env ?? key, opt(cmd, "target") ?? "production", opt(cmd, "team"))?
+    } else { plan_copy(credential_ref(vault, key), arg(cmd, "to"), opt(cmd, "name") ?? key, env)? }
+    copy_credential(mut e, plan, now)?
+}
+
+priv fn cli_copy(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } {
+    let key = arg(cmd, "from_key")
+    let env = opt(cmd, "env")
+    let warning = vercel_warning(cmd, cmd.color)
+    let doc = match cmd.path {
+        "cf sync-github-secret" => jobject([("repo", jstr(arg(cmd, "repo"))), ("secret", jstr(arg(cmd, "secret"))),
+                                            ("env", json_value(std.json.encode(env)))]),
+        "cf sync-vercel-env" => jobject([("project", jstr(arg(cmd, "project"))), ("env", jstr(env ?? key)),
+                                        ("target", jstr(opt(cmd, "target") ?? "production"))]),
+        _ => jobject([("destination", jstr(arg(cmd, "to"))), ("name", jstr(opt(cmd, "name") ?? key)),
+                      ("environment", json_value(std.json.encode(env)))]),
+    }
+    let failed = false
+    let detail = cli_send_copy(mut e, cmd, now) catch {
+        Fault { message, .. } => { failed = true; message },
+        std.sys.IoError { .. } => { failed = true; io_fault().message },
+    }
+    let result = if cli_machine(e, cmd) {
+        let status = if failed { "failed" } else if cmd.path == "sync copy" { "copied" } else { "synced" }
+        doc = changed_field(doc, "status", .Some(jstr(status)))
+        doc = changed_field(doc, if failed { "error" } else { "detail" }, .Some(jstr(detail)))
+        print_doc(doc, false)
+    } else if failed { print_error(detail) } else { print_out("✓ $detail") }
+    result.err = "$warning${result.err}"
+    if failed { result.code = 1 }
+    result
+}

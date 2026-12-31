@@ -7,11 +7,12 @@
 #
 # The image needs the C library the binary was built for (default ubuntu:24.04).
 # With the fake provider, it also deploys a site through the broker. That takes
-# a test build of vaultly. In rust/:
+# a test build of the Rust reference, which has the hooks this part needs. In
+# the `harness` directory that scripts/blood/reference.sh writes:
 #
 #   cargo +stable build -p vaultly --features test-hooks
 #   cargo +stable build -p vaultly-core --example fake_provider
-#   ../scripts/isolation-check.sh target/debug/vaultly ubuntu:24.04 \
+#   REPO/apps/cli/scripts/isolation-check.sh target/debug/vaultly ubuntu:24.04 \
 #     target/debug/examples/fake_provider
 set -euo pipefail
 

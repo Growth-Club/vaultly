@@ -1,0 +1,23 @@
+namespace vaultly
+
+// Draw from the OS, rejecting the incomplete last group to avoid modulo bias.
+// Neither alphabet needs escaping inside a JSON string.
+priv fn generate(length: u64, symbols: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Random } fails { Invalid, std.os.Errno } {
+    if length < 16 || length > 4096 { fail Invalid {} }
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    let size: u64 = if symbols { 66 } else { 62 }
+    let limit = (256 / size) * size
+    let out = Vec.with_capacity<u8>(length)
+    errdefer std.Vec.zeroize(mut out)
+    while out.len() < length {
+        let random = std.sys.Random.bytes(128)?
+        defer std.Vec.zeroize(mut random)
+        for byte in random {
+            let n = byte.to_u64()
+            if n < limit { out.push(alphabet.byte(n % size)) }
+            if out.len() == length { break }
+        }
+    }
+    std.crypto.Secret.new(move out)
+}

@@ -1,0 +1,86 @@
+namespace vaultly
+
+priv extern service Desktop {
+    fn yaml_open(data: [u8], mut info: [u64]) -> Option<YamlBuffer> = "vaultly_yaml_open"
+    fn yaml_node(doc: YamlBuffer, parent: i32, index: u64, mut node: YamlNode) -> i32 = "vaultly_yaml_node"
+    fn yaml_scalar(doc: YamlBuffer, id: i32, mut out: [u8]) -> i64 = "vaultly_yaml_scalar"
+    fn yaml_emit(doc: YamlBuffer, events: [i32], mut out: [u8]) -> i64 = "vaultly_yaml_emit"
+    fn yaml_close(doc: YamlBuffer) = "vaultly_yaml_close"
+    fn unbrotli(size: u64, @ptr data: [u8], @ptr mut written: [u64], @ptr mut output: [u8]) -> i32 = "BrotliDecoderDecompress"
+    fn system_path(kind: i32, name: [u8], mut out: [u8]) -> i32 = "vaultly_system_path"
+    fn windows_program(path: [u8], mut name: [u8], @ptr mut script: [i32]) -> i32 = "vaultly_windows_program"
+    fn launch(args: [u8], env: [u8], cwd: [u8], input: [u8], timeout: u64,
+              mut output: [u8], mut errors: [u8], mut stats: [u64]) -> i32 = "vaultly_launch"
+    fn send(method: std.ffi.CStr, address: [u8], headers: [u8], body: [u8], options: HttpOptions) -> Option<HttpBuffer> = "vaultly_send"
+    fn response_size(buffer: HttpBuffer) -> u64 = "vaultly_response_size"
+    fn response_status(buffer: HttpBuffer) -> i32 = "vaultly_response_status"
+    fn read_response(buffer: HttpBuffer, mut out: [u8]) -> i32 = "vaultly_response_read"
+    fn free_response(buffer: HttpBuffer) = "vaultly_response_free"
+    fn disk_space(path: [u8]) -> u64 = "vaultly_disk_space"
+    fn optimized() -> i32 = "vaultly_optimized"
+    fn protect() -> i32 = "vaultly_protect"
+    fn platform_env(mut buffer: [u8]) -> i64 = "vaultly_platform_env"
+    fn capture(mut buffer: [u8]) -> i64 = "vaultly_master_env"
+    fn signals() -> i32 = "vaultly_signals"
+    fn stopping() -> i32 = "vaultly_stopping"
+    fn input(mut buffer: [u8]) -> i64 = "vaultly_input"
+    fn is_terminal(fd: i32) -> i32 = "vaultly_is_terminal"
+    fn empty_env() -> i32 = "vaultly_empty_env"
+    fn terminal() -> i32 = "vaultly_has_terminal"
+    fn read_line(mut buffer: [u8], hidden: i32) -> i64 = "vaultly_terminal_input"
+    fn item(action: i32, service_name: std.ffi.CStr, account: std.ffi.CStr, label: std.ffi.CStr,
+            scope: std.ffi.CStr, legacy: i32, value: [u8], mut buffer: [u8]) -> i64 = "vaultly_os_entry"
+}
+
+priv fn system_name() -> str needs { Desktop } {
+    match std.os.target() { .Linux => "linux", .MacOs => "macos", .Windows => "windows", .Wasm => "unknown" }
+}
+
+priv fn capture_env() -> std.crypto.Secret<Vec<u8>> needs { Desktop, std.sys.Stdio } fails { Fault } {
+    if Desktop.protect() != 1 { std.sys.Stdio.eprintln("⚠ Vaultly: could not protect this process from others.") }
+    let out = std.bytes.Bytes.new()
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    let size = Desktop.capture(mut out.slice_mut(0, 0))
+    if size < 0 { fail fault("io", "Could not clear the inherited password environment variable.") }
+    if size == 0 { return empty_secret() }
+    let cap = size.to_u64()
+    out.resize(cap, 0)
+    let n = Desktop.capture(mut out.slice_mut(0, cap))
+    if n < 0 || n > size { fail fault("io", "Could not capture the inherited password securely.") }
+    out.truncate(n.to_u64())
+    if !std.bytes.is_valid_utf8_range(out.view_of(), 0, out.len()) { fail fault("wrong_password", "Invalid password encoding.") }
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn human_terminal() -> bool needs { std.sys.Env, Desktop } {
+    human_request() && Desktop.terminal() == 1
+}
+
+priv fn terminal_line(prompt: str, hidden: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Stdio, std.sys.Env, Desktop } fails { Fault } {
+    if !human_terminal() { fail denied("This operation requires the owner at a terminal.") }
+    read_tty(prompt, hidden)?
+}
+
+priv fn read_tty(prompt: str, hidden: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Stdio, Desktop } fails { Fault } {
+    std.sys.Stdio.write_err_bytes(prompt) catch { _ => fail fault("io", "Could not write to the terminal.") }
+    let out = std.bytes.Bytes.with_capacity(1048576)
+    errdefer std.bytes.Bytes.zeroize(mut out)
+    out.resize(1048576, 0)
+    let n = Desktop.read_line(mut out.slice_mut(0, 1048576), if hidden { 1 } else { 0 })
+    if n < 0 || n > 1048576 { fail fault("io", "Could not read from the terminal.") }
+    out.truncate(n.to_u64())
+    if !std.bytes.is_valid_utf8_range(out.view_of(), 0, out.len()) { fail bad_request("invalid terminal input") }
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn close_yaml(move doc: YamlBuffer) needs { Desktop } {
+    Desktop.yaml_close(doc)
+    let YamlBuffer { .. } = move doc
+}
+
+priv fn close_http(move buffer: HttpBuffer) needs { Desktop } {
+    Desktop.free_response(buffer)
+    let HttpBuffer { .. } = move buffer
+}

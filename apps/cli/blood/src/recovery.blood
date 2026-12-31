@@ -1,0 +1,152 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct TrashMeta {
+    key: str
+    deletedAt: str
+    createdAt: str
+    @std.Json(omit_empty)
+    expiresAt: Option<str>
+}
+
+priv fn versions(vault: str, src: [u8], kind: Kind) -> Vec<Bucket> fails { Fault } {
+    side_index(src, kind) catch {
+        Invalid {} => fail corrupt_file(vault),
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+}
+
+priv fn deleted_entry(vault: str, src: [u8]) -> [u8] from {src} fails { Fault } {
+    std.json.Cursor.new(src).field("entry")?.raw() catch {
+        std.json.Bad { .. } => fail corrupt_file(vault),
+    }
+}
+
+priv fn trash_list(s: Store, key: [u8], vault: str) -> Vec<TrashMeta>
+    needs { std.sys.Fs, Crypto } fails { std.sys.IoError, Fault } {
+    let data = read_entries(s, .Trash, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let rows: Vec<TrashMeta> = []
+    for group in versions(vault, src, .Trash)? {
+        for item in group.items {
+            let raw = src[item.range.start..item.range.end]
+            let d = entry_dates(vault, deleted_entry(vault, raw)?)?
+            rows.push(TrashMeta {
+                key: group.name.clone(), deletedAt: item.stamp.clone(),
+                createdAt: d.created.replace("z", "Z"), expiresAt: d.expires
+            })
+        }
+    }
+    rows
+}
+
+priv fn history_list(s: Store, key: [u8], vault: str, name: str, now: std.time.Timestamp) -> Vec<Metadata>
+    needs { std.sys.Fs, Crypto } fails { std.sys.IoError, Fault } {
+    let data = read_entries(s, .History, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let groups = versions(vault, src, .History)?
+    let .Some(position) = group_index(groups, name) else { return [] }
+    let entries = groups[position].items
+    let rows: Vec<Metadata> = []
+    for i in 0..entries.len() {
+        let range = entries[i].range
+        rows.push(describe_entry("v$i", entry_dates(vault, src[range.start..range.end])?, now))
+    }
+    rows
+}
+
+// A history restore selects the specified zero-based index and keeps the
+// version. A trash restore consumes the latest item only after a durable set.
+priv fn recover(mut s: Store, key: [u8], vault: str, name: str, version: Option<u64>,
+                now: std.time.Timestamp) -> bool
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    let kind = if version.is_some() { Kind.History } else { Kind.Trash }
+    let data = read_entries(s, kind, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let groups = versions(vault, src, kind)?
+    let .Some(pos) = group_index(groups, name) else { return false }
+    let count = groups[pos].items.len()
+    if count == 0 { return false }
+    let index = version ?? (count - 1)
+    if index >= count { return false }
+    let range = groups[pos].items[index].range
+    let item = src[range.start..range.end]
+    let raw = if kind == .Trash { deleted_entry(vault, item)? } else { item }
+    let d = entry_dates(vault, raw)?
+    let value = entry_bytes(vault, raw)?
+    defer std.crypto.Secret.wipe(move value)
+    let request = Mutation { expiry: restored_expiry(d.expires), trap: d.created.ends_with("z") }
+    let _ = mutate(mut s, key, vault, name, value.expose_bytes(), request, now)?
+    if kind == .Trash {
+        let _ = groups[pos].items.remove(index) catch { std.NotFound {} => fail corrupt_file(vault) }
+        let next = side_bytes(src, groups, "")
+        defer std.crypto.Secret.wipe(move next)
+        save_side(mut s, key, .Trash, vault, next.expose_bytes(), now)?
+    }
+    true
+}
+
+priv fn purge_history(mut s: Store, key: [u8], vault: str, name: Option<str>, now: std.time.Timestamp)
+    -> u64 needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    if load_file(s, .History, vault)?.is_none() { return 0 }
+    let data = read_entries(s, .History, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let groups = versions(vault, src, .History)?
+    let count: u64 = 0
+    for i in 0..groups.len() {
+        if name is .Some(target) { if groups[i].name != target { continue } }
+        count += groups[i].items.len()
+        groups[i].items = []
+    }
+    let target = name ?? "*"
+    let next = side_bytes(src, groups, "")
+    defer std.crypto.Secret.wipe(move next)
+    audit_simple(s.root, "PURGE_HISTORY", "$vault/$target: $count version(s) removed", now)?
+    save_side(mut s, key, .History, vault, next.expose_bytes(), now)?
+    count
+}
+
+priv fn in_trash(vault: str, raw: [u8], trash: [u8], group: Bucket) -> bool
+    needs { Crypto } fails { Fault } {
+    let value = entry_bytes(vault, raw)?
+    defer std.crypto.Secret.wipe(move value)
+    for item in group.items {
+        let deleted = deleted_entry(vault, trash[item.range.start..item.range.end])?
+        let check = entry_bytes(vault, deleted)?
+        defer std.crypto.Secret.wipe(move check)
+        if std.crypto.ct_eq(value.expose_bytes(), check.expose_bytes()) { return true }
+    }
+    false
+}
+
+priv fn purge_trash(mut s: Store, key: [u8], vault: str, now: std.time.Timestamp) -> bool
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    if load_file(s, .Trash, vault)?.is_none() { return false }
+    let deleted = read_entries(s, .Trash, vault, key)?
+    defer std.crypto.Secret.wipe(move deleted)
+    let trash = deleted.expose_bytes()
+    let removed = versions(vault, trash, .Trash)?
+    let data = read_entries(s, .History, vault, key)?
+    defer std.crypto.Secret.wipe(move data)
+    let src = data.expose_bytes()
+    let groups = versions(vault, src, .History)?
+    let count: u64 = 0
+    for i in 0..groups.len() {
+        let .Some(pos) = group_index(removed, groups[i].name) else { continue }
+        let keep: Vec<VersionRef> = []
+        for item in groups[i].items {
+            if in_trash(vault, src[item.range.start..item.range.end], trash, removed[pos])? { count += 1 }
+            else { keep.push(item.clone()) }
+        }
+        groups[i].items = move keep
+    }
+    let next = side_bytes(src, groups, "")
+    defer std.crypto.Secret.wipe(move next)
+    audit_simple(s.root, "PURGE_TRASH", "$vault: ${removed.len()} trashed key(s) purged, $count history version(s) removed", now)?
+    save_side(mut s, key, .History, vault, next.expose_bytes(), now)?
+    remove_entries(mut s, .Trash, vault, key)?
+}

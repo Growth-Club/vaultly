@@ -1,0 +1,187 @@
+namespace vaultly
+
+priv fn digest(s: str) -> str {
+    let hash = std.crypto.sha256(s)
+    "sha256:${hex(hash)}"
+}
+
+priv fn parse_fingerprint(raw: str) -> str fails { Invalid } {
+    let text = raw.trim()
+    let start: u64 = if text.starts_with("sha256:") { 7 } else { 0 }
+    if text.len() != start + 64 { fail Invalid {} }
+    let bytes = unhex(text[start..])?
+    "sha256:${hex(bytes)}"
+}
+
+// Object order is immaterial, array order is part of the contract.
+// Only the top-level _meta on each tool is excluded.
+priv fn canonical(value: std.json.Value, definition: bool) -> str fails { Invalid } {
+    if value is .Object { keys, values } {
+        let order: Vec<u64> = []
+        for i in 0..keys.len() {
+            if !definition || keys.get(i) != "_meta" { order.push(i) }
+        }
+        order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) }
+        let out = "{"
+        let previous = ""
+        for i in order {
+            let name = keys.get(i)
+            if out.len() > 1 {
+                if previous == name { fail Invalid {} }
+                out.push(",")
+            }
+            previous = name.clone()
+            out.push(std.json.encode(name))
+            out.push(":")
+            out.push(canonical(values.get(i), false)?)
+        }
+        out.push("}")
+        return out
+    }
+    if value is .List { items } {
+        let out = "["
+        for i in 0..items.len() {
+            if i > 0 { out.push(",") }
+            out.push(canonical(items.get(i), false)?)
+        }
+        out.push("]")
+        return out
+    }
+    value.encode()
+}
+
+priv struct ToolHash {
+    name: str
+    hash: str
+    definition: std.json.Value
+}
+
+priv struct Registry {
+    tools: Vec<ToolHash>
+    fingerprint: str
+}
+
+// The CLI can explain why a saved public catalog is unusable. Internal
+// callers need only a pass/fail result. Never include file contents in a
+// diagnostic, including a tool name or the alleged fingerprint.
+priv struct CatalogError { reason: str }
+
+priv fn parse_list(text: str) -> Registry fails { Invalid } {
+    parse_catalog(text) catch { CatalogError { .. } => fail Invalid {} }
+}
+
+priv fn parse_catalog(text: str) -> Registry fails { CatalogError } {
+    if !wire.valid_unicode(text) { fail CatalogError { reason: "it is not a JSON document" } }
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail CatalogError { reason: "it is not a JSON document" },
+    }
+    let listed = root.get("tools") ?? std.json.Value.Null
+    if !listed.is_array() {
+        let result = root.get("result") ?? std.json.Value.Null
+        listed = result.get("tools") ?? std.json.Value.Null
+    }
+    if !listed.is_array() { listed = root.clone() }
+    let .List { items } = listed else { fail CatalogError { reason: "it has no list of tools" } }
+    let tools: Vec<ToolHash> = []
+    let names = std.Set.new<str>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let defined = item.get_view("inputSchema").is_some()
+        let key = if defined { "name" } else { "tool" }
+        let .Some(v) = item.get_view(key) else { fail CatalogError { reason: "it has a tool without a name" } }
+        let .Some(name) = v.as_str() else { fail CatalogError { reason: "it has a tool without a name" } }
+        let hash = if defined {
+            let definition = canonical(item, true) catch {
+                Invalid {} => fail CatalogError { reason: "it has a tool with duplicate fields" },
+            }
+            digest(definition)
+        } else {
+            parse_fingerprint(field(item, "fingerprint")) catch {
+                Invalid {} => fail CatalogError { reason: "it has a tool without a fingerprint; an older Vaultly wrote it" },
+            }
+        }
+        if !names.insert(name.clone()) { fail CatalogError { reason: "it lists one tool twice" } }
+        let definition = if defined { item.clone() } else { std.json.Value.Null }
+        tools.push(ToolHash { name, hash, definition })
+    }
+    tools.sort_by { a, b => a.name.cmp(b.name) }
+    let body = "{"
+    for i in 0..tools.len() {
+        if i > 0 { body.push(",") }
+        body.push(std.json.encode(tools[i].name))
+        body.push(":")
+        body.push(std.json.encode(tools[i].hash))
+    }
+    body.push("}")
+    let fingerprint = digest(body)
+    // In exported MCP responses a missing or null list fingerprint means
+    // the tools themselves supply the comparison. Per-tool hashes are still
+    // required for every entry without an input schema.
+    if root.get_view("fingerprint") is .Some(stated) && stated.as_str() is .Some(raw) {
+        if (parse_fingerprint(raw) ?? "") != fingerprint {
+            fail CatalogError { reason: "its own fingerprint does not fit its tools, so it was edited" }
+        }
+    }
+    Registry { tools, fingerprint }
+}
+
+@derive(std.Json)
+priv struct Changed {
+    tool: str
+    @std.Json(omit_empty)
+    fields: Vec<str>
+}
+
+priv fn changed_fields(a: std.json.Value, b: std.json.Value) -> Vec<str> fails { Invalid } {
+    let .Object { keys, .. } = a else { return [] }
+    let .Object { keys: other, .. } = b else { return [] }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+    for i in 0..other.len() { names.push(other.get(i).clone()) }
+    names.sort()
+    let fields: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        if name == "_meta" || (i > 0 && name == names[i - 1]) { continue }
+        let left = a.get_view(name)
+        let right = b.get_view(name)
+        if left is .Some(x) {
+            if right is .Some(y) {
+                if canonical(x, false)? == canonical(y, false)? { continue }
+            }
+        }
+        fields.push(name.clone())
+    }
+    fields
+}
+
+@derive(std.Json)
+priv struct Difference {
+    added: Vec<str>
+    removed: Vec<str>
+    changed: Vec<Changed>
+}
+
+// Both lists are sorted, so comparisons are linear even for untrusted names.
+priv fn difference(here: Registry, saved: Registry) -> Difference fails { Invalid } {
+    let diff = Difference { added: [], removed: [], changed: [] }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < here.tools.len() || j < saved.tools.len() {
+        if j == saved.tools.len() || (i < here.tools.len() && here.tools[i].name < saved.tools[j].name) {
+            diff.added.push(here.tools[i].name.clone())
+            i += 1
+        } else if i == here.tools.len() || saved.tools[j].name < here.tools[i].name {
+            diff.removed.push(saved.tools[j].name.clone())
+            j += 1
+        } else {
+            if here.tools[i].hash != saved.tools[j].hash {
+                let fields = changed_fields(here.tools[i].definition, saved.tools[j].definition)?
+                diff.changed.push(Changed { tool: here.tools[i].name.clone(), fields })
+            }
+            i += 1
+            j += 1
+        }
+    }
+    diff
+}

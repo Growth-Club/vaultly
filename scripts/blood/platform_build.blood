@@ -1,0 +1,93 @@
+// Build the native Platform from the three packages in its Docker context.
+// This is a single-file program, because the image has no other Blood source:
+//   blood run scripts/blood/platform_build.blood -- SDK_DIRECTORY NEW_OUTPUT_DIRECTORY
+struct Refused { reason: str }
+
+priv fn packages() -> Vec<str> { ["apps/platform/blood", "apps/platform/native", "packages/wire"] }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail Refused { reason: "Cannot read $path" } }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    // The image runs as another user, who has to be able to read the notices.
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o644)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    } catch { _ => fail Refused { reason: "Cannot write $path" } }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail Refused { reason: "Cannot create $path" } }
+}
+
+priv fn resolve(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.resolve(path)? } catch { _ => fail Refused { reason: "Cannot find $path" } }
+}
+
+// Blood validates all members, including unrelated executables. Preserve the
+// original compiler pin and grants while selecting just the native packages.
+priv fn subset(workspace: str) -> str fails { Refused } {
+    let wrong = Refused { reason: "The Platform packages must be workspace members" }
+    let start = (workspace.find("members: [") ?? fail wrong) + 10
+    let end = workspace.find_from("]", start) ?? fail wrong
+    let listed = workspace[start..end].clone()
+    let chosen = "\n"
+    for name in packages() {
+        if listed.split("\"$name\"").len() != 2 { fail wrong }
+        chosen.push("        \"$name\"\n")
+    }
+    "${workspace[0..start]}$chosen    ${workspace[end..workspace.len()]}"
+}
+
+priv fn blood(sdk: str, root: str, args: Vec<str>) needs { std.sys.Process } fails { Refused } {
+    let cmd = std.sys.command("$sdk/blood")
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.in_dir(mut cmd, root)
+    std.sys.timeout(mut cmd, 3_600_000_000_000)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let done = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Refused { reason: "Cannot start the Blood compiler" } }
+    if !(done.status is .Code { code: 0 }) { fail Refused { reason: "Failed: blood ${args[0]}" } }
+}
+
+priv fn build(sdk: str, output: str, root: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    write("$root/workspace.blood", subset(read("workspace.blood")?)?)?
+    let lock = read("package.lock")?
+    write("$root/package.lock", lock)?
+    for name in packages() {
+        make_dirs("$root/$name")?
+        let files = try { std.sys.Fs.list(name)? } catch { _ => fail Refused { reason: "Cannot list $name" } }
+        for file in files {
+            if file.name.ends_with(".blood") { write("$root/$name/${file.name}", read("$name/${file.name}")?)? }
+        }
+    }
+    blood(sdk, root, ["pkg", "fetch"])?
+    if read("$root/package.lock")? != lock { fail Refused { reason: "The Blood lock changed during fetch" } }
+    blood(sdk, root, ["pkg", "fetch", "--frozen"])?
+    blood(sdk, root, ["build", "native.main", "--release", "--frozen", "-o", "$output/vaultly-platform"])?
+    // vaultly-release image writes the same notices.
+    let notices: Vec<str> = []
+    for path in ["LICENSE", "$sdk/LICENSE", "$sdk/THIRD-PARTY-NOTICES.md", "$sdk/UNICODE-LICENSE.txt"] {
+        notices.push("${std.path.file_name(path) ?? path}\n${read(path)?.trim_end()}\n")
+    }
+    write("$output/THIRD-PARTY-NOTICES.txt", std.text.join(notices, "\n"))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: platform_build.blood SDK_DIRECTORY NEW_OUTPUT_DIRECTORY"); return 2 }
+        try {
+            if std.sys.Fs.exists(args[1]) ?? true { fail Refused { reason: "${args[1]} already exists" } }
+            make_dirs(args[1])?
+            let output = resolve(args[1])?
+            let root = "$output/.build"
+            make_dirs(root)?
+            defer { let _removed: Option<()> = try std.sys.Fs.remove_tree(root) }
+            build(resolve(args[0])?, output, root)?
+            0
+        } catch { Refused { reason } => { std.sys.Stdio.eprintln(reason); 1 } }
+    }
+}

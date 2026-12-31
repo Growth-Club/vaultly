@@ -1,0 +1,37 @@
+namespace vaultly
+
+test "migration SQL separates identifiers and literals, and matches guard triggers per table" {
+    let harmless = r#"SELECT 'delete from items', X'ff', "drop", [truncate], `delete` FROM x; /* DROP TABLE z */ -- drop index"#
+    assert migration_verdict("a", harmless).safe
+    let changes = "DROP TABLE IF EXISTS main.[Users];ALTER TABLE `Log` DROP COLUMN z;DELETE/**/from x;TRUNCATE TABLE sales; DROP INDEX q;"
+    let v = migration_verdict("b", changes)
+    assert !v.safe && v.reason.ends_with("(DROP TABLE users, ALTER TABLE log DROP, DELETE FROM x, TRUNCATE sales, DROP INDEX)")
+    let guard = "CREATE TEMP TRIGGER IF NOT EXISTS _migration_guard_abort BEFORE UPDATE ON [Users] BEGIN SELECT CASE WHEN count(*) = 0 THEN RAISE(ABORT,'x') END; END;"
+    assert migration_verdict("c", "$guard DROP TABLE users;").safe
+    assert !migration_verdict("d", "$guard DROP TABLE logs;").safe
+    assert !migration_verdict("e", "DROP TABLE x; -- _migration_guard_abort").safe
+    for sql in ["SELECT '", "SELECT [bad", "/* unfinished", "CREATE TRIGGER _migration_guard_abort ON x BEGIN SELECT 1; END; DROP TABLE x;"] {
+        assert !migration_verdict("f", sql).safe
+    }
+}
+
+test "migration patterns preserve ambiguous files, directory boundaries and Unicode" {
+    assert matches_path("./**/??_*.sql", "x/12_α.sql")
+    assert matches_path("**/?.sql", "β.sql")
+    assert !matches_path("*.sql", "x/a.sql")
+    assert !matches_path("**/x/*.sql", "x/y/a.sql")
+    provide { VaultHost } {
+        let temp = std.test.TempDir.with_prefix("vaultly-migration")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        private_dir(fs_join(dir, "sub"))?
+        for file in ["a.sql", "b.sql", "d.SQL", "sub/c.sql", "note.txt"] {
+            publish(fs_join(dir, file), "select 1", true)?
+        }
+        let plain = migration_files(dir, .None)?
+        assert plain.files == ["a.sql", "b.sql"] && plain.unclassified == ["d.SQL", "sub/c.sql"]
+        let nested = migration_files(dir, .Some("**/*.sql"))?
+        assert nested.unclassified == ["d.SQL"]
+        assert pending_migrations(nested.files, ["a.sql", "sub/c.sql"]) == ["b.sql"]
+    }
+}

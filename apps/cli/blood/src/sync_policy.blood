@@ -1,0 +1,71 @@
+namespace vaultly
+
+priv fn exact_sync(p: AgentPolicy, req: SyncRule) -> bool {
+    for r in p.rules {
+        if r.vault == req.vault && r.key == req.key && r.destination == req.destination &&
+            (r.name ?? r.key) == (req.name ?? req.key) && r.environment == req.environment && r.team == req.team {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sync_lists(p: AgentPolicy, req: SyncRule) -> bool {
+    if p.sync_keys is .Some(keys) { if !has_name(keys, req.key) { return false } }
+    if p.destinations is .Some(dests) { if !has_name(dests, req.destination) { return false } }
+    true
+}
+
+priv fn decide_sync(p: Policies, caller: Caller, op: str, req: SyncRule, operation: Decision) -> Decision {
+    let .Some(agent) = caller.agent else { return operation.clone() }
+    let key = req.key
+    let vault = req.vault
+    if key == "CLOUDFLARE_API_KEY" && limits_for(p, caller).forbid_global {
+        return refuse("deny_rule", op,
+            "🚫 Permission denied: the owner policy forbids agent '$agent' the Cloudflare global API key (forbid_global_key); it cannot be synced out of vault '$vault'. Sync a scoped CLOUDFLARE_API_TOKEN instead.", .None)
+    }
+    if p.disabled is .Some(reason) { return refuse("agents_disabled", op, reason, .None) }
+    let base = effective(p, agent)
+    let narrowed = !sync_lists(base, req)
+    for layer in p.layers {
+        let .Some(i) = applicable(layer.entries, agent) else { continue }
+        let limit = layer.entries[i]
+        if !sync_lists(limit, req) || (!limit.rules.is_empty() && !exact_sync(limit, req)) { narrowed = true }
+    }
+    if !operation.allowed || (!narrowed && exact_sync(base, req)) {
+        let result = operation.clone()
+        if narrowed { result.approvalCanHelp = false; result.only_missing = false }
+        return result
+    }
+    let dest = req.destination
+    let name = req.name ?? req.key
+    let env = req.environment ?? "-"
+    let team = if req.team is .Some(t) { ", team '$t'" } else { "" }
+    let cmd = "VAULTLY_HUMAN_MODE=1 vaultly policy grant $agent --op $op --vault $vault --sync-key $key --sync-dest $dest"
+    if name != key { cmd.push(" --sync-name $name") }
+    if req.environment.is_some() { cmd.push(" --sync-env $env") }
+    let d = refuse("no_sync_rule", op,
+        "🚫 Permission denied: agent '$agent' has no sync rule for vault '$vault' key '$key' -> '$dest' (name '$name', environment '$env'$team). The owner can add one with: $cmd", .Some(cmd.clone()))
+    if narrowed { d.approvalCanHelp = false; d.only_missing = false }
+    d
+}
+
+test "sync rules cover only one destination, environment, team and name" {
+    let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let actor = cli_agent()
+    let p = Policies { base: baseline(false, 60, now) }
+    let req = SyncRule { vault: "app", key: "A", name: .Some("B"), environment: .Some("dev"),
+                         destination: "vercel:app", team: .Some("group") }
+    p.base.ops.list.push("secret_sync")
+    p.base.rules.push(req.clone())
+    let allowed = decide(p, actor, "secret_sync", "app", .None, now)
+    assert decide_sync(p, actor, "secret_sync", req, allowed).allowed
+    req.team = .None
+    let denied = decide_sync(p, actor, "secret_sync", req, allowed)
+    assert denied.basis == "no_sync_rule" && denied.approvalCanHelp
+    p.base.sync_keys = .Some([])
+    assert !decide_sync(p, actor, "secret_sync", req, allowed).approvalCanHelp
+    p.base.forbid_global = true
+    req.key = "CLOUDFLARE_API_KEY"
+    assert decide_sync(p, actor, "secret_sync", req, allowed).basis == "deny_rule"
+}

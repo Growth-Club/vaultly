@@ -1,0 +1,44 @@
+namespace vaultly
+
+test "approval stays bound to request, signature, agent, deadline and single use across reloads" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-approvals")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let end = std.time.parse_rfc3339("2026-01-01T00:01:00Z")?
+        let key: [u8; 32] = [9; 32]
+        let s = Scope { operation: "export_encrypted", vault: "app" }
+        let (first, created) = add_request(root, "bot", s, .Some(" one \n request "), now)?
+        let (next, again) = add_request(root, "bot", s, .None, now)?
+        assert created && !again && first.id == next.id && first.reason == .Some("one request")
+        let granted = approve_request(root, key, first, "once", 1, now)?
+        assert approval_refusal(granted, "bot", s, key, [], now).is_none()
+        assert approval_refusal(granted, "other", s, key, [], now).is_some()
+        assert approval_refusal(granted, "bot", s, key, [], end).is_some()
+        let forged = granted.clone()
+        forged.expiresAt = "2026-01-01T05:00:00.000Z"
+        assert approval_refusal(forged, "bot", s, key, [], now).is_some()
+        assert find_approval(root, key, "bot", s, now)?.record.is_some()
+        let used = consume_approval(root, key, "bot", s, granted.id, "op_1", now)?
+        assert used.status == "used"
+        let twice: Option<Approval> = try consume_approval(root, key, "bot", s, granted.id, "op_2", now)
+        assert twice.is_none()
+        audit_simple(root, "APPROVAL_USED", "approval=${granted.id} op=export_encrypted vault=app", now)?
+        assert logged_end(root, granted)? == .Some("was already used once")
+        assert !approval_open(used, now)
+    }
+}
+
+test "only reusable approvals can cover a changed revision, metadata and script always match" {
+    let a = Scope { operation: "run", vault: "app", target: .Some("site") }
+    set_param(mut a, "script", "smoke")
+    set_param(mut a, "revision", "one")
+    let b = a.clone()
+    set_param(mut b, "revision", "two")
+    assert differences(a, b, true).is_empty()
+    assert differences(a, b, false).len() == 1
+    set_param(mut b, "script", "backup:d1")
+    assert !subject_equal(a, b) && differences(a, b, true).len() == 1
+    assert (try check_scope_field("bad\nfield")).is_err()
+}

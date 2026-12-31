@@ -1,0 +1,76 @@
+namespace website
+
+priv struct Example {
+    tab: str
+    call: str
+    granted: bool
+    steps: Vec<str>
+    result: str
+}
+
+priv fn examples() -> Vec<Example> {
+    [
+        Example {
+            tab: "Check", call: "cf_health", granted: true,
+            steps: ["“Does the Cloudflare token work?”", "On from the start", "Vaultly asks Cloudflare itself", "Name and outcome, no value"],
+            result: "The token works. The agent never saw it.",
+        },
+        Example {
+            tab: "Deploy", call: "deploy_target", granted: true,
+            steps: ["“Deploy the website.”", "You granted deploys for this vault", "Vaultly runs the deploy with the token", "Name and outcome, no value"],
+            result: "Deployed. The agent gets the address.",
+        },
+        Example {
+            tab: "Export", call: "vault_export_encrypted", granted: false,
+            steps: ["“Export the whole vault.”", "You have not granted this", "Nothing runs", "The refusal is recorded too"],
+            result: "Policy denied. The agent gets a reason.",
+        },
+    ]
+}
+
+priv fn example_body(item: Example) -> str fails { Invalid } {
+    let names: Vec<str> = ["Ask", "Check", "Use", "Record"]
+    if item.steps.len() != names.len() { fail Invalid {} }
+    let out = "<p class=\"demo-call\"><span>agent calls</span> <code>${escape(item.call)}</code></p>"
+    out.push(r#"<ol class="demo-steps">"#)
+    for i in 0..names.len() {
+        let mark = if i == 1 { permission(if item.granted { "on" } else { "off" }) }
+            else if i == 2 && !item.granted { icon("x-18")? }
+            else { icon("check-18")? }
+        out.push("<li class=\"shown\"><span class=\"demo-mark\">$mark</span>")
+        out.push("<span><strong>${names[i]}</strong>${escape(item.steps[i])}</span></li>")
+    }
+    let state = if item.granted { "allowed" } else { "denied" }
+    out.push("</ol><p class=\"demo-result $state shown\">${escape(item.result)}</p>")
+    out
+}
+
+priv fn playback_template(name: str, label: str) -> str fails { Invalid } {
+    "<template id=\"$name\" data-label=\"$label\">${icon(name)?}</template>"
+}
+
+priv fn hero() -> str fails { Invalid } {
+    let items = examples()
+    let out = r#"<div class="hero-stage" data-playing="false">"#
+    out.push(hero_tiles())
+    out.push(r#"<div class="demo" role="group" aria-label="Example requests"><div class="demo-bar">"#)
+    for i in 0..items.len() {
+        let grant = if items[i].granted { "1" } else { "0" }
+        out.push("<button type=\"button\" aria-pressed=\"${i == 0}\" data-granted=\"$grant\">${items[i].tab}</button>")
+    }
+    let pause = "Pause the animation"
+    out.push("<button type=\"button\" class=\"demo-play\" aria-label=\"$pause\">")
+    out.push(icon("pause-17")?)
+    out.push("</button></div>")
+    out.push(example_body(items[0])?)
+    out.push("</div></div>")
+    // Only the first completed example is visible before the script loads.
+    for i in 1..items.len() {
+        out.push("<template id=\"demo-$i\">")
+        out.push(example_body(items[i])?)
+        out.push("</template>")
+    }
+    out.push(playback_template("pause-17", pause)?)
+    out.push(playback_template("play-17", "Play the animation")?)
+    out
+}

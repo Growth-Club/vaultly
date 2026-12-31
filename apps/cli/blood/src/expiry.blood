@@ -1,0 +1,107 @@
+namespace vaultly
+
+// Vaultly accepts four-digit RFC 3339 years. Represent seconds and the
+// fraction separately, since a signed nanosecond clock ends in 2262.
+@derive(Copy, Eq)
+priv struct Instant {
+    seconds: i64
+    nanos: i64
+}
+
+priv fn instant(t: std.time.Timestamp) -> Instant {
+    let s = t.ns / 1000000000
+    let rem = t.ns % 1000000000
+    if rem < 0 { return Instant { seconds: s - 1, nanos: rem + 1000000000 } }
+    Instant { seconds: s, nanos: rem }
+}
+
+priv fn before(a: Instant, b: Instant) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
+priv fn jan_first(year: i32) -> i64 {
+    std.time.days_from_civil(std.time.Date { year, month: 1, day: 1 })
+}
+
+priv fn parse_instant(value: str) -> Option<Instant> {
+    if value.len() < 20 || value.byte(4) != '-' { return .None }
+    let year: i32 = 0
+    for i in 0..4 {
+        let digit = value.byte(i)
+        if digit < '0' || digit > '9' { return .None }
+        year = year * 10 + (digit - '0').to_i32()
+    }
+    // Parse using a recent year with the same leap-day rules. UTC offsets
+    // may shift into another year, so apply a whole-day displacement.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let basis: i32 = if leap { 2000 } else { 2001 }
+    let suffix = value[4..].clone().replace(" ", "T")
+    let time: Option<std.time.Timestamp> = try std.time.parse_rfc3339("$basis$suffix")
+    let .Some(parsed) = time else { return .None }
+    let result = instant(parsed)
+    result.seconds += (jan_first(year) - jan_first(basis)) * 86400
+    .Some(result)
+}
+
+priv fn format_instant(t: Instant) -> str fails { Fault } {
+    let days = t.seconds / 86400
+    let seconds = t.seconds % 86400
+    if seconds < 0 { days -= 1; seconds += 86400 }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY || t.nanos < 0 || t.nanos >= 1000000000 {
+        fail bad_request("expiry is out of range.")
+    }
+    let date = std.time.civil_from_days(days)
+    if date.year < 0 || date.year > 9999 { fail bad_request("expiry is out of range.") }
+    let suffix = iso(std.time.Timestamp { ns: seconds * 1000000000 + t.nanos })
+    "${std.time.format_date(date)}${suffix[10..]}"
+}
+
+priv fn normalize_expiry(value: str) -> str fails { Fault } {
+    let .Some(t) = parse_instant(value.trim()) else {
+        fail denied("invalid expiry: use an RFC 3339 timestamp such as 2030-01-31T00:00:00Z")
+    }
+    format_instant(t)?
+}
+
+priv fn restored_expiry(value: Option<str>) -> Option<str> {
+    let .Some(raw) = value else { return .None }
+    .Some(normalize_expiry(raw) ?? raw.clone())
+}
+
+priv fn earlier_expiry(a: Option<str>, b: Option<str>) -> Option<str> {
+    let .Some(x) = a else { return b.clone() }
+    let .Some(y) = b else { return a.clone() }
+    let .Some(first) = parse_instant(x) else { return a.clone() }
+    let .Some(second) = parse_instant(y) else { return b.clone() }
+    if before(second, first) { b.clone() } else { a.clone() }
+}
+
+priv fn ttl_expiry(now: std.time.Timestamp, seconds: u64) -> str fails { Fault } {
+    let at = instant(now)
+    if seconds > 315569520000 { fail bad_request("ttlSeconds is out of range.") }
+    at.seconds += seconds.to_i64()
+    format_instant(at) catch { Fault { .. } => fail bad_request("ttlSeconds is out of range.") }
+}
+
+priv fn carry_problem(target: str, reason: str) -> Fault {
+    bad_request("$target: $reason; give a new expiry (CLI: --ttl, --expires or --no-expiry; MCP: ttlSeconds or expiresAt)")
+}
+
+priv fn carried_expiry(target: str, d: Dates, now: std.time.Timestamp) -> Option<str> fails { Fault } {
+    let .Some(raw) = d.expires else { return .None }
+    let reason = "its current expiry or last-write time is not a valid timestamp"
+    let .Some(expiry) = parse_instant(raw) else { fail carry_problem(target, reason) }
+    let .Some(written) = parse_instant(d.updated) else { fail carry_problem(target, reason) }
+    if !before(written, expiry) {
+        fail carry_problem(target, "its current expiry is not after its last write, so no lifetime can be carried forward")
+    }
+    let result = instant(now)
+    result.seconds += expiry.seconds - written.seconds
+    result.nanos += expiry.nanos - written.nanos
+    if result.nanos < 0 { result.nanos += 1000000000; result.seconds -= 1 }
+    if result.nanos >= 1000000000 { result.nanos -= 1000000000; result.seconds += 1 }
+    let value = format_instant(result) catch {
+        Fault { .. } => fail carry_problem(target, "the carried-forward expiry is out of range.")
+    }
+    .Some(value)
+}

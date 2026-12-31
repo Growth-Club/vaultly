@@ -1,0 +1,70 @@
+namespace platform
+
+test "authorization precedes pagination and body handling" {
+    let path = "/v1/admin/events"
+    assert route("GET", path, "limit=bad", .Anonymous, .Worker).status == 401
+    assert route("GET", path, "limit=bad", .Viewer, .Local).status == 403
+    assert route("GET", path, "limit=bad", .Admin, .Local).status == 400
+    assert route("POST", path, "", .Admin, .Local).allow == "GET, HEAD"
+    assert route("HEAD", "/health", "", .Misconfigured, .Worker).status == 503
+    assert route("GET", "/v1/vaults", "", .Viewer, .Local).status == 404
+    assert route("GET", "/v1/vaults", "", .Viewer, .MissingD1).status == 503
+    assert route("GET", "/v1/vaults", "", .Viewer, .Worker).action == "vaults"
+}
+
+test "only authorized writes ask the host to read the request body" {
+    let routes = [("POST", "/v1/admin/record"), ("POST", "/v1/admin/receipts"), ("PUT", "/v1/admin/vaults")]
+    for item in routes {
+        let (method, path) = item
+        let guest = route(method, path, "", .Anonymous, .Worker)
+        assert !guest.readBody && guest.status == 401 && guest.challenge == "Bearer"
+        let viewer = route(method, path, "", .Viewer, .Worker)
+        assert !viewer.readBody && viewer.status == 403 && viewer.challenge.is_empty()
+        let write_plan = route(method, path, "", .Admin, .Worker)
+        assert write_plan.readBody
+        assert !body(write_plan.action, "{}", true).readBody
+        assert !route("GET", path, "", .Admin, .Worker).readBody
+    }
+    assert !route("PUT", "/v1/admin/vaults", "", .Admin, .MissingD1).readBody
+    assert !route("PUT", "/v1/admin/vaults", "", .Admin, .Local).readBody
+    assert route("POST", "/v1/admin/record", "", .Admin, .Local).readBody
+    assert route("POST", "/v1/admin/receipts", "", .Admin, .Local).readBody
+    assert !route("HEAD", "/v1/admin/events", "", .Admin, .Local).readBody
+}
+
+test "pagination matches both hosts" {
+    for invalid in ["limit=x", "offset=1000001", "limit=1&limit=1", "after=0&offset=0",
+                    "after=9007199254740992", "limit=", "limit=1=2", "after=+2", "after=%20"] {
+        assert page(invalid).is_none()
+    }
+    assert (page("limit=0") ?? Page {}).limit == 1
+    assert (page("limit=9007199254740991") ?? Page {}).limit == 1000
+    assert (page("limit=5&after=18") ?? Page {}).after == .Some(18)
+}
+
+test "strict receipt fields, token configuration, and labels" {
+    assert !usable("replace-with-safe") && !usable("CHANGE_ME") && !usable("bad token")
+    assert usable("demo-viewer")
+    assert std.bytes.eq(bearer("BeArEr dummy"), "dummy")
+    assert !valid_label("a\nb") && !valid_label("") && valid_label("déploy")
+    assert valid_name("team.sub-1") && !valid_name("../escape")
+    let extra = r#"{"events":[{"id":"test2026","ts":12,"label":"ok","extra":false}]}"#
+    assert body("receipts", extra, false).status == 400
+    let good = r#"{"events":[{"id":"test2026","ts":12,"label":"ok"}]}"#
+    assert body("receipts", good, true).events.len() == 1
+    let duplicate = r#"{"label":"first","\u006cabel":"last"}"#
+    assert body("record", duplicate, false).status == 400
+    assert body("record", duplicate, true).text == "last"
+}
+
+test "the two receipt decoders preserve their JSON number and object semantics" {
+    let repeated = r#"{"events":[],"events":[{"id":"op_label","ts":1,"label":"one","label":"two"}]}"#
+    for worker in [false, true] {
+        let batch = body("receipts", repeated, worker)
+        assert batch.events.len() == 1 && batch.events[0].label == "two"
+    }
+    let numeric = r#"{"events":[{"id":"op_float","ts":1e2,"label":"ok"}]}"#
+    assert body("receipts", numeric, false).status == 400
+    let result = body("receipts", numeric, true)
+    assert result.events.len() == 1 && result.events[0].ts == 100
+}

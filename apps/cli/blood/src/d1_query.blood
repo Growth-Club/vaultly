@@ -1,0 +1,81 @@
+namespace vaultly
+
+priv const MIGRATIONS_TABLE: str = "d1_migrations"
+
+priv fn migration_sql(table: str) -> str {
+    let quoted = table.replace("\"", "\"\"")
+    "SELECT name FROM \"$quoted\""
+}
+
+priv fn shape(value: std.json.Value) -> str {
+    match value {
+        .Null => "null", .Bool { .. } => "boolean", .Str { .. } => "string",
+        .List { .. } => "array", .Object { .. } => "object", _ => "number",
+    }
+}
+
+priv fn d1_errors(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for err in response_items(value.get("errors") ?? .Null) {
+        if get_text(err, "message") is .Some(reason) { out.push(reason) }
+    }
+    out
+}
+
+priv fn fresh_database(errors: Vec<str>, table: str) -> bool {
+    if errors.is_empty() { return false }
+    let absent = "no such table: ${std.text.ascii_lower_str(table)}"
+    for error in errors {
+        if !std.text.ascii_lower_str(error).contains(absent) { return false }
+    }
+    true
+}
+
+priv fn parse_applied(data: std.json.Value, table: str) -> Vec<str> fails { SyntaxIssue } {
+    let batches: Vec<std.json.Value> = []
+    if data.is_object() {
+        if data.get_view("success").is_some() && !flag(data, "success") {
+            let errors = d1_errors(data)
+            if fresh_database(errors, table) { return [] }
+            if errors.is_empty() { fail syntax_error("D1 query failed without an error message") }
+            fail syntax_error(std.text.join(errors, "; "))
+        }
+        let result = data.get("result") ?? .Null
+        if result is .List { .. } {
+            batches = response_items(result)
+            if batches.is_empty() {
+                if flag(data, "success") { return [] }
+                fail syntax_error("D1 query returned no result and no success flag")
+            }
+        } else { batches.push(data.clone()) }
+    } else { batches = response_items(data) }
+    if batches.is_empty() { fail syntax_error("unexpected D1 response shape: ${shape(data)}") }
+    let issues: Vec<str> = []
+    let names: Vec<str> = []
+    for batch in batches {
+        if !flag(batch, "success") {
+            let messages = d1_errors(batch)
+            if fresh_database(messages, table) { continue }
+            if messages.is_empty() { issues.push("D1 query batch did not report success") }
+            for note in messages { issues.push(note.clone()) }
+            continue
+        }
+        for row in response_items(batch.get("results") ?? .Null) {
+            if get_text(row, "name") is .Some(name) { names.push(name) }
+        }
+    }
+    if !issues.is_empty() { fail syntax_error(std.text.join(issues, "; ")) }
+    unique_names(names)
+}
+
+test "D1 always needs a positive acknowledgement or a specific missing migrations table" {
+    assert migration_sql("schema\"name") == "SELECT name FROM \"schema\"\"name\""
+    for bad in ["[]", "null", "{}", r#"{"result":[]}"#, r#"{"success":false}"#, r#"{"success":false,"errors":[{"message":"no such table: something_else"}]}"#,
+                r#"{"success":true,"result":[{"success":true,"results":[]},{}]}"#] {
+        assert (try parse_applied(std.json.Value.parse(bad)?, MIGRATIONS_TABLE)).is_err()
+    }
+    let empty = std.json.Value.parse(r#"{"success":false,"errors":[{"message":"no such table: D1_migrations"}]}"#)?
+    assert parse_applied(empty, MIGRATIONS_TABLE)?.is_empty()
+    let data = std.json.Value.parse(r#"[{"success":true,"results":[{"name":"b"},{"name":"a"},{"name":"a"}]}]"#)?
+    assert parse_applied(data, MIGRATIONS_TABLE)? == ["a", "b"]
+}

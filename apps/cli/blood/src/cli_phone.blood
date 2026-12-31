@@ -1,0 +1,80 @@
+namespace vaultly
+
+priv fn cli_phones(e: Engine, json: bool) -> Output needs { VaultFiles, Crypto } fails { Fault, std.sys.IoError } {
+    let key = session_key(e.session)
+    let phones = load_phones(e.root, "", false)?
+    let trusted = load_phones(e.root, key, true)?
+    let out = ""
+    let rows: Vec<std.json.Value> = []
+    for phone in phones {
+        let verified = for t in trusted { if phone == t { break true } } else { false }
+        rows.push(jobject([("id", jstr(phone.id)), ("name", jstr(phone.name)), ("page", jstr(phone.origin)),
+                           ("addedAt", jstr(phone.addedAt)), ("trusted", jbool(verified))]))
+        out.push("  ${phone.id}  ${phone.name}  ${phone.origin}\n")
+        if !verified { out.push("    Its approvals do not count: this entry was not made by `vaultly phone pair`.\n") }
+    }
+    if json { return print_doc(jobject([("phones", values_json(rows))])) }
+    if out.is_empty() { return print_out("No phone is paired.") }
+    Output { out }
+}
+
+priv fn phone_listen(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { Fault } {
+    let options = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 32 }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), options) catch {
+        _ => fail fault("cli", "Port $port is not available. Another program answers there; find out which one before a phone opens the page, or choose another with --port."),
+    }
+}
+
+priv fn cli_phone(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop,
+            std.sys.Net, std.sys.Poll, std.sys.Signals } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() || !owner_present(cmd) { fail denied("Owner required.") }
+    if cmd.path == "phone list" { return cli_phones(e, has(cmd, "json"))? }
+    if cmd.path == "phone remove" {
+        let id = arg(cmd, "id")
+        let p = update_phone(e.root, session_key(e.session), .None, id)?
+        e.vault = .None
+        audit(e, "PHONE_REMOVE", id, now.time)?
+        return print_out("✓ Removed '${p.name}' (${p.id})")
+    }
+    let pair = cmd.path == "phone pair"
+    let pages: Vec<str> = []
+    if pair { check_kill(mut e)? }
+    else {
+        for p in load_phones(e.root, "", false)? { pages.push(p.origin.clone()) }
+        if pages.is_empty() {
+            return print_error("No phone is paired. First: VAULTLY_HUMAN_MODE=1 vaultly phone pair --url https://…")
+        }
+    }
+    let listener = phone_listen(num(cmd, "port").to_u16())?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let page = PhonePage {}
+    let quiet = has(cmd, "quiet")
+    if pair {
+        let origin = page_origin(arg(cmd, "url"))?
+        let bytes = phone_random(phone_ui.PAIR_BYTES)?
+        defer std.Vec.zeroize(mut bytes)
+        let code = b64url(bytes)
+        let link = "$origin/${phone_ui.PAIR_MARKER}$code"
+        page.pairing = .Some(Pairing { origin, digest: hex(std.crypto.sha256(code)), challenge: phone_random(32)?,
+                                       until: std.sys.Clock.now() + 10 * NS_MINUTE })
+        std.sys.Stdio.write_out("Open this on the phone within 10 minutes. The link works once:\n\n")?
+        if !quiet { std.sys.Stdio.write_out(qr_text(link, cmd.color))? }
+        std.sys.Stdio.write_out("  $link\n\n")?
+        if !quiet { std.sys.Stdio.write_out("The phone must reach this page over HTTPS, for example with: tailscale serve --bg $port\n")? }
+    } else {
+        std.sys.Stdio.write_out("Approvals are at ${std.text.join(unique_names(pages), ", ")} (Ctrl-C stops it)\n")?
+        if !quiet { std.sys.Stdio.write_out("Served from http://127.0.0.1:$port, on this computer only.\n")? }
+    }
+    pause_transaction(mut e)?
+    let result = phone_http(e.root, session_key(e.session), listener, move page) catch {
+        Fault { code, message } => { resume_transaction(mut e)?; fail fault(code, message) },
+    }
+    resume_transaction(mut e)?
+    if result is .Some(p) {
+        return print_out("✓ Paired '${p.name}' (${p.id})\n  Was that not you? VAULTLY_HUMAN_MODE=1 vaultly phone remove ${p.id}\n  Next: VAULTLY_HUMAN_MODE=1 vaultly phone serve")
+    }
+    if pair { return print_error("No phone answered in time. Nothing was paired.") }
+    Output {}
+}

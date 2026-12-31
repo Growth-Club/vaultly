@@ -1,0 +1,83 @@
+namespace vaultly
+
+test "Platform origins ignore paths and default ports and require HTTPS off loopback" {
+    assert platform_url("https://api.example.com/")? == "https://api.example.com"
+    assert platform_url("https://API.EXAMPLE.com:443/a/b")? == "https://api.example.com"
+    assert platform_url("http://127.0.0.1:8080/x")? == "http://127.0.0.1:8080"
+    assert platform_url("http://localhost/")? == "http://localhost"
+    assert platform_url("http://[::1]:3210/")? == "http://[::1]:3210"
+    for invalid in ["http://example.test", "file:///test", "https://person@example.com", "https://example.com?q=1",
+                    "https://example.com/#section", "http://localhost.example.com", "http://127.0.0.1@elsewhere.test"] {
+        assert (try platform_url(invalid)) is .Err(_)
+    }
+    for invalid in ["", "a\nb", "\u{85}", "\u{7f}"] { assert (try validate_platform_token(invalid)) is .Err(_) }
+}
+
+test "resuming a Platform send preserves the private legacy field and rejects stale cursors" {
+    provide { VaultHost, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-activity")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let token = generate(32, false)?
+        defer std.crypto.Secret.wipe(move token)
+        let raw = std.bytes.Bytes.with_capacity(256)
+        defer std.bytes.Bytes.zeroize(mut raw)
+        raw.push_str("{\"url\":\"https://example.com/v1/\",\"token\":")
+        std.json.push_str_bytes(mut raw, token.expose_bytes())
+        raw.push_str("}")
+        let root = temp.path()
+        publish(platform_path(root), raw.view_of(), true)?
+        let config = read_platform(root)?
+        assert config.url == "https://example.com" && config.lastSent.is_none()
+        remember_send(root, config, "op_0123456789abcdef")?
+        let stale: Option<()> = try remember_send(root, config, "older")
+        assert stale.is_none()
+        let data = platform_bytes(root)?
+        defer std.crypto.Secret.wipe(move data)
+        let saved = arg_secret(data.expose_bytes(), "token")?
+        defer std.crypto.Secret.wipe(move saved)
+        assert std.crypto.ct_eq(saved.expose_bytes(), token.expose_bytes())
+        assert read_platform(root)?.lastSent == .Some("op_0123456789abcdef")
+    }
+}
+
+test "Platform events include only operation ID, timestamp and the bounded display label" {
+    let r = Receipt {
+        operationId: "op_0123456789abcdef", operation: "deploy", vault: "site-prod", target: .Some("site"),
+        allowedBy: "approval", state: "failed", providerChangeAttempted: true,
+        startedAt: "2026-12-25T10:00:00.000Z", finishedAt: "2026-12-25T10:01:00.000Z", durationMs: 60000,
+        details: .Some(jobject([("branch", jstr("omitted"))])), url: .Some("https://example.test"),
+        errorCode: .Some("provider_error"),
+    }
+    let .Some(event) = activity_event("release-bot", r) else { fail Invalid {} }
+    assert event.ts == 1798192860 && event.label == "release-bot: deploy site in site-prod: failed [provider_error]"
+    assert event_batch([event.clone()], 0, 1) == r#"{"events":[{"id":"op_0123456789abcdef","label":"release-bot: deploy site in site-prod: failed [provider_error]","ts":1798192860}]}"#
+    let lines: Vec<str> = []
+    for suffix in ["0", "1", "2"] {
+        r.operationId = "op_0123456789abcde$suffix"
+        lines.push(jobject([("receipt", json_value(std.json.encode(r)))]).encode())
+    }
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    let pending = pending_activity(lines, .Some("op_0123456789abcde0"), set)?
+    assert pending.len() == 2 && pending[1].id == r.operationId
+    assert platform_confirmed(jobject([("known", jnum(1)), ("recorded", jnum(1))]), 2)? == 1
+    assert (try platform_confirmed(jobject([("known", jnum(0)), ("recorded", jnum(1))]), 2)) is .Err(_)
+    assert (try platform_confirmed(jobject([("known", jnum(std.u64.MAX)), ("recorded", jnum(3))]), 2)) is .Err(_)
+    absorb(mut set, "site-prod")
+    assert (try pending_activity(lines, .None, set)) is .Err(_)
+    r.operationId = "invalid"
+    assert activity_event("owner", r).is_none()
+    assert event_field("unsafe\nline", 52) == "(invalid name)"
+}
+
+test "Platform activity spans pages and rejects non-increasing ids" {
+    let page = ActivityPage {}
+    for id in 1..6 {
+        next_activity_page(mut page, [ListedEvent { id: id, ts: 0, label: "item\n$id" }], 2)?
+    }
+    assert page.after == 5 && page.events.len() == 2
+    let table = activity_table(page, false)
+    assert table.out == "  1970-01-01 00:00  item5\n  1970-01-01 00:00  item4\n"
+    let old = ListedEvent { id: 4, ts: 0, label: "repeated" }
+    assert (try next_activity_page(mut page, [old], 2)) is .Err(_)
+}

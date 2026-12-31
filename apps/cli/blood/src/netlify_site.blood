@@ -1,0 +1,140 @@
+namespace vaultly
+
+priv struct NetlifySite {
+    account: str
+    name: str
+    url: Option<str>
+    branch: Option<str>
+    git: bool
+    published: Option<str>
+    locked: bool
+    git_only: bool
+}
+
+priv fn netlify_token(mut e: Engine, vault: str, now: Now) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let m = material(mut e, vault, [], now)?
+    defer clear_material(move m)
+    let token = credential(m, NETLIFY_TOKEN)?
+    errdefer std.crypto.Secret.wipe(move token)
+    if token.expose_bytes().len == 0 { fail missing_item(vault, NETLIFY_TOKEN) }
+    check_expiry(m, [NETLIFY_TOKEN], now)?
+    move token
+}
+
+priv fn shown_url(url: Option<str>) -> Option<str> {
+    let .Some(text) = url else { return .None }
+    if !text.starts_with("https://") || text.len() > 300 { return .None }
+    for c in text.chars() { if c < 33 || c > 126 { return .None } }
+    .Some(text.clone())
+}
+
+priv fn netlify_message(data: std.json.Value, name: str) -> str {
+    let text = ""
+    for c in field(data, name).chars() {
+        if !misleading(c) { std.text.push_scalar(mut text, c) }
+    }
+    let clean = prefix_chars(text, 240).trim()
+    if clean.is_empty() { return "" }
+    ": $clean"
+}
+
+priv fn netlify_refusal(res: ApiResult) -> Fault {
+    let detail = netlify_message(res.data, "message")
+    let status = res.status
+    let reason = match status {
+        401 | 403 => "Netlify did not accept $NETLIFY_TOKEN for this (HTTP $status)$detail",
+        429 => "too many requests or deploys; wait before you try again (HTTP 429)$detail",
+        _ => "HTTP $status$detail",
+    }
+    service_error(.Netlify, reason)
+}
+
+priv fn netlify_request(remote: Providers, token: [u8], verb: Method, path: str, body: [u8], retry: bool) -> ApiResult
+    needs { Desktop, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    header(mut headers, "Authorization: Bearer ", token)?
+    if verb == .Post { json_header(mut headers)? }
+    if verb == .Put { header(mut headers, "Content-Type: ", "application/octet-stream")? }
+    let res = http_request(remote, .Netlify, verb, "/api/v1$path", headers.view_of(), body, retry)?
+    defer wipe_http(move res)
+    let data = std.json.Value.parse_bytes(res.body.expose_bytes()) ?? .Null
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    absorb(mut set, token)
+    ApiResult { status: res.status, data: scrub_data(set, data) }
+}
+
+priv fn netlify_site(mut e: Engine, vault: str, site_id: str) -> NetlifySite
+    needs { Desktop, std.sys.Clock, std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let token = netlify_token(mut e, vault, clock_now())?
+    defer std.crypto.Secret.wipe(move token)
+    let missing = bad_request("Netlify site '$site_id' does not exist, or $NETLIFY_TOKEN of vault '$vault' cannot reach it")
+    let path = "/sites/${path_segment(site_id)?}"
+    let res = netlify_request(e.remote, token.expose_bytes(), .Get, path, "", true)?
+    if res.status == 404 { fail missing }
+    if !success_status(res.status) { fail netlify_refusal(res) }
+    let data = res.data
+    let found = field(data, "id")
+    let account = field(data, "account_id")
+    let name = field(data, "name")
+    if !plain_id(found) || !plain_id(account) || !plain_id(name) {
+        fail service_error(.Netlify, "the answer does not describe a site")
+    }
+    if found != site_id { fail service_error(.Netlify, "the answer is about another site") }
+    let teams = netlify_request(e.remote, token.expose_bytes(), .Get, "/accounts", "", true)?
+    if !success_status(teams.status) { fail netlify_refusal(teams) }
+    let member = false
+    for team in response_items(teams.data) { if field(team, "id") == account { member = true } }
+    if !member { fail missing }
+    let build = data.get("build_settings") ?? .Null
+    let published = data.get("published_deploy") ?? .Null
+    let branch = field(build, "repo_branch")
+    NetlifySite { account, name, url: shown_url(get_text(data, "ssl_url")),
+                  branch: if branch.is_empty() { .None } else { .Some(branch) },
+                  git: !field(build, "repo_url").is_empty(), published: get_text(published, "id"),
+                  locked: flag(published, "locked"), git_only: flag(data, "prevent_non_git_prod_deploys") }
+}
+
+priv fn target_site(mut e: Engine, t: Target) -> NetlifySite
+    needs { Desktop, std.sys.Clock, std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let id = t.site_id ?? ""
+    let site = netlify_site(mut e, t.vault, id)?
+    if site.account != t.account_id || site.name != t.project {
+        fail denied("Netlify site '$id' was renamed or moved to another team since '${t.id}' was adopted; adopt it again")
+    }
+    if site.git_only {
+        fail bad_request("Netlify site '${t.project}' accepts production deploys from Git only. The owner can change that in the project's settings at Netlify")
+    }
+    site
+}
+
+priv fn adopt_netlify(mut e: Engine, vault: str, path: str, create: bool) -> Target
+    needs { Desktop, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if create {
+        fail bad_request("Vaultly does not create Netlify sites. Create it at Netlify, link the project, and adopt it without that option")
+    }
+    let workspace = current_workspace(e)?
+    let .Some(full) = system_path(.Canonical, workspace_join(workspace, path)) else {
+        fail bad_request("cannot open netlify.toml: No such file or directory (os error 2)")
+    }
+    let dir = fs_parent(full) ?? ""
+    if !under_dir(dir, workspace) || (fs_name(full) ?? "") != "netlify.toml" {
+        fail denied("netlify.toml must be inside the current workspace ($workspace)")
+    }
+    let raw = std.sys.Fs.read_text(full) catch { std.Malformed { .. } => fail io_fault(), _ => ?, }
+    let config = site_config(raw, dir, workspace)?
+    only_static(config.project, dir)?
+    let site_id = linked_site(dir)?
+    let pins = package_pins(config.project)?
+    let site = netlify_site(mut e, vault, site_id)?
+    check_site_branch(config, site.branch)?
+    let id = "auto-${site.account}-netlify-${project_slug(site.name)}"
+    let now = clock_now()
+    let t = Target { id, provider: "netlify", vault: vault.clone(), account_id: site.account, project: site.name,
+                     site_id: .Some(site_id), project_dir: config.project, build_command: config.build, output_dir: config.output,
+                     config_path: .Some(full), config_digest: .Some(hex(std.hash.blake3(raw))), pinned_files: pins,
+                     publish_source_maps: .Some(false), created_at: iso(now.time) }
+    register_adopted(mut e, t, false, now)?
+}

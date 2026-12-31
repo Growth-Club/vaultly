@@ -1,0 +1,179 @@
+namespace vaultly
+
+priv const MCP_MINUTES: u64 = 120
+
+priv fn decision_json(d: Decision) -> std.json.Value {
+    let v = jobject([("allowed", jbool(d.allowed)), ("basis", jstr(d.basis)), ("reason", jstr(d.reason)),
+                     ("approvalCanHelp", jbool(d.approvalCanHelp))])
+    if d.expiresAt is .Some(at) { v = changed_field(v, "expiresAt", .Some(jstr(at))) }
+    if d.ownerCommand is .Some(cmd) { v = changed_field(v, "ownerCommand", .Some(jstr(cmd))) }
+    v
+}
+
+priv fn policy_state(p: Policies) -> str {
+    match p.status {
+        "absent" => "absent (built-in default)",
+        "pending" => "sealed, not yet verified",
+        "sealed" => "sealed and verified",
+        "unsealed" => "NOT sealed: it only narrows the default; the owner must run `VAULTLY_HUMAN_MODE=1 vaultly policy seal`",
+        _ => {
+            let why = p.disabled ?? ""
+            "INVALID: $why"
+        },
+    }
+}
+
+priv fn access(d: Decision) -> str {
+    if d.allowed { return "allowed" }
+    if d.approvalCanHelp { "owner_approval" } else { "refused" }
+}
+
+priv fn access_words(value: str) -> str {
+    if value == "owner_approval" { return "needs the owner" }
+    value.clone()
+}
+
+@derive(std.Json)
+priv struct TargetPermissions {
+    target: str
+    deploy: str
+    run: str
+}
+
+@derive(std.Json)
+priv struct VaultPermissions {
+    vault: str
+    allowed: Vec<str> = []
+    ownerCanApprove: Vec<str> = []
+    refused: Vec<str> = []
+    @std.Json(omit_empty)
+    allowedUntil: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    targets: Vec<TargetPermissions> = []
+}
+
+priv fn permissions(e: Engine, vault: str, targets: Vec<Target>, now: Now) -> VaultPermissions {
+    permissions_for(e.policy, e.caller, vault, targets, now)
+}
+
+priv fn permissions_for(policy: Policies, caller: Caller, vault: str, targets: Vec<Target>, now: Now) -> VaultPermissions {
+    let out = VaultPermissions { vault: vault.clone() }
+    for op in operations() {
+        let d = decide(policy, caller, op, vault, .None, now.time)
+        if d.allowed {
+            out.allowed.push(op.clone())
+            if d.expiresAt is .Some(at) {
+                out.allowedUntil = .Some(changed_field(out.allowedUntil ?? .Null, op, .Some(jstr(at))))
+            }
+        } else if d.approvalCanHelp { out.ownerCanApprove.push(op.clone()) }
+        else { out.refused.push(op.clone()) }
+    }
+    for t in targets {
+        if t.vault != vault { continue }
+        let id: Option<str> = .Some(t.id.clone())
+        out.targets.push(TargetPermissions {
+            target: t.id.clone(),
+            deploy: access(decide(policy, caller, "deploy", vault, id, now.time)),
+            run: access(decide(policy, caller, "run", vault, id, now.time))
+        })
+    }
+    out
+}
+
+priv fn permission_text(p: VaultPermissions) -> str {
+    let names = std.text.join(p.allowed, ", ")
+    let text = "  ${p.vault}: $names"
+    if p.allowedUntil is .Some(dates) {
+        for name in keys_of(dates) { text.push(" ($name until ${field(dates, name)})") }
+    }
+    if !p.ownerCanApprove.is_empty() {
+        let ops = std.text.join(p.ownerCanApprove, ", ")
+        text.push("\n    owner can approve single calls: $ops")
+    }
+    for t in p.targets {
+        text.push("\n    target ${t.target}: deploy: ${access_words(t.deploy)}; scripts: ${access_words(t.run)}")
+    }
+    text
+}
+
+priv fn describe_permission(e: Engine, name: str, d: std.json.Value, reason: str, next: str) -> Reply {
+    reply("$name: $reason\n$next", [("identity", jstr(e.caller.agent ?? "")), ("ownerPolicy", jstr(policy_state(e.policy))),
+                                    ("decision", d.clone()), ("nextStep", jstr(next))])
+}
+
+priv fn capability(name: str) -> std.json.Value fails { Fault } {
+    for raw in contract_rows() {
+        let tool = std.json.Value.parse(raw) ?? .Null
+        if field(tool, "tool") == name { return tool }
+    }
+    fail invalid_argument("There is no tool with that name; see tools/list.")
+}
+
+priv fn explain_tool(e: Engine, name: str, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let tool = capability(name)?
+    let op = field(tool, "operation")
+    if op.is_empty() {
+        let reason = "Every agent may call it."
+        return describe_permission(e, name, jobject([("allowed", jbool(true)), ("reason", jstr(reason))]), reason, "Call $name.")
+    }
+    let target = arg_text(args, "targetId")?
+    let vault = if target is .Some(id) { tool_target(e, id, now)?.vault }
+                else if arg_text(args, "vaultName")? is .Some(v) { v }
+                else { fail invalid_argument("Say which vault (vaultName) or target (targetId) the call is about.") }
+    if !canonical_name(vault) { fail invalid_vault(vault) }
+    let d = decide(e.policy, e.caller, op, vault, target, now.time)
+    if (tool.get("alsoNeeds") ?? .Null) is .List { items } {
+        for i in 0..items.len() {
+            if !d.allowed { break }
+            let item = items.get(i)
+            let second = field(item, "operation")
+            let other = decide(e.policy, e.caller, second, vault, target, now.time)
+            if !other.allowed {
+                let what = field(item, "for")
+                d = other
+                d.reason = "Allowed, except $what: ${d.reason}"
+                op = second
+            }
+        }
+    }
+    let ask = "Call approval_request with tool \"$name\" and the arguments you would use; the owner decides."
+    let next = "Call $name."
+    if d.allowed && field(tool, "category") == "outbound_sync" {
+        next = "The exact copy also needs an owner rule. Call $name; if it is refused: $ask"
+    } else if !d.allowed {
+        if flag(tool, "ownerCanApproveOnce") && d.approvalCanHelp {
+            next = ask.clone()
+            if d.ownerCommand is .Some(command) { next.push(" Or the owner can grant it: $command") }
+        } else if d.ownerCommand is .Some(command) { next = "Report this to the owner, who can run: $command" }
+        else { next = "No grant or approval can allow this. Report it to the owner." }
+    }
+    let doc = changed_field(decision_json(d), "operation", .Some(jstr(op)))
+    doc = changed_field(doc, "vault", .Some(jstr(vault)))
+    describe_permission(e, name, doc, d.reason, next)
+}
+
+priv fn policy_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    refresh_policy(mut e, now.time)?
+    if arg_text(args, "tool")? is .Some(name) { return explain_tool(e, name, args, now)? }
+    let identity = e.caller.agent ?? ""
+    let state = policy_state(e.policy)
+    let limit = limits_for(e.policy, e.caller).max_ops
+    let vaults = list_vaults(mut e, now.time, now.tick)?
+    let only = arg_text(args, "vaultName")?
+    let targets = load_targets(e.root)?
+    let report: Vec<VaultPermissions> = []
+    let lines: Vec<str> = []
+    for name in vaults {
+        if only is .Some(vault) { if name != vault { continue } }
+        let p = permissions(e, name, targets, now)
+        lines.push(permission_text(p))
+        report.push(p)
+    }
+    if lines.is_empty() { lines.push("  (no vault you may see)") }
+    let details = std.text.join(lines, "\n")
+    let text = "Your identity: $identity\nOwner policy file: $state\nLimit: $limit calls a minute. Session TTL: $MCP_MINUTES min.\nRaw reads and arbitrary credential-injected commands are disabled for every agent.\n\nAllowed per vault:\n$details\n\nFor one call you may not make, use approval_request, or pass its name here as tool. The owner can grant an operation permanently:\n  VAULTLY_HUMAN_MODE=1 vaultly policy grant $identity --op <operation> --vault <vault>"
+    reply(text, [("identity", jstr(identity)), ("ownerPolicy", jstr(state)), ("limitPerMinute", jnum(limit)),
+                 ("vaults", std.json.Value.parse(std.json.encode(report)) ?? .Null)])
+}

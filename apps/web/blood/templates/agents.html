@@ -1,0 +1,37 @@
+<header class="page-head">{{strip}}
+<div class="frame"><h1>This site is for agents too</h1>
+<p class="intro">Vaultly gives an agent a fixed set of typed MCP tools. Each one is checked against the owner's policy. If you are an agent reading this page, start with <a href="/llms.txt">llms.txt</a> and the <a href="https://github.com/Growth-Club/vaultly/blob/main/AGENTS.md">repository agent contract</a>.</p>
+</div>
+</header>
+<div class="frame page-body"><section aria-labelledby="connect">
+<h2 id="connect">One command, 43 tools</h2>
+<p>Vaultly speaks MCP over stdio: your client starts <code>vaultly mcp</code> itself. Calls run as the agent named in the client's configuration, and no tool changes that name.</p>
+<div class="agent-connect"><div>{{command:claude}}{{command:codex}}{{command:clients}}
+<p><a href="https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/clients.md">VS Code, OpenCode, Zed and more</a></p>
+</div>
+<div class="card"><h3>The rules</h3>
+<ul>
+<li>Never ask for a stored value. No tool returns one.</li>
+<li>Use <code>vault_keys</code> for names and expiry, <code>cf_health</code> to validate credentials.</li>
+<li>Deploy, run, Cloudflare writes and sync need an owner grant. A denial names it, and says when <code>approval_request</code> can help.</li>
+<li>If a call fails with <code>locked</code>, call <code>vault_unlock</code> once. If that fails, or the killswitch is on, stop and tell the owner.</li>
+<li>Report <code>targetId</code>, <code>status</code>, and safe error codes, never raw tokens.</li>
+</ul>
+</div>
+</div>
+</section>
+<section class="page-section" aria-labelledby="surface">
+<h2 id="surface">What an agent can call</h2>
+<p>Listing the names of a Worker's secrets with <code>cf_secrets</code> needs no grant. Setting or deleting one does.</p>{{tools}}
+</section>
+<section class="page-section" aria-labelledby="machine">
+<h2 id="machine">Fetch, don't scrape</h2>
+<p>Pages are static HTML with no client-only content. These files are made for machines:</p>
+<ul class="plain-list">
+<li><a href="/llms.txt">/llms.txt</a>: the digest</li>
+<li><a href="/sitemap.xml">/sitemap.xml</a>: every page</li>
+<li><a href="/robots.txt">/robots.txt</a>: crawling rules</li>
+<li><a href="/.well-known/security.txt">/.well-known/security.txt</a>: disclosure</li>
+</ul>
+</section>
+</div>

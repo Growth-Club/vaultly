@@ -1,0 +1,49 @@
+namespace vaultly
+
+priv fn cli_worker_result(cmd: Cli, req: WorkerSecret, res: ApiResult) -> Output {
+    let script = req.worker
+    let name = req.name ?? ""
+    if req.action == "list" {
+        if !success_status(res.status) { return print_error("Listing secrets failed (HTTP ${res.status}): ${format_doc(res.data, false)}") }
+        let names: Vec<str> = []
+        for row in response_items(res.data.get("result") ?? .Null) {
+            if get_text(row, "name") is .Some(label) { names.push(label) }
+        }
+        let out = ""
+        if !has(cmd, "quiet") { out.push("\n🔑 Secrets in '$script' (${names.len()}):\n\n") }
+        for label in names { out.push("  - $label\n") }
+        if !has(cmd, "quiet") { out.push("\n(names only — values are never returned)\n") }
+        return Output { out }
+    }
+    if !success_status(res.status) {
+        let messages: Vec<str> = []
+        let errors = res.data.get("errors") ?? .Null
+        if errors is .List { .. } {
+            for row in response_items(errors) { if get_text(row, "message") is .Some(message) { messages.push(message) } }
+        } else { messages.push("unknown") }
+        return print_error("Cloudflare error (HTTP ${res.status}): ${std.text.join(messages, ", ")}")
+    }
+    if req.action == "set" { return print_out("✓ Set secret '$name' on '$script'") }
+    print_out("✓ Deleted secret '$name' from '$script'")
+}
+
+priv fn cli_worker(mut e: Engine, cmd: Cli, words: Vec<str>) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let action = if has(cmd, "list") { "list" } else if has(cmd, "set") { "set" } else { "delete" }
+    let name: Option<str> = if action == "list" { .None } else { opt(cmd, action) }
+    let req = WorkerSecret { vault: cf_vault(arg(cmd, "name")), worker: arg(cmd, "script_name"), action: action.clone(), name: name.clone() }
+    let input = if action == "set" { owner_input(mut e, cmd, words, "Secret value for '${name ?? ""}': ")? } else { empty_secret() }
+    defer std.crypto.Secret.wipe(move input)
+    if action == "set" && input.expose_bytes().len == 0 { return print_error("Refusing to set an empty secret value; nothing was sent.") }
+    let result = try {
+        let res = worker_secrets(mut e, req, input.expose_bytes(), clock_now())?
+        cli_worker_result(cmd, req, res)
+    } catch {
+        Fault { message, .. } => print_error("Failed: $message"),
+        std.sys.IoError { .. } => print_error("Failed: ${io_fault().message}"),
+    }
+    if has(cmd, "value") { result.err = "${argv_warning(cmd, "--value")}${result.err}" }
+    result
+}

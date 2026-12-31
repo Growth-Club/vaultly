@@ -1,9 +1,24 @@
-<!-- BEGIN:nextjs-agent-rules -->
+# Vaultly website agent notes
 
-## This is NOT the Next.js you know
+The website is implemented entirely in Blood under `blood/`, with browser
+controls in `controls/` and template/CSS/public assets owned by the Blood
+package. Do not add a second renderer or vendor a reference site.
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` (resolved from this file's directory; in monorepos the `next` package may not be visible from the repo root) before writing any code. Heed deprecation notices.
+- `blood/main.blood` exports HTML, CSS, scripts, sitemap and robots files.
+- `blood/guides.blood` and `blood/content.blood` hold user-facing copy.
+- `blood/export-contract.mjs` is the shared route list and theme contract.
+- `scripts/check-export.mjs` validates the staged export before publication.
+- `scripts/browser/site.mjs` exercises the exported site in Chrome.
 
-This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
+Build with the pinned Blood SDK on PATH:
 
-<!-- END:nextjs-agent-rules -->
+```bash
+bash blood/build.sh
+```
+
+The output is written to `build/blood/site`. The Pages project reads that
+directory, and `apps/web/scripts/check-export.mjs` verifies every public asset,
+route, canonical URL, local link and browser asset before the build succeeds.
+The pages must describe only behaviour the released CLI has; check the
+repository `AGENTS.md` and `apps/cli/docs/` before changing the agent contract
+or security copy.

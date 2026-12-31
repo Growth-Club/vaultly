@@ -1,0 +1,96 @@
+namespace vaultly
+
+// The benchmark runs the production engine against the walkthrough's
+// in-process provider. No simulator options are parsed from CLI or MCP input.
+@derive(Copy, Eq)
+priv enum FixtureBehavior {
+    Success, RefuseToken, RefuseUpload, DropUpload, BuildFailed, Pending, NoStatus,
+    HiddenWorker, RefuseCopy, DropCopy
+}
+
+priv struct FixtureProvider {
+    actor: AgentPolicy
+    behavior: FixtureBehavior = .Success
+    tag: str = ""
+}
+
+priv struct FixtureReply {
+    status: i32 = 200
+    data: str = "{}"
+}
+
+priv fn fixture_count(root: str, label: str) -> u64 needs { std.sys.Fs } {
+    let text = read_text(fs_join(root, "calls-$label"), 20) ?? "0"
+    std.num.parse_u64(text) ?? 0
+}
+
+// Persist only counts. The fixture never records a header, URL or payload.
+priv fn fixture_event(root: str, label: str) needs { std.sys.Fs } fails { Fault } {
+    let count = fixture_count(root, label) + 1
+    publish(fs_join(root, "calls-$label"), "$count", false) catch { _ => fail io_fault() }
+}
+
+priv fn fixture_cf(data: str) -> Option<FixtureReply> {
+    .Some(FixtureReply { data: "{\"success\":true,\"result\":$data,\"errors\":[]}" })
+}
+
+priv fn fixture_route(root: str, f: FixtureProvider, service: Service, verb: Method, path: str, body: [u8])
+    -> Option<FixtureReply> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let route = std.text.split(path, "?")[0].clone()
+    // Reject fixture data in paths or unrelated bodies. Only the intended
+    // outward copy routes may contain the corresponding generated value.
+    if !f.tag.is_empty() {
+        let copy = service == .Vercel || service == .GitLab
+        if path.contains(f.tag) || (!copy && std.bytes.find(body, 0, body.len, f.tag) != body.len) {
+            fixture_event(root, "disclosure")?
+            fail fault("bench", "Unexpected fixture material on a simulated request.")
+        }
+    }
+    let mode = f.behavior
+    if service == .Vercel && verb == .Post && route == "/v10/projects/acme/env" {
+        fixture_event(root, "vercel")?
+        if mode == .RefuseCopy { return .Some(FixtureReply { status: 403 }) }
+        if mode == .DropCopy { fail service_error(service, "no connection") }
+        return .Some(FixtureReply {})
+    }
+    if service == .GitLab && verb == .Put && route.contains("/variables/") { return .Some(FixtureReply {}) }
+    if service == .Neon {
+        if verb == .Get && route.ends_with("/endpoints") {
+            return .Some(FixtureReply { data: "{\"endpoints\":[]}" })
+        }
+        if verb == .Post && route.ends_with("/reset_password") {
+            let mock = hex(std.hash.blake3("temporary-$root-${std.sys.Clock.now()}"))
+            return .Some(FixtureReply { data: "{\"role\":{\"password\":\"$mock\"},\"operations\":[]}" })
+        }
+    }
+    if service != .Cloudflare { fail service_error(service, "unexpected fixture route") }
+    if verb == .Get {
+        if route == "/zones" || route.ends_with("/dns_records") || route.ends_with("/storage/kv/namespaces") {
+            return fixture_cf("[]")
+        }
+        if route.ends_with("/pages/projects") { return fixture_cf("[{\"name\":\"acme-web\"}]") }
+        if route.ends_with("/d1/database") { return fixture_cf("[{\"name\":\"acme-orders\",\"uuid\":\"$DEMO_DATABASE\"}]") }
+        if route.ends_with("/r2/buckets") { return fixture_cf("{\"buckets\":[]}") }
+        if route.ends_with("/workers/scripts/acme-api/versions") { return fixture_cf("{\"items\":[]}") }
+        if route.ends_with("/workers/scripts") && mode == .HiddenWorker { return .Some(FixtureReply { status: 403 }) }
+        if route.ends_with("/pages/projects/acme-web/upload-token") && mode == .RefuseToken {
+            return .Some(FixtureReply { status: 403, data: "{\"success\":false,\"errors\":[]}" })
+        }
+    }
+    if verb == .Put && route.ends_with("/workers/scripts/acme-api/secrets") { return fixture_cf("{}") }
+    let upload = verb == .Post && route.ends_with("/pages/projects/acme-web/deployments")
+    let poll = verb == .Get && route.ends_with("/pages/projects/acme-web/deployments/dep00001")
+    if upload {
+        if mode == .RefuseUpload { return .Some(FixtureReply { status: 403, data: "{\"success\":false}" }) }
+        fixture_event(root, "deploy")?
+        if mode == .DropUpload { fail service_error(service, "lost connection") }
+    }
+    if upload || poll {
+        if poll && mode == .NoStatus { return .Some(FixtureReply { status: 500 }) }
+        if mode == .Pending || mode == .NoStatus || mode == .BuildFailed {
+            let status = if mode == .BuildFailed { "failure" } else { "active" }
+            return fixture_cf("{\"id\":\"dep00001\",\"latest_stage\":{\"name\":\"build\",\"status\":\"$status\"}}")
+        }
+    }
+    .None
+}

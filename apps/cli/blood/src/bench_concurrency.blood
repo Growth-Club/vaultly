@@ -1,0 +1,229 @@
+namespace vaultly
+
+// Match the Rust writers. Take a snapshot of the synthetic store settings,
+// then derive each writer's key without holding a lock over the other seven.
+priv fn bench_config(root: str) -> StoreConfig
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let guard = store_lock(root, false)?
+    defer std.sys.Fs.close_quiet(move guard)
+    load_config(root)?
+}
+
+priv fn bench_worker(root: str, password: [u8], value: [u8], writer: u64) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let e = new_engine(root, Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let cfg = bench_config(root)?
+    let key = config_key(cfg, password) catch { _ => fail wrong_password() }
+    let _ = install_key(mut e.session, move key, password, cfg.autoLockMinutes, false, std.sys.Clock.now())
+    {
+        let guard = store_lock(root, false)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let _ = require_store(mut e)?
+    }
+    let times: Vec<u64> = []
+    for i in 0..25 {
+        let start = std.sys.Clock.now()
+        {
+            start_transaction(mut e)?
+            defer end_transaction(mut e)
+            let store = require_store(mut e)?
+            let at = std.sys.Clock.wall()
+            audit(e, "ADD", "app/W${writer}_$i (value hidden)", at)?
+            let _ = mutate(mut store, session_key(e.session), "app", "W${writer}_$i", value, Mutation {}, at)?
+        }
+        times.push(bench_elapsed(start))
+    }
+    times
+}
+
+priv fn bench_writers(root: str, password: [u8], value: [u8]) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto, std.tasks.Tasks } fails { Fault } {
+    let all = std.tasks.for_n_bounded(8, 8) { writer =>
+        let result: Option<Vec<u64>> = try bench_worker(root, password, value, writer)
+        result
+    }
+    let samples: Vec<u64> = []
+    for list in all {
+        let .Some(times) = list else { fail fault("bench_writer", "A concurrent write failed.") }
+        for n in times { samples.push(n) }
+    }
+    samples
+}
+
+@derive(Copy)
+priv struct ServerSample {
+    answers: u64 = 0
+    memory: f64 = 0.0
+    high: f64 = 0.0
+}
+
+priv fn bench_read_server(path: str, home: str, password: [u8], index: u64) -> ServerSample
+    needs { std.sys.Process, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let c = bench_connect(path, home, ["mcp", "--agent", "reader-$index"], password)?
+    defer bench_abort(move c)
+    let _ = bench_hello(mut c)?
+    let sample = ServerSample {}
+    for _ in 0..5 {
+        if bench_outcome(mut c, "vault_keys", bench_app())? == "ok" { sample.answers += 1 }
+    }
+    sample.memory = bench_memory(c, "VmRSS")
+    sample.high = bench_memory(c, "VmHWM")
+    if bench_close(mut c)? != "0" { fail io_fault() }
+    sample
+}
+
+priv fn bench_readers(mut s: Scenario, path: str, home: str, password: [u8])
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Fault } {
+    let start = std.sys.Clock.now()
+    let all = std.tasks.for_n_bounded(8, 8) { index =>
+        let result: Option<ServerSample> = try bench_read_server(path, home, password, index)
+        result
+    }
+    let elapsed = bench_ms(start)
+    let count: u64 = 0
+    let first = ServerSample {}
+    for i in 0..all.len() {
+        let .Some(sample) = all[i] else { fail fault("bench_reader", "An MCP server failed.") }
+        count += sample.answers
+        if i == 0 { first = sample }
+    }
+    expect(mut s, "Answers from eight MCP servers on one store", "40", "$count")
+    measure(mut s, "Those eight servers, from start to the last answer", elapsed, "ms")
+    measure(mut s, "Memory of one server", first.memory, "MB")
+    measure(mut s, "Its highest use", first.high, "MB")
+}
+
+// Each child is a separate MCP process running only against the synthetic
+// store. Hold its linear handle until abort so no unrelated PID can be killed.
+priv fn bench_ack(mut c: BenchClient, deadline: u64) -> bool
+    needs { std.sys.Clock } fails { Fault, std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut line)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let n = c.child.read_stdout_within(mut line, deadline - now) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false,
+            _ => ?,
+        }
+        if n == 0 || line.len() > 1024 * 1024 { fail fault("bench", "Incomplete write response.") }
+        if line.view_of()[line.len() - 1] == 10 { break }
+    }
+    let answer = json_value(std.text.from_utf8_slice(line.view_of()) ?? "")
+    if number(answer, "id") != .Some(c.id) || bench_result(answer.get("result") ?? .Null) != "ok" {
+        fail fault("bench", "The writer did not acknowledge a write.")
+    }
+    true
+}
+
+priv fn bench_interruptions(mut s: Scenario, path: str, home: str, password: [u8], value: [u8])
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let acknowledged: Vec<str> = []
+    let sent: u64 = 0
+    for round in 0..25 {
+        let c = bench_connect(path, home, ["mcp", "--agent", "writer-$round"], password)?
+        defer bench_abort(move c)
+        let _ = bench_hello(mut c)?
+        if bench_outcome(mut c, "vault_keys", bench_app())? != "ok" { fail io_fault() }
+        let deadline = std.sys.Clock.now() + (15 + 12 * round) * 1000000
+        for i in 0..200 {
+            let name = "R${round}_$i"
+            bench_send(mut c, "tools/call", bench_params("vault_add", bench_add(name, value)))?
+            sent += 1
+            if !bench_ack(mut c, deadline)? { break }
+            acknowledged.push(name)
+        }
+    }
+    let after = new_engine(fs_join(home, "store"), Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move after)
+    start_transaction(mut after)?
+    defer end_transaction(mut after)
+    let now = clock_now()
+    unlock_session(mut after, password, now.time, now.tick)?
+    let kept = read_keys(mut after, "app", .None, true, clock_now())?
+    let missing: u64 = 0
+    for name in acknowledged {
+        if !has_meta(kept, name) { missing += 1 }
+    }
+    expect(mut s, "Acknowledged writes missing after 25 kills", "0", "$missing")
+    let issues = verify_audit(after.root, session_key(after.session))?
+    expect(mut s, "Breaks in the audit chain", "0", "${issues.len()}")
+    let _ = write_credential(mut after, "app", "LAST", value, Mutation {}, clock_now())?
+    bench_ok(mut s, "The store takes a new write", has_meta(read_keys(mut after, "app", .None, true, clock_now())?, "LAST"))
+    measure(mut s, "Writes sent before the kills", sent.to_f64())
+    measure(mut s, "Of these acknowledged", acknowledged.len().to_f64())
+    bench_note(mut s, "This tests process interruption on a single machine and file system. It does not simulate a power failure.")
+}
+
+priv fn bench_parallel(mut s: Scenario, program: Option<str>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, VaultFiles, std.sys.Env, std.os.Libc, Crypto, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-writers")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let home = temp.path()
+    let root = fs_join(home, "store")
+    let password = bench_secret()?
+    defer std.crypto.Secret.wipe(move password)
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    let e = new_engine(root, Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    let start = std.sys.Clock.now()
+    bench_many(mut e, 200, password.expose_bytes(), value.expose_bytes())?
+    measure(mut s, "Creating 200 vaults", bench_ms(start), "ms")
+    let times: Vec<u64> = []
+    for _ in 0..50 {
+        let t = std.sys.Clock.now()
+        {
+            start_transaction(mut e)?
+            defer end_transaction(mut e)
+            let _ = health_report(mut e, .None, clock_now())?
+        }
+        times.push(bench_elapsed(t))
+    }
+    measure(mut s, "Expiry and use of every credential in 200 vaults, median", bench_percentiles(times)[0], "ms")
+    let t = std.sys.Clock.now()
+    {
+        let check = new_engine(root, Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+        defer close_engine(move check)
+        start_transaction(mut check)?
+        defer end_transaction(mut check)
+        let now = clock_now()
+        unlock_session(mut check, password.expose_bytes(), now.time, now.tick)?
+    }
+    measure(mut s, "Unlocking with the password (key derivation)", bench_ms(t), "ms")
+    let writes = bench_percentiles(bench_writers(root, password.expose_bytes(), value.expose_bytes())?)
+    measure(mut s, "Eight writers on one vault: one write, median", writes[0], "ms")
+    measure(mut s, "Eight writers on one vault: one write, 95th percentile", writes[1], "ms")
+    measure(mut s, "Eight writers on one vault: one write, 99th percentile", writes[2], "ms")
+    {
+        start_transaction(mut e)?
+        defer end_transaction(mut e)
+        let keys = read_keys(mut e, "app", .None, true, clock_now())?
+        expect(mut s, "Writes kept of 200 at the same time", "201", "${keys.len()}")
+        let issues = verify_audit(e.root, session_key(e.session))?
+        expect(mut s, "Breaks in the audit chain", "0", "${issues.len()}")
+    }
+    let .Some(path) = program else { bench_note(mut s, BENCH_NO_PROGRAM); return }
+    bench_readers(mut s, path, home, password.expose_bytes())?
+    bench_interruptions(mut s, path, home, password.expose_bytes(), value.expose_bytes())?
+}
+
+priv fn bench_scale(setup: BenchSetup) -> Scenario
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, VaultFiles, std.sys.Env, std.sys.Stdio, std.os.Libc, Crypto, std.tasks.Tasks }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B09", title: "Speed, size and concurrent use",
+        fixture: "Real key derivation (600,000 rounds of PBKDF2). One vault with 10 to 50,000 credentials, 200 vaults, concurrent writers and processes, and a server interrupted while writing."
+    }
+    let data = bench_tables(std.num.parse_u64(bench_first("getconf", ["CLK_TCK"])) ?? 0)
+    for count in [10u64, 100, 1000, 10000, 50000] {
+        let t = std.sys.Clock.now()
+        bench_size(mut s, mut data, setup.vaultly, count)?
+        std.sys.Stdio.eprintln("B09 $count credentials in ${bench_seconds(bench_ms(t) / 1000.0)} s")
+    }
+    s.tables = [data.times, data.cpu, data.sizes]
+    bench_parallel(mut s, setup.vaultly)?
+    s
+}

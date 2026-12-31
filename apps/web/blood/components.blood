@@ -1,0 +1,117 @@
+namespace website
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn escape(value: str) -> str {
+    let s = std.text.replace(value, "&", "&amp;")
+    s = std.text.replace(s, "<", "&lt;")
+    s = std.text.replace(s, ">", "&gt;")
+    s = std.text.replace(s, "\"", "&quot;")
+    std.text.replace(s, "'", "&#x27;")
+}
+
+priv fn command(label: str, code: str) -> str fails { Invalid } {
+    let copy = icon("copy-14")?
+    let html = "<div class=\"command\"><div class=\"command-bar\"><span>${escape(label)}</span>"
+    html.push("<button type=\"button\" aria-live=\"polite\">${copy}Copy</button></div>")
+    html.push("<pre tabindex=\"0\"><code>${escape(code)}</code></pre></div>")
+    html
+}
+
+priv fn command_feedback() -> str fails { Invalid } {
+    let out = "<template id=\"copy-success\">${icon("check-14")?}Copied</template>"
+    out.push("<template id=\"copy-manual\">${icon("copy-14")?}Copy selection manually</template>")
+    out
+}
+
+priv struct ToolGroup {
+    title: str
+    grant: bool
+    tools: Vec<str>
+}
+
+priv fn tools() -> str {
+    let out = r#"<dl class="tool-groups">"#
+    for group in tool_groups() {
+        let state = if group.grant { "off" } else { "on" }
+        let label = if group.grant { "needs your grant" } else { "allowed from the start" }
+        out.push("<div><dt>${escape(group.title)}<span>${permission(state)} $label</span></dt><dd>")
+        for name in group.tools { out.push("<code>${escape(name)}</code>") }
+        out.push("</dd></div>")
+    }
+    out.push("</dl>")
+    out
+}
+
+priv struct Link {
+    title: str
+    href: str
+}
+
+priv fn link(item: Link) -> str {
+    "<a class=\"text-link\" href=\"${escape(item.href)}\">${escape(item.title)}</a>"
+}
+
+// body, result and prerequisites are authored HTML, exactly like the page
+// templates. All command examples, labels, headings and attributes are text.
+priv struct Step {
+    id: str
+    title: str
+    body: str
+    label: str = "Terminal"
+    code: str
+    result: str = ""
+}
+
+priv struct Guide {
+    title: str
+    intro: str
+    prerequisites: str
+    steps: Vec<Step>
+    resources: Vec<Link>
+    other: Link
+}
+
+// A revised step sequence gets a fresh progress record. Retain the v1 key
+// so existing readers keep their progress when switching site versions.
+priv fn guide_key(data: Guide) -> str fails { Invalid } {
+    let ids: Vec<str> = []
+    for step in data.steps { ids.push(step.id.clone()) }
+    let .Some(key) = controls.guide_key(ids) else { fail Invalid {} }
+    key
+}
+
+priv fn guide(data: Guide) -> str fails { Invalid } {
+    let total = data.steps.len()
+    let key = guide_key(data)?
+    let out = "<header class=\"page-head\">${strip()}<div class=\"frame\"><h1>${escape(data.title)}</h1>"
+    out.push("<p class=\"intro\">${escape(data.intro)}</p></div></header>")
+    out.push(r#"<div class="guide-grid frame"><aside><div class="guide-index">"#)
+    out.push("<div class=\"guide-progress\" data-progress-key=\"${escape(key)}\"><p class=\"index-title\">On this page</p><ol>")
+    for item in data.steps {
+        let title = escape(item.title)
+        out.push("<li><input type=\"checkbox\" disabled aria-label=\"Mark $title complete\"><a href=\"#${escape(item.id)}\">$title</a></li>")
+    }
+    // Preserve the original text runs. Merging the label and total changes
+    // glyph positioning in the narrow desktop sidebar.
+    out.push("</ol><div class=\"guide-summary\"><span role=\"status\"><span data-count>0</span> of <!-- -->$total<!-- --> complete</span>")
+    out.push(r#"<button type="button" disabled>Reset</button></div>"#)
+    out.push("<progress aria-label=\"Guide progress\" value=\"0\" max=\"$total\"></progress>")
+    out.push(r#"<p class="guide-storage" data-saved="Saved in this browser." data-temporary="Progress lasts until you leave this page.">Check off steps as you go.</p></div>"#)
+    out.push(link(data.other))
+    out.push(r#"</div></aside><div class="guide-content"><div class="prerequisites"><h2>Before you begin</h2>"#)
+    out.push("<p>${data.prerequisites}</p></div><ol class=\"steps\">")
+    for i in 0..total {
+        let item = data.steps[i]
+        out.push("<li id=\"${escape(item.id)}\"><div class=\"step-heading\"><span aria-hidden=\"true\">${i + 1}</span>")
+        out.push("<h2>${escape(item.title)}</h2></div><p>${item.body}</p>")
+        out.push(command(item.label, item.code)?)
+        if !item.result.is_empty() { out.push("<p class=\"result\">${item.result}</p>") }
+        out.push("</li>")
+    }
+    out.push(r#"</ol><section class="resources"><h2>Further reading</h2><div>"#)
+    for item in data.resources { out.push(link(item)) }
+    out.push("</div></section></div></div>")
+    out
+}

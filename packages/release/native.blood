@@ -1,0 +1,253 @@
+// Build the native adapters' dependencies in a private, target-specific
+// prefix. The archive hashes here and in the SBOM come from native.lock.json.
+// On macOS we use the system libcurl and zlib, including the platform TLS
+// trust store.
+namespace release
+
+priv const LINUX_X64: str = "x86_64-unknown-linux-gnu"
+priv const LINUX_ARM: str = "aarch64-unknown-linux-gnu"
+priv const MAC_X64: str = "x86_64-apple-darwin"
+priv const MAC_ARM: str = "aarch64-apple-darwin"
+
+priv fn targets() -> Vec<str> { [LINUX_X64, LINUX_ARM, MAC_X64, MAC_ARM] }
+priv fn is_mac(target: str) -> bool { target.ends_with("-apple-darwin") }
+
+priv fn check_target(target: str) fails { Refused } {
+    if !targets().contains(target) { fail Refused { reason: "Expected one of ${std.text.join(targets(), ", ")}" } }
+}
+
+priv fn openssl_target(target: str) -> str {
+    match target {
+        "x86_64-unknown-linux-gnu" => "linux-x86_64",
+        "aarch64-unknown-linux-gnu" => "linux-aarch64",
+        "x86_64-apple-darwin" => "darwin64-x86_64-cc",
+        _ => "darwin64-arm64-cc",
+    }
+}
+
+// Deployment versions from the Intel and Apple Silicon v1.3.0 archives.
+priv fn macos_minimum(target: str) -> str { if target == MAC_X64 { "10.12" } else { "11.0" } }
+
+priv struct Source { name: str, version: str, license: str, url: str, sha256: str }
+
+priv fn all_sources(root: str) -> Vec<Source> needs { std.sys.Fs } fails { Refused } {
+    let path = "$root/apps/cli/blood/native.lock.json"
+    let .List { items } = read_json(path)? else { fail Refused { reason: "$path: expected a list" } }
+    let found: Vec<Source> = []
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let source = Source { name: text_at(row, ["name"]), version: text_at(row, ["version"]),
+                              license: text_at(row, ["license"]), url: text_at(row, ["url"]), sha256: text_at(row, ["sha256"]) }
+        if source.name.is_empty() || source.version.is_empty() || !source.url.starts_with("https://") || !is_hex(source.sha256, 64) {
+            fail Refused { reason: "$path: incomplete source record" }
+        }
+        found.push(move source)
+    }
+    found
+}
+
+priv fn sources(root: str, target: str) -> Vec<Source> needs { std.sys.Fs } fails { Refused } {
+    let found: Vec<Source> = []
+    for source in move all_sources(root)? {
+        if is_mac(target) && (source.name == "curl" || source.name == "zlib") { continue }
+        found.push(move source)
+    }
+    found
+}
+
+// The record of what a prefix was built from.
+priv fn source_record(root: str, target: str) -> std.json.Value needs { std.sys.Fs } fails { Refused } {
+    let rows: Vec<std.json.Value> = []
+    for s in sources(root, target)? {
+        rows.push(jobject([("name", jstr(s.name)), ("version", jstr(s.version)), ("license", jstr(s.license)),
+                           ("url", jstr(s.url)), ("sha256", jstr(s.sha256))]))
+    }
+    jobject([("target", jstr(target)), ("sources", jlist(rows))])
+}
+
+// Fetch a pinned file once. A file that is already there has to match too.
+priv fn download(env: Vars, cache: str, name: str, urls: Vec<str>, digest: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let path = std.path.join(cache, name)
+    make_dirs(cache)?
+    if !is_file(path) {
+        let work = scratch(cache, ".download-")?
+        defer discard(work)
+        let part = std.path.join(work, name)
+        let done = for url in urls {
+            if start(env, work, ["curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+                                 "--retry", "3", url.clone(), "-o", part.clone()], .None, false, false, LONGEST)?.ok {
+                break true
+            }
+        } else { false }
+        if !done { fail Refused { reason: "Unable to download $name" } }
+        if sha256(read(part)?) != digest { fail Refused { reason: "Download failed verification for $name" } }
+        rename(part, path)?
+    }
+    if sha256(read(path)?) != digest { fail Refused { reason: "Cached file failed verification for $name" } }
+    path
+}
+
+// Only archives whose pinned hash matched reach tar.
+priv fn unpack(env: Vars, source: Source, cache: str, work: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let archive = download(env, cache, "${source.name}.tar", [source.url.clone()], source.sha256)?
+    let folder = std.path.join(work, source.name)
+    new_dir(folder, 0o755)?
+    run(env, work, ["tar", "--no-same-owner", "-xf", archive, "-C", "$folder"])?
+    let found = names(folder)?
+    if found.len() != 1 || !is_dir(std.path.join(folder, found[0])) {
+        fail Refused { reason: "Expected one directory in the ${source.name} archive" }
+    }
+    std.path.join(folder, found[0])
+}
+
+priv fn cmake_options(name: str, prefix: str, schannel: bool) -> Vec<str> {
+    if name == "zlib" { return ["-DZLIB_BUILD_TESTING=OFF", "-DZLIB_BUILD_SHARED=OFF"] }
+    if name != "curl" { return [] }
+    let options: Vec<str> = ["-DBUILD_CURL_EXE=OFF", "-DBUILD_EXAMPLES=OFF", "-DBUILD_STATIC_LIBS=ON",
+                   "-DBUILD_LIBCURL_DOCS=OFF", "-DBUILD_MISC_DOCS=OFF", "-DCURL_USE_PKGCONFIG=OFF",
+                   "-DCURL_USE_LIBPSL=OFF", "-DCURL_USE_LIBSSH2=OFF", "-DUSE_NGHTTP2=OFF",
+                   "-DCURL_ZLIB=OFF", "-DCURL_ZSTD=OFF", "-DCURL_BROTLI=OFF", "-DUSE_LIBIDN2=OFF"]
+    for protocol in ["DICT", "FILE", "FTP", "GOPHER", "IMAP", "IPFS", "LDAP", "LDAPS", "MQTT", "NETRC", "POP3",
+                     "RTSP", "SMTP", "TELNET", "TFTP", "WEBSOCKETS"] {
+        options.push("-DCURL_DISABLE_$protocol=ON")
+    }
+    let tls: Vec<str> = if schannel { ["-DCURL_USE_OPENSSL=OFF", "-DCURL_USE_SCHANNEL=ON"] } else {
+        ["-DCURL_USE_OPENSSL=ON", "-DOPENSSL_USE_STATIC_LIBS=TRUE", "-DOPENSSL_ROOT_DIR=$prefix",
+         "-DCURL_CA_FALLBACK=ON", "-DCURL_CA_BUNDLE=none", "-DCURL_CA_PATH=none"]
+    }
+    for option in tls { options.push(option.clone()) }
+    options
+}
+
+priv struct Tools {
+    root: str
+    target: str
+    macos: bool
+    arch: str
+    prefix: str
+    sysroot: str
+    jobs: u64
+    cc: str
+    env: Vars
+    cmake: Vec<str>
+    flags: Vec<str>
+}
+
+priv fn processors() -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let text = output(inherited(), "/", ["getconf", "_NPROCESSORS_ONLN"]) ?? "1"
+    std.num.clamp(std.num.parse_u64(text.trim()) ?? 1, 1, 8)
+}
+
+priv fn host() -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    (output(inherited(), "/", ["uname", "-s"])?.trim(), output(inherited(), "/", ["uname", "-m"])?.trim())
+}
+
+// Keep the caller's development headers and static archives out of release
+// objects, including when a separate sysroot is selected.
+priv fn clean_environment(env: Vars) -> Vars {
+    without(env, ["CFLAGS", "CPPFLAGS", "CXXFLAGS", "LDFLAGS", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH",
+                  "PKG_CONFIG_PATH", "SDKROOT"])
+}
+
+priv fn toolset(root: str, target: str, env: Vars, prefix: str, sysroot: str, cc: str, jobs: u64) -> Tools
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    let macos = is_mac(target)
+    let cpu = target.split("-")[0].clone()
+    let compiler = program(env, cc)?
+    let tools = Tools {
+        root: root.clone(), target: target.clone(), macos, arch: if macos && cpu == "aarch64" { "arm64" } else { cpu.clone() },
+        prefix: prefix.clone(), sysroot: sysroot.clone(), jobs, cc: compiler.clone(),
+        env: with(clean_environment(env), [("CC", compiler)]),
+        cmake: ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DBUILD_SHARED_LIBS=OFF",
+                "-DCMAKE_INSTALL_LIBDIR=lib", "-DBUILD_TESTING=OFF", "-DCMAKE_INSTALL_PREFIX=$prefix"],
+        flags: [],
+    }
+    let (system, machine) = host()?
+    if macos {
+        if system != "Darwin" { fail Refused { reason: "Build Apple dependencies on macOS with Xcode Command Line Tools" } }
+        // The upstream LLVM driver need not discover the Xcode SDK on its own.
+        // Resolve it once for Clang, OpenSSL and both CMake builds.
+        let sdk = output(tools.env, "/", ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"])?.trim()
+        if !std.path.is_abs(sdk) || !is_file(resolve("$sdk/usr/include/stdio.h")?) {
+            fail Refused { reason: "The selected Xcode installation has no macOS SDK" }
+        }
+        let minimum = macos_minimum(target)
+        tools.sysroot = sdk.clone()
+        tools.env = with(tools.env, [("SDKROOT", sdk.clone()), ("MACOSX_DEPLOYMENT_TARGET", minimum.clone())])
+        tools.cmake.push("-DCMAKE_OSX_ARCHITECTURES=${tools.arch}")
+        tools.cmake.push("-DCMAKE_OSX_SYSROOT=$sdk")
+        tools.cmake.push("-DCMAKE_OSX_DEPLOYMENT_TARGET=$minimum")
+        tools.flags = ["-arch", tools.arch.clone(), "-mmacosx-version-min=$minimum", "-isysroot", sdk]
+    } else if !sysroot.is_empty() {
+        for option in ["-DCMAKE_SYSTEM_NAME=Linux", "-DCMAKE_SYSTEM_PROCESSOR=$cpu", "-DCMAKE_SYSROOT=$sysroot",
+                       "-DCMAKE_C_COMPILER_TARGET=$target", "-DCMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN=$sysroot/usr",
+                       "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"] {
+            tools.cmake.push(option.clone())
+        }
+        tools.flags = ["--target=$target", "--sysroot=$sysroot", "--gcc-toolchain=$sysroot/usr", "-fuse-ld=lld",
+                       "-Qunused-arguments"]
+        for pair in [("AR", "llvm-ar"), ("RANLIB", "llvm-ranlib"), ("NM", "llvm-nm")] {
+            let (variable, name) = pair
+            let .Some(path) = find_program(tools.env, name) else { fail Refused { reason: "LLVM tools are required for cross builds" } }
+            tools.env = with(tools.env, [(variable.clone(), path.clone())])
+            tools.cmake.push("-DCMAKE_$variable=$path")
+        }
+    } else if system != "Linux" || machine != cpu {
+        fail Refused { reason: "A Linux cross build needs a sysroot" }
+    }
+    tools
+}
+
+// OpenSSL records the compiler invocation, module directories and build date
+// in libcrypto. Keep temporary paths out of those strings.
+priv fn build_openssl(tools: Tools, src: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let above = std.path.parent(src) ?? "/"
+    let flags: Vec<str> = ["-O2", "-fPIC"]
+    for flag in tools.flags { flags.push(flag.clone()) }
+    if !tools.sysroot.is_empty() {
+        link(tools.sysroot, "$above/sysroot")?
+        for i in 0..flags.len() { flags[i] = flags[i].replace(tools.sysroot, "../sysroot") }
+    }
+    let version = try { std.sys.Fs.stat("$src/VERSION.dat")? } catch { e => fail broken("$src/VERSION.dat", e) }
+    let env = with(tools.env, [
+        ("CC", std.path.file_name(tools.cc) ?? "clang"),
+        ("PATH", "${std.path.parent(tools.cc) ?? "/"}:${value_of(tools.env, "PATH")}"),
+        ("SOURCE_DATE_EPOCH", "${version.modified.ns / 1_000_000_000}"),
+    ])
+    run(with(env, [("CFLAGS", std.text.join(flags, " "))]), src,
+        ["perl", "Configure", openssl_target(tools.target), "no-shared", "no-module", "no-tests", "no-apps", "no-docs",
+         "no-autoload-config", "threads", "--prefix=/usr", "--libdir=lib", "--openssldir=/etc/ssl"])?
+    run(env, src, ["make", "-j${tools.jobs}", "build_libs"])?
+    run(env, src, ["make", "DESTDIR=$above/staged", "install_dev"])?
+    run(env, src, ["cp", "-a", "$above/staged/usr/.", "${tools.prefix}"])?
+}
+
+priv fn build_cmake(tools: Tools, src: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let build = "${std.path.parent(src) ?? "/"}/build"
+    let argv: Vec<str> = ["cmake", "-S", "$src", "-B", "$build"]
+    for option in tools.cmake { argv.push(option.clone()) }
+    for option in cmake_options(name, tools.prefix, false) { argv.push(option.clone()) }
+    run(tools.env, src, argv)?
+    run(tools.env, src, ["cmake", "--build", "$build", "-j", "${tools.jobs}"])?
+    run(tools.env, src, ["cmake", "--install", build])?
+}
+
+priv fn license_file(name: str) -> str {
+    match name { "openssl" => "LICENSE.txt", "libyaml" => "License", "curl" => "COPYING", _ => "LICENSE" }
+}
+
+priv fn build_native(tools: Tools, cache: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    new_dir(tools.prefix, 0o755)?
+    make_dirs("${tools.prefix}/licenses")?
+    let work = scratch(std.path.parent(tools.prefix) ?? "/", ".native-")?
+    defer discard(work)
+    for item in sources(tools.root, tools.target)? {
+        let src = unpack(tools.env, item, cache, work)?
+        say("Building ${item.name} ${item.version} for ${tools.target}")?
+        if item.name == "openssl" { build_openssl(tools, src)? } else { build_cmake(tools, src, item.name)? }
+        copy("$src/${license_file(item.name)}", "${tools.prefix}/licenses/${item.name}.txt")?
+    }
+    write("${tools.prefix}/sources.json", document(source_record(tools.root, tools.target)?, true)?)?
+}

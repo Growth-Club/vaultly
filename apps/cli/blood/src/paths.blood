@@ -1,0 +1,85 @@
+namespace vaultly
+
+priv struct Fault {
+    code: str
+    message: str
+}
+
+priv fn fault(code: str, message: str) -> Fault {
+    Fault { code: code.clone(), message: message.clone() }
+}
+
+priv fn bad_request(message: str) -> Fault {
+    fault("invalid_request", "Invalid request: $message")
+}
+
+priv fn denied(reason: str) -> Fault {
+    fault("policy_denied", "Policy denied: $reason")
+}
+
+priv fn integrity(message: str) -> Fault {
+    fault("integrity_violation", "Vault integrity check failed: $message. The owner can inspect with `vaultly integrity` and, if the files are trusted, accept them with `VAULTLY_HUMAN_MODE=1 vaultly integrity --accept`.")
+}
+
+priv fn safe_name(display: str) -> str fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    for c in display.chars() {
+        if c < 32 || (c >= 127 && c <= 159) {
+            fail fault("invalid_vault_name", "Vault names cannot contain control characters.")
+        }
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' {
+            out.push_byte(c.to_u8())
+        } else { out.push_byte('-') }
+    }
+    let safe = out.to_str() ?? ""
+    if safe.is_empty() || safe == "-" {
+        fail fault("invalid_vault_name", "Vault name '$display' is invalid. Use letters, numbers, hyphens, and underscores.")
+    }
+    safe
+}
+
+priv fn key_name_ok(name: str) -> bool {
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn checked_value(value: [u8]) fails { Fault } {
+    if value.len > MAX_VALUE_BYTES {
+        fail fault("value_too_large", "Secret value is too large (${value.len} bytes). Maximum is $MAX_VALUE_BYTES bytes.")
+    }
+}
+
+priv fn store_root() -> str needs { std.sys.Env } fails { Fault } {
+    let custom = std.sys.Env.var_strict("VAULTLY_DIR") catch {
+        std.Malformed { .. } => fail fault("invalid_store_dir", "Invalid VAULTLY_DIR: the value is not valid UTF-8"),
+    }
+    if custom is .Some(dir) {
+        if dir.is_empty() {
+            fail fault("invalid_store_dir", "Invalid VAULTLY_DIR: the value is empty; unset it or give an absolute path")
+        }
+        if !fs_absolute(dir) {
+            fail fault("invalid_store_dir", "Invalid VAULTLY_DIR: '$dir' is not an absolute path")
+        }
+        return dir
+    }
+    fs_join(std.sys.home_dir() ?? ".", ".vaultly")
+}
+
+priv fn kind_dir(root: str, kind: Kind) -> str {
+    match kind {
+        .Vault => fs_join(root, "vaults"),
+        .History => fs_join(root, "history"),
+        .Trash => fs_join(root, "trash"),
+    }
+}
+
+priv fn kind_path(root: str, kind: Kind, name: str) -> str fails { Fault } {
+    let safe = safe_name(name)?
+    fs_join(kind_dir(root, kind), "$safe.vault")
+}
+
+priv fn record_name(kind: Kind, name: str) -> str {
+    "${kind_name(kind)}/$name"
+}

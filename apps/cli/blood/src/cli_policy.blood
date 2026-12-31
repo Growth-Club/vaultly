@@ -1,0 +1,166 @@
+namespace vaultly
+
+priv fn configured_identities(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = read_text(fs_join(root, "agent-identities.json")) catch { std.sys.IoError { .. } => return [] }
+    let rows = std.json.decode<Vec<str>>(raw) ?? []
+    let names: Vec<str> = []
+    for name in rows { if valid_identity(name) { names.push(name.clone()) } }
+    names
+}
+
+priv fn identity_source(names: Vec<str>, agent: str) -> str {
+    match agent {
+        "cli-agent" => "CLI in agent mode",
+        "mcp-agent" => "MCP server (default identity)",
+        "*" => "every agent without its own entry",
+        _ => if has_name(names, agent) { "MCP server started with --agent" } else { "not used by any configured client" },
+    }
+}
+
+priv fn describe_policy(a: AgentPolicy, at: std.time.Timestamp) -> str {
+    let names = if a.vaults.all { "all vaults" } else if a.vaults.list.is_empty() { "no vaults" } else { std.text.join(a.vaults.list, ", ") }
+    let text = ""
+    if a.blocked { text.push("    BLOCKED: every operation is refused\n") }
+    text.push("    $names: ${describe_allowed(a.ops)}\n")
+    for row in a.by_vault { text.push("    ${row.name} (this vault only): +${describe_allowed(row.ops)}\n") }
+    for g in a.grants {
+        let which = if g.targets.is_empty() { "every target" } else { "only ${std.text.join(g.targets, ", ")}" }
+        if g.expires_at is .Some(until) { which.push(if active(g, at) { ", until $until" } else { ", EXPIRED $until" }) }
+        text.push("    ${g.vault} ($which): +${g.operation}\n")
+    }
+    for row in a.denied_ops {
+        let name = if row.name == "*" { "every vault" } else { row.name }
+        text.push("    $name: DENIED ${describe_allowed(row.ops)}\n")
+    }
+    for pair in a.vault_roles {
+        let (vault, role) = pair
+        if assigned(a.roles, role) is .Some(ops) {
+            text.push("    $vault: narrowed by role '$role' to ${describe_allowed(ops)}\n")
+        }
+    }
+    for rule in a.rules {
+        text.push("    sync ${rule.vault}/${rule.key} -> ${rule.destination} as ${rule.name ?? rule.key}")
+        if rule.environment is .Some(env) { text.push(" (env $env)") }
+        if rule.team is .Some(team) { text.push(" (team $team)") }
+        text.push("\n")
+    }
+    if a.forbid_global { text.push("    Cloudflare global API key: forbidden (scoped API token required)\n") }
+    text
+}
+
+priv fn unknown_identity(name: str) -> str {
+    "'$name' is not an identity Vaultly assigns or one configured with `vaultly mcp install --agent $name`, so this entry applies to no caller unless an MCP server runs with `vaultly mcp --agent $name`. MCP tools run as 'mcp-agent' by default, the agent-mode CLI as 'cli-agent', and '*' is the default for both."
+}
+
+priv fn owner_policy_warning(p: Policies) -> Option<str> {
+    if p.status == "unsealed" {
+        return .Some("agent-policy.json is not sealed, so it can only narrow the built-in default agent policy (its grants are ignored). The owner must run: VAULTLY_HUMAN_MODE=1 vaultly policy seal")
+    }
+    p.disabled.clone()
+}
+
+priv fn cli_policy_list(e: Engine, cmd: Cli, now: Now) -> Output needs { std.sys.Fs } {
+    let rows: Vec<AgentPolicy> = []
+    if e.caller.agent is .Some(agent) { rows.push(effective(e.policy, agent)) }
+    else {
+        rows = e.policy.entries.clone()
+        if policy_index(rows, "*").is_none() { rows.push(e.policy.base.clone()) }
+        rows.sort_by { a, b => a.name.cmp(b.name) }
+        for layer in e.policy.layers {
+            if layer.kind != .Unsigned { continue }
+            for entry in layer.entries {
+                if policy_index(rows, entry.name).is_none() { rows.push(entry.clone()) }
+            }
+        }
+    }
+    if has(cmd, "json") {
+        let views: Vec<std.json.Value> = []
+        for row in rows { views.push(policy_json(row)) }
+        return print_doc(json_value(std.json.encode(views)))
+    }
+    let clients = configured_identities(e.root)
+    let c = cmd.color
+    let out = "${bold("\nAgent policy\n", c)}\n"
+    for a in rows {
+        out.push("  ${a.name}\n${describe_policy(a, now.time)}")
+        let note = match a.name {
+            "*" => dim("(default for agents without their own entry)", c),
+            "mcp-agent" => dim("(identity of every MCP tool call)", c),
+            "cli-agent" => dim("(identity of every agent-mode CLI call)", c),
+            _ => if has_name(clients, a.name) { dim("(MCP identity configured with `vaultly mcp --agent ${a.name}`)", c) }
+                 else { yellow(unknown_identity(a.name), c) },
+        }
+        out.push("    $note\n")
+    }
+    for warning in e.policy.warnings { out.push("${yellow("⚠", c)} $warning\n") }
+    out.push("\n")
+    if e.caller.agent.is_some() { out.push("${dim("Your identity: cli-agent", c)}\n") }
+    let status = match e.policy.status {
+        "absent" => "absent (built-in default applies)",
+        "pending" => "sealed (seal verified when the vault is unlocked)",
+        "sealed" => "sealed and verified",
+        "unsealed" => "NOT sealed: it can only narrow the default; run `VAULTLY_HUMAN_MODE=1 vaultly policy seal`",
+        _ => "INVALID: ${e.policy.disabled ?? ""}",
+    }
+    let file = fs_join(e.root, "agent-policy.json")
+    out.push("${dim("Grant file: $file ($status)", c)}\n")
+    Output { out }
+}
+
+priv fn subject_operations(subject: str) -> Vec<str> fails { Fault } {
+    let ops = operations()
+    if has_name(ops, subject.trim()) { return [subject.trim().clone()] }
+    let tool = capability(subject) catch {
+        Fault { .. } => fail usage_error("'$subject' is neither an operation (${std.text.join(ops, ", ")}) nor an MCP tool"),
+    }
+    let result: Vec<str> = []
+    if get_text(tool, "operation") is .Some(name) { result.push(name) }
+    for item in response_items(tool.get("alsoNeeds") ?? .Null) {
+        let name = field(item, "operation")
+        if !name.is_empty() && !has_name(result, name) { result.push(name) }
+    }
+    result
+}
+
+priv fn report_name(caller: Caller, value: Option<str>, verb: str) -> str fails { Fault } {
+    if caller.agent is .Some(me) {
+        if value is .Some(name) { if name != me { fail usage_error("in agent mode you can $verb yourself ($me)") } }
+        return me.clone()
+    }
+    value.clone() ?? MCP_AGENT
+}
+
+priv fn cli_policy_explain(e: Engine, cmd: Cli, now: Now) -> Output
+    needs { std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let subject = arg(cmd, "subject")
+    let ops = subject_operations(subject)?
+    let name = report_name(e.caller, opt(cmd, "agent"), "ask only about")?
+    let caller = Caller { agent: .Some(name.clone()) }
+    let target = opt(cmd, "target")
+    let vault = if opt(cmd, "vault") is .Some(v) { v }
+                else if target is .Some(id) { deployment_target(e, id, now)?.vault }
+                else { fail usage_error("say which vault (--vault) or target (--target) it is about") }
+    let policy = e.policy.clone()
+    refresh_pauses(mut policy, e.root, caller, now.time)
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    if ops.is_empty() { out.push("${green("✓", cmd.color)} Every agent may call $subject.\n") }
+    for op in ops {
+        if !canonical_name(vault) { fail invalid_vault(vault) }
+        let d = decide(policy, caller, op, vault, target, now.time)
+        rows.push(changed_field(decision_json(d), "operation", .Some(jstr(op))))
+        let mark = if d.allowed { green("✓ allowed", cmd.color) } else { red("✗ denied", cmd.color) }
+        out.push("$mark  ${bold(op, cmd.color)}  ${d.reason}\n")
+        if d.allowed {
+            if d.expiresAt is .Some(at) { out.push("  Until $at\n") }
+            continue
+        }
+        if d.approvalCanHelp { out.push("  For one time: the agent files a request, you approve it (vaultly approvals)\n") }
+        if d.ownerCommand is .Some(command) { out.push("  For good: $command\n") }
+    }
+    if has(cmd, "json") {
+        return print_doc(jobject([("agent", jstr(name)), ("vault", jstr(vault)), ("target", json_value(std.json.encode(target))),
+                                  ("decisions", json_value(std.json.encode(rows)))]))
+    }
+    Output { out }
+}

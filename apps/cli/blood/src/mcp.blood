@@ -1,0 +1,112 @@
+namespace vaultly
+
+// This endpoint can only see an immutable metadata snapshot. The demo's
+// temporary encryption key is already wiped before the first request.
+priv fn offered(name: str) -> bool {
+    name == "vault_list" || name == "vault_meta" || name == "vault_keys" || name == "vault_history"
+}
+
+priv fn tools_result() -> str fails { Invalid, std.json.Bad } {
+    let rows: Vec<str> = []
+    for raw in definition_rows() {
+        if offered(field(std.json.Value.parse(raw)?, "name")) { rows.push(raw.clone()) }
+    }
+    let joined = std.text.join(rows, ",")
+    let list = "[$joined]"
+    let hash = parse_list(list)?.fingerprint
+    "{\"tools\":$list,\"_meta\":{\"dev.usevaultly/toolsFingerprint\":\"$hash\"}}"
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    let text = std.json.encode(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":$text}}"
+}
+
+priv fn rpc_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn tool_reply(id: str, data: str) -> str {
+    let text = std.json.encode(data)
+    rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$data,\"isError\":false}")
+}
+
+priv fn call_tool(id: str, params: std.json.Value, data: DemoData) -> str {
+    let name = field(params, "name")
+    if !offered(name) { return rpc_error(id, -32602, "Unknown tool") }
+    let args = params.get("arguments") ?? std.json.object().finish()
+    let invalid = rpc_error(id, -32602, "Invalid arguments")
+    let .Object { keys, .. } = args else { return invalid }
+    if name == "vault_list" {
+        if keys.len() != 0 { return invalid }
+        return tool_reply(id, r#"{"vaults":["acme"]}"#)
+    }
+    if field(args, "vaultName") != "acme" { return invalid }
+    if name == "vault_history" {
+        if keys.len() != 2 || field(args, "key") != "DEMO_KEY" { return invalid }
+        let created = std.json.encode(data.created)
+        let updated = std.json.encode(data.updated)
+        return tool_reply(id, "{\"vault\":\"acme\",\"key\":\"DEMO_KEY\",\"versions\":[{\"version\":0,\"createdAt\":$created,\"updatedAt\":$updated,\"expired\":false}]}")
+    }
+    if keys.len() != 1 { return invalid }
+    if name == "vault_keys" {
+        let rows = std.json.encode(data.keys)
+        return tool_reply(id, "{\"vault\":\"acme\",\"keys\":$rows}")
+    }
+    let size = data.size
+    tool_reply(id, "{\"vault\":\"acme\",\"keys\":[\"DEMO_KEY\"],\"sizeBytes\":$size,\"exists\":true}")
+}
+
+priv fn respond(line: [u8], data: DemoData, tools: str) -> str {
+    if !wire.valid_unicode(line) { return rpc_error("null", -32700, "Parse error") }
+    let request: Option<std.json.Value> = try std.json.Value.parse_bytes(line)
+    let .Some(obj) = request else { return rpc_error("null", -32700, "Parse error") }
+    let method = field(obj, "method")
+    if field(obj, "jsonrpc") != "2.0" || method.is_empty() {
+        return rpc_error("null", -32600, "Invalid Request")
+    }
+    let .Some(token) = obj.get_view("id") else { return "" }
+    if token.as_str_view().is_none() && token.as_i64().is_none() && token.as_u64().is_none() {
+        return rpc_error("null", -32600, "Invalid id")
+    }
+    let id = token.encode()
+    let params = obj.get("params") ?? std.json.object().finish()
+    if !params.is_object() && !params.is_null() { return rpc_error(id, -32602, "Invalid params") }
+    match method {
+        "ping" => rpc_result(id, "{}"),
+        "initialize" => {
+            let requested = field(params, "protocolVersion")
+            let version = if requested == "2025-06-18" || requested == "2024-11-05" { requested } else { "2025-11-25" }
+            rpc_result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"vaultly-blood-demo\",\"version\":\"$VERSION\"},\"instructions\":\"Read-only synthetic data. No connection to a local vault.\"}")
+        },
+        "tools/list" => rpc_result(id, tools),
+        "tools/call" => call_tool(id, params, data),
+        _ => rpc_error(id, -32601, "Method not found"),
+    }
+}
+
+priv fn serve(data: DemoData) needs { std.sys.Stdio }
+    fails { Invalid, std.json.Bad, std.sys.IoError } {
+    let tools = tools_result()?
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let too_large = false
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        for i in 0..(if n == 0 { 1 } else { n }) {
+            let c: u8 = if n == 0 { '\n' } else { chunk.view_of()[i] }
+            if c == '\n' {
+                if line.len() > 0 {
+                    let reply = if too_large { rpc_error("null", -32600, "Message too large") }
+                                else { respond(line, data, tools) }
+                    if !reply.is_empty() { std.sys.Stdio.write_out("$reply\n")? }
+                }
+                line.clear()
+                too_large = false
+            } else if line.len() == 16777216 { too_large = true }
+            else { line.push_byte(c) }
+        }
+        if n == 0 { break }
+    }
+}

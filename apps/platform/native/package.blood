@@ -1,0 +1,9 @@
+Package {
+    name: "native"
+    entry: "native.main"
+    deps: [
+        Dep { name: "platform", caps: [] }
+        Dep { name: "wire", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

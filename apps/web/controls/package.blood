@@ -1,0 +1,9 @@
+Package {
+    name: "controls"
+    caps: []
+    ffi: Ffi { symbols: [
+        "theme", "theme_key", "theme_value", "start", "select_example", "play_pause", "motion", "tick", "playing",
+        "example", "revealed", "permission", "finished", "delay",
+        "toggle", "checked", "count", "guide_load", "guide_save", "write_result", "can_refresh"
+    ] }
+}

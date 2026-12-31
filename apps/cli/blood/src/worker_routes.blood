@@ -1,0 +1,168 @@
+namespace vaultly
+
+priv struct DeclaredRoute {
+    pattern: str
+    custom: bool = false
+    zone: Option<str> = .None
+    zone_name: Option<str> = .None
+}
+
+priv struct WorkerCheck {
+    mismatches: Vec<str> = []
+    unverified: Vec<str> = []
+}
+
+priv fn route_host(pattern: str) -> str {
+    let name = pattern.clone()
+    if (try std.text.split_once(pattern, "://")) is .Ok(pair) { name = pair.after.clone() }
+    if (try std.text.split_once(name, "/")) is .Ok(pair) { return pair.before.clone() }
+    name
+}
+
+priv fn declared_routes(config: std.json.Value) -> Vec<DeclaredRoute> {
+    let values: Vec<std.json.Value> = [config.get("route") ?? .Null]
+    for route in response_items(config.get("routes") ?? .Null) { values.push(route.clone()) }
+    let routes: Vec<DeclaredRoute> = []
+    for item in values {
+        if item.as_str() is .Some(text) { routes.push(DeclaredRoute { pattern: text }); continue }
+        if get_text(item, "pattern") is .Some(pattern) {
+            routes.push(DeclaredRoute { pattern, custom: flag(item, "custom_domain"),
+                                        zone: get_text(item, "zone_id"), zone_name: get_text(item, "zone_name") })
+        }
+    }
+    routes
+}
+
+priv fn observe_list(mut e: Engine, op: Operation, t: Target, path: str) -> Option<Vec<std.json.Value>>
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    authorize_step(e, op, "cf_api", t.vault, clock_now()) catch { Fault { .. } | std.sys.IoError { .. } => return .None }
+    let r = cf_read(mut e, t.vault, path) catch { Fault { .. } | std.sys.IoError { .. } => return .None }
+    if !success_status(r.status) { return .None }
+    let result = r.data.get("result") ?? .Null
+    if result is .List { .. } { return .Some(response_items(result)) }
+    .None
+}
+
+priv fn route_zones(route: DeclaredRoute) -> Vec<str> {
+    if route.zone_name is .Some(name) { return [name.clone()] }
+    let host = route_host(route.pattern)
+    while host.starts_with("*.") { host = host[2..].clone() }
+    while host.starts_with("*") { host = host[1..].clone() }
+    let labels: Vec<str> = []
+    for part in std.text.split(host, ".") { if !part.is_empty() { labels.push(part.clone()) } }
+    let zones: Vec<str> = []
+    for i in 0..labels.len() {
+        if i + 1 >= labels.len() { break }
+        let words: Vec<str> = []
+        for j in i..labels.len() { words.push(labels[j].clone()) }
+        zones.push(std.text.join(words, "."))
+    }
+    zones
+}
+
+priv fn route_zone(mut e: Engine, op: Operation, t: Target, route: DeclaredRoute) -> Option<str>
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    if route.zone.is_some() { return route.zone.clone() }
+    for name in route_zones(route) {
+        let .Some(zones) = observe_list(mut e, op, t, "/zones?name=${url_encode(name)}") else { return .None }
+        for zone in zones { if get_text(zone, "name") == .Some(name.clone()) { return get_text(zone, "id") } }
+    }
+    .None
+}
+
+priv fn compare_script(project: str, scripts: Option<Vec<std.json.Value>>, started: Now, mut check: WorkerCheck) {
+    let .Some(list) = scripts else {
+        check.unverified.push("the account's Worker list could not be read")
+        return
+    }
+    for item in list {
+        if field(item, "id") != project { continue }
+        let text = field(item, "modified_on")
+        let .Some(at) = parse_instant(text) else {
+            check.unverified.push("Worker '$project' has no readable modification time")
+            return
+        }
+        let earliest = instant(started.time)
+        earliest.seconds -= 300
+        if before(at, earliest) {
+            let stamp = text.replace("Z", "+00:00")
+            check.mismatches.push("Worker '$project' was not updated by this deploy (last modified $stamp)")
+        }
+        return
+    }
+    check.mismatches.push("Worker '$project' does not exist in the target account after the deploy")
+}
+
+priv fn compare_domain(project: str, host: str, live: Option<Vec<std.json.Value>>, mut check: WorkerCheck) {
+    let .Some(items) = live else {
+        check.unverified.push("custom domain '$host' could not be checked")
+        return
+    }
+    for domain in items {
+        let .Some(service) = get_text(domain, "service") else { continue }
+        let .Some(name) = get_text(domain, "hostname") else { continue }
+        if std.text.ascii_lower_str(name) != std.text.ascii_lower_str(host) { continue }
+        if service != project {
+            check.mismatches.push("custom domain '$host' is attached to Worker '$service', not '$project'")
+        }
+        return
+    }
+    check.mismatches.push("custom domain '$host' is not attached to Worker '$project'")
+}
+
+priv fn compare_route(project: str, pattern: str, live: Option<Vec<std.json.Value>>, mut check: WorkerCheck) {
+    let .Some(items) = live else { check.unverified.push("route '$pattern' could not be checked"); return }
+    for item in items {
+        if get_text(item, "pattern") != .Some(pattern.clone()) { continue }
+        let script = get_text(item, "script") ?? "(none)"
+        if script != project { check.mismatches.push("route '$pattern' runs Worker '$script', not '$project'") }
+        return
+    }
+    check.mismatches.push("route '$pattern' is not attached to Worker '$project'")
+}
+
+priv fn compare_worker(mut e: Engine, op: Operation, t: Target, config: std.json.Value, routes: Vec<DeclaredRoute>,
+                       started: Now) -> WorkerCheck needs { VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    let check = WorkerCheck {}
+    let project = t.project
+    if get_text(config, "name") is .Some(name) {
+        if name != project { check.mismatches.push("the pinned config names Worker '$name', not the adopted '$project'") }
+    } else { check.mismatches.push("the pinned config declares no Worker name") }
+    let base = "/accounts/${url_encode(t.account_id)}/workers"
+    let scripts = observe_list(mut e, op, t, "$base/scripts")
+    compare_script(project, scripts, started, mut check)
+    let domains: Option<Vec<std.json.Value>> = .None
+    for route in routes {
+        if route.custom {
+            domains = observe_list(mut e, op, t, "$base/domains?service=${url_encode(project)}")
+            break
+        }
+    }
+    let cache = std.Map.new<str, Option<Vec<std.json.Value>>>()
+    for route in routes {
+        if route.custom { compare_domain(project, route_host(route.pattern), domains, mut check); continue }
+        let zone = route_zone(mut e, op, t, route)
+        let live: Option<Vec<std.json.Value>> = .None
+        if zone is .Some(id) {
+            if !cache.contains(id) {
+                let items = observe_list(mut e, op, t, "/zones/${url_encode(id)}/workers/routes")
+                cache.insert(id.clone(), items)
+            }
+            live = cache.get(id) ?? .None
+        }
+        compare_route(project, route.pattern, live, mut check)
+    }
+    check
+}
+
+test "Worker route comparisons distinguish absent, mismatched and unreadable bindings" {
+    let route = DeclaredRoute { pattern: "https://*.api.site.test/v1/*" }
+    assert route_zones(route) == ["api.site.test", "site.test"]
+    let check = WorkerCheck {}
+    compare_domain("app", "site.test", .Some([jobject([("hostname", jstr("SITE.TEST")), ("service", jstr("app"))])]), mut check)
+    assert check.mismatches.is_empty()
+    compare_route("app", route.pattern, .None, mut check)
+    compare_route("app", route.pattern, .Some([]), mut check)
+    compare_route("app", route.pattern, .Some([jobject([("pattern", jstr(route.pattern))])]), mut check)
+    assert check.unverified.len() == 1 && check.mismatches.len() == 2
+}

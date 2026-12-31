@@ -1,264 +1,125 @@
 # Contributing to Vaultly
 
-Thanks for helping out. This guide covers the developer workflow for the Rust
-workspace: building, testing, linting, code style, and what a PR should look
-like.
-
-Found a vulnerability? Do not open a public issue; follow
-[SECURITY.md](../../SECURITY.md) to report it privately.
-
----
+Start with the [agent contract](../../AGENTS.md). Use temporary directories,
+synthetic credentials and simulated providers for development. Report
+security issues privately as described in [SECURITY.md](../../SECURITY.md).
 
 ## Repository layout
 
-This app lives in the `vaultly` monorepo under `apps/cli/`. Paths below are
-relative to that directory.
-
-```
-apps/cli/
-├── rust/
-│   ├── Cargo.toml              # workspace: version, shared deps, release profile
-│   └── crates/
-│       ├── vaultly-core/       # storage, crypto, policy, scrubber, providers
-│       ├── vaultly/            # CLI + unix-only interactive terminal (TUI)
-│       ├── vaultly-mcp/        # MCP server over stdio
-│       └── vaultly-bench/      # ten scenarios with made-up data; never released
-├── docs/                       # user-facing reference docs & examples
-├── scripts/                    # release packaging, installer, isolation check
-├── ARCHITECTURE.md             # module map and design notes
-├── CHANGELOG.md                # release notes; add entries under [Unreleased]
-└── PLAN.md, NEXT-PLAN.md       # archived, completed plans (history only)
-apps/web/                       # the website (Next.js)
-apps/platform/, packages/db/    # the optional team service and its schema
-```
-
-Open work is tracked in GitHub issues, not in the plan files.
-
-The repository-level [AGENTS.md](../../AGENTS.md) carries the agent contract.
-
-Version number lives in `rust/Cargo.toml` under `[workspace.package].version` and
-is shared by all crates via `version.workspace = true`.
-
----
+| Component | Code |
+|---|---|
+| CLI, core, MCP server, terminal and offline benchmarks | [blood](blood), [architecture](ARCHITECTURE.md) |
+| Phone approval interface | [phone](phone) |
+| Website and interactive controls | [apps/web](../web/README.md) |
+| Native Platform, Worker and Cloudflare adapter | [apps/platform](../platform/README.md) |
+| D1 registry and migrations | [packages/db](../../packages/db/README.md) |
+| Shared JSON and WebAssembly host code | [wire](../../packages/wire), [wasm](../../packages/wasm) |
+| Reproducible builds and parity checks | [scripts/blood](../../scripts/blood), [release tools](blood/release) |
 
 ## Prerequisites
 
-- Rust toolchain: stable, **MSRV 1.89** (the locked Linux dependencies need
-  it). Every crate inherits the workspace `rust-version`, so an older
-  toolchain fails with a clear "requires rustc 1.89" error. The workspace
-  targets `edition = "2021"`. Use `cargo +stable` so a pinned older default
-  toolchain does not get in the way, and leave your global default unchanged:
-
-  ```bash
-  rustup toolchain install stable
-  ```
-
-Then turn on the repository's Git hooks, once per clone:
+Run the examples from the repository root. Enable the hooks once per clone.
 
 ```bash
 git config core.hooksPath .githooks
 ```
 
-| Hook | What it checks |
-|---|---|
-| `pre-commit` | Formatting, whitespace and lint of the files you commit; a few seconds |
-| `commit-msg` | No AI attribution, such as a `Co-Authored-By` line for an assistant |
-| `pre-push` | Clippy and the tests of every part you changed; a few minutes |
+[workspace.blood](../../workspace.blood) pins the compiler. Follow the
+[workspace guide](../../docs/engineering/15-blood-port.md#run-the-checks-locally)
+to install it in a private directory and prepare native headers, LLVM,
+the WASM tools and npm dependencies. The [CLI build guide](blood/README.md)
+covers the smaller set of dependencies for a local demo.
 
-CI runs the same checks and more, so a skipped hook only delays the answer.
+## Build and test
 
----
-
-## Build
-
-From the `rust/` directory:
+Use a new output directory. The first fetch populates the SDK's dependency
+cache. Check that it leaves the committed package lock untouched.
 
 ```bash
-cd rust
-cargo +stable build --locked            # debug
-cargo +stable build --locked --release  # optimized (LTO + strip, see workspace profile)
+work=$(mktemp -d)
+blood pkg fetch
+git diff --exit-code -- package.lock
+blood pkg fetch --frozen
+blood check --frozen
+blood lint --frozen
+blood test --frozen
+blood test --frozen --release
+blood build vaultly.main --frozen --release -o "$work/vaultly"
 ```
 
-### Preparing a clean offline build
+For a clean test run, use `BLOOD_NO_VERDICT_CACHE=1`. Linux CI also runs
+`blood test --frozen --asan` and `blood test --frozen --ubsan`. Keep the
+compiler's sanitizer runtime installed alongside Clang. The [parity
+suite](../../docs/engineering/15-blood-port.md#cli-mcp-and-storage) uses
+a release archive, private install root and separate provider simulators.
+It compares the CLI, both MCP entry points, encrypted stores, migration,
+the terminal and the offline demo. The phone test uses virtual passkeys.
 
-Use the same host platform, stable toolchain and Cargo cache for both steps.
-From the repository root, while connected, populate Cargo's source cache for
-the CLI, MCP server and optional self-hosted service. Each workspace has a
-separate lockfile. Repeat this step when either lockfile changes.
+Use `npm run --prefix apps/web lint` and `bash scripts/blood/website.sh`
+for site changes. See [Platform development](../platform/README.md#development)
+for the native, Worker and Docker commands. Run the [registry and migration
+checks](../../packages/db/README.md#commands) after a database change.
+
+## Reference and documentation
+
+The [reference exporter](../../scripts/blood/reference.py) needs the pinned
+commit in local Git history. It restores the original sources to a private
+directory. The unmodified release programs and instrumented test harness
+have separate Cargo build directories. Use `cargo +stable` with rustup for
+the reference and leave the global toolchain unchanged.
 
 ```bash
-host=$(rustc +stable --print host-tuple)
-cargo +stable fetch --locked --target "$host" --manifest-path apps/cli/rust/Cargo.toml
-cargo +stable fetch --locked --target "$host" --manifest-path apps/platform/Cargo.toml
+bash scripts/blood/reference.sh "$work/ref"
+export CARGO_TARGET_DIR="$work/ref/probe-target"
+python3 scripts/blood/check_sources.py "$work/ref/standard/vaultly"
+python3 apps/cli/blood/syntax_parity.py "$work/ref/harness"
 ```
 
-Once offline, use `--frozen` to check for missing sources before compiling.
-An empty target directory keeps this check separate from any previous build.
-Cached binaries alone cannot supply missing crate sources. Building both
-workspaces requires Rust 1.99 or newer for the self-hosted service.
+The source checks compare the generated command grammar, tool schemas,
+MIME and Unicode data, phone assets and historical fixtures. They also
+check the public documentation tables, workflow coverage and website.
+To regenerate the reference tables, use the temporary harness and point
+it at the checkout explicitly.
 
 ```bash
+export VAULTLY_SOURCE_TREE="$PWD"
 (
-  set -eu
-  host=$(rustc +stable --print host-tuple)
-  for manifest in apps/cli/rust/Cargo.toml apps/platform/Cargo.toml; do
-    cargo +stable fetch --frozen --target "$host" --manifest-path "$manifest"
-  done
-  output=$(mktemp -d)
-  echo "Native builds in $output"
-  cargo +stable build --frozen --target-dir "$output/cli" \
-    --manifest-path apps/cli/rust/Cargo.toml -p vaultly -p vaultly-mcp
-  cargo +stable build --frozen --target-dir "$output/platform" \
-    --manifest-path apps/platform/Cargo.toml
+  cd "$work/ref/harness"
+  UPDATE_DOCS=1 cargo +stable test -p vaultly docs::
 )
+git diff --check
 ```
 
-## Test
+## Changing a tool or command
 
-```bash
-cd rust
-cargo +stable test --locked --workspace                        # everything that needs no test feature
-cargo +stable test --locked -p vaultly --features test-hooks   # adds the end-to-end CLI suites
-```
+- Keep the [tool registry](blood/src/contract.blood), [argument data](blood/src/cli_data.blood)
+  and [dispatch](blood/src/rpc_tools.blood) in sync. The comparison tests
+  deliberately fail on an unreviewed change to the public contract.
+- Put authorization in the shared engine. Cover permitted and refused
+  operations, audit entries, receipts and redacted output in tests.
+- Never expose an arbitrary command, provider request or stored value
+  through an agent tool. Check both success and failure paths.
+- Preserve existing JSON field names, exit statuses and on-disk formats.
+  Document intended compatibility changes in the changelog.
 
-To see the program work without a store of your own, run
-`cargo +stable run --locked -p vaultly -- demo`.
+## Benchmarks and release checks
 
-Two Cargo features exist only for tests:
+Run the [benchmark and Platform checks](../../docs/engineering/15-blood-port.md#platform-database-website-and-benchmarks)
+after building a private candidate and its Worker. The suite requires all
+ten scenarios, including concurrent writers and the largest store fixture.
 
-- **`test-hooks`** (crate `vaultly`): compiles in `VAULTLY_ALLOW_NON_TTY_HUMAN`,
-  which lets the end-to-end suites (`cli.rs`, `access.rs`) drive owner commands
-  without a terminal, and `VAULTLY_TEST_PROVIDER` / `VAULTLY_TEST_PROGRAMS`,
-  which point providers and programs at a simulation on the loopback
-  interface. Plain `cargo test` skips those suites. `agent_gate` and
-  `owner_terminal` run in both configurations and check the gates of a release
-  build. Never build a binary you will use with this feature.
-- **`insecure-test-kdf`** (crate `vaultly-core`): lowers the PBKDF2 iteration
-  count of new stores to 1,000 so the integration tests that spawn the real
-  binaries stay fast. It is enabled only through the `[dev-dependencies]` of
-  `vaultly` and `vaultly-mcp`, which Cargo never applies to `cargo build` or
-  `cargo install`; the count is recorded in `config.json`, and a normal build
-  refuses such a store. Never enable it for a shipped binary.
-
-Test counts change with every commit and depend on the platform; list them
-with `cargo +stable test --locked --workspace -- --list`. Tests must not touch
-real credential stores: the Linux Secret Service round-trip test is
-`#[ignore]`d and uses a synthetic key scoped to a temporary directory.
-
-Unit tests are colocated in each module under `#[cfg(test)]` and cover crypto
-round-trips, sanitization, audit-chain integrity, restore validation, fuzzing of
-malformed vaults, and cross-crate behavior.
-
-## Benchmarks
-
-`vaultly-bench` runs whole scenarios against a release build and compares each
-answer with the expected one. Run it before and after a change to storage, the
-output check or the policy. All of it needs about ten minutes, one scenario a few
-seconds to a minute:
-
-```bash
-cd rust
-cargo +stable build --release --locked -p vaultly -p vaultly-bench
-target/release/vaultly-bench --vaultly target/release/vaultly --only B03,B04
-```
-
-## Lint
-
-```bash
-cd rust
-cargo +stable clippy --locked --workspace --all-targets -- -D warnings
-cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings
-```
-
-Treat clippy warnings as errors — the CI job fails on warnings. The lints beyond
-clippy's defaults are in `[workspace.lints]` in `rust/Cargo.toml`: among them, no
-`unwrap()` outside tests, a `SAFETY` comment on every `unsafe` block and a
-`reason` on every `#[allow]`.
-
-## Format
-
-```bash
-cd rust
-cargo +stable fmt --all -- --check      # CI check
-cargo +stable fmt --all                 # apply formatting
-```
-
-## Documentation
-
-Tables between `<!-- generated: … -->` markers come from the code, and tests
-compare tool names, tool counts, error codes and every `vaultly …` command in
-the documents with the program. After changing a tool or a command:
-
-```bash
-cd rust
-UPDATE_DOCS=1 cargo +stable test -p vaultly docs::
-```
-
----
-
-## Adding an agent tool
-
-1. Describe it in `vaultly-core/src/capability.rs`: permission, effect, how it
-   handles credentials, audit events, errors, input and output.
-2. Add its function to `vaultly-mcp/src/tools.rs`. The authorization belongs in
-   the engine, not there.
-3. Give `contract_tests.rs` an example call. The suite then checks that it is
-   refused without its permission, works with nothing else, writes its audit
-   events and returns no stored value.
-4. Write the documentation tables again, as above.
-
-No tool may return a stored value, or take a command, URL, header or request
-body.
-
----
-
-## Code style
-
-- **Rust idiom**: `Result` / custom `VaultError` from `vaultly-core`, not panics
-  or `unwrap` in production paths (tests may opt out).
-- **Security first**: never log, print, or return raw secret values. Secret
-  material is wrapped in `zeroize::Zeroizing` and scrubbed from all command
-  output. The `ReadValue`/admin operations are intentionally excluded from
-  default agent policies.
-- **Serde shape**: wire formats use `#[serde(rename_all = "camelCase")]`
-  (e.g. `authTag`, `updatedAt`) — keep the JSON contract stable across crates.
-- **Follow existing patterns**: reuse the established modules/helpers instead of
-  adding a second convention alongside them.
-- **Keep secrets out of docs**: docs (this directory, README, examples) never
-  include real credentials and never imply an agent can read a raw secret value.
-
----
-
-## Cutting a release
-
-For maintainers. Everything up to the tag is an ordinary pull request.
-
-1. Set `version` in `rust/Cargo.toml`, run `cargo +stable check` so that
-   `Cargo.lock` follows, and give the `[Unreleased]` section of the changelog
-   the version and date. Replace `UNRELEASED` in the tool list of
-   `vaultly-core/src/capability.rs` with the version and write the
-   documentation tables again.
-2. After the merge, tag that commit of `main` as `vX.Y.Z` and push the tag. The
-   [release workflow](../../.github/workflows/release.yml) runs both test
-   suites on Linux and macOS, builds the archives with an explicit toolchain,
-   signs their provenance and publishes the release.
-3. When it is out: update the install command in the README and on the
-   website, the website's changelog, and `Formula/vaultly.rb` (the workflow's
-   summary shows the values). The website then also has to list the new tools.
-   A test fails while these name different releases.
-
-A published archive is never replaced. A mistake gets a new patch release.
-
----
+The [version reader](../../scripts/blood/cli_version.py) reads the constant
+in the CLI contract. Keep release notes, public commands, tool versions and
+the website consistent. A passing pull request is followed by a separate
+check on the exact main commit. See [release evidence](../../docs/engineering/15-blood-port.md#release-evidence)
+before tagging. A published release is never replaced. A correction gets a
+new version.
 
 ## Pull request checklist
 
-- [ ] `cd rust && cargo +stable test --locked --workspace` and
-      `cargo +stable test --locked -p vaultly --features test-hooks` pass.
-- [ ] `cd rust && cargo +stable clippy --locked --workspace --all-targets --all-features -- -D warnings` is clean.
-- [ ] `cd rust && cargo +stable fmt --all -- --check` is clean.
-- [ ] Website changes: `npm run lint` and `npm run build` pass in `apps/web/`.
-- [ ] No raw-secret logging/printing added; agent-safe invariants preserved.
-- [ ] Behavior/API changes covered by a test that fails on a plausible bug.
-- [ ] User-facing changes reflected in the relevant docs (README, docs/) if applicable.
-- [ ] `CHANGELOG.md` updated under `[Unreleased]`.
+- [ ] Frozen check, lint and workspace tests pass.
+- [ ] Updated behavior has a regression test using disposable state.
+- [ ] Output and logs remain free of sensitive values.
+- [ ] The relevant Platform, database or website tests pass.
+- [ ] Public documentation and changelog match the change.
+- [ ] The hooks pass without bypasses or AI attribution.

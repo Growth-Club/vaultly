@@ -1,0 +1,69 @@
+namespace vaultly
+
+// The short forms in std.path always parse POSIX syntax, including in
+// Windows builds. Use the target's path rules for every filesystem path.
+priv fn fs_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn fs_parent(path: str) -> str fails { std.NotFound } {
+    std.path.parent_in(std.path.host_flavor(), path)?
+}
+
+priv fn fs_name(path: str) -> str fails { std.NotFound } {
+    std.path.file_name_in(std.path.host_flavor(), path)?
+}
+
+priv fn absolute_in(flavor: std.path.PathFlavor, path: str) -> bool {
+    if flavor == .Posix { return std.path.is_abs(path) }
+    // As with Path::is_absolute on Windows, neither a drive-relative path
+    // nor a rooted path without a volume identifies an absolute location.
+    let prefix = std.path.parse_win_prefix(path)
+    prefix.has_root && prefix.prefix_end > 0 && std.path.win_prefix_is_complete(path, prefix)
+}
+
+priv fn fs_absolute(path: str) -> bool { absolute_in(std.path.host_flavor(), path) }
+
+priv fn relative_output(flavor: std.path.PathFlavor, path: str) -> bool {
+    if path.is_empty() || std.path.is_abs_in(flavor, path) { return false }
+    for part in std.text.split(path.replace("\\", "/"), "/") {
+        if part == ".." { return false }
+        // output_dir is joined one component at a time. A drive prefix
+        // in any component would replace the base directory on Windows.
+        if flavor == .Windows && (part.contains(":") || std.path.has_win_prefix(part)) { return false }
+    }
+    true
+}
+
+test "local paths use the target syntax and keep drive and share roots distinct" {
+    let dir = "C:\\Users\\Test\\repo"
+    let cfg = std.path.join_in(.Windows, dir, "wrangler.jsonc")
+    assert cfg == "C:\\Users\\Test\\repo\\wrangler.jsonc"
+    assert std.path.file_name_in(.Windows, cfg)? == "wrangler.jsonc"
+    assert std.path.parent_in(.Windows, cfg)? == dir
+    assert (try std.path.parent_in(.Windows, "C:\\")).is_err()
+    assert (try std.path.parent_in(.Windows, "\\\\server\\share\\")).is_err()
+    assert std.path.parent_in(.Windows, "C:\\repo")? == "C:\\"
+    for path in ["C:\\data", "D:/folder", "\\\\server\\data", "\\\\?\\C:\\data"] {
+        assert absolute_in(.Windows, path)
+    }
+    for path in ["", "C:", "file", "\\relative", "/relative", "D:file", "\\\\server"] {
+        assert !absolute_in(.Windows, path)
+    }
+    assert absolute_in(.Posix, "/repo")
+    assert !absolute_in(.Posix, "C:\\repo")
+    assert std.path.file_name_in(.Posix, "one/two\\three")? == "two\\three"
+}
+
+test "deployment output cannot reset the drive or leave the project" {
+    for path in ["C:\\site", "D:file", "build/C:site", "\\root", "\\\\server\\share", "build/file:stream"] {
+        assert !relative_output(.Windows, path)
+    }
+    for flavor in [std.path.PathFlavor.Posix, std.path.PathFlavor.Windows] {
+        for path in ["", "/root", "../site", "dist/../site", "build\\..\\output"] {
+            assert !relative_output(flavor, path)
+        }
+        assert relative_output(flavor, "public/assets")
+    }
+    assert relative_output(.Posix, "content:site")
+}

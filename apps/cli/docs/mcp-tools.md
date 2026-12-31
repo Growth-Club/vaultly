@@ -4,8 +4,9 @@
 through approved operations. No tool returns a stored credential, the master
 password, or any part of either.
 
-The tables on this page are generated from the server's own registry
-(`rust/crates/vaultly-core/src/capability.rs`). Tools marked *(new in 1.3.0)*
+The tables on this page reflect the [server registry](../blood/src/contract.blood)
+and are checked against the [pinned reference](../../../scripts/blood/reference.py).
+Tools marked *(new in 1.3.0)*
 need at least that version, and *(unreleased)* ones are in the source tree only;
 the latest release, 1.3.0, has the others.
 `vaultly capabilities` prints the same list for the binary you run, and
@@ -209,8 +210,8 @@ repeating any operation with an unknown outcome.
   the provider that issued it. `secret_rotate_provider` does, at Neon.
 - An expiry is `ttlSeconds` (a non-negative whole number) or `expiresAt`
   (RFC 3339), never both. A rotated credential keeps its lifetime unless the
-  call passes a new one. Expired credentials are refused where Vaultly uses
-  them itself (`credential_expired`).
+  call passes a new one. At the exact expiry time, Vaultly marks the credential
+  expired and refuses operations that need to use it (`credential_expired`).
 - `vault_import` accepts one JSON object of strings: at most 1,000 entries and
   8 MiB.
 - Encrypted exports and imports take a plain file name in
@@ -302,10 +303,10 @@ The owner unlocks Vaultly once through the operating system's credential store
 session lasts 120 minutes. While the owner's killswitch is set, unlocking is
 refused and running servers wipe their key.
 
-The server takes its environment from the MCP client's configuration, which
-belongs to the owner. It honours `VAULTLY_TRUSTED_PATH`, `HTTPS_PROXY`,
-`HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` set there. The agent-mode CLI ignores
-them.
+The server honours `VAULTLY_TRUSTED_PATH` in the owner's MCP client
+configuration. The agent-mode CLI ignores that setting. The Blood server
+uses direct HTTP connections. See the [environment settings](config.md)
+for the proxy behavior of each build.
 
 ## Protocol
 

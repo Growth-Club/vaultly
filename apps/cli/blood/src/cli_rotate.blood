@@ -1,0 +1,143 @@
+namespace vaultly
+
+priv fn cli_machine(e: Engine, cmd: Cli) -> bool { has(cmd, "json") || e.caller.agent.is_some() }
+
+priv fn with_receipt(e: Engine, doc: std.json.Value) -> std.json.Value {
+    if e.last_receipt is .Some(r) {
+        return changed_field(doc, "receipt", .Some(json_value(std.json.encode(r))))
+    }
+    doc.clone()
+}
+
+priv fn cli_failed_operation(e: Engine, cmd: Cli, subject: std.json.Value, error: Fault) -> Output {
+    if !cli_machine(e, cmd) {
+        let result = print_error(error.message, cmd.color)
+        if e.last_receipt is .Some(r) {
+            let advice = retry_advice(r)
+            if !advice.is_empty() { result.err.push("  $advice\n") }
+            result.err.push("  Receipt: vaultly receipts show ${r.operationId}\n")
+        }
+        return result
+    }
+    let doc = changed_field(subject, "status", .Some(jstr("failed")))
+    doc = changed_field(doc, "error", .Some(jstr(error.message)))
+    doc = changed_field(doc, "code", .Some(jstr(error.code)))
+    if e.last_denial is .Some(d) { doc = changed_field(doc, "denial", .Some(json_value(std.json.encode(d)))) }
+    Output { out: "${format_doc(with_receipt(e, doc), false)}\n", code: 1 }
+}
+
+priv fn cli_expiry(cmd: Cli, now: Now) -> Option<str> fails { Fault } {
+    if opt_num(cmd, "ttl") is .Some(seconds) { return .Some(ttl_expiry(now.time, seconds)?) }
+    opt(cmd, "expires")
+}
+
+priv fn cli_rotate_remote(mut e: Engine, cmd: Cli, role: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop } {
+    let keys: Vec<str> = [arg(cmd, "secret_key")]
+    for name in opts(cmd, "also") { keys.push(name.clone()) }
+    let done = rotate_at_provider(mut e, arg(cmd, "vault_name"), role, keys, now) catch {
+        Fault { code, message } => return cli_failed_operation(e, cmd, jobject([("role", jstr(role))]), fault(code, message)),
+        std.sys.IoError { .. } => return cli_failed_operation(e, cmd, jobject([("role", jstr(role))]), io_fault()),
+    }
+    let state = done.outcome.state
+    let out = ""
+    if cli_machine(e, cmd) {
+        let doc = jobject([("status", jstr(state)), ("vault", jstr(done.vault)), ("role", jstr(role)),
+                           ("replaced", strings(done.replaced)), ("stillOld", json_value(std.json.encode(done.still_old))),
+                           ("outdatedCopies", json_value(std.json.encode(done.copies))),
+                           ("receipt", json_value(std.json.encode(e.last_receipt)))])
+        out.push("${format_doc(doc, false)}\n")
+    } else {
+        let sign = if state == "succeeded" { green("✓", cmd.color) } else { yellow("!", cmd.color) }
+        out.push("$sign ${rotation_text(done)}\n")
+        if e.last_receipt is .Some(r) { out.push("  Receipt: vaultly receipts show ${r.operationId}\n") }
+    }
+    Output { out, code: match state { "succeeded" => 0, "submitted" => 3, _ => 1 } }
+}
+
+priv fn local_rotate(mut e: Engine, cmd: Cli, vault: str, key: str, request: Mutation, now: Now) -> Written
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let value = generated_value(num(cmd, "length"), has(cmd, "symbols"))?
+    defer std.crypto.Secret.wipe(move value)
+    write_credential(mut e, vault, key, value.expose_bytes(), request, now) catch {
+        Fault { code, message } => {
+            if code == "secret_not_found" || code == "vault_not_found" {
+                if has(cmd, "create") {
+                    let add = Mutation { expiry: request.expiry.clone() }
+                    return write_credential(mut e, vault, key, value.expose_bytes(), add, now)?
+                }
+                if !has(cmd, "expired") { fail fault(code, "$message Nothing was created; pass --create to add a new key.") }
+            }
+            fail fault(code, message)
+        },
+        _ => ?,
+    }
+}
+
+priv fn cli_rotate(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if opt(cmd, "at_provider") is .Some(role) { return cli_rotate_remote(mut e, cmd, role, now) }
+    let length = num(cmd, "length")
+    if length < 16 || length > 4096 { return print_error("secret length must be between 16 and 4096 characters (got $length)", cmd.color) }
+    let vault = arg(cmd, "vault_name")
+    let expiry = cli_expiry(cmd, now)?
+    let request = Mutation { change: .Rotate, carry: expiry.is_none() && !has(cmd, "no_expiry"), expiry }
+    let expired = has(cmd, "expired")
+    let quiet = has(cmd, "quiet")
+    let result = Output {}
+    let keys: Vec<str> = []
+    if expired {
+        for m in read_keys(mut e, vault, .None, false, now)? {
+            if !m.expired { continue }
+            if issuer(m.key) is .Some(service) {
+                result.err.push("${yellow("!", cmd.color)} $vault/${m.key} is expired and was left alone: create a new one at $service, then `vaultly add $vault ${m.key}`.\n")
+                result.code = 1
+            } else { keys.push(m.key.clone()) }
+        }
+        if keys.is_empty() {
+            if result.code == 0 { result.out = "${green("✓", cmd.color)} No expired secrets in '$vault'.\n" }
+            return result
+        }
+    } else if opt(cmd, "secret_key") is .Some(name) { keys.push(name.clone()) }
+    else { return print_error("A key is required unless --expired is set.", cmd.color) }
+    let failed: u64 = 0
+    let done: u64 = 0
+    for key in keys {
+        let written = local_rotate(mut e, cmd, vault, key, request, clock_now()) catch {
+            Fault { code, message } => {
+                let stop = code == "integrity_violation" || code == "rate_limit" || e.policy.paused.is_some() ||
+                           message.contains("Killswitch active")
+                if !expired || (stop && done == 0) { fail fault(code, message) }
+                if stop {
+                    // Some values are already replaced. Say which.
+                    result.err.push("${red("✗", cmd.color)} $vault/$key: $message\n")
+                    result.err.push("${red("✗", cmd.color)} Stopped after $done of ${keys.len()} expired secret(s). The rest were not rotated.\n")
+                    result.code = 1
+                    return result
+                }
+                result.err.push("${red("✗", cmd.color)} $vault/$key: $message\n")
+                failed += 1
+                continue
+            },
+            _ => ?,
+        }
+        done += 1
+        result.out.push("${green("✓", cmd.color)} $vault/$key rotated in Vaultly")
+        if !expired && written.expiry is .Some(at) { result.out.push(" (expires $at)") }
+        result.out.push("\n")
+        if !quiet {
+            for d in dependents(e, vault, [key.clone()]) { result.out.push("  used by ${dependent_name(d)}\n") }
+        }
+    }
+    if expired {
+        let sign = if failed == 0 { green("✓", cmd.color) } else { red("✗", cmd.color) }
+        result.out.push("$sign Rotated ${keys.len() - failed} expired secret(s) in '$vault'.\n")
+    }
+    if !quiet {
+        let note = "  Only Vaultly's copy changed. If a provider issued this credential, undo it with `vaultly rollback` and create a new one there.\n  `vaultly sync status` lists copies that still have the old value."
+        result.out.push("${dim(note, cmd.color)}\n")
+    }
+    if failed > 0 { result.code = 1; result.err.push("${red("✗", cmd.color)} $failed expired secret(s) could not be rotated.\n") }
+    result
+}

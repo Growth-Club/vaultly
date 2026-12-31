@@ -1,0 +1,71 @@
+// Native tests and the browser use these same transitions. The JS host
+// supplies DOM events, visibility, local storage and clipboard results.
+namespace controls
+
+// The low four bits hold one of 15 frames. The other bits distinguish
+// automatic playback from an explicit Play with reduced motion enabled.
+priv const FRAME: i32 = 15
+priv const AUTO: i32 = 16
+priv const MANUAL: i32 = 32
+
+priv fn selected(index: i32) -> i32 {
+    if index < 0 || index > 2 { return 4 }
+    index * 5 + 4
+}
+
+priv fn current(state: i32) -> i32 { (state & FRAME) / 5 }
+
+priv fn active(state: i32) -> bool { (state & (AUTO | MANUAL)) != 0 }
+
+@export("select_example")
+pub fn select_example(index: i32) -> i32 { selected(index) }
+
+@export("start")
+pub fn start() -> i32 { AUTO | selected(0) }
+
+@export("playing")
+pub fn playing(state: i32) -> i32 { if active(state) { 1 } else { 0 } }
+
+@export("play_pause")
+pub fn play_pause(state: i32) -> i32 {
+    if active(state) { state & FRAME } else { MANUAL | state }
+}
+
+@export("motion")
+pub fn motion(state: i32, reduced: i32) -> i32 {
+    if reduced != 0 { selected(current(state)) } else { state }
+}
+
+@export("tick")
+pub fn tick(state: i32, reduced: i32) -> i32 {
+    if !active(state) { return state }
+    if reduced != 0 && (state & AUTO) != 0 { return selected(current(state)) }
+    (state & (AUTO | MANUAL)) | (((state & FRAME) + 1) % 15)
+}
+
+@export("example")
+pub fn example(state: i32) -> i32 { current(state) }
+
+priv fn step(state: i32) -> i32 { (state & FRAME) % 5 + 1 }
+
+// The four list items and the final result share the same reveal sequence.
+priv fn shown(state: i32, index: i32) -> i32 {
+    if index >= 0 && index < step(state) { 1 } else { 0 }
+}
+
+@export("revealed")
+pub fn revealed(state: i32, index: i32) -> i32 { shown(state, index) }
+
+@export("permission")
+pub fn permission(state: i32, granted: i32) -> i32 {
+    if granted != 0 { shown(state, 1) } else { 0 }
+}
+
+@export("finished")
+pub fn finished(state: i32) -> i32 { shown(state, 4) }
+
+@export("delay")
+pub fn delay(state: i32, visible: i32, hidden: i32) -> i32 {
+    if !active(state) || visible == 0 || hidden != 0 { return 0 }
+    if shown(state, 4) != 0 { 3600 } else { 950 }
+}

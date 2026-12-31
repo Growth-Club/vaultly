@@ -1,0 +1,82 @@
+namespace vaultly
+
+test "dotenv and CSV quoting never convert the file into a list of immutable values" {
+    provide { Desktop } {
+        let rows = import_rows()
+        defer std.bytes.Bytes.zeroize(mut rows.data)
+        load_import_rows(mut rows, ".env", "# ignored\nexport Z: 'z\r\nx' # end\nA=\"a\\n\\$\\\"\"\nB=x#y # trimmed\n")?
+        assert rows.names.len() == 3 && rows.names[0] == "A"
+        assert std.bytes.eq(rows.data.view_of(), r#"{"Z":"z\nx","A":"a\n$\"","B":"x#y"}"#)
+        let csv = import_rows()
+        defer std.bytes.Bytes.zeroize(mut csv.data)
+        load_import_rows(mut csv, "fixture.CSV", "Name,Secret\n\"FIRST\",\"a,\"\"b\"\nSECOND,\n")?
+        assert csv.names.len() == 2 && csv.notes.len() == 1
+        assert std.bytes.eq(csv.data.view_of(), r#"{"FIRST":"a,\"b","SECOND":""}"#)
+    }
+}
+
+test "structured imports preserve null conventions, typed fields, order and YAML blocks" {
+    provide { Desktop } {
+        let json = import_rows()
+        defer std.bytes.Bytes.zeroize(mut json.data)
+        load_import_rows(mut json, "in.json", r#"{"A":{"b":[2, 3], "a":false}, "B":null, "C":"\u0024"}"#)?
+        assert std.bytes.eq(json.data.view_of(), r#"{"A":"{\"a\":false,\"b\":[2,3]}","B":"null","C":"$"}"#)
+        let yaml = import_rows()
+        defer std.bytes.Bytes.zeroize(mut yaml.data)
+        load_import_rows(mut yaml, "in.yml", "FIRST: |\n  first\n  line\nB: null\nC: TRUE\nD: 'TRUE'\nE: 0x12\nF:\n  - one\n  - two\n")?
+        assert std.bytes.eq(yaml.data.view_of(), r#"{"FIRST":"first\nline\n","B":"","C":"true","D":"TRUE","E":"18","F":"- one\n- two\n"}"#)
+    }
+}
+
+test "YAML expands sibling aliases and preserves mapping order and empty collections" {
+    provide { Desktop } {
+        let rows = import_rows()
+        defer std.bytes.Bytes.zeroize(mut rows.data)
+        load_import_rows(mut rows, "fixture.yml", "A: [&item {x: one}, *item, [], {}]\nB: {z: [], a: {}}\n")?
+        assert std.bytes.eq(rows.data.view_of(), r#"{"A":"- x: one\n- x: one\n- []\n- {}\n","B":"z: []\na: {}\n"}"#)
+    }
+}
+
+test "YAML rejects non-mappings, multiple documents, complex keys and alias cycles" {
+    provide { Desktop } {
+        for src in ["", "[]", "scalar", "A: x\n---\nB: [", "A: x\n---\nB: y", "? [x, y]\n: z",
+                    "A: &a [*a]", "A: &a {x: [*a]}"] {
+            let rows = import_rows()
+            defer std.bytes.Bytes.zeroize(mut rows.data)
+            assert (try load_import_rows(mut rows, "fixture.yml", src)).is_err()
+        }
+    }
+}
+
+test "YAML enforces node and depth budgets independently of emitted text size" {
+    provide { Desktop } {
+        let info: [u64; 3] = [0; 3]
+        let .Some(doc) = Desktop.yaml_open("[&item [x], *item]", mut info) else { assert false; return }
+        defer close_yaml(move doc)
+        let .Some(root) = yaml_node(doc, 0, 0) else { assert false; return }
+        for limit in [4u64, 5u64] {
+            let path: [i32; 3] = [0; 3]
+            let events: Vec<i32> = []
+            let left = limit
+            assert yaml_visit(doc, root, mut path, 0, mut left, mut events) == (limit == 5)
+            if limit == 5 { assert left == 0 && events.len() == 8 }
+        }
+        let short: [i32; 2] = [0; 2]
+        let steps: Vec<i32> = []
+        let spare: u64 = 65536
+        assert !yaml_visit(doc, root, mut short, 0, mut spare, mut steps)
+    }
+}
+
+test "invalid imports fail without copying the failing input into error messages" {
+    provide { Desktop } {
+        for item in [("input", "A=1\nA=2"), ("input", "A=\"x"), ("input", "bad-name=x"), ("input", "A='x' extra"),
+                     ("a.csv", "A,\"x\"extra"), ("a.json", "{\"D\":1,\"D\":2}"), ("a.yaml", "A: 1\nA: 2"),
+                     ("a.yml", "A: ["), ("a.yaml", "true: a"), ("a.yml", "A: &a [*a]"), ("a.yml", "A: x\n---\nB: y")] {
+            let (file, src) = item
+            let rows = import_rows()
+            defer std.bytes.Bytes.zeroize(mut rows.data)
+            assert (try load_import_rows(mut rows, file, src)).is_err()
+        }
+    }
+}

@@ -1,14 +1,23 @@
-# Pinned by digest; update a tag and its digest together, by hand. Builder and
-# runtime must stay on the same Debian release (trixie) so the binary's glibc
-# matches. Keep Cargo.toml's rust-version in step with the builder tag.
-FROM rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS builder
-WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY src ./src
-RUN cargo build --locked --release
+# Build from the repository root with its allowlisted .dockerignore.
+# Update both stages and the portable image together.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates clang-19 curl git python3 && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY workspace.blood ./
+COPY scripts/blood/sdk.py scripts/blood/sdk.sha256 scripts/blood/
+RUN python3 scripts/blood/sdk.py /opt/blood
+COPY LICENSE package.lock ./
+COPY scripts/blood/platform_build.blood scripts/blood/
+COPY apps/platform/blood/*.blood apps/platform/blood/
+COPY apps/platform/native/*.blood apps/platform/native/
+COPY packages/wire/*.blood packages/wire/
+ENV BLOOD_CC=/usr/bin/clang-19 BLOOD_CPU=generic GIT_TERMINAL_PROMPT=0
+RUN /opt/blood/blood run scripts/blood/platform_build.blood -- /opt/blood /out
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-COPY --from=builder /app/target/release/vaultly-platform /usr/local/bin/vaultly-platform
+COPY --from=builder /out/vaultly-platform /usr/local/bin/vaultly-platform
+COPY --from=builder /out/THIRD-PARTY-NOTICES.txt /usr/share/doc/vaultly-platform/
 # Run as an unprivileged user.
 RUN useradd --system --uid 10001 --home /nonexistent --shell /usr/sbin/nologin platform \
     && mkdir -p /data && chown -R platform:platform /data

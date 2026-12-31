@@ -1,0 +1,27 @@
+namespace vaultly
+
+test "writes preserve other keys and an authentication failure aborts rotation" {
+    provide { VaultHost } {
+        provide { Crypto } {
+            let key: [u8; 32] = [2; 32]
+            let at = "2026-02-01T00:00:00Z"
+            let snapshot = empty_snapshot(key, "demo", at)?
+            generate_into(mut snapshot, key, "B\"", 16, false, false, at)?
+            generate_into(mut snapshot, key, "A", 4096, true, false, at)?
+            generate_into(mut snapshot, key, "A", 64, false, true, at)?
+            let plain = decrypt_file(key, .Vault, "demo", 4, snapshot.vault)?
+            defer std.crypto.Secret.wipe(move plain)
+            let rows = list_metadata(plain.expose_bytes(), std.time.parse_rfc3339(at)?)?
+            assert rows.len() == 2 && rows[0].key == "A" && rows[1].key == "B\""
+            snapshot.history.authTag = "00000000000000000000000000000000"
+            let before = snapshot.vault.data.clone()
+            let result: Option<()> = try generate_into(mut snapshot, key, "A", 64, false, true, at)
+            assert result.is_none()
+            assert snapshot.vault.data == before
+            let missing: Option<()> = try generate_into(mut snapshot, key, "missing", 32, false, true, at)
+            assert missing.is_none()
+            let short: Option<()> = try generate_into(mut snapshot, key, "short", 15, false, false, at)
+            assert short.is_none()
+        }
+    }
+}

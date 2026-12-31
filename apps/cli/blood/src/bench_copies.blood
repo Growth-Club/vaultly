@@ -1,0 +1,105 @@
+namespace vaultly
+
+priv fn bench_github(mut e: Engine, env: Option<str> = .None, repo: str = "acme/web", key: str = BENCH_KEY) -> str
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { std.sys.IoError, Fault } {
+    if e.remote.demo.is_none() { fail io_fault() }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    reset_call(mut e)
+    let _ = github_sync(mut e, credential_ref(DEMO_PRODUCTION, key), repo, key, env, clock_now()) catch {
+        Fault { code, .. } => return code,
+        _ => ?,
+    }
+    "ok"
+}
+
+priv fn bench_vercel(mut e: Engine, env: str) -> str
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { std.sys.IoError, Fault } {
+    if e.remote.demo.is_none() { fail io_fault() }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    reset_call(mut e)
+    let plan = plan_vercel(credential_ref(DEMO_PRODUCTION, BENCH_KEY), "acme", BENCH_KEY, env, .None)?
+    let _ = copy_credential(mut e, plan, clock_now()) catch { Fault { code, .. } => return code, _ => ? }
+    "ok"
+}
+
+priv fn bench_copy_states(mut e: Engine) -> str
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let states: Vec<str> = []
+    for row in copy_status(mut e, clock_now())? {
+        if !has_name(states, row.state) { states.push(row.state.clone()) }
+    }
+    states.sort()
+    std.text.join(states, " ")
+}
+
+priv fn bench_replacement(mut e: Engine, mut private: PatternSet)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto } fails { std.sys.IoError, Fault } {
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let store = require_store(mut e)?
+    let value = bench_secret()?
+    defer std.crypto.Secret.wipe(move value)
+    absorb(mut private, value.expose_bytes())
+    let _ = mutate(mut store, session_key(e.session), DEMO_PRODUCTION, BENCH_KEY, value.expose_bytes(), Mutation {}, std.sys.Clock.wall())?
+}
+
+priv fn bench_copies() -> Scenario
+    needs { VaultFiles, std.sys.Clock, std.sys.Env, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { std.sys.IoError, Fault } {
+    let s = Scenario {
+        id: "B07", title: "Copies to GitHub Actions and Vercel",
+        fixture: "A generated credential is copied to an offline stand-in for GitHub CLI and a Vercel simulator. Each allowed copy has an exact rule."
+    }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-copies")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let now = clock_now()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let actor = bench_actor(["list", "read_keys", "github_sync", "secret_sync"], now)
+    actor.rules = [bench_rule("acme/web"), bench_rule("acme/web", .Some("production")),
+                   bench_rule("acme", .Some("development")), bench_rule("acme", .Some("preview"))]
+    let site = bench_workspace(mut e, mut private, root, actor)?
+    expect(mut s, "GitHub: the repository", "ok", bench_github(mut e)?)
+    expect(mut s, "GitHub: its production environment", "ok", bench_github(mut e, .Some("production"))?)
+    expect(mut s, "GitHub: an environment without a rule", "policy_denied", bench_github(mut e, .Some("staging"))?)
+    expect(mut s, "GitHub: another repository", "policy_denied", bench_github(mut e, .None, "acme/other")?)
+    expect(mut s, "GitHub: another credential", "policy_denied", bench_github(mut e, .None, "acme/web", CF_TOKEN)?)
+    let development = bench_vercel(mut e, "development")?
+    let preview = bench_vercel(mut e, "preview")?
+    expect(mut s, "Vercel: development and preview", "ok ok", "$development $preview")
+    expect(mut s, "Vercel: production, without a rule", "policy_denied", bench_vercel(mut e, "production")?)
+    let _ = bench_github(mut e)?
+    expect(mut s, "What the receipt claims", "succeeded, accepted", bench_receipt(e)?)
+    expect(mut s, "State of every copy", "up_to_date", bench_copy_states(mut e)?)
+    std.sys.Clock.sleep(std.time.millis(5))
+    bench_replacement(mut e, mut private)?
+    expect(mut s, "After the credential changed", "out_of_date", bench_copy_states(mut e)?)
+    std.sys.Clock.sleep(std.time.millis(5))
+    expect(mut s, "Copied again to one destination", "ok", bench_github(mut e)?)
+    expect(mut s, "Now", "out_of_date up_to_date", bench_copy_states(mut e)?)
+    let cases: Vec<(str, FixtureBehavior)> = [("Vercel answers with an error", .RefuseCopy), ("Vercel does not answer", .DropCopy)]
+    for row in cases {
+        let (what, mode) = row
+        bench_set(mut e, mut site, actor, mode)?
+        let copied = bench_vercel(mut e, "preview")?
+        expect(mut s, what, "refused", if copied == "ok" { "ok" } else { "refused" })
+        expect(mut s, "Its receipt", "failed, retry safe", bench_receipt(e)?)
+    }
+    let before = fixture_count(root, "github")
+    actor.ops = Allowed { list: ["list", "read_keys"] }
+    bench_set(mut e, mut site, actor)?
+    expect(mut s, "Rules without the grant", "policy_denied", bench_github(mut e)?)
+    expect(mut s, "Calls to gh after that", "0", "${fixture_count(root, "github") - before}")
+    expect(mut s, "Stored values in logs and other requests", "0", "${bench_disclosures(e, private, site)?}")
+    bench_note(mut s, "The provider response confirms acceptance only. Each stand-in counts calls without saving the submitted value.")
+    s
+}

@@ -1,0 +1,180 @@
+// Vaultly's cryptographic operations. Vault files use AES-256-GCM with a
+// 16-byte IV, which std.crypto does not offer, so these call OpenSSL's
+// libcrypto directly. Every call owns its contexts and releases them.
+namespace vaultly
+
+@repr(transparent) @derive(Copy) priv struct CipherContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct DigestContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct KeyContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct PublicKey { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct MemoryBio { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct CipherKind { priv raw: u64 }
+@repr(transparent) @derive(Copy) priv struct DigestKind { priv raw: u64 }
+
+// host.c refuses to compile against an OpenSSL without thread support.
+priv shareable extern service Crypto {
+    fn sha256() -> DigestKind = "EVP_sha256"
+    fn aes256_gcm() -> CipherKind = "EVP_aes_256_gcm"
+    fn random(@ptr mut out: [u8], count: i32) -> i32 = "RAND_bytes"
+    fn pbkdf2(@ptr password: [u8], length: i32, @ptr salt: [u8], salt_length: i32, rounds: i32,
+              digest: DigestKind, key_length: i32, @ptr mut key: [u8]) -> i32 = "PKCS5_PBKDF2_HMAC"
+
+    fn cipher_new() -> Option<CipherContext> = "EVP_CIPHER_CTX_new"
+    fn cipher_free(ctx: CipherContext) = "EVP_CIPHER_CTX_free"
+    fn cipher_ctrl(ctx: CipherContext, command: i32, value: i32, none: u64) -> i32 = "EVP_CIPHER_CTX_ctrl"
+    fn cipher_tag(ctx: CipherContext, command: i32, value: i32, @ptr mut tag: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl"
+    fn encrypt_init(ctx: CipherContext, kind: Option<CipherKind>, engine: u64, @ptr key: Option<[u8]>,
+                    @ptr iv: Option<[u8]>) -> i32 = "EVP_EncryptInit_ex"
+    fn encrypt(ctx: CipherContext, @ptr mut out: [u8], @ptr mut count: [i32],
+               @ptr data: [u8], length: i32) -> i32 = "EVP_EncryptUpdate"
+    fn encrypt_aad(ctx: CipherContext, none: u64, @ptr mut count: [i32], @ptr data: [u8], length: i32) -> i32 = "EVP_EncryptUpdate"
+    fn encrypt_end(ctx: CipherContext, @ptr mut out: [u8], @ptr mut count: [i32]) -> i32 = "EVP_EncryptFinal_ex"
+    fn decrypt_init(ctx: CipherContext, kind: Option<CipherKind>, engine: u64, @ptr key: Option<[u8]>,
+                    @ptr iv: Option<[u8]>) -> i32 = "EVP_DecryptInit_ex"
+    fn decrypt(ctx: CipherContext, @ptr mut out: [u8], @ptr mut count: [i32],
+               @ptr data: [u8], length: i32) -> i32 = "EVP_DecryptUpdate"
+    fn decrypt_aad(ctx: CipherContext, none: u64, @ptr mut count: [i32], @ptr data: [u8], length: i32) -> i32 = "EVP_DecryptUpdate"
+    fn decrypt_end(ctx: CipherContext, @ptr mut out: [u8], @ptr mut count: [i32]) -> i32 = "EVP_DecryptFinal_ex"
+
+    fn bio_new(@ptr data: [u8], length: i32) -> Option<MemoryBio> = "BIO_new_mem_buf"
+    fn bio_free(bio: MemoryBio) -> i32 = "BIO_free"
+    fn read_key(bio: MemoryBio, reuse: u64) -> Option<PublicKey> = "d2i_PUBKEY_bio"
+    fn key_free(key: PublicKey) = "EVP_PKEY_free"
+    fn key_context(key: PublicKey, engine: u64) -> Option<KeyContext> = "EVP_PKEY_CTX_new"
+    fn key_context_free(ctx: KeyContext) = "EVP_PKEY_CTX_free"
+    fn key_check(ctx: KeyContext) -> i32 = "EVP_PKEY_public_check"
+    fn digest_new() -> Option<DigestContext> = "EVP_MD_CTX_new"
+    fn digest_free(ctx: DigestContext) = "EVP_MD_CTX_free"
+    fn verify_init(ctx: DigestContext, key_context: u64, digest: DigestKind, engine: u64, key: PublicKey) -> i32 = "EVP_DigestVerifyInit"
+    fn verify(ctx: DigestContext, signature: [u8], data: [u8]) -> i32 = "EVP_DigestVerify"
+}
+
+priv const GCM_IV_LENGTH: i32 = 9
+priv const GCM_GET_TAG: i32 = 16
+priv const GCM_SET_TAG: i32 = 17
+priv const MAX_LENGTH: u64 = 2147483647
+
+priv fn derive_bytes(password: [u8], salt: [u8], rounds: u32, mut key: [u8; 32]) -> bool needs { Crypto } {
+    if password.len > MAX_LENGTH || salt.len != 32 || rounds < 600000 || rounds > 50000000 { return false }
+    let ok = Crypto.pbkdf2(password, password.len.to_i32(), salt, 32, rounds.to_i32(), Crypto.sha256(), 32, mut key) == 1
+    if !ok { std.mem.volatile_zero(mut key) }
+    ok
+}
+
+// The wire buffer is IV || ciphertext || authentication tag.
+priv fn seal_bytes(key: [u8], aad: [u8], plain: [u8]) -> Vec<u8> needs { Crypto } fails { Invalid } {
+    let n = plain.len
+    if key.len != 32 || n > MAX_LENGTH || aad.len > MAX_LENGTH { fail Invalid {} }
+    let .Some(ctx) = Crypto.cipher_new() else { fail Invalid {} }
+    defer Crypto.cipher_free(ctx)
+    let iv: [u8; 16] = [0; 16]
+    let tag: [u8; 16] = [0; 16]
+    let rest: [u8; 16] = [0; 16]
+    let count: [i32; 1] = [0]
+    let wire = Vec.filled<u8>(n + 32, 0)
+    if Crypto.random(mut iv, 16) != 1 ||
+       Crypto.encrypt_init(ctx, .Some(Crypto.aes256_gcm()), 0, .None, .None) != 1 ||
+       Crypto.cipher_ctrl(ctx, GCM_IV_LENGTH, 16, 0) != 1 ||
+       Crypto.encrypt_init(ctx, .None, 0, .Some(key), .Some(iv)) != 1 { fail Invalid {} }
+    if aad.len > 0 && Crypto.encrypt_aad(ctx, 0, mut count, aad, aad.len.to_i32()) != 1 { fail Invalid {} }
+    if n > 0 {
+        let status = Crypto.encrypt(ctx, mut wire.items.slice_mut(16, 16 + n), mut count, plain, n.to_i32())
+        if status != 1 || count[0] != n.to_i32() { fail Invalid {} }
+    }
+    if Crypto.encrypt_end(ctx, mut rest, mut count) != 1 || count[0] != 0 ||
+       Crypto.cipher_tag(ctx, GCM_GET_TAG, 16, mut tag) != 1 { fail Invalid {} }
+    for i in 0..16 {
+        wire[i] = iv[i]
+        wire[16 + n + i] = tag[i]
+    }
+    wire
+}
+
+// The plaintext leaves this function only after the tag has been verified.
+priv fn open_bytes(key: [u8], aad: [u8], wire: [u8]) -> std.crypto.Secret<Vec<u8>> needs { Crypto } fails { Invalid } {
+    if key.len != 32 || wire.len < 32 || wire.len - 32 > MAX_LENGTH || aad.len > MAX_LENGTH { fail Invalid {} }
+    let n = wire.len - 32
+    let plain = Vec.filled<u8>(n, 0)
+    if !decrypt_into(key, aad, wire, mut plain.items.slice_mut(0, n)) {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail Invalid {}
+    }
+    std.crypto.Secret.new(move plain)
+}
+
+priv fn decrypt_into(key: [u8], aad: [u8], wire: [u8], mut plain: [u8]) -> bool needs { Crypto } {
+    let n = plain.len
+    let .Some(ctx) = Crypto.cipher_new() else { return false }
+    defer Crypto.cipher_free(ctx)
+    let tag: [u8; 16] = [0; 16]
+    for i in 0..16 { tag[i] = wire[16 + n + i] }
+    let rest: [u8; 16] = [0; 16]
+    let count: [i32; 1] = [0]
+    if Crypto.decrypt_init(ctx, .Some(Crypto.aes256_gcm()), 0, .None, .None) != 1 ||
+       Crypto.cipher_ctrl(ctx, GCM_IV_LENGTH, 16, 0) != 1 ||
+       Crypto.decrypt_init(ctx, .None, 0, .Some(key), .Some(wire[0..16])) != 1 { return false }
+    if aad.len > 0 && Crypto.decrypt_aad(ctx, 0, mut count, aad, aad.len.to_i32()) != 1 { return false }
+    if n > 0 {
+        let status = Crypto.decrypt(ctx, mut plain, mut count, wire[16..16 + n], n.to_i32())
+        if status != 1 || count[0] != n.to_i32() { return false }
+    }
+    Crypto.cipher_tag(ctx, GCM_SET_TAG, 16, mut tag) == 1 &&
+        Crypto.decrypt_end(ctx, mut rest, mut count) == 1 && count[0] == 0
+}
+
+// Each purpose gets its own HMAC key. The derived key stays in here.
+priv fn purpose_mac(key: [u8], purpose: [u8], body: [u8]) -> [u8; 32] fails { Invalid } {
+    if key.len != 32 || purpose.len == 0 { fail Invalid {} }
+    let derived: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut derived)
+    let first = std.crypto.HmacSha256.new(key)
+    first.update(purpose)
+    first.finish_into_wipe(mut derived)
+    let tag: [u8; 32] = [0; 32]
+    let second = std.crypto.HmacSha256.new(derived)
+    second.update(body)
+    second.finish_into_wipe(mut tag)
+    tag
+}
+
+priv fn keep(_data: [u8]) {}
+
+// WebAuthn ES256 has a SEC1 uncompressed P-256 point and a DER signature.
+// The point is bound to the named curve before anything is verified.
+priv fn passkey(point: [u8]) -> Option<PublicKey> needs { Crypto } {
+    if point.len != 65 || point[0] != 4 { return .None }
+    let spki: Vec<u8> = [0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+                         0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00]
+    for byte in point { spki.push(byte) }
+    // The BIO reads this buffer in place, so it has to outlive the parser.
+    defer keep(spki)
+    let .Some(bio) = Crypto.bio_new(spki, 91) else { return .None }
+    let found = Crypto.read_key(bio, 0)
+    let _ = Crypto.bio_free(bio)
+    let .Some(key) = found else { return .None }
+    let .Some(check) = Crypto.key_context(key, 0) else {
+        Crypto.key_free(key)
+        return .None
+    }
+    let ok = Crypto.key_check(check) == 1
+    Crypto.key_context_free(check)
+    if !ok {
+        Crypto.key_free(key)
+        return .None
+    }
+    .Some(key)
+}
+
+priv fn passkey_valid(point: [u8]) -> bool needs { Crypto } {
+    let .Some(key) = passkey(point) else { return false }
+    Crypto.key_free(key)
+    true
+}
+
+priv fn verify_passkey(point: [u8], data: [u8], signature: [u8]) -> bool needs { Crypto } {
+    let .Some(key) = passkey(point) else { return false }
+    defer Crypto.key_free(key)
+    let .Some(ctx) = Crypto.digest_new() else { return false }
+    defer Crypto.digest_free(ctx)
+    Crypto.verify_init(ctx, 0, Crypto.sha256(), 0, key) == 1 && Crypto.verify(ctx, signature, data) == 1
+}

@@ -1,0 +1,155 @@
+namespace vaultly
+
+// The import document is built inside a wipeable buffer. Only valid key names,
+// counts and line numbers may appear in diagnostics or a dry run.
+priv struct ImportRows {
+    names: Vec<str> = []
+    notes: Vec<str> = []
+    data: std.bytes.Bytes
+}
+
+priv fn import_rows() -> ImportRows {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{")
+    ImportRows { data }
+}
+
+priv fn import_key(raw: [u8], line: u64) -> str fails { Fault } {
+    let at = if line == 0 { "" } else { "line $line: " }
+    let err = fault("cli", "${at}invalid key name (letters, digits and _ only; content not shown)")
+    if raw.len == 0 { fail err }
+    for b in raw { if !alphanumeric(b) && b != '_' { fail err } }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn add_import(mut rows: ImportRows, key: [u8], value: [u8], line: u64) fails { Fault } {
+    let name = import_key(key, line)?
+    if has_name(rows.names, name) {
+        let at = if line == 0 { "" } else { "line $line: " }
+        fail fault("cli", "${at}duplicate key '$name' — aborting to avoid silent overwrite.")
+    }
+    checked_value(value)?
+    reserve_private(mut rows.data, name.len() + value.len * 6 + 10)
+    if !rows.names.is_empty() { rows.data.push_str(",") }
+    std.json.push_str(mut rows.data, name)
+    rows.data.push_str(":")
+    std.json.push_str_bytes(mut rows.data, value)
+    rows.names.push(name.clone())
+}
+
+priv fn header_text(bytes: [u8], expected: str) -> bool {
+    if bytes.len != expected.len() { return false }
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != expected.byte(i) { return false }
+    }
+    true
+}
+
+priv fn import_csv(mut rows: ImportRows, src: [u8]) fails { Fault } {
+    let line: u64 = 0
+    let pos: u64 = 0
+    let first = true
+    while pos < src.len {
+        line += 1
+        let stop = std.bytes.find_byte(src, pos, src.len, 10)
+        let span = trimmed_range(src, pos, stop, false)
+        pos = stop + 1
+        if span.start == span.end || src[span.start] == '#' { continue }
+        let comma = std.bytes.find_byte(src, span.start, span.end, ',')
+        if comma == span.end { fail fault("cli", "line $line: expected KEY,value (content not shown)") }
+        let k = trimmed_range(src, span.start, comma, false)
+        while k.start < k.end && src[k.start] == '"' { k.start += 1 }
+        while k.end > k.start && src[k.end - 1] == '"' { k.end -= 1 }
+        let key = src[k.start..k.end]
+        let v = trimmed_range(src, comma + 1, span.end, false)
+        let value = std.bytes.Bytes.with_capacity(v.end - v.start)
+        defer std.bytes.Bytes.zeroize(mut value)
+        if v.start < v.end && src[v.start] == '"' {
+            let i = v.start + 1
+            let closed = false
+            while i < v.end {
+                let c = src[i]
+                i += 1
+                if c == '"' {
+                    if i == v.end { closed = true; break }
+                    if src[i] != '"' { break }
+                    i += 1
+                }
+                value.push_byte(c)
+            }
+            if !closed { fail fault("cli", "line $line: malformed quoted value (content not shown)") }
+        } else { value.push_bytes(src[v.start..v.end]) }
+        if first && (header_text(key, "key") || header_text(key, "name")) &&
+            (header_text(value.view_of(), "value") || header_text(value.view_of(), "secret")) {
+            rows.notes.push("line $line: header row skipped")
+        } else { add_import(mut rows, key, value.view_of(), line)? }
+        first = false
+    }
+}
+
+priv fn import_dotenv(mut rows: ImportRows, src: [u8]) fails { Fault } {
+    let line: u64 = 0
+    let pos: u64 = 0
+    while pos < src.len {
+        line += 1
+        let number = line
+        let end = std.bytes.find_byte(src, pos, src.len, 10)
+        let lo = trimmed_range(src, pos, end, false).start
+        pos = end + 1
+        if lo == end || src[lo] == '#' || (end - lo >= 2 && std.bytes.eq(src[lo..lo + 2], "//")) { continue }
+        if end - lo >= 7 && std.bytes.eq(src[lo..lo + 7], "export ") { lo += 7 }
+        let sep = lo
+        while sep < end && src[sep] != '=' && src[sep] != ':' { sep += 1 }
+        if sep >= end { fail fault("cli", "line $line: not a KEY=value line (content not shown)") }
+        let k = trimmed_range(src, lo, sep, false)
+        let key = src[k.start..k.end]
+        let start = trimmed_range(src, sep + 1, end, false).start
+        if start == end || (src[start] != '"' && src[start] != 39) {
+            let last = start
+            while last < end {
+                if src[last] == '#' && last > start && (src[last - 1] == 32 || src[last - 1] == 9) { break }
+                last += 1
+            }
+            let v = trimmed_range(src, start, last, false)
+            add_import(mut rows, key, src[v.start..v.end], line)?
+            continue
+        }
+        let quote = src[start]
+        let value = std.bytes.Bytes.with_capacity(end - start)
+        defer std.bytes.Bytes.zeroize(mut value)
+        let cursor = start + 1
+        loop {
+            if cursor == src.len { fail fault("cli", "line $number: quoted value is never closed (content not shown)") }
+            let c = src[cursor]
+            cursor += 1
+            if c == quote {
+                let stop = std.bytes.find_byte(src, cursor, src.len, 10)
+                let tail = trimmed_range(src, cursor, stop, false)
+                if tail.start < tail.end && src[tail.start] != '#' {
+                    fail fault("cli", "line $line: unexpected text after the closing quote (content not shown)")
+                }
+                add_import(mut rows, key, value.view_of(), number)?
+                pos = stop + 1
+                break
+            }
+            reserve_private(mut value, 2)
+            if c == 13 && cursor < src.len && src[cursor] == 10 { continue }
+            if c == '\\' && quote == 34 && cursor < src.len && src[cursor] != 10 && src[cursor] != 13 {
+                let b = src[cursor]
+                cursor += 1
+                match b {
+                    'n' => value.push_byte(10),
+                    'r' => value.push_byte(13),
+                    't' => value.push_byte(9),
+                    '"' | '\\' | '$' => value.push_byte(b),
+                    _ => { value.push_byte(c); value.push_byte(b) },
+                }
+            } else {
+                if c == 10 { line += 1 }
+                value.push_byte(c)
+            }
+            if value.len() > MAX_VALUE_BYTES { fail fault("value_too_large", "line $number: value is too large") }
+        }
+    }
+}

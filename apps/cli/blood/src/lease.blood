@@ -1,0 +1,45 @@
+namespace vaultly
+
+// Store operations use the same .write.lock as the native reference. Release
+// it during long builds, child execution and status polling so another client
+// can revoke approval or stop work. A failed reacquisition invalidates the
+// session. No receipt can then be written under an unheld lock.
+priv linear enum Lease {
+    None
+    Held(std.os.Fd)
+}
+
+priv fn close_lease(move lease: Lease) needs { std.sys.Fs } {
+    match move lease {
+        .None => (),
+        .Held(fd) => std.sys.Fs.close_quiet(move fd),
+    }
+}
+
+priv fn start_transaction(mut e: Engine)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let fd = store_lock(e.root, true)?
+    close_lease(std.mem.replace(mut e.lease, .Held(move fd)))
+    e.released = false
+}
+
+priv fn end_transaction(mut e: Engine) needs { std.sys.Fs } {
+    close_lease(std.mem.replace(mut e.lease, .None))
+    e.released = false
+}
+
+priv fn pause_transaction(mut e: Engine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.released { fail file_error(e.root) }
+    if e.lease is .Held(fd) {
+        std.sys.Fs.lock(fd, .Unlock)?
+        e.released = true
+    }
+}
+
+priv fn resume_transaction(mut e: Engine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !e.released { return }
+    errdefer clear_session(mut e.session)
+    if e.lease is .Held(fd) { std.sys.Fs.lock(fd, .Exclusive)? }
+    else { fail file_error(e.root) }
+    e.released = false
+}

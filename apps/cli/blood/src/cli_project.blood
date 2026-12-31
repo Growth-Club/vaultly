@@ -1,0 +1,71 @@
+namespace vaultly
+
+priv fn cli_project_init(mut e: Engine, cmd: Cli, here: str, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let path = fs_join(here, MANIFEST)
+    if (try std.sys.Fs.lstat(path)).is_ok() { fail usage_error("$path already exists; edit it, or delete it first") }
+    let targets = visible_targets(e, now)?
+    let m = Manifest { project: opt(cmd, "name") ?? (fs_name(here) ?? "") }
+    let seen = std.Set.new<str>()
+    for raw in opts(cmd, "environments") {
+        let (name, vault) = required_pair(raw, "use ENVIRONMENT=VAULT, e.g. staging=acme-staging")?
+        if !seen.insert(name.clone()) { fail usage_error("--env $name is given twice") }
+        let names: Vec<str> = []
+        for row in read_keys(mut e, vault, .None, false, now)? {
+            if m.environments.is_empty() || has_name(m.required, row.key) { names.push(row.key.clone()) }
+        }
+        m.required = move names
+        let details = ProjectEnv { vault: vault.clone() }
+        for t in targets {
+            if t.vault == vault && under_dir(t.project_dir, here) { details.targets.push(t.id.clone()) }
+        }
+        m.environments.push(Environment { name, details })
+    }
+    m.environments.sort_by { a, b => a.name.cmp(b.name) }
+    let source = "the names all these vaults have"
+    if example_names(here) is .Some(example) {
+        let (file, names) = example
+        m.required = names.clone()
+        source = "the names in $file"
+    }
+    validate_project(m)?
+    let doc = project_json(m).encode()
+    let text = pretty(doc) catch { _ => fail invalid_manifest("could not write the manifest") }
+    if text.len() > MANIFEST_MAX { fail invalid_manifest("the manifest is too large") }
+    let _ = parse_project(text)?
+    publish(path, text, true) catch { _ => fail usage_error("cannot write $path: file exists or is not writable") }
+    let out = "${green("✓", cmd.color)} Wrote $path\n  ${m.required.len()} required credential(s), from $source. Edit the file if that is not right.\n"
+    if !has(cmd, "quiet") {
+        let note = "It holds names only and grants nothing, so it is safe to commit. Next: vaultly project check"
+        out.push("  ${dim(note, cmd.color)}\n")
+    }
+    Output { out }
+}
+
+priv fn cli_project(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let dir = canonical_path(".")?
+    if cmd.path == "project init" { return cli_project_init(mut e, cmd, dir, now)? }
+    if cmd.path == "project diff" {
+        let m = project_manifest(dir)?
+        let a = project_environment(m, arg(cmd, "environment_a"))?
+        let b = project_environment(m, arg(cmd, "environment_b"))?
+        return cli_diff(mut e, cmd, a.details.vault, b.details.vault, now)?
+    }
+    let status = project_status(mut e, dir, opt(cmd, "environment"), now)?
+    let code: u8 = if status.complete { 0 } else { 1 }
+    if has(cmd, "json") {
+        let result = print_doc(json_value(std.json.encode(status)))
+        result.code = code
+        return result
+    }
+    let out = "${bold(status.project, cmd.color)}\n"
+    for env in status.environments {
+        let sign = if env.access == "ok" && env.complete { green("✓", cmd.color) }
+                   else if env.access == "no_access" { yellow("?", cmd.color) } else { red("✗", cmd.color) }
+        out.push("  $sign ${environment_text(env)}\n")
+    }
+    for note in status.notes { out.push("  ${yellow("!", cmd.color)} $note\n") }
+    if !status.complete && !has(cmd, "quiet") { out.push("\n${dim("Store a missing credential: vaultly add <VAULT> <NAME>", cmd.color)}\n") }
+    Output { out, code }
+}

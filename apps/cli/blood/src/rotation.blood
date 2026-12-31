@@ -1,0 +1,145 @@
+namespace vaultly
+
+priv struct Rotation {
+    vault: str
+    role: str
+    replaced: Vec<str>
+    outcome: Outcome
+    still_old: Option<Vec<str>> = .None
+    copies: Vec<Dependent> = []
+}
+
+priv fn rotation_text(r: Rotation) -> str {
+    let names = std.text.join(r.replaced, ", ")
+    let out = "Reset the password of ${r.role} and stored it in vault '${r.vault}' as $names. The value was never shown; the previous one is in the history."
+    match r.outcome.state {
+        "succeeded" => out.push("\nNeon has applied it: the old password no longer works."),
+        "submitted" => out.push("\nNeon is still applying it: until then the old password works and the new one may not."),
+        _ => out.push("\nNot confirmed: ${std.text.join(r.outcome.unverified, "; ")}."),
+    }
+    if r.still_old is .Some(keys) {
+        if !keys.is_empty() {
+            let rest = std.text.join(keys, ", ")
+            out.push("\nStill with the old password in this vault: $rest. Update them, or rotate again and name them too.")
+        }
+    } else { out.push("\nNo other credential was changed. If one holds the same password, it needs the new one too.") }
+    if !r.copies.is_empty() {
+        out.push("\nCopies that are now older than the vault:")
+        for copy in r.copies { out.push("\n  - ${dependent_name(copy)}") }
+    }
+    out
+}
+
+priv fn note_reset(mut e: Engine, subject: str, result: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Crypto } {
+    audit_result(mut e, "PROVIDER_ROTATE_RESULT", "$subject status=$result", std.sys.Clock.wall())
+}
+
+priv fn rotate_authorized(mut e: Engine, mut op: Operation, role: str, keys: Vec<str>, now: Now) -> Rotation
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    let vault = op.scope.vault.clone()
+    authorize_step(e, op, "write", vault, now)?
+    let parts = neon_role(role)?
+    let user = parts[2]
+    let project = "/api/v2/projects/${parts[0]}"
+    let branch = "$project/branches/${parts[1]}"
+    let path = "$branch/roles/$user"
+    if e.caller.agent.is_none() {
+        let s = require_store(mut e)?
+        for key in keys { check_trap(s, session_key(e.session), vault, key)? }
+    }
+    let m = material(mut e, vault, ["NEON_API_KEY"], now)?
+    defer clear_material(move m)
+    let headers = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut headers)
+    auth_header(mut headers, m, "NEON_API_KEY", "Authorization: Bearer ")?
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    include_credential(mut set, m, "NEON_API_KEY")?
+    let places: Vec<Place> = []
+    for name in keys {
+        let src = credential(m, name)?
+        defer std.crypto.Secret.wipe(move src)
+        let p = neon_place(name, src.expose_bytes(), user)?
+        absorb(mut set, src.expose_bytes()[p.old.start..p.old.end])
+        places.push(move p)
+    }
+    neon_branch(e.remote, parts[1], branch, m, places, headers.view_of(), set)?
+    check_kill(mut e)?
+    check_rotation(mut e, m, clock_now())?
+    let subject = "vault=$vault role=$role keys=${std.text.join(keys, ",")}"
+    spend(mut e, mut op, clock_now())?
+    audit(e, "PROVIDER_ROTATE", subject, std.sys.Clock.wall())?
+    let operations: Vec<std.json.Value> = []
+    op.provider_change = true
+    let password = reset_neon(e.remote, path, headers.view_of(), set, mut operations) catch {
+        Fault { code, message } => {
+            op.provider_change = false
+            note_reset(mut e, subject, "refused")
+            fail Fault { code, message }
+        },
+    }
+    defer std.crypto.Secret.wipe(move password)
+    let lost = password.expose_bytes().len == 0
+    if lost {
+        let recovered = reconcile_neon(e.remote, path, headers.view_of())
+        defer std.crypto.Secret.wipe(move recovered)
+        let none = recovered.expose_bytes().len == 0
+        if none || same_password(places, m, recovered.expose_bytes())? {
+            op.unknown = true
+            note_reset(mut e, subject, "unknown")
+            let why = if none { "Neon did not say which password is valid now" }
+                      else { "Neon still shows the old password, but the reset may yet arrive" }
+            fail service_error(.Neon, "the answer to the password reset of '$user' was lost, and $why. Vault '$vault' was not changed. Check whether the database still accepts the stored password. If it does not, run the same rotation again: it sets another new password and stores it")
+        }
+        std.mem.swap(mut password, mut recovered)
+    }
+    save_rotation(mut e, m, places, password.expose_bytes()) catch {
+        Fault { message, .. } => {
+            note_reset(mut e, subject, "changed_at_provider_not_stored")
+            fail fault("io", "IO error: Neon changed the password of '$user', but vault '$vault' could not store the new one: $message. The vault still has the old password, which stops working, and the new one was not kept anywhere. Correct the cause, then run the same rotation again: it sets another new password and stores it")
+        },
+    }
+    note_reset(mut e, subject, "stored")
+    let outcome = if lost {
+        Outcome { state: "unverified", verification: .Some("partial"),
+                  unverified: ["Neon's answer to the reset was lost, so the stored password is the one Neon showed afterwards"] }
+    } else { poll_neon(e.remote, project, headers.view_of(), operations) }
+    let done = Rotation { vault: vault.clone(), role: role.clone(), replaced: keys.clone(), outcome }
+    if e.caller.agent.is_none() { done.still_old = .Some(other_places(places, m, keys)?) }
+    done
+}
+
+priv fn rotate_at_provider(mut e: Engine, vault: str, role: str, keys: Vec<str>, now: Now) -> Rotation
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let scope = provider_scope(vault, role, keys)?
+    let names = std.text.split(param(scope, "key") ?? "", ", ")
+    let op = begin_operation(mut e, scope, false, now)?
+    let done = rotate_authorized(mut e, mut op, role, names, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, op, code, clock_now())
+            fail Fault { code, message }
+        },
+        std.sys.IoError { .. } => {
+            fail_operation(mut e, op, "io", clock_now())
+            fail io_fault()
+        },
+    }
+    finish_operation(mut e, op, done.outcome, clock_now())
+    done.copies = outdated_copies(e, vault, names)
+    done
+}
+
+priv fn rotation_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let role = required(args, "role")?
+    let keys = to_strings(args.get("keys") ?? .Null) catch {
+        Invalid {} => fail invalid_argument("Argument 'keys' must be a list of strings.")
+    }
+    let r = rotate_at_provider(mut e, vault, role, keys, now)?
+    let copies = std.json.Value.parse(std.json.encode(r.copies)) ?? .Null
+    reply(rotation_text(r), [("vault", jstr(vault)), ("role", jstr(role)), ("replaced", strings(r.replaced)),
+                             ("changedAtProvider", jbool(true)), ("outdatedCopies", copies)])
+}

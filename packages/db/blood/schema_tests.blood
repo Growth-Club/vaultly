@@ -1,0 +1,71 @@
+namespace registry
+
+test "validate account roles and metadata tables" {
+    assert parse_role("owner") == .Some(.Owner)
+    assert parse_role("admin") == .Some(.Admin)
+    assert parse_role("member") == .Some(.Member)
+    assert parse_role("guest").is_none()
+    let sql = baseline()
+    assert sql.split("--> statement-breakpoint").len() == 10
+    assert !sql.contains("secret") && !sql.contains("token") && !sql.contains("password")
+}
+
+test "the Drizzle metadata has unique names and consistent keys and indexes" {
+    let schema = tables()
+    let names = std.Set.new<str>()
+    for table in schema {
+        assert names.insert(table.name.clone())
+        let columns = std.Set.new<str>()
+        let primary: u64 = 0
+        for field in table.columns {
+            assert columns.insert(field.name.clone())
+            assert field.kind == "integer" || field.kind == "text"
+            if field.primary {
+                assert !field.nullable
+                primary += 1
+            }
+            if field.autoIncrement { assert field.primary && field.kind == "integer" }
+            if field.reference is .Some(fk) {
+                if fk.onDelete == "set null" { assert field.nullable }
+                let found = false
+                for parent in schema {
+                    if parent.name != fk.table { continue }
+                    for target in parent.columns {
+                        if target.name == fk.column { found = target.primary && target.kind == field.kind }
+                    }
+                }
+                assert found
+            }
+        }
+        assert primary == 1
+        for index in table.indices {
+            assert names.insert(index.name.clone())
+            assert index.columns.len() > 0
+            for name in index.columns { assert columns.contains(name) }
+        }
+    }
+}
+
+test "render the baseline D1 migration byte-for-byte" {
+    provide { std.sys.Host } {
+        let prefix = ""
+        for _ in 0..6 {
+            if (std.sys.Fs.exists("${prefix}workspace.blood") ?? false) { break }
+            prefix.push("../")
+        }
+        let migration = std.sys.Fs.read_text("${prefix}packages/db/migrations/0000_dashing_rockslide.sql")?
+        assert baseline() == migration
+    }
+}
+
+test "render the role-check migration byte-for-byte" {
+    provide { std.sys.Host } {
+        let prefix = ""
+        for _ in 0..6 {
+            if (std.sys.Fs.exists("${prefix}workspace.blood") ?? false) { break }
+            prefix.push("../")
+        }
+        let migration = std.sys.Fs.read_text("${prefix}packages/db/migrations/0001_role_check.sql")?
+        assert migration_role_check() == migration
+    }
+}

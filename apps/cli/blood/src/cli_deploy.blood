@@ -1,0 +1,109 @@
+namespace vaultly
+
+priv fn cli_targets(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let targets = load_targets(e.root)?
+    if e.caller.agent.is_some() { let _ = list_vaults(mut e, now.time, now.tick)? }
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    for t in targets {
+        if !decide(e.policy, e.caller, "list", t.vault, .None, now.time).allowed { continue }
+        rows.push(target_json(t))
+        out.push("  ${t.id}  ${t.vault} → ${t.project} (${provider_label(t.provider)})\n")
+    }
+    if cli_machine(e, cmd) {
+        let raw = std.json.format_pretty(std.json.encode(rows)) catch { _ => fail io_fault() }
+        return print_out(raw)
+    }
+    Output { out: "\n🚀 Deployment targets (${rows.len()}):\n\n$out" }
+}
+
+priv fn cli_find_target(root: str, id: str) -> Target needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for t in load_targets(root)? { if t.id == id { return t.clone() } }
+    fail fault("cli", "Deployment target '$id' not found. Run: vaultly target list")
+}
+
+priv fn cli_preflight_text(r: Preflight, quiet: bool) -> str {
+    let text = "${r.target}: ${r.readiness.replace("_", " ")}\n"
+    let place = if r.provider == "netlify" { "Netlify site" } else { "Cloudflare ${provider_label(r.provider)}" }
+    text.push("  $place '${r.project}'")
+    if r.environment is .Some(env) { text.push(" · $env") }
+    if r.branch is .Some(branch) { text.push(" · branch $branch") }
+    if r.revision is .Some(rev) { text.push(" · commit ${prefix_chars(rev, 12)}") }
+    text.push("\n\n")
+    for c in r.checks {
+        let mark = match c.status { "ok" => "✓", "attention" => "!", "blocked" => "✗", _ => "?" }
+        text.push("  $mark ${padded(c.name, 12)} ${c.detail}\n")
+    }
+    if !quiet {
+        text.push("\nWhat a deploy does:\n")
+        for change in r.changes { text.push("  - $change\n") }
+        text.push("  - ${r.verification}\n")
+    }
+    if !r.nextActions.is_empty() {
+        text.push("\nNext:\n")
+        for step in r.nextActions { text.push("  $step\n") }
+    }
+    text
+}
+
+priv fn cli_deployed(r: Deployment) -> str {
+    let place = if r.environment is .Some(where_to) { " to $where_to" } else { "" }
+    let company = if r.provider == "netlify" { "Netlify" } else { "Cloudflare" }
+    let text = if r.verification == "pending" {
+        "… Submitted '${r.target}'$place. $company is still working on it, so it is not live yet.\n"
+    } else { "✓ Deployed '${r.target}'$place\n" }
+    if r.url is .Some(url) { text.push("  URL: $url\n") }
+    if r.files > 0 { text.push("  Files: ${r.files}\n") }
+    for reason in r.unverified { text.push("  ! Not verified: $reason\n") }
+    text
+}
+
+priv fn cli_target_run(mut e: Engine, cmd: Cli, t: Target, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let machine = cli_machine(e, cmd)
+    if cmd.path == "preflight" {
+        let report = preflight(mut e, t, Repository {}, now)?
+        let out = if machine { print_doc(json_value(std.json.encode(report)), false) }
+                  else { Output { out: cli_preflight_text(report, has(cmd, "quiet")) } }
+        if !has_name(["ready", "needs_attention"], report.readiness) { out.code = 1 }
+        return out
+    }
+    let result = Output {}
+    if cmd.path == "exec" {
+        let executed = exec_target(mut e, t, arg(cmd, "script"), opt(cmd, "confirm"), now)?
+        if machine { return print_doc(with_receipt(e, json_value(std.json.encode(executed))), false) }
+        result.out = "✓ Ran '${executed.script}' on '${executed.target}'\n  Injected keys: ${std.text.join(executed.injectedKeys, ", ")}\n"
+        result.out.push("  The script reported success. Vaultly did not check what it did.\n")
+    } else if cmd.path == "deploy" {
+        let deployed = deploy_target(mut e, t, Repository {}, has(cmd, "allow_secret_in_output"), now)?
+        if machine { result = print_doc(with_receipt(e, json_value(std.json.encode(deployed))), false) }
+        else { result.out = cli_deployed(deployed) }
+        if deployed.verification == "pending" { result.code = 3 }
+    } else { fail usage_error("Unrecognized target operation.") }
+    if !machine {
+        if e.last_receipt is .Some(receipt) { result.out.push("  Receipt: vaultly receipts show ${receipt.operationId}\n") }
+    }
+    result
+}
+
+priv fn cli_target_operation(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let id = arg(cmd, "target")
+    if has(cmd, "allow_secret_in_output") {
+        if e.caller.agent.is_some() { fail denied("Owner required.") }
+        pause_transaction(mut e)?
+        let typed = terminal_text("Publishing '$id' even if the secret scan flags it can expose a stored credential publicly. Type PUBLISH to continue: ")?
+        resume_transaction(mut e)?
+        if typed != "PUBLISH" { fail fault("cli", "Confirmation did not match; nothing was deployed.") }
+    }
+    let target = cli_find_target(e.root, id)?
+    let subject = jobject([("target", jstr(id))])
+    if opt(cmd, "script") is .Some(script) { subject = changed_field(subject, "script", .Some(jstr(script))) }
+    cli_target_run(mut e, cmd, target, now) catch {
+        Fault { code, message } => cli_failed_operation(e, cmd, subject, fault(code, message)),
+        std.sys.IoError { .. } => cli_failed_operation(e, cmd, subject, io_fault()),
+    }
+}

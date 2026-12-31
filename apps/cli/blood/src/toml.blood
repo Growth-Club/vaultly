@@ -1,0 +1,163 @@
+namespace vaultly
+
+priv fn table_key(mut doc: Document, id: u64, name: str, array: bool, declaration: bool, dotted: bool)
+    -> u64 fails { SyntaxIssue } {
+    let existing = node_at(doc, id, name)
+    if array {
+        let index = if existing is .Some(previous) {
+            if !doc.nodes[previous].table_array { fail syntax_error("duplicate key '$name'") }
+            previous
+        } else {
+            let child = new_node(mut doc, ConfigNode { kind: "list", table_array: true })
+            add_edge(mut doc, id, name, child)
+            child
+        }
+        let entry = new_node(mut doc, ConfigNode { kind: "table", explicit: true })
+        add_edge(mut doc, index, "", entry)
+        return entry
+    }
+    if existing is .Some(child) {
+        if doc.nodes[child].table_array && !declaration && !dotted {
+            let items = doc.nodes[child].children
+            return items[items.len() - 1].child
+        }
+        if doc.nodes[child].kind != "table" || doc.nodes[child].closed ||
+           (declaration && doc.nodes[child].explicit) { fail syntax_error("duplicate key '$name'") }
+        if declaration || dotted { doc.nodes[child].explicit = true }
+        return child
+    }
+    let index = new_node(mut doc, ConfigNode { kind: "table", explicit: declaration || dotted })
+    add_edge(mut doc, id, name, index)
+    index
+}
+
+priv fn toml_assignment(mut doc: Document, parent: u64, depth: u64) fails { SyntaxIssue } {
+    let parts = toml_key(mut doc)?
+    if !accept_word(mut doc, "=") { fail syntax_error("expected '='") }
+    toml_space(mut doc)
+    let table = parent
+    for i in 0..parts.len() - 1 {
+        table = table_key(mut doc, table, parts[i], false, false, true)?
+    }
+    let key = parts[parts.len() - 1]
+    if node_at(doc, table, key).is_some() { fail syntax_error("duplicate key '$key'") }
+    let child = toml_value(mut doc, depth + parts.len())?
+    add_edge(mut doc, table, key, child)
+}
+
+priv fn toml_value(mut doc: Document, depth: u64) -> u64 fails { SyntaxIssue } {
+    if depth > 64 { fail syntax_error("TOML value is nested too deeply") }
+    let start = doc.pos
+    if accept_word(mut doc, "[") {
+        let parent = new_node(mut doc, ConfigNode { kind: "list" })
+        loop {
+            toml_trivia(mut doc)?
+            if accept_word(mut doc, "]") { return parent }
+            let child = toml_value(mut doc, depth + 1)?
+            add_edge(mut doc, parent, "", child)
+            toml_trivia(mut doc)?
+            if accept_word(mut doc, "]") { return parent }
+            if !accept_word(mut doc, ",") { fail syntax_error("expected ',' or ']'") }
+        }
+    }
+    if accept_word(mut doc, "{") {
+        let parent = new_node(mut doc, ConfigNode { kind: "table", closed: true })
+        loop {
+            toml_trivia(mut doc)?
+            if accept_word(mut doc, "}") { return parent }
+            toml_assignment(mut doc, parent, depth)?
+            toml_trivia(mut doc)?
+            if accept_word(mut doc, "}") { return parent }
+            if !accept_word(mut doc, ",") { fail syntax_error("expected ',' or '}'") }
+        }
+    }
+    let value = if peek(doc) == 34 || peek(doc) == 39 { jstr(toml_string(mut doc, false)?) }
+                else { toml_atom(mut doc)? }
+    let node = ConfigNode { kind: "scalar", value, span: .Some(Chunk { start, end: doc.pos }) }
+    new_node(mut doc, node)
+}
+
+priv fn parse_toml(text: str) -> Document fails { SyntaxIssue } {
+    let doc = Document { src: text.clone(), nodes: [ConfigNode { kind: "table", explicit: true }] }
+    let _ = accept_word(mut doc, "\u{feff}")
+    let current: u64 = 0
+    loop {
+        toml_trivia(mut doc)?
+        if doc.pos == text.len() { break }
+        if accept_word(mut doc, "[") {
+            let array = accept_word(mut doc, "[")
+            let parts = toml_key(mut doc)?
+            if !accept_word(mut doc, if array { "]]" } else { "]" }) { fail syntax_error("invalid table header") }
+            current = 0
+            for i in 0..parts.len() {
+                let last = i + 1 == parts.len()
+                current = table_key(mut doc, current, parts[i], array && last, last, false)?
+            }
+        } else { toml_assignment(mut doc, current, 0)? }
+        toml_end(mut doc)?
+    }
+    doc
+}
+
+priv fn wrangler_config(path: str, raw: str) -> std.json.Value fails { Fault } {
+    let doc = if path.ends_with(".toml") {
+        parse_toml(raw) catch { SyntaxIssue { detail } => fail denied("invalid Wrangler TOML '$path': $detail") }
+    } else {
+        parse_jsonc(raw) catch { SyntaxIssue { detail } => fail denied("invalid Wrangler JSON '$path': $detail") }
+    }
+    if doc.nodes[0].kind != "table" { fail denied("invalid Wrangler config '$path': top level must be an object") }
+    read_node(doc, 0)
+}
+
+priv fn patch_d1(raw: str, toml: bool, name: str, id: str) -> str fails { Fault } {
+    if !ascii_name(name, name.len(), "-_") || !ascii_name(id, id.len(), "-_") {
+        fail denied("refusing to patch database_id for unexpected characters; update it manually")
+    }
+    let doc = if toml {
+        parse_toml(raw) catch { SyntaxIssue { detail } => fail denied("cannot patch Wrangler TOML: $detail") }
+    } else {
+        parse_jsonc(raw) catch { SyntaxIssue { detail } => fail denied("cannot patch Wrangler JSON: $detail") }
+    }
+    let missing = denied("no d1_databases section found; add the provisioned database_id manually")
+    let .Some(list) = node_at(doc, 0, "d1_databases") else { fail missing }
+    if doc.nodes[list].kind != "list" { fail missing }
+    let span: Option<Chunk> = .None
+    for row in doc.nodes[list].children {
+        let .Some(db) = node_text(doc, row.child, "database_name") else { continue }
+        if db != name { continue }
+        let error = denied("database '$name' has no string database_id; update it manually")
+        let .Some(child) = node_at(doc, row.child, "database_id") else { fail error }
+        if doc.nodes[child].value.as_str().is_none() { fail error }
+        if span.is_some() { fail denied("database '$name' is declared more than once in d1_databases; update it manually") }
+        span = doc.nodes[child].span
+        if span.is_none() { fail error }
+    }
+    let .Some(range) = span else {
+        fail denied("database '$name' not found in d1_databases; add the provisioned database_id manually")
+    }
+    "${raw[..range.start]}\"$id\"${raw[range.end..]}"
+}
+
+test "Wrangler registration patches one literal, preserving comments and environment bindings" {
+    let t = "name = 'site'\n[[d1_databases]]\ndatabase_name = 'db'\ndatabase_id = 'old' # keep\n[[env.prod.d1_databases]]\ndatabase_name = 'db'\ndatabase_id = 'prod'\n"
+    assert patch_d1(t, true, "db", "new")? == t.replace("'old'", "\"new\"")
+    let v = "d1_databases = [{database_id = \"x\", database_name='one'}, {database_id='old', database_name = 'two'}]"
+    assert patch_d1(v, true, "two", "new")? == v.replace("'old'", "\"new\"")
+    let j = r#"{"d1_databases":[{"database_name":"db","database_id":/*x*/"old",}], "untouched":"old"}"#
+    assert patch_d1(j, false, "db", "new")? == j.replace("*/\"old\"", "*/\"new\"")
+    assert (try patch_d1(v.replace("one", "two"), true, "two", "new")).is_err()
+    assert (try patch_d1(t, true, "db", "bad id")).is_err()
+}
+
+test "TOML dotted keys, Unicode escapes, multiline literals, comments and type checking" {
+    let raw = "name=\"te\\u0073t\"\ncompatibility_date=2026-03-01\n[build]\nenvironment.'A' = 'test#literal'\ncommand=\"\"\"\nnpm run build\"\"\"\n[env.test]\nvalues = [true, 1_000, 0x2b, # note\n3.14,]\n"
+    let config = wrangler_config("wrangler.toml", raw)?
+    assert field(config, "name") == "test"
+    assert field(config, "compatibility_date") == "2026-03-01"
+    let build = config.get("build")?
+    assert field(build, "command") == "npm run build" && field(build.get("environment")?, "A") == "test#literal"
+    for bad in ["a=1\na=2", "a={b=1}\na.c=2", "[a]\n[a]", "a='x", "a=0__1", "a=[,]", "a=-", "a=01",
+                "a=2026-03-01€€€", "a=2026-03-01T1€€", "a=2026-03-01T12:3€", "a=12:€€€€", "a=2026-0€-1111"] {
+        assert (try parse_toml(bad)).is_err()
+    }
+}

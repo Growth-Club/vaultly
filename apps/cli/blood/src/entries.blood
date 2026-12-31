@@ -1,0 +1,154 @@
+namespace vaultly
+
+// A credential stays in a buffer with a single owner. Decode escapes into
+// preallocated, wipeable storage rather than allocating an immutable string.
+priv fn decode_secret(raw: [u8]) -> std.crypto.Secret<Vec<u8>> fails { Invalid } {
+    if !wire.valid_unicode(raw) { fail Invalid {} }
+    let data = std.bytes.Bytes.with_capacity(raw.len + 4)
+    errdefer std.bytes.Bytes.zeroize(mut data)
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        i += 1
+        if b < 32 || b == '"' { fail Invalid {} }
+        if b != '\\' { data.push_byte(b); continue }
+        if i == raw.len { fail Invalid {} }
+        let c = raw[i]
+        i += 1
+        match c {
+            '\\' | '/' | '"' => data.push_byte(c),
+            'b' => data.push_byte(8),
+            'f' => data.push_byte(12),
+            't' => data.push_byte(9),
+            'n' => data.push_byte(10),
+            'r' => data.push_byte(13),
+            'u' => {
+                let .Some(hi) = std.json.decode_hex4(raw, i) else { fail Invalid {} }
+                i += 4
+                let cp = hi
+                if hi >= 0xd800 && hi <= 0xdbff {
+                    let .Some(lo) = std.json.decode_hex4(raw, i + 2) else { fail Invalid {} }
+                    if lo < 0xdc00 || lo > 0xdfff { fail Invalid {} }
+                    cp = 0x10000 + (hi - 0xd800) * 1024 + lo - 0xdc00
+                    i += 6
+                }
+                let _ = data.push_scalar(cp)
+            },
+            _ => fail Invalid {},
+        }
+    }
+    std.crypto.Secret.new(data.into_vec())
+}
+
+priv fn secret_at(item: std.json.Cursor) -> std.crypto.Secret<Vec<u8>> fails { Invalid, std.json.Bad } {
+    let value = if item.kind()? is .Str { item } else { item.field("value")? }
+    decode_secret(value.as_str_raw()?)?
+}
+
+priv struct Dates {
+    created: str = ""
+    updated: str = ""
+    expires: Option<str> = .None
+}
+
+priv fn dates(item: std.json.Cursor) -> Dates fails { Invalid, std.json.Bad } {
+    if item.kind()? is .Str { return Dates {} }
+    if !(item.field("value")?.kind()? is .Str) { fail Invalid {} }
+    Dates {
+        created: item.field("createdAt")?.as_str()?,
+        updated: item.field("updatedAt")?.as_str()?,
+        expires: item.opt_str("expiresAt")?,
+    }
+}
+
+priv fn make_entry(bytes: [u8], d: Dates) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    checked_value(bytes)?
+    if !std.bytes.is_valid_utf8_range(bytes, 0, bytes.len) { fail bad_request("value must be valid UTF-8") }
+    let expiry = d.expires ?? ""
+    let size = (bytes.len + d.created.len() + d.updated.len() + expiry.len()) * 6 + 256
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("{\"value\":")
+    std.json.push_str_bytes(mut out, bytes)
+    out.push_str(",\"createdAt\":")
+    std.json.push_str(mut out, d.created)
+    out.push_str(",\"updatedAt\":")
+    std.json.push_str(mut out, d.updated)
+    if d.expires is .Some(text) {
+        out.push_str(",\"expiresAt\":")
+        std.json.push_str(mut out, text)
+    }
+    out.push_str("}")
+    std.crypto.Secret.new(out.into_vec())
+}
+
+// A range references one validated value in the original, zeroizing buffer.
+// Indexing and sorting the metadata never clones the protected payload.
+@derive(Copy)
+priv struct Chunk {
+    start: u64
+    end: u64
+}
+
+priv struct NamedChunk {
+    name: str
+    range: Chunk
+}
+
+priv fn extent(src: [u8], end: u64, raw: [u8]) -> Chunk fails { Invalid } {
+    if raw.len > end || end > src.len { fail Invalid {} }
+    let start = end - raw.len
+    if !std.bytes.eq(src[start..end], raw) { fail Invalid {} }
+    Chunk { start, end }
+}
+
+priv fn index_object(src: [u8]) -> Vec<NamedChunk> fails { Invalid, std.json.Bad } {
+    index_map(src, false)?
+}
+
+priv fn index_map(src: [u8], export_source: bool) -> Vec<NamedChunk> fails { Invalid, std.json.Bad } {
+    if !object_bytes(src) { fail Invalid {} }
+    let result: Vec<NamedChunk> = []
+    let seen = std.Set.new<str>()
+    let cursor = std.json.Cursor.new(src)
+    loop {
+        let .Some(item) = cursor.next_field()? else { break }
+        let name = item.key_str()?
+        if (!key_name_ok(name) && !(export_source && name == SOURCE_ENTRY)) || !seen.insert(name.clone()) { fail Invalid {} }
+        let range = extent(src, cursor.offset(), item.value.raw()?)?
+        result.push(NamedChunk { name, range })
+    }
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+priv fn amend_object(src: [u8], name: str, raw: [u8]) -> std.crypto.Secret<Vec<u8>>
+    fails { Invalid, std.json.Bad } {
+    let entries = index_object(src)?
+    let capacity = src.len + raw.len + 6 * name.len() + 16
+    for item in entries { capacity += 6 * item.name.len() + 4 }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.push_str("{")
+    let inserted = false
+    for item in entries {
+        if !inserted && raw.len > 0 && name <= item.name {
+            if out.len() > 1 { out.push_str(",") }
+            std.json.push_str(mut out, name)
+            out.push_str(":")
+            out.push_bytes(raw)
+            inserted = true
+        }
+        if item.name == name { continue }
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, item.name)
+        out.push_str(":")
+        out.push_bytes(src[item.range.start..item.range.end])
+    }
+    if !inserted && raw.len > 0 {
+        if out.len() > 1 { out.push_str(",") }
+        std.json.push_str(mut out, name)
+        out.push_str(":")
+        out.push_bytes(raw)
+    }
+    out.push_str("}")
+    std.crypto.Secret.new(out.into_vec())
+}

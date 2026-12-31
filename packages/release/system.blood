@@ -1,0 +1,332 @@
+// Files and child processes for the release commands. Every operation stops
+// the command with one readable reason instead of continuing half done.
+namespace release
+
+priv struct Refused { reason: str }
+
+priv const SECOND: u64 = 1_000_000_000
+// A step without its own limit still ends. The workflow's limits are shorter.
+priv const LONGEST: u64 = 6 * 60 * 60
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Refused } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch { std.sys.IoError { .. } => fail Refused { reason: "Cannot write to standard output" } }
+}
+
+priv fn broken(path: str, error: std.sys.IoError) -> Refused {
+    let cause = match error.kind {
+        .NotFound => "not found",
+        .Denied | .NotPermitted => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "not empty",
+        .TimedOut => "timed out",
+        .Other { code } => "system error $code",
+        _ => "input or output failed",
+    }
+    Refused { reason: "$path: $cause" }
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.read(path)? } catch { e => fail broken(path, e) }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let bytes = read(path)?
+    std.text.from_utf8(bytes) ?? fail Refused { reason: "$path: expected UTF-8 text" }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    write_bytes(path, std.bytes.of_str(text))?
+}
+
+// Others may read these files: the notices go into an image that runs as another user.
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Refused } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o644)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail broken(path, e) }
+}
+
+// Refuse to replace a file, and set its permissions before writing any of it.
+priv fn write_new(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Refused } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail broken(path, e) }
+}
+
+priv fn copy(from: str, to: str) needs { std.sys.Fs } fails { Refused } {
+    try { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})? } catch { e => fail broken(from, e) }
+}
+
+priv fn rename(from: str, to: str) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.rename(from, to)? } catch { e => fail broken(to, e) }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail broken(path, e) }
+}
+
+// Only the last directory has to be new.
+priv fn new_dir(path: str, mode: u32) needs { std.sys.Fs } fails { Refused } {
+    make_dirs(std.path.parent(path) ?? ".")?
+    try { std.sys.Fs.create_dir_mode(path, mode)? } catch { e => fail broken(path, e) }
+}
+
+priv fn link(target: str, path: str) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.symlink(target, path)? } catch { e => fail broken(path, e) }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.remove(path)? } catch { e => fail broken(path, e) }
+}
+
+// Links are not followed.
+priv fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(stat) = found else { return .None }
+    .Some(stat.kind)
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind(path) is .Some(.File) }
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind(path) is .Some(.Dir) }
+
+priv fn resolve(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.resolve(path)? } catch { e => fail broken(path, e) }
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(resolve(".")?, path))
+}
+
+priv fn names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let entries = try { std.sys.Fs.list(path)? } catch { e => fail broken(path, e) }
+    let found: Vec<str> = []
+    for entry in entries { found.push(entry.name.clone()) }
+    found.sort()
+    found
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    let _removed: Option<()> = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn scratch(parent: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let path = std.path.join(resolve(parent)?, "$prefix${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    new_dir(path, 0o700)?
+    path
+}
+
+priv fn temporary() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let text = std.bytes.Bytes.with_capacity(bytes.len * 2)
+    for i in 0..bytes.len {
+        text.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        text.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    text.to_str() ?? ""
+}
+
+priv fn sha256(bytes: [u8]) -> str { hex(std.crypto.sha256(bytes)) }
+
+priv fn is_hex(text: str, length: u64) -> bool {
+    if text.len() != length { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn contains(data: [u8], text: str) -> bool {
+    std.bytes.find(data, 0, data.len, text) < data.len
+}
+
+// The checkout that holds the current directory.
+priv fn checkout() -> str needs { std.sys.Fs } fails { Refused } {
+    let folder = resolve(".")?
+    while !is_file(std.path.join(folder, "workspace.blood")) || !is_file(std.path.join(folder, "apps/cli/blood/native.lock.json")) {
+        let above = std.path.parent(folder) ?? ""
+        if above.is_empty() || above == folder { fail Refused { reason: "Run this command inside a Vaultly checkout" } }
+        folder = above
+    }
+    folder
+}
+
+// A child gets exactly these variables. Names are looked up on its own PATH.
+priv struct Vars { values: Map<str, str> }
+
+priv fn inherited() -> Vars needs { std.sys.Env } {
+    let values = Map.new<str, str>()
+    for pair in std.sys.Env.vars() {
+        let (name, value) = pair
+        values.insert(name.clone(), value.clone())
+    }
+    Vars { values: move values }
+}
+
+priv fn vars(pairs: Vec<(str, str)>) -> Vars {
+    let values = Map.new<str, str>()
+    for pair in pairs {
+        let (name, value) = pair
+        values.insert(name.clone(), value.clone())
+    }
+    Vars { values: move values }
+}
+
+priv fn with(env: Vars, pairs: Vec<(str, str)>) -> Vars {
+    let changed = duplicate(env)
+    for pair in pairs {
+        let (name, value) = pair
+        changed.values.insert(name.clone(), value.clone())
+    }
+    changed
+}
+
+priv fn without(env: Vars, dropped: Vec<str>) -> Vars {
+    let changed = duplicate(env)
+    for name in dropped { let _ = changed.values.remove(name) }
+    changed
+}
+
+priv fn duplicate(env: Vars) -> Vars {
+    let values = Map.new<str, str>()
+    for name in env.values.keys_view() { values.insert(name.clone(), env.values.get(name) ?? "") }
+    Vars { values: move values }
+}
+
+priv fn value_of(env: Vars, name: str) -> str { env.values.get(name) ?? "" }
+
+priv fn assignments(env: Vars) -> Vec<str> {
+    let rows: Vec<str> = []
+    for name in env.values.keys_view() { rows.push("$name=${value_of(env, name)}") }
+    rows
+}
+
+priv fn find_program(env: Vars, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return if executable(name) { .Some(name.clone()) } else { .None } }
+    for folder in value_of(env, "PATH").split(":") {
+        if folder.is_empty() { continue }
+        let path = std.path.join(folder, name)
+        if executable(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn executable(path: str) -> bool needs { std.sys.Fs } {
+    // Many systems link their programs, so follow links here.
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let .Some(stat) = found else { return false }
+    stat.kind == .File && (stat.mode & 0o111) != 0
+}
+
+priv fn program(env: Vars, name: str) -> str needs { std.sys.Fs } fails { Refused } {
+    find_program(env, name) ?? fail Refused { reason: "Missing program $name" }
+}
+
+@derive(Copy)
+priv enum Input { Terminal, Nothing }
+
+priv struct Finished { ok: bool, output: Vec<u8> }
+
+priv fn prepared(env: Vars, folder: str, argv: Vec<str>) -> std.sys.Command needs { std.sys.Fs } fails { Refused } {
+    let cmd = std.sys.command(program(env, argv[0])?)
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.in_dir(mut cmd, folder)
+    cmd.env = .Some(assignments(env))
+    std.sys.timeout(mut cmd, LONGEST * SECOND)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    cmd
+}
+
+// Output is collected only when `keep` is set. A timed out child is stopped.
+priv fn start(env: Vars, folder: str, argv: Vec<str>, input: Option<str>, terminal: bool, keep: bool,
+              seconds: u64) -> Finished needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let cmd = prepared(env, folder, argv)?
+    let options = std.sys.SpawnOptions {
+        stdin: if input.is_some() { .Pipe } else if terminal { .Inherit } else { .Null },
+        stdout: if keep { .Capture } else { .Inherit },
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let spoken: Result<Vec<u8>, std.sys.IoError> = try converse(mut child, argv[0], input, keep, deadline)
+        match move spoken {
+            .Ok(output) => {
+                let exit = std.sys.IoChild.wait(move child)?
+                Finished { ok: exit is .Code { code: 0 }, output: move output }
+            },
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                fail e
+            },
+        }
+    } catch { e => fail broken(argv[0], e) }
+}
+
+priv fn converse(mut child: std.sys.IoChild, name: str, input: Option<str>, keep: bool, deadline: u64) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if input is .Some(text) {
+        child.write_all(text)?
+        child.close_stdin()
+    }
+    let output = std.bytes.Bytes.new()
+    while keep {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, name) }
+        if child.read_stdout_within(mut output, deadline - now)? == 0 { break }
+    }
+    let now = std.sys.Clock.now()
+    let left = if now >= deadline { 0 } else { deadline - now }
+    if child.wait_within(left)?.is_none() { fail std.sys.io(.TimedOut, name) }
+    std.bytes.Bytes.into_vec(move output)
+}
+
+priv fn failed(argv: Vec<str>) -> Refused {
+    // Name the program and its action only: later arguments can be long.
+    let shown = argv[0].clone()
+    if argv.len() > 1 { shown.push(" ${argv[1]}") }
+    Refused { reason: "Failed: $shown" }
+}
+
+priv fn run(env: Vars, folder: str, argv: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    if !start(env, folder, argv, .None, true, false, LONGEST)?.ok { fail failed(argv) }
+}
+
+// Without a terminal on standard input, Wrangler confirms its own questions.
+priv fn run_unattended(env: Vars, folder: str, argv: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    if !start(env, folder, argv, .None, false, false, LONGEST)?.ok { fail failed(argv) }
+}
+
+priv fn output_bytes(env: Vars, folder: str, argv: Vec<str>, seconds: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let done = start(env, folder, argv, .None, false, true, seconds)?
+    if !done.ok { fail failed(argv) }
+    done.output
+}
+
+priv fn output(env: Vars, folder: str, argv: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let bytes = output_bytes(env, folder, argv, LONGEST)?
+    std.text.from_utf8(bytes) ?? fail failed(argv)
+}
+
+// Run independent compiler calls side by side and report the first that failed.
+priv fn run_all(env: Vars, folder: str, jobs: Vec<Vec<str>>, width: u64) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let commands: Vec<std.sys.Command> = []
+    for argv in jobs { commands.push(prepared(env, folder, argv)?) }
+    let results = try { std.sys.run_batch(commands, width)? } catch { e => fail broken("compiler", e) }
+    for i in 0..results.len() {
+        if !(results[i].status is .Code { code: 0 }) { fail failed(jobs[i]) }
+    }
+}

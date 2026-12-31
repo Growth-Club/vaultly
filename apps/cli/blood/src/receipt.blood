@@ -1,0 +1,268 @@
+namespace vaultly
+
+priv fn states() -> Vec<str> { ["succeeded", "submitted", "unverified", "failed", "denied", "unknown"] }
+
+@derive(std.Json)
+priv struct Receipt {
+    operationId: str
+    operation: str
+    vault: str
+    @std.Json(omit_empty)
+    target: Option<str> = .None
+    @std.Json(omit_empty)
+    details: Option<std.json.Value> = .None
+    allowedBy: str
+    @std.Json(omit_empty)
+    approvalId: Option<str> = .None
+    state: str
+    @std.Json(omit_empty)
+    verification: Option<str> = .None
+    @std.Json(omit_empty)
+    unverified: Vec<str> = []
+    providerChangeAttempted: bool
+    @std.Json(omit_empty)
+    providerReference: Option<str> = .None
+    @std.Json(omit_empty)
+    url: Option<str> = .None
+    startedAt: str
+    finishedAt: str
+    durationMs: u64
+    @std.Json(omit_empty)
+    errorCode: Option<str> = .None
+    @std.Json(omit_empty)
+    retry: Option<str> = .None
+}
+
+priv fn summary(r: Receipt) -> str {
+    let subject = r.vault.clone()
+    if r.details is .Some(info) { if get_text(info, "destination") is .Some(dest) { subject = dest } }
+    if r.target is .Some(t) { subject = t.clone() }
+    let text = "${r.operation} $subject: ${r.state}"
+    if r.verification is .Some(v) { text.push(" ($v)") }
+    if r.errorCode is .Some(code) { text.push(" [$code]") }
+    text
+}
+
+priv fn receipt_line(r: Receipt) -> str {
+    let line = "Receipt ${r.operationId}: ${summary(r)}."
+    if !r.unverified.is_empty() {
+        let notes = std.text.join(r.unverified, "; ")
+        line.push(" Not verified: $notes.")
+    }
+    if r.state == "denied" { line.push(" Vaultly refused it; nothing changed at the provider.") }
+    if r.retry == .Some("safe") { line.push(" Safe to retry.") }
+    if r.retry == .Some("check_first") { line.push(" The provider may already have acted: check its current state before you retry.") }
+    line
+}
+
+@derive(std.Json)
+priv struct ReceiptEntry {
+    @std.Json(omit_empty)
+    operationId: Option<str> = .None
+    at: str
+    caller: str
+    state: str
+    summary: str
+    @std.Json(omit_empty)
+    receipt: Option<Receipt> = .None
+}
+
+@derive(std.Json)
+priv struct ReceiptLog {
+    entries: Vec<ReceiptEntry> = []
+    totalMatches: u64 = 0
+    @std.Json(omit_empty)
+    nextOffset: Option<u64> = .None
+    @std.Json(omit_empty)
+    historyStartsAt: Option<str> = .None
+    chainIntact: bool = true
+}
+
+priv struct ReceiptFilter {
+    id: Option<str> = .None
+    vault: Option<str> = .None
+    target: Option<str> = .None
+    operation: Option<str> = .None
+    caller: Option<str> = .None
+    state: Option<str> = .None
+    retry: Option<str> = .None
+    since: Option<Instant> = .None
+    until: Option<Instant> = .None
+    offset: u64 = 0
+}
+
+priv struct RecordInfo {
+    entry: ReceiptEntry
+    vault: Option<str>
+    operation: Option<str> = .None
+}
+
+priv fn retry_category(row: ReceiptEntry) -> str {
+    if row.receipt is .Some(r) { if r.retry is .Some(retry) { return retry.clone() } }
+    "no_advice"
+}
+
+priv fn matches_filter(row: RecordInfo, f: ReceiptFilter) -> bool {
+    if f.id.is_some() && f.id != row.entry.operationId { return false }
+    if f.vault.is_some() && f.vault != row.vault { return false }
+    if f.operation.is_some() && f.operation != row.operation { return false }
+    if f.caller is .Some(agent) { if agent != row.entry.caller { return false } }
+    if f.state is .Some(state) { if state != row.entry.state { return false } }
+    if f.retry is .Some(retry) { if retry != retry_category(row.entry) { return false } }
+    if f.target.is_some() {
+        let .Some(r) = row.entry.receipt else { return false }
+        if r.target != f.target { return false }
+    }
+    if f.since.is_some() || f.until.is_some() {
+        let .Some(at) = parse_instant(row.entry.at) else { return false }
+        if f.since is .Some(start) { if before(at, start) { return false } }
+        if f.until is .Some(end) { if !before(at, end) { return false } }
+    }
+    true
+}
+
+priv fn assemble_receipts(lines: Vec<str>, visible: Option<Vec<str>>, f: ReceiptFilter, limit: u64) -> ReceiptLog {
+    let log = ReceiptLog {}
+    let positions = std.Map.new<str, u64>()
+    let rows: Vec<RecordInfo> = []
+    for line in lines {
+        let event = std.json.decode<AuditEntry>(line) catch { std.json.Bad { .. } => continue }
+        if visible is .Some(names) {
+            let .Some(v) = event.vault else { continue }
+            if !has_name(names, v) { continue }
+        }
+        if log.historyStartsAt.is_none() { log.historyStartsAt = .Some(event.ts.clone()) }
+        let caller = event.agent.clone() ?? "owner"
+        if event.action == "DENY" && event.op.is_none() {
+            let op: Option<str> = .None
+            for word in std.text.split_whitespace(event.detail) {
+                if word.starts_with("op=") { op = .Some(word[3..].clone()); break }
+            }
+            let name = op ?? "operation"
+            let vault = event.vault ?? "-"
+            rows.push(RecordInfo { vault: event.vault.clone(), operation: op.clone(), entry: ReceiptEntry {
+                at: event.ts.clone(), caller, state: "denied", summary: "$name $vault: denied"
+            } })
+            continue
+        }
+        let .Some(id) = event.op else { continue }
+        let position = positions.get(id) ?? rows.len()
+        if position == rows.len() {
+            positions.insert(id.clone(), position)
+            let name = event.vault ?? "operation"
+            rows.push(RecordInfo { vault: event.vault.clone(), entry: ReceiptEntry {
+                operationId: .Some(id.clone()), at: event.ts.clone(), caller,
+                state: "unknown", summary: "$name: started, no outcome recorded"
+            } })
+        }
+        if event.receipt is .Some(value) {
+            let r = std.json.decode<Receipt>(value.encode()) catch { std.json.Bad { .. } => continue }
+            if !has_name(states(), r.state) || r.operationId != id || event.vault != .Some(r.vault.clone()) { continue }
+            rows[position].operation = .Some(r.operation.clone())
+            rows[position].entry.state = r.state.clone()
+            rows[position].entry.summary = summary(r)
+            rows[position].entry.receipt = .Some(move r)
+        }
+    }
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if !matches_filter(rows[i], f) { continue }
+        if log.totalMatches >= f.offset && log.entries.len() < limit { log.entries.push(rows[i].entry.clone()) }
+        log.totalMatches += 1
+    }
+    if log.totalMatches > f.offset && log.totalMatches - f.offset > log.entries.len() {
+        log.nextOffset = .Some(f.offset + log.entries.len())
+    }
+    log
+}
+
+priv fn receipt_log(e: Engine, visible: Option<Vec<str>>, f: ReceiptFilter, limit: u64)
+    -> ReceiptLog needs { std.sys.Fs, Crypto } fails { std.sys.IoError } {
+    let lines = read_logs(e.root, true)?
+    let log = assemble_receipts(lines, visible, f, limit)
+    let checked: Option<Vec<Violation>> = try verify_audit(e.root, session_key(e.session))
+    log.chainIntact = if checked is .Some(problems) { problems.is_empty() } else { false }
+    log
+}
+
+priv fn receipts(mut e: Engine, f: ReceiptFilter, limit: u64, now: Now)
+    -> ReceiptLog needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if limit == 0 { fail bad_request("limit must be at least 1") }
+    if f.since is .Some(start) {
+        if f.until is .Some(end) {
+            if !before(start, end) { fail bad_request("the start of the receipt range must precede its end") }
+        }
+    }
+    let visible: Option<Vec<str>> = if e.caller.agent.is_some() { .Some(list_vaults(mut e, now.time, now.tick)?) } else { .None }
+    receipt_log(e, visible, f, limit)?
+}
+
+priv fn summary_reply(log: ReceiptLog) -> Reply {
+    let by_state = std.json.object()
+    let text = "Matching operations in the retained audit log  ${log.totalMatches}"
+    let order = states()
+    order.sort()
+    let unknown = false
+    for name in order {
+        let count: u64 = 0
+        for row in log.entries { if row.state == name { count += 1 } }
+        if name == "unknown" && count > 0 { unknown = true }
+        by_state.push(name, jnum(count))
+        text.push("\n  ${padded(name, 14)} $count")
+    }
+    let safe: u64 = 0
+    let check: u64 = 0
+    let none: u64 = 0
+    for row in log.entries {
+        match retry_category(row) { "safe" => { safe += 1 }, "check_first" => { check += 1 }, _ => { none += 1 } }
+    }
+    text.push("\nRetry advice  $safe safe, $check check first, $none without advice")
+    if unknown { text.push("\nCheck the provider before repeating any operation with an unknown outcome.") }
+    if !log.chainIntact { text.push("\nWarning! The audit integrity check failed. Counts may be incomplete or altered.") }
+    let retry = jobject([("safe", jnum(safe)), ("checkFirst", jnum(check)), ("noAdvice", jnum(none))])
+    reply(text, [("entries", values_json([])), ("totalMatches", jnum(log.totalMatches)), ("byState", by_state.finish()),
+                 ("retry", retry), ("chainIntact", jbool(log.chainIntact))])
+}
+
+priv fn receipt_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { std.sys.Env, VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    for key in keys_of(args) {
+        let item = args.get(key) ?? .Null
+        if item.is_null() || item.as_str() == .Some("") { fail invalid_argument("Argument '$key' cannot be empty.") }
+    }
+    let f = ReceiptFilter {
+        id: arg_text(args, "operationId")?, vault: arg_text(args, "vault")?, target: arg_text(args, "targetId")?,
+        caller: arg_text(args, "agent")?, operation: arg_text(args, "operation")?, state: arg_text(args, "state")?,
+        retry: arg_text(args, "retry")?, since: arg_time(args, "from")?, until: arg_time(args, "before")?,
+        offset: arg_number(args, "offset")? ?? 0
+    }
+    if f.state is .Some(state) {
+        if !has_name(states(), state) { fail invalid_argument("state must be one of succeeded, submitted, unverified, failed, denied, unknown.") }
+    }
+    if f.retry is .Some(retry) {
+        if !has_name(["safe", "check_first", "no_advice"], retry) { fail invalid_argument("retry must be one of safe, check_first, no_advice.") }
+    }
+    if arg_flag(args, "summaryOnly")? {
+        if args.get_view("limit").is_some() || args.get_view("offset").is_some() {
+            fail invalid_argument("Omit limit and offset when summaryOnly is true.")
+        }
+        return summary_reply(receipts(mut e, f, std.u64.MAX, now)?)
+    }
+    let limit = arg_number(args, "limit")? ?? 10
+    if limit < 1 || limit > 100 { fail invalid_argument("limit must be between 1 and 100.") }
+    let log = receipts(mut e, f, limit, now)?
+    let text = ""
+    if log.totalMatches == 0 { text = "No matching operation in the audit log." }
+    else if log.entries.is_empty() { text = "No more operations. ${log.totalMatches} matched." }
+    for row in log.entries {
+        if !text.is_empty() { text.push("\n") }
+        text.push("${row.at} ${row.caller} ${row.summary}")
+        if row.operationId is .Some(id) { text.push(" ($id)") }
+    }
+    if log.nextOffset is .Some(next) {
+        text.push("\nShowing ${f.offset + 1}–$next of ${log.totalMatches}. Repeat the same filters with offset=$next for the next page.")
+    }
+    if !log.chainIntact { text.push("\n⚠ The audit log failed its integrity check; report this to the owner.") }
+    Reply { text, data: std.json.Value.parse(std.json.encode(log)) ?? .Null }
+}

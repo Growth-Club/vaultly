@@ -1,0 +1,161 @@
+namespace vaultly
+
+// One connection owns all its in-flight buffers and redaction state.
+// At most one reply (including its handover acknowledgement) is queued.
+priv linear struct BrokerPeer {
+    fd: std.os.Fd
+    id: u64
+    uid: u32
+    agent: str
+    filter: Redactor
+    line: std.bytes.Bytes
+    overflow: bool = false
+    input: std.bytes.Bytes
+    offset: u64 = 0
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    progress: u64
+    transfer: Transfer
+    writing: Lease = .None
+}
+
+priv fn broker_peer(move fd: std.os.Fd, id: u64, uid: u32, agent: str, now: u64) -> BrokerPeer from {} {
+    BrokerPeer {
+        fd: move fd, id, uid, agent: agent.clone(), progress: now, filter: redactor(), transfer: empty_transfer(),
+        line: std.bytes.Bytes.new(), input: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new()
+    }
+}
+
+priv fn disconnect_peer(move peer: BrokerPeer) needs { std.sys.Fs, std.sys.Net } {
+    let BrokerPeer { fd, filter, line, input, tx, transfer, writing, .. } = peer
+    std.sys.Net.close_quiet(move fd)
+    close_lease(move writing)
+    clean_transfer(mut transfer)
+    close_redactor(move filter)
+    std.bytes.Bytes.zeroize(mut input)
+    std.bytes.Bytes.zeroize(mut tx)
+    std.bytes.Bytes.zeroize(mut line)
+}
+
+priv fn peer_timeout(peer: BrokerPeer, tick: u64) -> bool {
+    let idle = elapsed(tick, peer.progress)
+    if peer.transfer.started != 0 && elapsed(tick, peer.transfer.started) >= 10 * NS_MINUTE { return true }
+    if peer.sent < peer.tx.len() { return idle >= BROKER_IDLE }
+    if peer.transfer.phase == .First { return idle >= 30 * NS_MINUTE + BROKER_IDLE }
+    peer.transfer.phase != .Request && idle >= BROKER_IDLE
+}
+
+priv fn enqueue(mut peer: BrokerPeer, reply: str) {
+    if reply.is_empty() { return }
+    peer.tx.push_str(reply)
+    peer.tx.push_byte(10)
+}
+
+priv fn transfer_data(mut peer: BrokerPeer, bytes: [u8]) needs { std.sys.Fs } {
+    let t = peer.transfer.remaining
+    peer.transfer.remaining = t - bytes.len
+    if peer.writing is .Held(file) {
+        if (try std.sys.Fs.write_all(file, bytes)).is_err() {
+            peer.transfer.received.error = .Some("the broker could not store the build (io)")
+        } else { peer.transfer.received.hash.update(bytes) }
+    }
+    if peer.transfer.remaining == 0 || peer.transfer.received.error.is_some() {
+        close_lease(std.mem.replace(mut peer.writing, .None))
+    }
+    if peer.transfer.remaining == 0 { peer.transfer.phase = .Frame }
+}
+
+priv fn start_frame(mut peer: BrokerPeer, doc: std.json.Value, tick: u64)
+    needs { std.sys.Fs } fails { Fault } {
+    if peer.transfer.phase == .First { peer.transfer.started = tick }
+    peer.transfer.phase = .Frame
+    let invalid = bad_request("Invalid build transfer frame.")
+    if doc.as_str() == .Some("abort") { clean_transfer(mut peer.transfer); return }
+    if doc.as_str() == .Some("done") { peer.transfer.phase = .Request; return }
+    let .Some(file) = doc.get_view("file") else { fail invalid }
+    if doc.len() != 1 { fail invalid }
+    let .Some(path) = get_text(file, "path") else { fail invalid }
+    let .Some(size) = number(file, "size") else { fail invalid }
+    let writing = receive_file(mut peer.transfer.received, path, size) catch {
+        Fault { message, .. } => {
+            peer.transfer.received.error = .Some(message)
+            Lease.None
+        },
+        std.sys.IoError { kind: .Exists, .. } => {
+            peer.transfer.received.error = .Some("'${escaped_file(path)}' could not be stored: entity already exists")
+            Lease.None
+        },
+        std.sys.IoError { .. } => {
+            peer.transfer.received.error = .Some("'${escaped_file(path)}' could not be stored: I/O error")
+            Lease.None
+        },
+    }
+    if size == 0 { close_lease(move writing); return }
+    close_lease(std.mem.replace(mut peer.writing, move writing))
+    peer.transfer.remaining = size
+    peer.transfer.phase = .Body
+}
+
+priv fn peer_line(mut e: Engine, mut peer: BrokerPeer, tools: std.json.Value, raw: [u8], busy: bool, now: Now)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { Fault } {
+    e.caller = Caller { agent: .Some(peer.agent.clone()) }
+    e.vault = .None
+    e.operation = .None
+    if peer.transfer.phase == .Request {
+        if !peer.overflow && wrapped_message(raw) is .Some(message) {
+            let ack = start_transfer(mut e, mut peer.transfer, message, now)
+            enqueue(mut peer, ack)
+        } else {
+            let reply = answer(mut e, mut peer.filter, raw, peer.overflow, tools, Repository { broker: true })
+            peer.overflow = false
+            enqueue(mut peer, reply)
+            return
+        }
+    } else {
+        let frame = std.json.Value.parse_bytes(raw) catch { _ => fail bad_request("Invalid build transfer frame.") }
+        if peer.transfer.phase == .Revision {
+            if !frame.is_object() { fail bad_request("Invalid build transfer revision.") }
+            if frame.get_view("revision") is .Some(v) {
+                if !(v is .Null) && v.as_str().is_none() { fail bad_request("Invalid build transfer revision.") }
+            }
+            let ack = send_decision(mut e, mut peer.transfer, frame, busy, now)
+            enqueue(mut peer, ack)
+        } else { start_frame(mut peer, frame, now.tick)? }
+    }
+    if peer.transfer.phase == .Request && peer.transfer.message.len() != 0 {
+        let repo = received_repo(peer.transfer.received, peer.transfer.revision)
+        let reply = answer(mut e, mut peer.filter, peer.transfer.message.view_of(), false, tools, repo)
+        clean_transfer(mut peer.transfer)
+        enqueue(mut peer, reply)
+    }
+}
+
+priv fn broker_bytes(mut e: Engine, mut peer: BrokerPeer, tools: std.json.Value, data: [u8], busy: bool) -> u64
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { Fault } {
+    let pos: u64 = 0
+    while pos < data.len && peer.tx.len() == 0 {
+        if peer.transfer.phase == .Body {
+            let n = peer.transfer.remaining
+            if n > data.len - pos { n = data.len - pos }
+            transfer_data(mut peer, data[pos..pos + n])
+            pos += n
+            continue
+        }
+        let next = std.bytes.find_byte(data, pos, data.len, 10)
+        let size = peer.line.len() + next - pos
+        if peer.transfer.phase != .Request && size > FRAME_MAX { fail bad_request("The line is too long.") }
+        if !peer.overflow {
+            if size > MCP_MAX { peer.overflow = true; std.bytes.Bytes.zeroize(mut peer.line) }
+            else {
+                reserve_private(mut peer.line, next - pos)
+                peer.line.push_bytes(data[pos..next])
+            }
+        }
+        if next == data.len { return next }
+        let line = std.mem.replace(mut peer.line, std.bytes.Bytes.new())
+        defer std.bytes.Bytes.zeroize(mut line)
+        peer_line(mut e, mut peer, tools, line.view_of(), busy, clock_now())?
+        pos = next + 1
+    }
+    pos
+}

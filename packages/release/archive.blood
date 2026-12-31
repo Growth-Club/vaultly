@@ -1,0 +1,90 @@
+// Create the two-file Blood archive with the same headers on every host, and
+// read it back. Build paths, uid, gid, names and dates stay out of it.
+namespace release
+
+priv const NOTICES: str = "THIRD-PARTY-NOTICES.txt"
+priv const RECORD: u64 = 10240
+
+priv fn octal(value: u64, width: u64) -> str {
+    let digits = ""
+    let left = value
+    for _ in 0..width {
+        digits = "${left & 7}$digits"
+        left = left >> 3
+    }
+    digits
+}
+
+priv fn header(name: str, mode: u64, size: u64, folder: bool) -> Vec<u8> {
+    let row = Vec.filled<u8>(512, 0)
+    put(mut row, 0, name)
+    put(mut row, 100, octal(mode, 7))
+    put(mut row, 108, octal(0, 7))
+    put(mut row, 116, octal(0, 7))
+    put(mut row, 124, octal(size, 11))
+    put(mut row, 136, octal(0, 11))
+    put(mut row, 148, "        ")
+    put(mut row, 156, if folder { "5" } else { "0" })
+    put(mut row, 257, "ustar")
+    put(mut row, 263, "00")
+    let sum: u64 = 0
+    for i in 0..row.len() { sum += row[i].to_u64() }
+    put(mut row, 148, octal(sum, 6))
+    row[154] = 0
+    row
+}
+
+priv fn put(mut row: Vec<u8>, at: u64, text: str) { for i in 0..text.len() { row[at + i] = text.byte(i) } }
+
+priv fn tar(name: str, binary: [u8], notices: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(binary.len + notices.len + 2 * RECORD)
+    out.push_bytes(header("$name/", 0o755, 0, true))
+    out.push_bytes(header("$name/vaultly", 0o755, binary.len, false))
+    padded(mut out, binary, 512)
+    out.push_bytes(header("$name/$NOTICES", 0o644, notices.len, false))
+    padded(mut out, notices, 512)
+    padded(mut out, Vec.filled<u8>(1024, 0), RECORD)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn padded(mut out: std.bytes.Bytes, data: [u8], block: u64) {
+    out.push_bytes(data)
+    while out.len() % block != 0 { out.push_byte(0) }
+}
+
+priv struct Unpacked { binary: Vec<u8>, notices: str }
+
+priv fn entry(data: [u8], at: u64) -> [u8] from { data } fails { Refused } {
+    let wrong = Refused { reason: "Unexpected files or metadata in candidate archive" }
+    if at + 512 > data.len { fail wrong }
+    let size: u64 = 0
+    for i in at + 124..at + 135 {
+        if data[i] < '0' || data[i] > '7' { fail wrong }
+        size = size * 8 + (data[i] - '0').to_u64()
+    }
+    if size > data.len - at - 512 { fail wrong }
+    data[at + 512..at + 512 + size]
+}
+
+// Rebuild the archive from its own two files. Another member, a link, an
+// owner, a date or any other metadata makes a difference.
+priv fn unarchive(name: str, packed: [u8]) -> Unpacked fails { Refused } {
+    let data = std.compress.gzip.decompress(packed, 512 * 1024 * 1024) ?? fail Refused { reason: "Invalid candidate archive" }
+    let binary = entry(data, 512)?.to_vec()
+    let next = 1024 + (binary.len() + 511) / 512 * 512
+    let text = entry(data, next)?.to_vec()
+    if !std.bytes.eq(tar(name, binary, text), data) { fail Refused { reason: "Unexpected files or metadata in candidate archive" } }
+    let notices = std.text.from_utf8(text) ?? fail Refused { reason: "Expected UTF-8 notices" }
+    Unpacked { binary: move binary, notices }
+}
+
+priv fn archive(folder: str) needs { std.sys.Fs } fails { Refused } {
+    let source = resolve(folder)?
+    let name = std.path.file_name(source) ?? ""
+    for file in ["vaultly", NOTICES] {
+        if !is_file("$source/$file") { fail Refused { reason: "Expected a regular file for $file" } }
+    }
+    if name.is_empty() || name.len() > 70 { fail Refused { reason: "Unexpected archive name" } }
+    let data = tar(name, read("$source/vaultly")?, read("$source/$NOTICES")?)
+    write_new("$source.tar.gz", std.compress.gzip.compress(data), 0o644)?
+}

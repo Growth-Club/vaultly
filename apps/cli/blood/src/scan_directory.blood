@@ -1,0 +1,189 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct FoundValue {
+    file: str
+    @std.Json(omit_empty)
+    line: Option<u64> = .None
+    vault: str
+    @std.Json(omit_empty)
+    key: Option<str> = .None
+    @std.Json(omit_empty)
+    trap: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct ScanReport {
+    filesSearched: u64 = 0
+    found: Vec<FoundValue> = []
+    notSearched: Vec<str> = []
+    skippedDirectories: Vec<str> = []
+}
+
+priv struct SearchItem {
+    vault: str
+    key: Option<str>
+    trap: bool
+    skip: bool
+    range: Chunk
+}
+
+// Names are kept separately from the wiping buffer. Old copies have no
+// public key, and are indexed once per vault, including deleted values.
+priv linear struct SearchValues {
+    items: Vec<SearchItem> = []
+    data: std.bytes.Bytes
+    all: PatternSet
+}
+
+priv fn search_values() -> SearchValues {
+    SearchValues { data: std.bytes.Bytes.new(), all: patterns(.Artifact) }
+}
+
+priv fn clear_search(move values: SearchValues) {
+    let SearchValues { all, data, .. } = values
+    clear_patterns(move all)
+    std.bytes.Bytes.zeroize(mut data)
+}
+
+priv fn search_item(mut values: SearchValues, vault: str, key: Option<str>, entry: [u8]) fails { Fault } {
+    let secret = entry_bytes(vault, entry)?
+    defer std.crypto.Secret.wipe(move secret)
+    let data = secret.expose_bytes()
+    if data.len < 8 { return }
+    if key.is_none() {
+        for item in values.items {
+            if item.vault == vault && std.bytes.eq(values.data.view_of()[item.range.start..item.range.end], data) { return }
+        }
+    }
+    let skip = has_name(["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_EMAIL"], key ?? "")
+    let trap = entry_dates(vault, entry)?.created.ends_with("z")
+    let start = values.data.len()
+    reserve_private(mut values.data, data.len)
+    values.data.push_bytes(data)
+    values.items.push(SearchItem { vault: vault.clone(), key: key.clone(), trap, skip, range: Chunk { start, end: start + data.len } })
+    if !skip { absorb(mut values.all, data) }
+    if values.all.failed { fail fault("redaction_unavailable", "Could not prepare the scan safely.") }
+}
+
+priv fn index_search(mut values: SearchValues, s: Store, key: [u8])
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    for vault in file_names(s.root, .Vault)? {
+        let current = read_entries(s, .Vault, vault, key)?
+        defer std.crypto.Secret.wipe(move current)
+        let src = current.expose_bytes()
+        for row in entry_ranges(vault, src)? {
+            search_item(mut values, vault, .Some(row.name.clone()), src[row.range.start..row.range.end])?
+        }
+        for kind in [Kind.History, Kind.Trash] {
+            let side = read_entries(s, kind, vault, key)?
+            defer std.crypto.Secret.wipe(move side)
+            let bytes = side.expose_bytes()
+            for group in versions(vault, bytes, kind)? {
+                for item in group.items {
+                    let saved = bytes[item.range.start..item.range.end]
+                    let entry = if kind == .Trash { deleted_entry(vault, saved)? } else { saved }
+                    search_item(mut values, vault, .None, entry)?
+                }
+            }
+        }
+    }
+}
+
+priv fn first_hit(set: PatternSet, data: [u8]) -> Option<u64> {
+    let start: u64 = 0
+    let line: u64 = 1
+    for i in 0..data.len {
+        if data[i] != 10 { continue }
+        if artifact_contains(set, data[start..i]) { return .Some(line) }
+        line += 1
+        start = i + 1
+    }
+    if artifact_contains(set, data[start..]) { return .Some(line) }
+    .None
+}
+
+priv fn search_name(values: SearchValues, relative: str) -> str {
+    if artifact_contains(values.all, relative) { return "[redacted]" }
+    relative.clone()
+}
+
+priv fn search_bytes(mut report: ScanReport, values: SearchValues, relative: str, bytes: [u8]) needs { Desktop } {
+    let file = search_name(values, relative)
+    let problem = scan_asset(values.all, relative, bytes)
+    if problem == TOO_LARGE || problem == UNREADABLE_ASSET {
+        report.notSearched.push(file)
+        return
+    }
+    report.filesSearched += 1
+    if problem != VALUE_FOUND { return }
+    for item in values.items {
+        if item.skip { continue }
+        let one = patterns(.Artifact)
+        defer clear_patterns(move one)
+        absorb(mut one, values.data.view_of()[item.range.start..item.range.end])
+        if scan_asset(one, relative, bytes) != VALUE_FOUND { continue }
+        report.found.push(FoundValue { file: file.clone(), line: first_hit(one, bytes), vault: item.vault.clone(),
+                                       key: item.key.clone(), trap: if item.trap { .Some(true) } else { .None } })
+    }
+}
+
+priv fn search_file(mut report: ScanReport, values: SearchValues, root: str, relative: str)
+    needs { std.sys.Fs, Desktop } {
+    let data = asset_bytes(fs_join(root, relative)) catch {
+        Fault { .. } | std.sys.IoError { .. } => { report.notSearched.push(search_name(values, relative)); return },
+    }
+    defer std.crypto.Secret.wipe(move data)
+    search_bytes(mut report, values, relative, data.expose_bytes())
+}
+
+priv fn walk_search(root: str, values: SearchValues) -> ScanReport needs { std.sys.Fs, Desktop } {
+    let report = ScanReport {}
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let .Some(dir) = pending.try_pop() else { break }
+        let path = fs_join(root, dir)
+        let listing = std.sys.Fs.list_lossless(path) catch {
+            std.sys.IoError { .. } => { report.notSearched.push(search_name(values, dir)); continue },
+        }
+        for raw in listing.invalid {
+            let name = std.text.from_utf8_lossy(raw)
+            report.notSearched.push(search_name(values, if dir.is_empty() { name } else { "$dir/$name" }))
+        }
+        for entry in listing.entries {
+            let relative = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            if entry.kind == .File { search_file(mut report, values, root, relative); continue }
+            if entry.kind != .Dir { continue }
+            if entry.name == ".git" {
+                let config = "$relative/config"
+                // A linked config is not opened, but is reported as not searched.
+                if is_file(fs_join(root, config)) { search_file(mut report, values, root, config) }
+            } else if entry.name == "node_modules" || entry.name == "target" {
+                report.skippedDirectories.push(search_name(values, relative))
+            } else { pending.push(relative) }
+        }
+    }
+    report.found.sort_by { a, b =>
+        if a.file != b.file { a.file.cmp(b.file) }
+        else if (a.line ?? 0) != (b.line ?? 0) { (a.line ?? 0).cmp(b.line ?? 0) }
+        else if a.vault != b.vault { a.vault.cmp(b.vault) }
+        else { (a.key ?? "").cmp(b.key ?? "") }
+    }
+    report.notSearched.sort()
+    report.skippedDirectories.sort()
+    report
+}
+
+priv fn scan_directory(mut e: Engine, root: str, now: Now) -> ScanReport
+    needs { std.sys.Fs, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("only the owner may search files for stored values") }
+    // The owner may name a link to a directory. Links below it are not followed.
+    if !is_dir(root) { fail bad_request("the path to search must be a directory") }
+    let s = require_store(mut e)?
+    let values = search_values()
+    defer clear_search(move values)
+    index_search(mut values, s, session_key(e.session))?
+    let report = walk_search(root, values)
+    audit(e, "SCAN", "files=${report.filesSearched} found=${report.found.len()} not_searched=${report.notSearched.len()}", now.time)?
+    report
+}

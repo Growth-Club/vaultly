@@ -236,9 +236,10 @@ vaultly receipts show <OPERATION_ID>
 vaultly audit --verify
 ```
 
-`health` shows a credential that expires within 14 days as expiring soon.
-Vaultly replaces its own copy only: get the new value from the provider, store
-it, sync the copies again and revoke the old value at the provider.
+`health` shows a credential as expiring soon when it has 14 days or less
+remaining. At the exact expiry time, Vaultly marks it expired. To replace
+it, get a new value from the provider, store it, sync the copies again and
+revoke the old value at the provider.
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly scan                        # or: scan <DIRECTORY> --json
@@ -401,16 +402,16 @@ vault.
 | `vaultly add <VAULT> <KEY>` | Store or update a credential from a hidden prompt (`--ttl`/`--expires` optional). `-k/--key` still works; `-v` warns because argv values land in shell history and the process list. `--value-stdin` reads the value from the first stdin line; the password and every confirmation then use the controlling terminal, so it works from an owner's shell (`pass show x \| VAULTLY_HUMAN_MODE=1 vaultly add app KEY --value-stdin`) but not from a process without a terminal |
 | `vaultly get <VAULT> <KEY>` | Read a credential (owner only) |
 | `vaultly delete <VAULT> [KEY]` | Delete a credential (to the trash) or a whole vault (an encrypted copy is kept; `trash restore <VAULT>` brings it back) |
-| `vaultly env <VAULT> [--keys A,B]` | Print shell `export` lines (owner only). Keys that are not shell identifiers or that name code-executing variables (`PATH`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, ...) are skipped unless named with `--keys` |
+| `vaultly env <VAULT> [--keys A,B]` | Print shell `export` lines (owner only). Keys that are not shell identifiers or that name code-executing variables (`PATH`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`, ...) are skipped unless named with `--keys`. A name in `--keys` that the vault does not hold is an error |
 | `vaultly run <VAULT> [--keys A,B] -- <CMD>` | Run a command with injected values (owner only; same name filtering as `env`; injected and skipped names go to stderr) |
 | `vaultly import <FILE> [--vault NAME]` | Import personal credentials (.env, .json, .yaml, .csv; `--encrypted` for an export blob) |
 | `vaultly export <VAULT> <FILE> [--encrypted] [--force]` | Plaintext export (owner only) or an encrypted portable blob; refuses an existing file unless `--force` |
 | `vaultly generate [-l N] [-s]` (alias `gen`) | Print a fresh random value (16–4096 characters) in any mode; it is not stored. Agents should use `vault_generate`/`vault_rotate`, which never return the value |
 | `vaultly rotate <VAULT> <KEY>` / `--expired` | Replace an existing credential without displaying it. Changes only Vaultly's copy, not the credential at its provider. Never creates a key unless `--create`; the old value goes to history; the credential keeps its lifetime unless `--ttl`/`--expires`/`--no-expiry` |
 | `vaultly rotate <VAULT> <KEY> --at-provider neon:<PROJECT>/<BRANCH>/<ROLE>` `[--also KEY]` `[--json]` | Reset the password at Neon and store the new one. See [below](#rotation-at-neon) |
-| `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle / restore it (restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. On a new machine, restore into an empty store with the backup's password; no `init` first. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
+| `vaultly backup <FILE>` / `vaultly restore <FILE>` | Encrypted backup bundle (asks before it replaces an existing file) / restore it (restored vaults are re-sealed). A bundle made under another key (another store, or before `passwd`) is refused unless `--reencrypt`: Vaultly then asks for the backup's master password (or reads it with `--backup-password-stdin`), verifies both passwords, decrypts with the backup's key and re-seals under the live key. On a new machine, restore into an empty store with the backup's password; no `init` first. `--replace` also removes live vaults the backup does not contain, inside the same snapshot/rollback protocol, and needs the typed word `REPLACE` (prompt or `--confirm REPLACE`; `--yes` does not cover it). `--json` prints `{file, restored, removed, reencrypted}` |
 | `vaultly backup --check <FILE>` | Open a backup with its password and count what it holds, without restoring it. See [recovery.md](recovery.md) |
-| `vaultly trash list [VAULT]` / `trash restore <VAULT> [KEY]` / `trash purge <VAULT>` | List, bring back or finally delete what `delete` removed. Without a key, `restore` brings back a whole deleted vault |
+| `vaultly trash list --vault <VAULT>` / `trash restore <VAULT> [KEY]` / `trash purge <VAULT>` | List, bring back or finally delete what `delete` removed. Without a key, `restore` brings back a whole deleted vault |
 | `vaultly integrity [--json]` | Check the vault-set seal (rolled-back, reappearing or missing files); exits 1 on issues. `--accept --confirm ACCEPT` (owner only) re-seals the files as they are |
 
 ### Moving from another tool
@@ -737,9 +738,9 @@ environment. Vaultly never passes the master password to a child process and
 never prompts in agent mode.
 
 In agent mode the CLI ignores `VAULTLY_TRUSTED_PATH` and the proxy variables
-(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`) for provider and
-Platform requests; set them in the MCP client configuration or a human-mode
-shell.
+(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`). The Blood CLI and
+MCP server connect directly to providers and the Platform in all modes.
+See the [environment settings](config.md) for differences between builds.
 
 ## All commands
 

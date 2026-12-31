@@ -1,0 +1,103 @@
+namespace vaultly
+
+priv struct PinReport {
+    pins: Vec<ExecutablePin> = []
+    skipped: Vec<std.json.Value> = []
+}
+
+priv fn capture_pins(remote: Providers, name: str, stamp: str) -> Vec<ExecutablePin>
+    needs { Desktop, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let list: Vec<ExecutablePin> = []
+    for program in program_chain(remote, name)? { list.push(fingerprint_program(program, stamp)?) }
+    list
+}
+
+priv fn pin_programs(e: Engine, commands: Vec<str>, now: Now) -> PinReport
+    needs { Desktop, std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Only the owner (human mode) can pin credential-receiving executables") }
+    if !e.session.unlocked { fail locked() }
+    let stamp = "${iso(now.time)[..19]}Z"
+    let report = PinReport {}
+    let omitted: Vec<str> = []
+    for name in commands {
+        let issue = ""
+        let found = capture_pins(e.remote, name, stamp) catch {
+            Fault { message, .. } => { issue = message; [] },
+            std.sys.IoError { .. } => { issue = io_fault().message; [] },
+        }
+        if !issue.is_empty() {
+            omitted.push(name.clone())
+            report.skipped.push(jobject([("command", jstr(name)), ("error", jstr(issue))]))
+            continue
+        }
+        for item in found {
+            let rows: Vec<ExecutablePin> = []
+            for previous in report.pins { if previous.command != item.command { rows.push(previous.clone()) } }
+            rows.push(item.clone())
+            report.pins = move rows
+        }
+    }
+    let event: Vec<str> = []
+    for pin in report.pins { event.push("${pin.command}=${pin.path} sha256:${pin.sha256[..16]}") }
+    let detail = "status=pinned pins=[${std.text.join(event, ",")}] skipped=[${std.text.join(omitted, ",")}]"
+    audit(e, "EXEC_PIN", detail, now.time)?
+    if !report.pins.is_empty() {
+        let key = session_key(e.session)
+        let old = read_pins(e.root, key) catch {
+            Fault { code: "policy_denied", .. } => [],
+            _ => ?,
+        }
+        write_pins(e.root, key, merge_pins(old, report.pins)) catch {
+            Fault { code, message } => {
+                audit(e, "EXEC_PIN_FAILED", "$detail error=$message", now.time)?
+                fail fault(code, message)
+            },
+            _ => { audit(e, "EXEC_PIN_FAILED", "$detail error=I/O error", now.time)?; fail io_fault() },
+        }
+    }
+    report
+}
+
+priv fn cli_pin_status(e: Engine, cmd: Cli, commands: Vec<str>) -> Output
+    needs { Desktop, std.sys.Fs, std.os.Libc, Crypto } fails { Fault } {
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    for name in commands {
+        let issue = ""
+        let list = check_pins(e, name) catch {
+            Fault { code: "policy_denied", message } => fail fault("cli", message.replace("Policy denied: ", "")),
+            Fault { message, .. } => { issue = message; [] },
+            std.sys.IoError { .. } => { issue = io_fault().message; [] },
+        }
+        if !issue.is_empty() {
+            rows.push(jobject([("command", jstr(name)), ("status", jstr("unresolved")), ("error", jstr(issue))]))
+            out.push("  ${padded(name, 6)} unresolved $issue\n")
+            continue
+        }
+        for pin in list {
+            let state = if pin.expected.is_none() { "unpinned" } else if pin_valid(pin) { "match" } else { "mismatch" }
+            let item = pin.current
+            rows.push(jobject([("command", jstr(item.command)), ("path", jstr(item.path)), ("status", jstr(state))]))
+            out.push("  ${padded(item.command, 6)} ${padded(state, 9)} ${item.path}\n")
+        }
+    }
+    if cli_machine(e, cmd) { return print_doc(jobject([("pins", json_value(std.json.encode(rows)))]), false) }
+    Output { out }
+}
+
+priv fn cli_pin(e: Engine, cmd: Cli, now: Now) -> Output
+    needs { Desktop, std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let commands = opts(cmd, "commands")
+    if commands.is_empty() { commands = ["npm", "npx", "gh"] }
+    if has(cmd, "show") { return cli_pin_status(e, cmd, commands)? }
+    let result = pin_programs(e, commands, now)?
+    if has(cmd, "json") {
+        return print_doc(jobject([("pinned", json_value(std.json.encode(result.pins))),
+                                  ("skipped", json_value(std.json.encode(result.skipped)))]), false)
+    }
+    let out = ""
+    let err = ""
+    for pin in result.pins { out.push("✓ Pinned ${pin.command} -> ${pin.path} (sha256 ${pin.sha256[..16]})\n") }
+    for row in result.skipped { err.push("⚠ Not pinned: ${field(row, "command")} (${field(row, "error")})\n") }
+    Output { out, err }
+}

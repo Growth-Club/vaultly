@@ -1,0 +1,157 @@
+namespace vaultly
+
+test "output filters all encodings, overlapping intervals and chooses a non-secret marker" {
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    absorb(mut set, "abc")
+    absorb(mut set, "bcdef")
+    absorb(mut set, "defghi")
+    assert scrub_output(set, "x abcdefghi y") == "x [REDACTED] y"
+    absorb(mut set, REDACTED)
+    assert scrub_output(set, "x [REDACTED] y") == "x [FILTERED] y"
+    absorb(mut set, "éééé")
+    assert scrub_output(set, "e\u{301}e\u{301}e\u{301}e\u{301}") == "[FILTERED]"
+    absorb(mut set, "p!a*s(s)w'o~rd/x")
+    for input in ["p%21a%2As%28s%29w%27o~rd%2Fx", "p%21a%2as%28s%29w%27o%7Erd%2fx",
+                  "p%2521a%252As%2528s%2529w%2527o~rd%252Fx"] {
+        assert scrub_output(set, "q=$input&n=1") == "q=[FILTERED]&n=1"
+    }
+    absorb(mut set, "a/b<c>&d-ünï-😀")
+    for data in [r#"a/b\u003cc\u003e\u0026d-ünï-😀"#, r#"a/b<c>&d-\u00fcn\u00ef-\ud83d\ude00"#,
+                 r#"a/b<c>&d-\u00FCn\u00EF-\uD83D\uDE00"#, r#"a\/b<c>&d-\u00fcn\u00ef-\ud83d\ude00"#,
+                 r#"a\/b<c>&d-ünï-😀"#] {
+        assert scrub_output(set, data) == "[FILTERED]"
+    }
+}
+
+test "process output catches 16-character fragments, whitespace wraps, hex and embedded base64" {
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    let sample = "x7b8c9d0E1f2G3h4I5J6k7L8"
+    absorb(mut set, sample)
+    for i in 0..(sample.len() - 15) {
+        assert scrub_output(set, sample[i..i + 16]) == REDACTED
+    }
+    for i in 1..sample.len() {
+        assert scrub_output(set, "${sample[..i]}\n ${sample[i..]}") == REDACTED
+    }
+    for prefix in ["", "a", "ab", "abc", "abcd"] {
+        let raw = "$prefix-$sample-tail"
+        for alphabet in [std.enc.Base64.Standard, std.enc.Base64.UrlNoPad] {
+            let enc = std.enc.base64_str(raw, alphabet)
+            assert scrub_output(set, "x $enc y") == "x [REDACTED] y"
+        }
+    }
+    assert scrub_output(set, "${sample[..8]}...\n...${sample[16..]}") == REDACTED
+    absorb(mut set, "ABCDEF")
+    for data in ["414243444546", "41 42 43 44 45 46", "41:42:43:44:45:46", r#"\x41\x42\x43\x44\x45\x46"#] {
+        assert scrub_output(set, data) == REDACTED
+    }
+}
+
+test "MCP does not reveal weak values or partial guesses and respects exact request echoes" {
+    let data = "Abcd0123-Xyz_4567Gqr89ijk"
+    let set = patterns(.Mcp)
+    defer clear_patterns(move set)
+    let echoes = patterns(.Mcp)
+    defer clear_patterns(move echoes)
+    for weak in ["1234", "text", "aaaaaaaaaaaaaaaaaaaaaaaa", "abababababababababab", "db.internal.lan"] {
+        assert !guess_resistant(weak)
+        absorb(mut set, weak)
+    }
+    assert set.rows.is_empty() && guess_resistant(data)
+    absorb(mut set, data)
+    let extended = "${data}XY99"
+    absorb(mut set, extended)
+    let r = redact_text(set, echoes, "x $extended y")
+    assert r.text == "x [REDACTED] y" && r.count == 1
+    assert redact_text(set, echoes, data[..20].clone()).count == 0
+    insert_pattern(mut echoes, "guess-$data", ORIGINAL)
+    assert redact_text(set, echoes, "guess-$data").count == 0
+    assert redact_text(set, echoes, "guess-$data $data").count == 1
+    let counts: u64 = 0
+    let obj = jobject([("list", strings([data.clone(), data.clone()]))])
+    let redacted = redact_value(set, echoes, obj, mut counts)
+    assert counts == 2 && !redacted.encode().contains(data)
+}
+
+test "binary artifact scan covers encoded values and ignores short ones" {
+    let set = patterns(.Artifact)
+    defer clear_patterns(move set)
+    absorb(mut set, "abcdef")
+    assert !artifact_contains(set, "abcdef")
+    let data = "local-deploy-sample"
+    absorb(mut set, data)
+    let file = std.bytes.Bytes.new()
+    file.push_byte(255)
+    file.push_str(hex(data))
+    file.push_byte(0)
+    assert artifact_contains(set, file.view_of())
+    assert !artifact_contains(set, "unrelated")
+    set.failed = true
+    assert artifact_contains(set, "unrelated")
+}
+
+test "the MCP snapshot follows history and trash, withholds on damage and wipes on lock" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-redact")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [5; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, cli_agent(), 120, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let raw = r#"{"vaultName":"app","key":"A","value":"Alpha-0123456789-Synthetic"}"#
+        let args = arguments("vault_add", raw)?
+        let _ = add_reply(mut e, args, raw, false, now)?
+        let replacement = r#"{"vaultName":"app","key":"A","value":"Beta-0123456789-Synthetic"}"#
+        let _ = add_reply(mut e, args, replacement, false, now)?
+        let _ = delete_reply(mut e, args, now)?
+        let r = redactor()
+        defer close_redactor(move r)
+        refresh_redactor(mut r, mut e, now)
+        assert !r.unavailable && r.files.is_some()
+        let body = "Alpha-0123456789-Synthetic Beta-0123456789-Synthetic"
+        let obj = jobject([("structuredContent", jstr(body))])
+        let none = request_echoes("{}")
+        defer clear_patterns(move none)
+        let result = finalize_result(e, r, "vault_audit", obj, none, now)
+        assert field(result, "structuredContent") == "[REDACTED] [REDACTED]"
+        let echoed = request_echoes(r#"{"arguments":{"entriesJson":"{\"example\":\"Beta-0123456789-Synthetic\"}"}}"#)
+        defer clear_patterns(move echoed)
+        assert !echoed.failed && redact_text(r.known, echoed, body).count == 1
+        assert read_text(audit_path(root, 0))?.contains("MCP_REDACT")
+        publish(kind_path(root, .History, "app")?, "{}", false)?
+        refresh_redactor(mut r, mut e, now)
+        assert r.unavailable
+        let withheld = finalize_result(e, r, "vault_audit", obj, none, now)
+        assert field(withheld, "code") == "redaction_unavailable"
+        clear_session(mut e.session)
+        refresh_redactor(mut r, mut e, now)
+        assert !r.unavailable && r.files.is_none() && r.known.rows.is_empty()
+    }
+}
+
+test "split matches keep their suffixes when many credentials share a prefix" {
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    let first = "begins01"
+    let second = "begins02"
+    for i in 0..3000 {
+        let suffix = "${10000000 + i}"
+        insert_pattern(mut set, first, ORIGINAL, suffix)
+        insert_pattern(mut set, first, ORIGINAL, suffix)
+    }
+    insert_pattern(mut set, second, ORIGINAL, "ends-here")
+    assert set.rows.len() == 2 && set.endings.len() == 3001
+    assert scrub_output(set, "${first}...10000000...10002999.10002999") == "${REDACTED}.10002999"
+    assert scrub_output(set, "${second}...10002999") == "${second}...10002999"
+    let gap = ""
+    for _ in 0..1000 { gap.push("💡") }
+    assert scrub_output(set, "$first${gap}10001000") == REDACTED
+    assert scrub_output(set, "$first${gap}x10001000") != REDACTED
+}

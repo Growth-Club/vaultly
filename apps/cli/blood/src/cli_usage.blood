@@ -1,0 +1,262 @@
+namespace vaultly
+
+// The parser writes help to stdout and diagnostics to stderr before command
+// options take effect. Match the reference's stream-specific color selection.
+priv fn cli_parser_color(fd: i32) -> bool needs { std.sys.Env, Desktop } {
+    if !(std.sys.Env.var("NO_COLOR") ?? "").is_empty() { return false }
+    if !(std.sys.Env.var("CLICOLOR_FORCE") ?? "").is_empty() { return true }
+    let preference = std.sys.Env.var("CLICOLOR")
+    if preference == .Some("0") || Desktop.is_terminal(fd) != 1 { return false }
+    if preference.is_some() || std.sys.Env.var("CI").is_some() { return true }
+    let term = std.sys.Env.var("TERM")
+    if term.is_none() { return std.os.target() is .Windows }
+    term != .Some("dumb")
+}
+
+// Keep a single styled copy of each help page. Strip just the SGR codes
+// used by the grammar and parser for plain output and the TUI composer.
+priv fn cli_plain(text: str) -> str {
+    let out = text.clone()
+    for code in ["0", "1", "4", "31", "32", "33"] {
+        out = out.replace("\u{1b}[${code}m", "")
+    }
+    out
+}
+
+priv const CLI_ERROR_LABEL: str = "\u{1b}[1m\u{1b}[31merror:\u{1b}[0m"
+priv const CLI_USAGE_LABEL: str = "\u{1b}[1m\u{1b}[4mUsage:\u{1b}[0m"
+priv const CLI_TIP: str = "\u{1b}[32mtip:\u{1b}[0m"
+
+priv fn cli_bold(text: str) -> str { paint(text, "1", true) }
+priv fn cli_valid(text: str) -> str { paint(text, "32", true) }
+priv fn cli_invalid(text: str) -> str { paint(text, "33", true) }
+
+priv fn cli_valid_list(items: Vec<str>, separator: str) -> str {
+    let labels: Vec<str> = []
+    for name in items { labels.push(cli_valid(name)) }
+    std.text.join(labels, separator)
+}
+
+priv fn cli_identifier(name: str) -> str {
+    let safe = printable(name)
+    if !safe.starts_with("'") { return safe }
+    "'${cli_invalid(name)}'"
+}
+
+priv fn cli_heading(path: str) -> str {
+    let program = if path.is_empty() { cli_program() } else { "${cli_program()} $path" }
+    "$CLI_USAGE_LABEL ${cli_bold(program)}"
+}
+
+// A diagnostic synopsis is built from option definitions and argument IDs
+// only. A credential span in CliValue is never opened for rendering.
+priv fn cli_required_label(label: str) -> str {
+    if label.starts_with("[") { return label.replace("[", "<").replace("]", ">") }
+    label.clone()
+}
+
+priv fn cli_group_label(schema: Grammar, group: CliGroup) -> str {
+    let labels: Vec<str> = []
+    for id in group.members {
+        let name = cli_label(schema, id)
+        if name.starts_with("<") || name.starts_with("[") {
+            let end = std.bytes.find(name, 1, name.len(), if name.starts_with("[") { "]" } else { ">" })
+            labels.push(name[1..end].clone())
+        } else { labels.push(name.clone()) }
+    }
+    "<${std.text.join(labels, "|")}>"
+}
+
+priv fn cli_usage_args(cmd: Cli, except: str = "") -> Vec<str> {
+    let used: Vec<str> = []
+    for item in cmd.args {
+        if item.scope == cmd.path.len() && !item.fallback && item.id != except && !has_name(used, item.id) {
+            used.push(item.id.clone())
+        }
+    }
+    used
+}
+
+priv fn cli_synopsis(cmd: Cli, schema: Grammar, used: Vec<str>, extra: str = "", aggregate: bool = false) -> str {
+    let parts: Vec<str> = [cli_heading(cmd.path)]
+    let members: Vec<str> = []
+    let groups: Vec<str> = []
+    for group in schema.groups {
+        let show = group.required
+        if aggregate {
+            for id in used {
+                if has_name(group.members, id) && has(cmd, id) { show = true }
+            }
+        }
+        if !show { continue }
+        groups.push(cli_group_label(schema, group))
+        for id in group.members { members.push(id.clone()) }
+    }
+    for spec in schema.args {
+        if spec.position == 0 && spec.required && !has_name(members, spec.id) { parts.push(spec.display.clone()) }
+    }
+    for id in used {
+        if has_name(members, id) { continue }
+        for spec in schema.args {
+            if spec.id == id && spec.position == 0 && !spec.required && !has_name(parts, spec.display) {
+                parts.push(spec.display.clone())
+            }
+        }
+    }
+    if !extra.is_empty() { parts.push(extra.clone()) }
+    for label in groups { parts.push(label.clone()) }
+    let pos: u64 = 1
+    loop {
+        let .Some(spec) = cli_position(schema, pos) else { break }
+        if !has_name(members, spec.id) {
+            parts.push(if has_name(used, spec.id) { cli_required_label(spec.display) } else { spec.display.clone() })
+        }
+        pos += 1
+    }
+    if schema.required { parts.push("<COMMAND>") }
+    for i in 1..parts.len() {
+        if parts[i].starts_with("-") {
+            let end = std.bytes.find(parts[i], 0, parts[i].len(), " ")
+            let flag = cli_bold(parts[i][..end].clone())
+            let suffix = parts[i][end..].clone()
+            parts[i] = "$flag$suffix"
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn cli_conflict(cmd: Cli, schema: Grammar, a: str, b: str) -> Fault {
+    let first = a.clone()
+    let second = b.clone()
+    for item in cmd.args {
+        if item.id == a { break }
+        if item.id == b { first = b.clone(); second = a.clone(); break }
+    }
+    let synopsis = cli_synopsis(cmd, schema, cli_usage_args(cmd, second))
+    cli_error("the argument '${cli_invalid(cli_label(schema, first))}' cannot be used with '${cli_invalid(cli_label(schema, second))}'\n\n$synopsis")
+}
+
+priv fn cli_bad_subcommand(cmd: Cli, schema: Grammar, name: str, helping: bool) -> Fault {
+    let message = "unrecognized subcommand ${cli_identifier(name)}"
+    if !helping {
+        let names = schema.children.clone()
+        if cmd.path.is_empty() { names.push("gen") }
+        names.push("help")
+        // Clap renders all matches, weakest first. Preserve declaration
+        // order for ties. Only command names from the grammar enter the tip.
+        let scores: Vec<f64> = []
+        let labels: Vec<str> = []
+        for candidate in names {
+            let score = cli_similarity(name, candidate)
+            if score <= 0.7 { continue }
+            let i = labels.len()
+            scores.push(score)
+            labels.push("")
+            while i > 0 && scores[i - 1] > score {
+                scores[i] = scores[i - 1]
+                labels[i] = labels[i - 1].clone()
+                i -= 1
+            }
+            scores[i] = score
+            labels[i] = "'${cli_valid(candidate)}'"
+        }
+        if labels.len() == 1 { message.push("\n\n  $CLI_TIP a similar subcommand exists: ${labels[0]}") }
+        else if labels.len() > 1 { message.push("\n\n  $CLI_TIP some similar subcommands exist: ${std.text.join(labels, ", ")}") }
+    }
+    cli_error("$message\n\n${schema.usage}")
+}
+
+priv fn cli_group_conflict(cmd: Cli, schema: Grammar, members: Vec<str>) -> Fault {
+    if members.len() == 2 { return cli_conflict(cmd, schema, members[0], members[1]) }
+    let used: Vec<str> = []
+    let others: Vec<str> = []
+    let first = ""
+    for id in cli_usage_args(cmd) {
+        if has_name(members, id) {
+            if !first.is_empty() { others.push(cli_invalid(cli_label(schema, id))); continue }
+            first = cli_label(schema, id)
+        }
+        used.push(id.clone())
+    }
+    let synopsis = cli_synopsis(cmd, schema, used)
+    cli_error("the argument '${cli_invalid(first)}' cannot be used with:\n  ${std.text.join(others, "\n  ")}\n\n$synopsis")
+}
+
+priv fn cli_unknown(cmd: Cli, schema: Grammar, name: str, short: bool) -> Fault {
+    let used = cli_usage_args(cmd)
+    let hint = ""
+    if !short {
+        let best = 0.7
+        for spec in schema.args {
+            if !spec.long.is_empty() {
+                let score = cli_similarity(name[2..], spec.long)
+                if score > 0.7 && score >= best { best = score; hint = spec.long.clone() }
+            }
+        }
+        if named_option(schema, hint, true) is .Some(option) { used.push(option.id) }
+    }
+    let synopsis = if short || used.is_empty() { schema.usage.clone() } else { cli_synopsis(cmd, schema, used) }
+    let tip = if !hint.is_empty() { "\n\n  $CLI_TIP a similar argument exists: '${cli_valid("--$hint")}'" } else { "" }
+    for spec in schema.args {
+        if spec.position > 0 && (hint.is_empty() || spec.trailing) {
+            if tip.is_empty() { tip.push("\n") }
+            tip.push("\n  $CLI_TIP to pass '${cli_invalid(name)}' as a value, use '${cli_valid("-- $name")}'")
+            break
+        }
+    }
+    cli_error("unexpected argument '${cli_invalid(name)}' found$tip\n\n$synopsis")
+}
+
+priv fn cli_extra_value(cmd: Cli, schema: Grammar, id: str, label: str, value: str) -> Fault {
+    let builtin = id.is_empty()
+    // A detached value is still pending while Clap inspects the next
+    // option. Attached forms such as --limit=3 have already been applied.
+    let used: Vec<str> = []
+    for i in 0..cmd.args.len() {
+        let item = cmd.args[i]
+        if item.detached && i + 1 == cmd.args.len() { break }
+        if item.scope == cmd.path.len() && !item.fallback { used.push(item.id.clone()) }
+    }
+    if !builtin { used.push(id.clone()) }
+    let synopsis = cli_synopsis(cmd, schema, used, if builtin { label.clone() } else { "" }, true)
+    // Only echo common boolean spellings. An unexpected value might
+    // otherwise be a credential accidentally supplied to a switch.
+    let shown = if has_name(["", "1", "0", "true", "false", "yes", "no"], value) { " '${cli_invalid(value)}'" } else { "" }
+    cli_error("unexpected value$shown for '${cli_bold(label)}' found; no more were expected\n\n$synopsis")
+}
+
+// Jaro similarity over the ASCII names in the command schema. Bound work on
+// long, unrecognized arguments independently of the length of argv.
+priv fn cli_similarity(a: str, b: str) -> f64 {
+    if a.is_empty() || b.is_empty() || a.len() > 128 || b.len() > 128 { return 0.0 }
+    let span = if a.len() > b.len() { a.len() / 2 } else { b.len() / 2 }
+    let radius = if span > 0 { span - 1 } else { 0 }
+    let left: [bool; 128] = [false; 128]
+    let right: [bool; 128] = [false; 128]
+    let hits: u64 = 0
+    for i in 0..a.len() {
+        if a.byte(i) > 127 { return 0.0 }
+        let start = if i > radius { i - radius } else { 0 }
+        for j in start..b.len() {
+            if j > i + radius { break }
+            if !right[j] && a.byte(i) == b.byte(j) {
+                left[i] = true
+                right[j] = true
+                hits += 1
+                break
+            }
+        }
+    }
+    if hits == 0 { return 0.0 }
+    let k: u64 = 0
+    let mismatches: u64 = 0
+    for i in 0..a.len() {
+        if left[i] {
+            while !right[k] { k += 1 }
+            if a.byte(i) != b.byte(k) { mismatches += 1 }
+            k += 1
+        }
+    }
+    let n = hits.to_f64()
+    (n / a.len().to_f64() + n / b.len().to_f64() + (n - (mismatches / 2).to_f64()) / n) / 3.0
+}

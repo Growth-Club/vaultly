@@ -1,0 +1,121 @@
+namespace vaultly
+
+priv fn cli_backup(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let file = arg(cmd, "file")
+    if !has(cmd, "check") {
+        if std.sys.Fs.exists(file)? && !owner_confirm(mut e, "'$file' exists. Replace it?")? { return print_out("Cancelled.") }
+        let store = require_store(mut e)?
+        let doc = backup_snapshot(store, session_key(e.session), now.time)?
+        let body = format_doc(doc)
+        output_file(file, body)?
+        let count = keys_of(doc.get("vaults") ?? .Null).len()
+        let checksum = field(doc, "checksum")
+        if has(cmd, "json") {
+            return print_doc(jobject([("file", jstr(file)), ("vaults", jnum(count)), ("bytes", jnum(body.len())),
+                                      ("checksum", jstr(checksum)), ("encrypted", jbool(true))]))
+        }
+        return print_out("✓ Encrypted backup of $count vault(s) written to $file\n  checksum: $checksum")
+    }
+    let backup = parse_backup(named_text(file)?)?
+    let .Some(cfg) = backup.config else {
+        return print_error("This backup has no key settings, so it only restores into the store it came from.")
+    }
+    let password = owner_secret(mut e, "🔑 The backup's master password: ")?
+    defer std.crypto.Secret.wipe(move password)
+    let key = config_key(cfg, password.expose_bytes()) catch {
+        _ => fail fault("cli", "Wrong master password. A backup keeps the master password it was made with."),
+    }
+    defer std.crypto.Secret.wipe(move key)
+    let found = check_backup(backup, key.expose_bytes(), cfg.version, false)?
+    let missing = missing_from_backup(e.root, backup)?
+    let total: u64 = 0
+    let rows: Vec<std.json.Value> = []
+    let out = ""
+    for v in found {
+        total += v.keys
+        rows.push(jobject([("name", jstr(v.name)), ("credentials", jnum(v.keys))]))
+        out.push("  ${padded(v.name, 24)} ${v.keys}\n")
+    }
+    if has(cmd, "json") {
+        return print_doc(jobject([("file", jstr(file)), ("createdAt", json_value(std.json.encode(backup.created))),
+                                  ("vaults", json_value(std.json.encode(rows))), ("notInBackup", strings(missing))]))
+    }
+    let date = if backup.created is .Some(at) { ", made $at" } else { "" }
+    if !missing.is_empty() { out.push("! In your store, but not in this backup: ${std.text.join(missing, ", ")}\n") }
+    Output { out: "✓ The backup is intact and opens with this password: ${found.len()} vault(s), $total credential(s)$date.\n$out" }
+}
+
+priv fn confirm_replacement(mut e: Engine, cmd: Cli, plan: RestorePreview)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if plan.removed.is_empty() {
+        std.sys.Stdio.eprintln("ℹ --replace: every live vault is in the backup; nothing will be removed.")
+    } else {
+        std.sys.Stdio.eprintln("⚠ --replace removes ${plan.removed.len()} live vault(s) not in the backup, with their history and trash: ${std.text.join(plan.removed, ", ")}")
+    }
+    let word = if has(cmd, "confirm") { arg(cmd, "confirm") } else { owner_text(mut e, "Type REPLACE to replace the live vault set: ")? }
+    if word != "REPLACE" { fail fault("cli", "--replace needs the typed confirmation REPLACE (or --confirm REPLACE); nothing was restored.") }
+}
+
+priv fn cli_restore(mut e: Engine, cmd: Cli) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let file = arg(cmd, "file")
+    let fresh = !std.sys.Fs.exists(config_path(e.root))?
+    let password = owner_secret(mut e, if fresh { "🔑 The backup's master password: " } else { "🔑 Master password: " })?
+    defer std.crypto.Secret.wipe(move password)
+    let backup = parse_backup(named_text(file)?)?
+    let replace = has(cmd, "replace")
+    let yes = has(cmd, "yes")
+    let plan = restore_preview(e.root, backup, replace)?
+    if fresh != plan.generation.is_none() { return print_error("The store changed. Review the restore again.") }
+    let reencrypt = has(cmd, "reencrypt")
+    if plan.foreign && !reencrypt {
+        if yes || !owner_confirm(mut e, "This backup was encrypted under a different master key (another store, or before `vaultly passwd`). Re-encrypt it into this store's key? You need the backup's master password")? {
+            return print_error("Backup does not match this store: it was encrypted under another key (another store, or before `vaultly passwd`). Re-run with --reencrypt to re-encrypt it with the backup's master password, or restore it into an empty VAULTLY_DIR.")
+        }
+        reencrypt = true
+    }
+    if replace { confirm_replacement(mut e, cmd, plan)? }
+    if !yes && !owner_confirm(mut e, "Restore ${backup.vaults.len()} vault(s) from '$file'? Same-named vaults will be overwritten")? {
+        return print_out("Cancelled.")
+    }
+    let source = if reencrypt {
+        owner_secret(mut e, "🔑 Backup's master password: ", has(cmd, "backup_password_stdin"))?
+    } else { empty_secret() }
+    defer std.crypto.Secret.wipe(move source)
+    let at = std.sys.Clock.wall()
+    let result = restore_backup(e.root, backup, plan, replace, password.expose_bytes(), source.expose_bytes(), at) catch {
+        Fault { code, message } => {
+            audit(e, "RESTORE_FAILED", "replace=$replace reencrypt=$reencrypt error=$code", at)?
+            fail fault(code, message)
+        },
+        _ => {
+            audit(e, "RESTORE_FAILED", "replace=$replace reencrypt=$reencrypt error=io", at)?
+            fail io_fault()
+        },
+    }
+    let count = result.count
+    let detail = "$count vaults restored"
+    if result.reencrypted { detail.push(" (re-encrypted from the backup's key)") }
+    if !result.removed.is_empty() { detail.push("; replace removed: ${std.text.join(result.removed, ",")}") }
+    audit(e, "RESTORE", detail, at)?
+    if has(cmd, "json") {
+        return print_doc(jobject([("file", jstr(file)), ("restored", jnum(count)), ("removed", strings(result.removed)),
+                                  ("reencrypted", jbool(result.reencrypted))]))
+    }
+    let out = "✓ Restored $count vault(s) from $file"
+    if result.reencrypted { out.push(" (re-encrypted into this store's key)") }
+    if !result.removed.is_empty() { out.push("\n  removed: ${std.text.join(result.removed, ", ")}") }
+    if fresh {
+        out.push("\n  This store has the backup's master password. A backup does not hold agent permissions, deployment targets, earlier versions or the audit log:\n    VAULTLY_HUMAN_MODE=1 vaultly keychain store     let agents unlock on this machine\n    VAULTLY_HUMAN_MODE=1 vaultly policy grant ...   allow what they may do\n    VAULTLY_HUMAN_MODE=1 vaultly target adopt ...   register deployment targets")
+        if result.policy_written {
+            out.push("\n  Until you change it, agents may see names, store and replace credentials, and read Cloudflare. They may not delete.")
+        } else {
+            out.push("\n  '${fs_join(e.root, "agent-policy.json")}' was already there and was kept. See what it allows: VAULTLY_HUMAN_MODE=1 vaultly policy list")
+        }
+    }
+    print_out(out)
+}

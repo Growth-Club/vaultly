@@ -245,18 +245,21 @@ would run in another directory.
 
 ## Verify it yourself
 
-From `apps/cli/rust`:
+From the repository root with the [build tools](../blood/README.md) installed, run
+the local checks. The [comparison suite](../../../docs/engineering/15-blood-port.md#cli-mcp-and-storage)
+additionally exercises an installed archive against the pinned reference.
 
 ```bash
-cargo +stable test --locked --workspace
-cargo +stable test --locked -p vaultly --features test-hooks
-../scripts/isolation-check.sh target/release/vaultly   # needs Docker and a Linux build
+blood check --frozen
+blood lint --frozen
+blood test --frozen --release
 ```
 
 The suites search answers, logs and files for the values they stored. They use
 made-up credentials, temporary directories and a provider simulated on the
-loopback interface. The macOS Keychain is tested on a macOS machine in CI with a
-synthetic entry; the Linux Secret Service test is opt-in.
+loopback interface. Ordinary parity checks keep the system keychain disabled.
+The separate three-user [isolation check](../scripts/isolation-check.sh) is
+for maintainers in a disposable Linux container. It performs owner operations.
 
 Report a vulnerability privately, as described in
 [SECURITY.md](../../../SECURITY.md).

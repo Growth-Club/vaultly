@@ -1,0 +1,147 @@
+namespace vaultly
+
+priv const PHONE_BODY: u64 = 32768
+
+priv struct Pairing {
+    origin: str
+    digest: str
+    challenge: Vec<u8>
+    until: u64
+}
+
+priv struct PhoneNonce {
+    bytes: Vec<u8>
+    until: u64
+}
+
+priv struct WaitingApproval {
+    record: Approval
+    minutes: u64
+    until: u64
+}
+
+priv struct PhoneSession {
+    digest: str
+    phone: str
+    until: u64
+    waiting: Option<WaitingApproval> = .None
+}
+
+priv struct PhonePage {
+    pairing: Option<Pairing> = .None
+    paired: Option<Phone> = .None
+    challenges: Vec<PhoneNonce> = []
+    sessions: Vec<PhoneSession> = []
+}
+
+priv fn phone_random(length: u64) -> Vec<u8> needs { std.sys.Random } fails { Fault } {
+    std.sys.Random.bytes(length) catch { _ => fail fault("crypto", "Secure randomness unavailable.") }
+}
+
+priv fn phone_refuse(message: str) -> Fault { fault("phone_bad_request", message) }
+priv fn phone_invalid() -> Fault { phone_refuse("The page sent something unexpected. Reload it.") }
+priv fn phone_locked() -> Fault { fault("phone_unauthorized", "Unlock the page again.") }
+
+priv fn phone_body(data: [u8]) -> std.json.Value fails { Fault } {
+    if data.len > PHONE_BODY { fail phone_refuse("The page sent too much.") }
+    let parsed = std.json.Value.parse_bytes(data) catch { _ => fail phone_invalid() }
+    if !parsed.is_object() || (try canonical(parsed, false)).is_err() { fail phone_invalid() }
+    parsed
+}
+
+priv fn phone_argument(doc: std.json.Value, name: str) -> str fails { Fault } {
+    let .Some(value) = get_text(doc, name) else { fail phone_invalid() }
+    value
+}
+
+priv fn phone_assertion(input: std.json.Value) -> Assertion fails { Fault } {
+    let .Some(value) = input.get_view("assertion") else { fail phone_invalid() }
+    if !fields_valid(value, ["credentialId", "clientData", "authenticatorData", "signature"]) { fail phone_invalid() }
+    std.json.decode<Assertion>(value.encode()) catch { _ => fail phone_invalid() }
+}
+
+priv fn expire_page(mut page: PhonePage, tick: u64) {
+    let i = page.sessions.len()
+    while i > 0 {
+        i -= 1
+        if page.sessions[i].until <= tick { let _ = page.sessions.try_remove(i); continue }
+        if page.sessions[i].waiting is .Some(pending) {
+            if pending.until <= tick { page.sessions[i].waiting = .None }
+        }
+    }
+    while !page.challenges.is_empty() && page.challenges[0].until <= tick { let _ = page.challenges.try_remove(0) }
+}
+
+priv fn pair_device(mut page: PhonePage, root: str, key: [u8], route: str, input: std.json.Value, now: Now)
+    -> std.json.Value needs { Crypto, std.sys.Random, VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let link = phone_argument(input, "link")?
+    let problem = phone_refuse("This pairing link is no longer valid. Run `vaultly phone pair` again.")
+    let .Some(pair) = page.pairing else { fail problem }
+    if pair.until <= now.tick || !std.crypto.ct_eq(pair.digest, hex(std.crypto.sha256(link))) { fail problem }
+    if route == "pair" {
+        return jobject([("challenge", jstr(b64url(pair.challenge))), ("user", jstr(b64url(phone_random(16)?)))])
+    }
+    let name = phone_argument(input, "name")?
+    let .Some(value) = input.get_view("passkey") else { fail phone_invalid() }
+    if !fields_valid(value, ["credentialId", "clientData", "authenticatorData", "publicKey"]) { fail phone_invalid() }
+    let passkey = std.json.decode<NewPasskey>(value.encode()) catch { _ => fail phone_invalid() }
+    let phone = new_phone(name, pair.origin, pair.challenge, passkey, now.time)?
+    if killed(root)? { fail killed_error() }
+    if key.len != 32 { fail locked() }
+    let _ = open_store(root, key)?
+    let entry = AuditEntry { ts: iso(now.time), action: "PHONE_ADD", detail: phone.id.clone(), caller: "human" }
+    append_audit(root, entry, key, now.time)?
+    let _ = update_phone(root, key, .Some(phone.clone()), "") catch {
+        _ => {
+            let failed = entry.clone()
+            failed.action = "PHONE_ADD_FAILED"
+            append_audit(root, failed, key, now.time)?
+            fail bad_request("The phone could not be paired.")
+        },
+    }
+    page.pairing = .None
+    page.paired = .Some(phone.clone())
+    jobject([("name", jstr(phone.name))])
+}
+
+priv fn start_phone(mut page: PhonePage, now: Now) -> std.json.Value needs { std.sys.Random } fails { Fault } {
+    if page.challenges.len() >= 64 { let _ = page.challenges.try_remove(0) }
+    let bytes = phone_random(32)?
+    let challenge = b64url(bytes)
+    page.challenges.push(PhoneNonce { bytes, until: now.tick + 3 * NS_MINUTE })
+    jobject([("challenge", jstr(challenge))])
+}
+
+priv fn open_phone(mut page: PhonePage, phones: Vec<Phone>, assertion: Assertion, now: Now)
+    -> std.json.Value needs { Crypto, std.sys.Random } fails { Fault } {
+    for phone in phones {
+        if phone.credentialId != assertion.credentialId { continue }
+        for i in 0..page.challenges.len() {
+            if page.challenges[i].until <= now.tick { continue }
+            if (try check_assertion(phone, page.challenges[i].bytes, assertion)).is_err() { continue }
+            let _ = page.challenges.try_remove(i)
+            let raw = phone_random(32)?
+            defer std.Vec.zeroize(mut raw)
+            let token = b64url(raw)
+            page.sessions.push(PhoneSession { digest: hex(std.crypto.sha256(token)), phone: phone.id.clone(), until: now.tick + 15 * NS_MINUTE })
+            return jobject([("token", jstr(token))])
+        }
+        fail phone_refuse("The passkey was not accepted. Try again.")
+    }
+    fail phone_refuse("This phone is not paired, or was removed.")
+}
+
+priv fn phone_session(mut page: PhonePage, token: str, phones: Vec<Phone>, tick: u64) -> u64
+    needs { Crypto } fails { Fault } {
+    if token.is_empty() { fail phone_locked() }
+    let digest = hex(std.crypto.sha256(token))
+    for i in 0..page.sessions.len() {
+        if !std.crypto.ct_eq(page.sessions[i].digest, digest) { continue }
+        if page.sessions[i].until > tick {
+            for p in phones { if p.id == page.sessions[i].phone { return i } }
+        }
+        let _ = page.sessions.try_remove(i)
+        break
+    }
+    fail phone_locked()
+}

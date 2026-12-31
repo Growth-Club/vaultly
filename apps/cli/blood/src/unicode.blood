@@ -1,0 +1,165 @@
+namespace vaultly
+
+// Input here is validated UTF-8 in a wipeable byte slice. Keep code points
+// and transformed bytes out of immutable strings as well.
+priv fn read_scalar(raw: [u8], mut at: u64) -> u32 {
+    let first = raw[at]
+    at += 1
+    if first < 128 { return first.to_u32() }
+    let n: u64 = if first < 224 { 1 } else if first < 240 { 2 } else { 3 }
+    let mask: u8 = if n == 1 { 31 } else if n == 2 { 15 } else { 7 }
+    let cp = (first & mask).to_u32()
+    for _ in 0..n {
+        if at >= raw.len || (raw[at] & 192) != 128 { return 0xfffd }
+        cp = (cp << 6) | (raw[at] & 63).to_u32()
+        at += 1
+    }
+    cp
+}
+
+priv fn white(cp: u32) -> bool {
+    (cp >= 9 && cp <= 13) || cp == 32 || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 ||
+        cp == 0x202f || cp == 0x205f || cp == 0x3000
+}
+
+priv struct CanonicalData {
+    classes: Vec<u8>
+    codepoints: Vec<u8>
+    breakdown: Vec<u8>
+    pairs: Vec<u8>
+}
+
+priv fn unicode_data() -> CanonicalData fails { Invalid } {
+    let classes = std.enc.base64_decode_vec(UCD_CLASSES, .Standard) catch { std.Malformed {} => fail Invalid {} }
+    let codepoints = std.enc.base64_decode_vec(UCD_CODEPOINTS, .Standard) catch { std.Malformed {} => fail Invalid {} }
+    let breakdown = std.enc.base64_decode_vec(UCD_BREAKDOWN, .Standard) catch { std.Malformed {} => fail Invalid {} }
+    let pairs = std.enc.base64_decode_vec(UCD_PAIRS, .Standard) catch { std.Malformed {} => fail Invalid {} }
+    CanonicalData { classes, codepoints, breakdown, pairs }
+}
+
+priv fn lookup_scalar(raw: [u8], stride: u64, x: u32, y: Option<u32>) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = raw.len / stride
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let offset = m * stride
+        let c = std.bytes.load_u32_le(raw, offset)
+        if c == x {
+            let .Some(t) = y else { return .Some(offset) }
+            let second = std.bytes.load_u32_le(raw, offset + 4)
+            if second == t { return .Some(offset) }
+            if second < t { lo = m + 1 } else { hi = m }
+        } else if c < x { lo = m + 1 } else { hi = m }
+    }
+    .None
+}
+
+priv fn combining_class(ucd: CanonicalData, cp: u32) -> u32 {
+    if cp < 0x300 { return 0 }
+    if lookup_scalar(ucd.classes, 8, cp, .None) is .Some(i) { return std.bytes.load_u32_le(ucd.classes, i + 4) }
+    0
+}
+
+priv fn expand_scalar(ucd: CanonicalData, mut out: std.bytes.Bytes, c: u32) {
+    if c >= 0xac00 && c < 0xac00 + 11172 {
+        let n = c - 0xac00
+        out.push_u32_le(0x1100 + n / 588)
+        out.push_u32_le(0x1161 + (n % 588) / 28)
+        if n % 28 != 0 { out.push_u32_le(0x11a7 + n % 28) }
+        return
+    }
+    if c >= 0xc0 {
+        if lookup_scalar(ucd.breakdown, 12, c, .None) is .Some(i) {
+            let start = 4 * std.bytes.load_u32_le(ucd.breakdown, i + 4).to_u64()
+            let size = 4 * std.bytes.load_u32_le(ucd.breakdown, i + 8).to_u64()
+            out.push_bytes(ucd.codepoints[start..start + size])
+            return
+        }
+    }
+    out.push_u32_le(c)
+}
+
+priv fn combine_scalars(ucd: CanonicalData, a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28)
+    }
+    if a >= 0xac00 && a < 0xac00 + 11172 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return .Some(a + b - 0x11a7)
+    }
+    if lookup_scalar(ucd.pairs, 12, a, .Some(b)) is .Some(i) { return .Some(std.bytes.load_u32_le(ucd.pairs, i + 8)) }
+    .None
+}
+
+@derive(Copy)
+priv struct OrderMark {
+    offset: u64
+    rank: u32
+}
+
+priv fn append_marks(mut marks: Vec<OrderMark>, src: [u8], mut out: std.bytes.Bytes) {
+    marks.sort_by { a, b => if a.rank == b.rank { a.offset.cmp(b.offset) } else { a.rank.cmp(b.rank) } }
+    for mark in marks { out.push_u32_le(std.bytes.load_u32_le(src, mark.offset)) }
+    marks.clear()
+}
+
+priv fn ordered_scalars(ucd: CanonicalData, raw: [u8], mut ordered: std.bytes.Bytes) {
+    let plain = std.bytes.Bytes.with_capacity(raw.len * 16)
+    defer std.bytes.Bytes.zeroize(mut plain)
+    let at: u64 = 0
+    while at < raw.len { expand_scalar(ucd, mut plain, read_scalar(raw, mut at)) }
+    let marks: Vec<OrderMark> = []
+    for i in 0..(plain.len() / 4) {
+        let cp = std.bytes.load_u32_le(plain.view_of(), i * 4)
+        let rank = combining_class(ucd, cp)
+        if rank == 0 {
+            if !marks.is_empty() { append_marks(mut marks, plain.view_of(), mut ordered) }
+            ordered.push_u32_le(cp)
+        } else { marks.push(OrderMark { offset: i * 4, rank }) }
+    }
+    if !marks.is_empty() { append_marks(mut marks, plain.view_of(), mut ordered) }
+}
+
+priv fn normalized_forms(ucd: CanonicalData, raw: [u8], mut nfd: std.bytes.Bytes, mut nfc: std.bytes.Bytes) {
+    let ordered = std.bytes.Bytes.with_capacity(raw.len * 16)
+    defer std.bytes.Bytes.zeroize(mut ordered)
+    ordered_scalars(ucd, raw, mut ordered)
+    let composed = std.bytes.Bytes.with_capacity(ordered.len())
+    defer std.bytes.Bytes.zeroize(mut composed)
+    let starter: Option<u64> = .None
+    let previous: u32 = 0
+    for i in 0..(ordered.len() / 4) {
+        let cp = std.bytes.load_u32_le(ordered.view_of(), i * 4)
+        let _ = nfd.push_scalar(cp)
+        let rank = combining_class(ucd, cp)
+        if starter is .Some(pos) {
+            if previous == 0 || previous < rank {
+                let first = std.bytes.load_u32_le(composed.view_of(), pos)
+                if combine_scalars(ucd, first, cp) is .Some(c) {
+                    composed.put_u32_le(pos, c)
+                    continue
+                }
+            }
+        }
+        if rank == 0 { starter = .Some(composed.len()) }
+        composed.push_u32_le(cp)
+        previous = rank
+    }
+    for i in 0..(composed.len() / 4) {
+        let _ = nfc.push_scalar(std.bytes.load_u32_le(composed.view_of(), i * 4))
+    }
+}
+
+test "canonical composition includes Hangul, supplementary pairs, blocked marks and reordering" {
+    let ucd = unicode_data()?
+    for row in [("Å", "A\u{30a}", "Å"), ("각", "각", "각"), ("a\u{301}\u{327}", "a\u{327}\u{301}", "á\u{327}"),
+                ("\u{105d2}\u{307}", "\u{105d2}\u{307}", "\u{105c9}"), ("Å", "A\u{30a}", "Å"),
+                ("A\u{300}\u{30a}", "A\u{300}\u{30a}", "À\u{30a}")] {
+        let (input, expected_d, expected_c) = row
+        let d = std.bytes.Bytes.new()
+        let c = std.bytes.Bytes.new()
+        normalized_forms(ucd, input, mut d, mut c)
+        assert std.bytes.eq(d.view_of(), expected_d)
+        assert std.bytes.eq(c.view_of(), expected_c)
+    }
+}

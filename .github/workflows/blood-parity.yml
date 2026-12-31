@@ -1,0 +1,358 @@
+name: Blood parity
+
+# This workflow cannot sign, publish, deploy, or access an environment.
+# Standalone runs only test. A caller can use the four checked archives
+# from its own run after this entire workflow succeeds.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      release_digest:
+        description: SHA-256 of the sorted asset checksums and filenames, including the installer
+        value: ${{ jobs.verified.outputs.release_digest }}
+    inputs:
+      commit:
+        description: Exact source commit under comparison
+        required: true
+        type: string
+      tag:
+        description: Release tag to compare with all four packages
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-parity-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-26
+            target: aarch64-apple-darwin
+          # The macOS compiler runs on Apple Silicon. Verify the x86_64
+          # executable on a separate Intel machine below.
+          - os: macos-26
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit || github.sha }}
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-21 clang-21 lld-21 cmake
+          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: |
+          brew install python@3.13 llvm@21 cmake
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm@21)/bin" >> "$GITHUB_PATH"
+      - name: Build the portable executable and separate test programs
+        env:
+          TARGET: ${{ matrix.target }}
+          COPYFILE_DISABLE: "1"
+        run: |
+          python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
+          bash scripts/blood/release-tool.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vaultly-release"
+          "$RUNNER_TEMP/vaultly-release" candidate "$TARGET" --sdk "$RUNNER_TEMP/sdk" \
+            --workspace "$RUNNER_TEMP/build" --cc clang
+          tar -cf "$RUNNER_TEMP/inputs.tar" -C "$RUNNER_TEMP/build/candidate" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-inputs-${{ matrix.target }}
+          path: ${{ runner.temp }}/inputs.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit || github.sha }}
+      - name: Cross-build the experimental Windows executable
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-21 lld-21 cmake gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64
+          export PATH="/usr/lib/llvm-21/bin:$PATH"
+          python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
+          BLOOD_CC=clang-21 bash scripts/blood/release-tool.sh "$RUNNER_TEMP/sdk" "$RUNNER_TEMP/vaultly-release"
+          "$RUNNER_TEMP/vaultly-release" windows --sdk "$RUNNER_TEMP/sdk" --workspace "$RUNNER_TEMP/build" --cc clang-21
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-inputs-windows
+          path: ${{ runner.temp }}/build/vaultly.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ inputs.commit || github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-inputs-windows
+          path: ${{ runner.temp }}/candidate
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - name: Build the Windows reference
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          py -3.13 scripts/blood/reference.py "$env:RUNNER_TEMP\source"
+          cargo +stable build --release --locked -p vaultly --manifest-path "$env:RUNNER_TEMP\source\apps\cli\rust\Cargo.toml" --target-dir "$env:RUNNER_TEMP\ref"
+      - name: Compare public commands, demo, MCP and store interoperability
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ErrorActionPreference = "Stop"
+          py -3.13 -m venv "$env:RUNNER_TEMP\fixture"
+          $python = "$env:RUNNER_TEMP\fixture\Scripts\python.exe"
+          & $python -m pip install --only-binary=:all: --require-hashes -r scripts/blood/requirements.txt
+          & $python apps/cli/blood/desktop_parity.py "$env:RUNNER_TEMP\ref\release\vaultly.exe" "$env:RUNNER_TEMP\candidate\vaultly.exe"
+
+  verify:
+    needs: candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-26
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ inputs.commit || github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: test-inputs-${{ matrix.target }}
+          path: ${{ runner.temp }}
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
+        with:
+          toolchain: stable
+      # The reference build downloads the same locked crates on every run.
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ${{ github.workspace }}/.cargo-cache
+          key: rust-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            rust-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Point Cargo at the cached registry
+        run: echo "CARGO_HOME=$GITHUB_WORKSPACE/.cargo-cache" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            apps/web/scripts/browser/package-lock.json
+            packages/db/package-lock.json
+            apps/platform/package-lock.json
+      - name: Prepare isolated fixtures
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            mkdir "$RUNNER_TEMP/fixture-bin"
+            sudo apt-get update
+            sudo apt-get install -y b3sum python3-cryptography python3-yaml
+            ln -s /usr/bin/python3 "$RUNNER_TEMP/fixture-bin/python3"
+            fixture_bin="$RUNNER_TEMP/fixture-bin"
+          else
+            # Homebrew has no Intel packages for these and compiles Rust and LLVM instead.
+            pythons=("$RUNNER_TOOL_CACHE"/Python/3.13.*/*/bin/python3.13)
+            "${pythons[0]}" -m venv "$RUNNER_TEMP/fixture"
+            fixture_bin="$RUNNER_TEMP/fixture/bin"
+            cargo +stable install b3sum --version 1.8.9 --locked --root "$RUNNER_TEMP/b3sum"
+            ln -s "$RUNNER_TEMP/b3sum/bin/b3sum" "$fixture_bin/b3sum"
+            "$fixture_bin/python3" -m pip install --only-binary=:all: --require-hashes -r scripts/blood/requirements.txt
+            echo "TMPDIR=/private/tmp" >> "$GITHUB_ENV"
+          fi
+          "$fixture_bin/python3" -c 'import cryptography, tomllib'
+          echo "$fixture_bin" >> "$GITHUB_PATH"
+          mkdir "$RUNNER_TEMP/candidate"
+          tar -xf "$RUNNER_TEMP/inputs.tar" -C "$RUNNER_TEMP/candidate"
+          # This host may have no Blood compiler. Use the tool from its own build.
+          mkdir "$RUNNER_TEMP/release-tool"
+          cp "$RUNNER_TEMP/candidate/vaultly-release" "$RUNNER_TEMP/release-tool/"
+          echo "$RUNNER_TEMP/release-tool" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/blood-wasm
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: Prepare native headers and JavaScript tools
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get install -y libssl-dev \
+            libcurl4-openssl-dev libbrotli-dev zlib1g-dev libyaml-dev
+          for project in apps/web/scripts/browser apps/web packages/db apps/platform; do
+            npm ci --prefix "$project" --ignore-scripts --no-audit --no-fund
+          done
+      - name: Check the Mac compatibility adapters
+        if: runner.os == 'macOS' || matrix.target == 'x86_64-unknown-linux-gnu'
+        working-directory: apps/cli/blood/release
+        run: |
+          cc -pthread -O2 -Wall -Wextra -Werror test_darwin_wait.c -o "$RUNNER_TEMP/check-wait"
+          "$RUNNER_TEMP/check-wait"
+          if [[ "$RUNNER_OS/$RUNNER_ARCH" = macOS/X64 ]]; then
+            cc -O2 -Wall -Wextra -Werror -DVAULTLY_TEST_OLD_SPAWN \
+              darwin_spawn.c test_darwin_spawn.c -o "$RUNNER_TEMP/check-spawn"
+            "$RUNNER_TEMP/check-spawn"
+          fi
+      - name: Build the locked Rust references
+        run: bash scripts/blood/reference.sh "$RUNNER_TEMP/ref"
+      - name: Verify installed CLI, MCP, storage, migration, terminal and provider behavior
+        run: |
+          flags=()
+          if [ "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64 ]; then flags+=(--phone); fi
+          vaultly-release verify \
+            --reference "$RUNNER_TEMP/ref/standard" --providers "$RUNNER_TEMP/ref/probes" \
+            --source "$RUNNER_TEMP/candidate" --dist "$RUNNER_TEMP/checked" "${flags[@]}"
+      - name: Reopen historical stores in both directions
+        if: ${{ !cancelled() }}
+        run: |
+          python3 apps/cli/blood/historical_parity.py "$RUNNER_TEMP/ref" \
+            "$RUNNER_TEMP/candidate/tests/vaultly-mcp"
+      - name: Check the workspace and generated data against reference sources
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          vaultly-release reject-assets "$RUNNER_TEMP/checked" "$RUNNER_TEMP/candidate"
+          python3 scripts/blood/test_release.py
+          python3 scripts/blood/test_deploy.py
+          python3 scripts/blood/test_cli_version.py
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen --release
+          CARGO_TARGET_DIR="$RUNNER_TEMP/ref/probe-target" \
+            python3 scripts/blood/check_sources.py "$RUNNER_TEMP/ref/standard/vaultly"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/ref/probe-target" python3 apps/cli/blood/syntax_parity.py "$RUNNER_TEMP/ref/harness"
+      - name: Compare native Platform storage and service on ARM Linux and both Macs
+        if: ${{ !cancelled() && matrix.target != 'x86_64-unknown-linux-gnu' }}
+        run: |
+          python3 apps/platform/scripts/native-parity.py \
+            "$RUNNER_TEMP/ref/standard/vaultly-platform" "$RUNNER_TEMP/candidate/vaultly-platform"
+          python3 apps/platform/scripts/ci-smoke.py "$RUNNER_TEMP/candidate/vaultly-platform"
+          node --experimental-sqlite apps/platform/scripts/contract-test.mjs binary "$RUNNER_TEMP/candidate/vaultly-platform"
+      - name: Check the Linux ARM64 Platform container
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk"
+          vaultly-release image "$RUNNER_TEMP/candidate/vaultly-platform" \
+            --sdk "$RUNNER_TEMP/sdk" --context "$RUNNER_TEMP/image" --test
+      - name: Compare both native services, Workers and D1
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          bash scripts/blood/platform.sh "$RUNNER_TEMP/ref/standard" "$RUNNER_TEMP/candidate"
+          node apps/platform/scripts/bundle-worker.mjs "$RUNNER_TEMP/worker"
+          npm run --prefix apps/platform test:worker -- --bundle "$RUNNER_TEMP/worker"
+      - name: Compare tagged and untagged websites in Chrome
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: bash scripts/blood/website.sh "$RUNNER_TEMP/ref/source/apps/web"
+      - name: Verify all ten benchmark scenarios and hardened image
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          python3 scripts/blood/benchmarks.py "$RUNNER_TEMP/candidate"
+          python3 scripts/blood/test_compose.py "$RUNNER_TEMP/candidate/vaultly-platform" --sdk "$RUNNER_TEMP/sdk"
+          vaultly-release image "$RUNNER_TEMP/candidate/vaultly-platform" \
+            --sdk "$RUNNER_TEMP/sdk" --context "$RUNNER_TEMP/image" --test --benchmark
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: checked-blood-${{ matrix.target }}
+          path: ${{ runner.temp }}/checked/*
+          if-no-files-found: error
+          retention-days: 3
+
+  verified:
+    name: Verify the four native archives together
+    outputs:
+      release_digest: ${{ steps.assets.outputs.digest }}
+    runs-on: ubuntu-26.04
+    needs: [candidate, verify, windows-build, windows]
+    if: always() && !cancelled()
+    timeout-minutes: 10
+    steps:
+      - name: Require successful builds and parity on every runner
+        env:
+          BUILDS: ${{ needs.candidate.result }}
+          TESTS: ${{ needs.verify.result }}
+          WINDOWS_BUILD: ${{ needs.windows-build.result }}
+          WINDOWS_TEST: ${{ needs.windows.result }}
+        run: test "$BUILDS/$TESTS/$WINDOWS_BUILD/$WINDOWS_TEST" = success/success/success/success
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.commit || github.sha }}
+      - uses: ./.github/actions/release-tool
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: checked-blood-*
+          path: ${{ runner.temp }}/checked
+      - name: Require all four checked archives
+        # An artifact that finalized but is no longer retrievable must fail
+        # here, not inside `vaultly-release assets` with a generic refusal.
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            test -d "$RUNNER_TEMP/checked/checked-blood-$target" || {
+              echo "::error::Missing checked-blood-$target; its upload was not retained. Re-run the workflow."; exit 1; }
+          done
+      - name: Verify the entire release set and requested version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          args=()
+          if [[ -n "$TAG" ]]; then args+=(--tag "$TAG"); fi
+          vaultly-release assets "$RUNNER_TEMP/checked" --grouped \
+            --formula "$RUNNER_TEMP/vaultly.rb" "${args[@]}"
+          ruby -c "$RUNNER_TEMP/vaultly.rb"
+          if [[ -n "$TAG" ]]; then
+            {
+              echo '### Proposed Homebrew formula for review after publication'
+              echo
+              echo '```ruby'
+              cat "$RUNNER_TEMP/vaultly.rb"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Record the exact files for signing and publication
+        id: assets
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          mkdir "$RUNNER_TEMP/release"
+          cp "$RUNNER_TEMP"/checked/checked-blood-*/* apps/cli/scripts/install-release.sh "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          digest=$(sha256sum -- * | sha256sum | cut -d' ' -f1)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"

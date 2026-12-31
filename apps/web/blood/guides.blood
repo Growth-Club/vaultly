@@ -1,0 +1,118 @@
+namespace website
+
+priv fn docs_guide(release: bool) -> Guide {
+    Guide {
+        title: "Give your agent a local vault.",
+        intro: "Install the CLI, create a sample credential, and ask your agent which keys it can use.",
+        prerequisites: if release { "Use <!-- -->an Intel or Apple silicon Mac, or x86-64 Linux with glibc 2.34 or newer (for example Ubuntu 22.04, Debian 12 or RHEL 9), with curl and Bash<!-- -->. Unlock macOS Keychain or Linux Secret Service. Run the setup commands in your own interactive terminal." } else { "Use <!-- -->a macOS or Linux desktop with Git, Python 3.12 or newer, curl, Clang and the other build tools the repository documents<!-- -->. Unlock macOS Keychain or Linux Secret Service. Run the setup commands in your own interactive terminal." },
+        steps: [
+            Step {
+                id: "install", title: "Install the CLI",
+                body: if release { "This runs the installer of the newest release. It verifies the archive checksum, installs Vaultly in ~/.local/bin, and opens the default terminal when you run vaultly." } else { "Build the CLI from the public repository with the pinned Blood toolchain. The source installer downloads the pinned SDK, compiles the release binary and installs it in ~/.local/bin. Make sure that directory is on your PATH." },
+                code: if release { std.text.join([r#"curl -fsSL https://usevaultly.dev/install.sh | bash"#, r#"export PATH="$HOME/.local/bin:$PATH""#, r#"vaultly"#], "\n") } else { "git clone https://github.com/Growth-Club/vaultly.git\ncd vaultly\nbash apps/cli/install.sh\nvaultly --version" },
+            },
+            Step {
+                id: "initialize", title: "Initialize your vault",
+                body: "Create a master password, then store it in your OS credential store so that the agent can unlock the vault. If you accepted the credential-store question during init, the second command stores it again. If you already have a vault, skip init and keep your existing store.",
+                code: "VAULTLY_HUMAN_MODE=1 vaultly init\nVAULTLY_HUMAN_MODE=1 vaultly keychain store",
+                result: "Owner commands ask for the master password. On Linux, <code>keychain store</code> asks you to opt in after a warning: other programs running as your OS user can read a stored master password. See the <a href=\"/security/#master-password\">security model</a>.",
+            },
+            Step {
+                id: "sample-key", title: "List a sample key",
+                body: "Add a disposable sample to a demo vault. Vaultly asks for the value at a hidden prompt; type any placeholder, such as sample-only. Then run the list command in default agent mode to see what your agent can discover.",
+                code: "VAULTLY_HUMAN_MODE=1 vaultly add demo EXAMPLE_TOKEN\nvaultly list demo --json",
+                result: "Look for <code>EXAMPLE_TOKEN</code> in the returned <code>keys</code> array. Run <code>vaultly</code> to open the interactive prompt. Press <code>/</code> to browse commands or type <code>/list demo --json</code> and press Enter.",
+            },
+            Step {
+                id: "connect", title: "Connect your agent",
+                body: "Your client starts <code>vaultly mcp</code> itself; you do not run it. Use the line for your client. For Cursor, Gemini CLI, VS Code, OpenCode or Zed, see the <a href=\"https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/clients.md\">client guide</a>. Use the absolute path of <code>vaultly</code> if the client has a different PATH.",
+                code: "claude mcp add --scope user vaultly -- vaultly mcp   # Claude Code\ncodex mcp add vaultly -- vaultly mcp                 # Codex",
+                result: "Reconnect the client and ask, “Use Vaultly to list the key names in the demo vault.” The answer should include <code>EXAMPLE_TOKEN</code>. Reading names and storing keys is allowed from the start. For deployments, continue with the <a href=\"https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cloudflare.md\">Cloudflare guide</a>.",
+            },
+        ],
+        resources: [
+            Link { title: "CLI reference", href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cli-reference.md" },
+            Link { title: "MCP tools", href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/mcp-tools.md" },
+            Link { title: "Cloudflare setup", href: "https://github.com/Growth-Club/vaultly/blob/main/apps/cli/docs/cloudflare.md" },
+            Link { title: "Security model", href: "/security/" },
+        ],
+        other: Link { title: "Platform quickstart", href: "/self-hosted/" },
+    }
+}
+
+priv fn self_hosted_guide() -> Guide {
+    Guide {
+        title: "Host a shared event log for your team.",
+        intro: "An optional service: it stores event labels, times and vault names, and no credentials. The CLI works without it. Start it, check its health, and connect your CLI with a viewer token.",
+        prerequisites: "Fastest path: clone the repository, then run <code>./self-host.sh</code> from <code>apps/platform</code> — it generates tokens, builds and starts the service, and waits for health; the steps below remain the manual reference. For Cloudflare hosting, follow the <a href=\"/self-hosted/cloudflare/\">Cloudflare deployment guide</a>. For manual Docker, you’ll need the <a href=\"https://github.com/Growth-Club/vaultly/tree/main/apps/platform\">Platform app in this repository</a>, Docker Compose, and curl. The final step uses the <a href=\"/docs/\">Vaultly CLI</a> and an unlocked desktop credential store.",
+        steps: [
+            Step {
+                id: "configure", title: "Configure access",
+                body: "Clone the repository, then copy its environment template. <code>PLATFORM_TOKEN</code> is empty in the template: in your editor, set it to a long random viewer token. To record and read team events, uncomment <code>PLATFORM_ADMIN_TOKEN</code> and set a different random value; leave it commented for viewer-only setup.",
+                code: "git clone https://github.com/Growth-Club/vaultly.git\ncd vaultly/apps/platform\ncp .env.example .env\nopenssl rand -hex 32   # run once per token",
+                result: "Save the tokens in your password manager. The service refuses to start while <code>PLATFORM_TOKEN</code> is empty, while a token is a published example value (such as one starting with <code>replace-with-</code>) or contains spaces or non-ASCII characters, or when both tokens are equal.",
+            },
+            Step {
+                id: "start", title: "Start the service",
+                body: "Build and start the container from the checkout. Compose publishes port 8080 on loopback only (<code>127.0.0.1:8080</code>) and stores the manual audit log in a persistent volume. The image listens on all container interfaces (<code>PLATFORM_BIND=0.0.0.0</code>), so without Compose publish it with <code>-p 127.0.0.1:8080:8080</code>.",
+                code: "docker compose up --build -d\ndocker compose ps",
+                result: "Without Compose: <code>docker build -t vaultly-platform -f Dockerfile ../..</code> then <code>docker run -d --env-file .env -p 127.0.0.1:8080:8080 -v platform-data:/data vaultly-platform</code>. For remote access, put a TLS reverse proxy in front instead of exposing port 8080.",
+            },
+            Step {
+                id: "verify", title: "Verify service health",
+                body: "Once the container is running, check its public health endpoint from the same machine.",
+                code: "curl --fail --silent --show-error http://127.0.0.1:8080/health",
+                result: "A healthy instance returns <code>status</code> set to <code>ok</code> and its version. Admins read events with <code>GET /v1/admin/events</code>; each event has an <code>id</code>, and you page with <code>after=&lt;last id&gt;</code> until a page comes back empty.",
+            },
+            Step {
+                id: "connect", title: "Connect the CLI",
+                body: "In your own interactive desktop terminal on the service host (with Vaultly already initialized), approve owner operations and sign in. Enter the viewer token at the hidden prompt. Vaultly saves it in your OS credential store.",
+                code: "VAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly platform login --url http://127.0.0.1:8080\nVAULTLY_HUMAN_MODE=1 vaultly platform status --json",
+                result: "An authenticated status check reports <code>ok</code>. For remote clients, configure a TLS reverse proxy and use its HTTPS URL at login.",
+            },
+        ],
+        resources: [
+            Link { title: "Platform API and admin events", href: "https://github.com/Growth-Club/vaultly/tree/main/apps/platform#self-hosted" },
+            Link { title: "CLI setup guide", href: "/docs/" },
+        ],
+        other: Link { title: "CLI quickstart", href: "/docs/" },
+    }
+}
+
+priv fn cloudflare_guide() -> Guide {
+    Guide {
+        title: "Run Platform on Cloudflare.",
+        intro: "Serve the Platform API over HTTPS and keep its audit events in a SQLite-backed Durable Object.",
+        prerequisites: "Use a checkout of this repository with the <a href=\"https://github.com/Growth-Club/vaultly/tree/main/apps/platform\">Platform app in apps/platform</a>, Node.js 22.19 or newer, the pinned Blood compiler with its WebAssembly linker, and Wrangler access to your intended Cloudflare account. Install the <a href=\"/docs/\">Vaultly CLI</a> on your desktop.",
+        steps: [
+            Step {
+                id: "verify", title: "Check the Worker",
+                body: "From apps/platform, install dependencies, test the API locally, and build the deployment bundle.",
+                code: "npm ci\nnpm run test:worker\nnpm run check:worker",
+            },
+            Step {
+                id: "access", title: "Configure viewer access",
+                body: "In this repository’s GitHub production environment, add the Cloudflare account ID, deployment token, and a random viewer token under these secret names. Keep the viewer token in your password manager for login. Tokens must be visible ASCII without spaces, and published example values (such as those starting with <code>replace-with-</code>) are refused. A distinct <code>PLATFORM_ADMIN_TOKEN</code> enables admin events; removing it and redeploying revokes admin access.",
+                code: "CLOUDFLARE_ACCOUNT_ID\nCLOUDFLARE_API_TOKEN\nPLATFORM_TOKEN",
+                label: "GitHub environment secret names",
+            },
+            Step {
+                id: "deploy", title: "Deploy the service",
+                body: "From an authenticated GitHub CLI session, start the production workflow. Its release log prints the workers.dev URL after checking health, viewer identity, and authenticated status.",
+                code: "gh workflow run deploy-worker.yml --ref main\ngh run list --workflow deploy-worker.yml --limit 1",
+                result: "For local Wrangler deployment, follow the <a href=\"https://github.com/Growth-Club/vaultly/tree/main/apps/platform#cloudflare-workers\">workstation instructions</a>.",
+            },
+            Step {
+                id: "connect", title: "Open the terminal dashboard",
+                body: "Replace &lt;HTTPS_URL&gt; with your deployed URL. Enter the viewer token when prompted during login. At the Vaultly prompt, enter /platform status and confirm the owner prompt.",
+                code: "VAULTLY_HUMAN_MODE=1 vaultly human approve\nVAULTLY_HUMAN_MODE=1 vaultly platform login --url <HTTPS_URL>\nVAULTLY_HUMAN_MODE=1 vaultly",
+                result: "The command prints the connected URL, service status, and version.",
+            },
+        ],
+        resources: [
+            Link { title: "Docker Compose setup", href: "/self-hosted/" },
+            Link { title: "Worker operations", href: "https://github.com/Growth-Club/vaultly/tree/main/apps/platform#cloudflare-workers" },
+        ],
+        other: Link { title: "CLI quickstart", href: "/docs/" },
+    }
+}

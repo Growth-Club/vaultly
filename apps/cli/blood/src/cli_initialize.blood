@@ -1,0 +1,104 @@
+namespace vaultly
+
+priv fn reset_candidates(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let paths: Vec<str> = []
+    let unknown: Vec<str> = []
+    let listing = std.sys.Fs.list_lossless(root)?
+    for raw in listing.invalid { unknown.push(std.text.from_utf8_lossy(raw)) }
+    for item in listing.entries {
+        if has_name([".write.lock", ".queue.lock", "exports"], item.name) { continue }
+        if store_owned(item.name) { paths.push(fs_join(root, item.name)) }
+        else { unknown.push(item.name.clone()) }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        fail bad_request("'$root' also holds files Vaultly did not create (${std.text.join(unknown, ", ")}). Refusing to reset; move them away or pick another VAULTLY_DIR.")
+    }
+    paths
+}
+
+priv fn reset_confirmed(root: str, original: str) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if !std.sys.Fs.exists(config_path(root))? || read_text(config_path(root))? != original {
+        fail bad_request("the store changed while the reset was being confirmed (another init, restore or password change); nothing was deleted")
+    }
+    for path in reset_candidates(root)? {
+        if std.sys.Fs.lstat(path)?.kind == .Dir { snapshot_remove(path)? }
+        else { remove_durable(path)? }
+    }
+}
+
+priv fn cli_initialize(mut e: Engine, cmd: Cli, supplied: [u8]) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let root = e.root.clone()
+    let reset: Option<str> = .None
+    if std.sys.Fs.exists(config_path(root))? {
+        reset = .Some(read_text(config_path(root))?)
+        std.sys.Stdio.eprintln("⚠ Already initialized at $root")
+        if !owner_confirm(mut e, "Reset everything? This deletes ALL vaults")? { return Output {} }
+        if owner_text(mut e, "Type the store directory ($root) to delete every vault in it: ")? != root {
+            return print_error("Confirmation did not match; nothing was deleted.")
+        }
+    }
+    std.sys.Stdio.write_out("\n🔐 Vaultly Setup\nYour master password encrypts everything locally.\nIt is never transmitted; it is stored only in the OS credential store if you enable auto-unlock.\n\n")?
+    let env = supplied.len > 0
+    let password = if env { protected_copy(supplied) } else { owner_secret(mut e, "Create master password: ")? }
+    defer std.crypto.Secret.wipe(move password)
+    if password.expose_bytes().len < 8 {
+        return print_error(if env { "VAULTLY_MASTER_PASSWORD must be at least 8 characters." } else { "Password must be at least 8 characters." })
+    }
+    if env {
+        let last = supplied[supplied.len - 1]
+        if last == 10 || last == 13 {
+            return print_error("VAULTLY_MASTER_PASSWORD ends with a newline or carriage return; remove it and retry.")
+        }
+        std.sys.Stdio.write_out("(using VAULTLY_MASTER_PASSWORD from environment)\n")?
+    } else {
+        let second = owner_secret(mut e, "Confirm master password: ")?
+        defer std.crypto.Secret.wipe(move second)
+        if !std.crypto.ct_eq(password.expose_bytes(), second.expose_bytes()) { return print_error("Passwords don't match.") }
+    }
+    let _ = idle_setting()?
+    if reset is .Some(raw) { reset_confirmed(root, raw)? }
+    let sealed = create_store(root, password.expose_bytes(), std.sys.Clock.wall())?
+    std.sys.Stdio.write_out("✓ Vaultly initialized at $root\n")?
+    if !sealed {
+        std.sys.Stdio.eprintln("⚠ '${fs_join(root, "agent-policy.json")}' was already there and was kept, but it is not sealed for this store. Read it, then accept it with: VAULTLY_HUMAN_MODE=1 vaultly policy seal")
+    } else if !has(cmd, "quiet") {
+        std.sys.Stdio.write_out("  Agents may see names, store and replace credentials, and read Cloudflare. They may not delete.\n  To allow that too: VAULTLY_HUMAN_MODE=1 vaultly policy grant '*' --op delete\n")?
+    }
+    let out = ""
+    if !env && Desktop.empty_env() == 0 && keychain_available(root) && confirm_automatic(mut e)? {
+        let ok: Option<()> = try store_automatic(root, password.expose_bytes(), std.sys.Clock.wall())
+        let name = keychain_name()
+        if ok.is_some() { out.push("✓ Stored in $name — MCP server will auto-unlock.\n") }
+        else { out.push("⚠ Storing in $name failed (you can retry: vaultly keychain store)\n") }
+    }
+    if !has(cmd, "quiet") {
+        out.push("\nNext\n")
+        for pair in [("VAULTLY_HUMAN_MODE=1 vaultly add <VAULT> <KEY>", "store a credential (asks for its value)"),
+                     ("vaultly mcp install --client claude-code", "connect an agent; codex, cursor and others work too"),
+                     ("vaultly demo", "see the whole workflow on a made-up project")] {
+            let (command, note) = pair
+            out.push("  ${padded(command, 48)} $note\n")
+        }
+    }
+    Output { out }
+}
+
+test "reset plan preserves exports and locks and refuses an unknown entry" {
+    provide { VaultHost, std.os.Libc } {
+        let temp = std.test.TempDir.with_prefix("vaultly-reset-plan")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let lock = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move lock)
+        private_dir(fs_join(root, "exports"))?
+        private_dir(fs_join(root, "vaults"))?
+        assert reset_candidates(root)?.len() == 1
+        publish(fs_join(root, "other"), "", true)?
+        let unsafe_plan: Option<Vec<str>> = try reset_candidates(root)
+        assert unsafe_plan.is_none()
+    }
+}

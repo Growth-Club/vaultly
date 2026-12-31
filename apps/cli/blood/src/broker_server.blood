@@ -1,0 +1,115 @@
+namespace vaultly
+
+priv fn clear_staging(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        other => fail other,
+    }
+}
+
+priv fn broker_loop(mut e: Engine, listener: std.os.Fd, agents: Vec<BrokerAgent>)
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix,
+            std.sys.Poll, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    e.rate_scope = .Process
+    let tools = mcp_tool_list(true) catch { _ => fail io_fault() }
+    let peers = std.Vec.new<BrokerPeer>()
+    defer drain_peers(move peers)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let serial: u64 = 0
+    let check: u64 = 0
+    while Desktop.stopping() == 0 {
+        let tick = std.sys.Clock.now()
+        if tick >= check {
+            if !e.session.unlocked || expire(mut e.session, tick) {
+                fail fault("cli", "the session ended and the key was wiped, so the broker stopped; start it again to continue")
+            }
+            let i = peers.len()
+            while i > 0 {
+                i -= 1
+                if peer_timeout(peers[i], tick) { drop_peer(mut peers, i, mut poller) }
+            }
+            check = tick + NS_SECOND
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(check - tick))?
+        for event in events {
+            if Desktop.stopping() != 0 { break }
+            if event.token.raw == 0 {
+                serial += 1
+                admit_peer(mut e, mut peers, mut poller, listener, agents, serial) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                    _ => { std.sys.Stdio.eprintln("⚠ Could not accept a connection."); std.sys.Clock.sleep(std.time.millis(200)) },
+                }
+            } else {
+                for i in 0..peers.len() {
+                    if peers[i].id == event.token.raw {
+                        tick_peer(mut e, mut peers, i, mut poller, tools)
+                        break
+                    }
+                }
+            }
+            for warning in e.warnings { std.sys.Stdio.eprintln(warning) }
+            e.warnings = []
+            if e.receipt_issue {
+                std.sys.Stdio.eprintln("⚠ Vaultly: failed to write the operation receipt.")
+                e.receipt_issue = false
+            }
+        }
+    }
+}
+
+priv fn broker_serve(mut e: Engine, path: str, agents: Vec<BrokerAgent>)
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix,
+            std.sys.Poll, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let label = broker_label(agents)
+    if std.os.current_euid() is .Some(uid) {
+        if broker_name(agents, uid) is .Some(name) {
+            std.sys.Stdio.eprintln("⚠ '$name' runs as the same user as this broker, so it can read the store without it.")
+        }
+    }
+    let guard = hold_broker(e.root, label)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let staging = fs_join(e.root, "broker-builds")
+    clear_staging(staging)?
+    let listener = broker_listen(path)?
+    defer { std.sys.Net.close_quiet(move listener); std.sys.Fs.remove(path) ?? () }
+    if Desktop.signals() != 1 { fail fault("io", "Could not install shutdown handlers.") }
+    std.sys.Stdio.eprintln("✓ Vaultly broker (experimental) serves $label on $path")
+    broker_loop(mut e, listener, agents)?
+    e.caller = Caller { agent: .None }
+    e.operation = .None
+    close_mcp_session(mut e)
+    std.sys.Stdio.eprintln("✓ Vaultly broker stopped; key wiped.")
+}
+
+// Starting a broker requires a password. There is deliberately no lookup
+// through the OS credential store here, including when auto-unlock is enabled.
+priv fn broker_unlock(mut e: Engine, supplied: [u8])
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    let password = if supplied.len > 0 { protected_copy(supplied) }
+                   else if Desktop.terminal() == 1 { read_tty("🔑 Master password: ", true)? }
+                   else { fail usage_error("type the master password at a terminal, or set VAULTLY_MASTER_PASSWORD") }
+    defer std.crypto.Secret.wipe(move password)
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    check_kill(mut e)?
+    unlock_session(mut e, password.expose_bytes(), now.time, now.tick)?
+    for warning in e.policy.warnings { std.sys.Stdio.eprintln("⚠ $warning") }
+    if e.policy.disabled is .Some(reason) { std.sys.Stdio.eprintln("⚠ $reason") }
+}
+
+priv fn cli_broker_serve(cmd: Cli, supplied: [u8], remote: Providers) -> u8
+    needs { VaultFiles, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Unix,
+            std.sys.Poll, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let agents = broker_agents(cmd)?
+    let e = new_engine(store_root()?, Caller { agent: .None }, MCP_MINUTES, std.sys.Clock.wall())
+    defer close_engine(move e)
+    e.remote = remote.clone()
+    broker_unlock(mut e, supplied)?
+    broker_serve(mut e, arg(cmd, "socket"), agents)?
+    0
+}

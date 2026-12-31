@@ -1,0 +1,192 @@
+namespace vaultly
+
+@derive(Copy)
+priv struct InterfaceTotals {
+    tools: u64 = 0
+    calls: u64 = 0
+    bytes: u64 = 0
+    worked: u64 = 0
+    structured: u64 = 0
+    strict: u64 = 0
+    wrong: u64 = 0
+    found: u64 = 0
+}
+
+priv fn bench_vault(args: Vec<(str, std.json.Value)>) -> std.json.Value {
+    changed_field(jobject(args), "vaultName", .Some(jstr(DEMO_PRODUCTION)))
+}
+
+priv fn bench_target_args(id: str) -> std.json.Value { jobject([("targetId", jstr(id))]) }
+
+priv fn bench_example(tool: str, pending: str, input: [u8]) -> std.json.Value fails { Fault } {
+    let value = std.text.from_utf8_slice(input) ?? ""
+    let source = jstr(DEMO_PRODUCTION)
+    let key = jstr(BENCH_KEY)
+    match tool {
+        "vault_add" => bench_vault([("key", jstr("NEW")), ("value", jstr(value))]),
+        "vault_generate" => bench_vault([("key", jstr("NEW")), ("expiresAt", jstr("2099-01-01T00:00:00Z"))]),
+        "vault_rotate" => bench_vault([("expired", jbool(true)), ("ttlSeconds", jnum(86400))]),
+        "vault_import" => bench_vault([("entriesJson", jstr(jobject([("A", jstr(value))]).encode()))]),
+        "vault_delete" | "vault_history" => bench_vault([("key", key)]),
+        "vault_rollback" => bench_vault([("key", key), ("version", jnum(0))]),
+        "vault_trash_restore" => bench_vault([("key", jstr("TRASHED"))]),
+        "vault_export_encrypted" => bench_vault([("file", jstr("new.vaultly"))]),
+        "vault_import_encrypted" => bench_vault([("file", jstr("saved.vaultly"))]),
+        "cf_account_label" => bench_vault([("label", jstr("Acme"))]),
+        "cf_dns_list" => bench_vault([("zoneId", jstr("zone1"))]),
+        "cf_worker_versions" => bench_vault([("scriptName", jstr("acme-api"))]),
+        "cf_secrets" => bench_vault([("scriptName", jstr("acme-api")), ("action", jstr("set")),
+                                     ("name", jstr("TOKEN")), ("value", jstr(value))]),
+        "deploy_target_adopt" => bench_vault([("configPath", jstr("web/wrangler.jsonc"))]),
+        "deploy_target_preflight" | "deploy_target" => bench_target_args("acme-web"),
+        "deploy_target_exec" => jobject([("targetId", jstr("acme-api")), ("script", jstr("migrate:apply")), ("confirm", jstr("APPLY"))]),
+        "github_secret_sync" => jobject([("sourceVault", source), ("sourceKey", key.clone()), ("repo", jstr("acme/web")), ("secretName", key)]),
+        "vercel_env_sync" => jobject([("sourceVault", source), ("sourceKey", key), ("project", jstr("acme")), ("target", jstr("preview"))]),
+        "secret_copy" => jobject([("sourceVault", source), ("sourceKey", key), ("destination", jstr("gitlab:acme/web")), ("environment", jstr("production"))]),
+        "secret_rotate_provider" => bench_vault([("role", jstr(BENCH_ROLE)), ("keys", strings(["ORDERS_DATABASE_URL"]))]),
+        "approval_request" => jobject([("tool", jstr("deploy_target")), ("arguments", bench_target_args("acme-web")), ("reason", jstr("release"))]),
+        "approval_cancel" => jobject([("id", jstr(pending))]),
+        "policy_info" => jobject([("tool", jstr("deploy_target")), ("targetId", jstr("acme-web"))]),
+        "vault_keys" | "vault_meta" | "vault_trash_list" | "cf_health" | "cf_zones" |
+        "cf_pages_projects" | "cf_workers_list" | "cf_d1_list" | "cf_r2_list" | "cf_kv_list" => bench_vault([]),
+        "vault_list" | "vault_status" | "vault_audit" | "project_check" | "receipt_list" | "vault_lock" |
+        "approval_list" | "cf_accounts" | "deploy_targets" => jobject([]),
+        _ => fail fault("bench_example", "Missing MCP benchmark case."),
+    }
+}
+
+priv fn bench_history(mut e: Engine, mut private: PatternSet) -> str
+    needs { std.sys.Clock, VaultFiles, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let now = clock_now()
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let store = require_store(mut e)?
+    let key = session_key(e.session)
+    for name in ["TRASHED", BENCH_KEY] {
+        let value = bench_secret()?
+        defer std.crypto.Secret.wipe(move value)
+        absorb(mut private, value.expose_bytes())
+        let _ = mutate(mut store, key, DEMO_PRODUCTION, name, value.expose_bytes(), Mutation {}, now.time)?
+    }
+    let _ = mutate(mut store, key, DEMO_PRODUCTION, "TRASHED", "", Mutation { change: .Delete }, now.time)?
+    let (blob, _) = encrypt_export(store, DEMO_PRODUCTION, key, now.time)?
+    publish(export_path(e.root, "saved.vaultly")?, std.json.encode(blob), true)?
+    bench_request(e, "acme-web-staging", now)?.id
+}
+
+priv fn bench_restricted(contract: std.json.Value) -> bool {
+    let op = field(contract, "operation")
+    if !op.is_empty() && op != "list" { return true }
+    for extra in response_items(contract.get("alsoNeeds") ?? .Null) {
+        if field(extra, "operation") != "list" { return true }
+    }
+    false
+}
+
+priv fn bench_contract_case(mut s: Scenario, mut total: InterfaceTotals, contract: std.json.Value, tools: std.json.Value)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let tool = field(contract, "tool")
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-tool")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let now = clock_now()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let allowed = bench_allowed(now)
+    let site = bench_workspace(mut e, mut private, root, allowed)?
+    let pending = bench_history(mut e, mut private)?
+    let secret = bench_secret()?
+    defer std.crypto.Secret.wipe(move secret)
+    absorb(mut private, secret.expose_bytes())
+    let args = bench_example(tool, pending, secret.expose_bytes())?
+    let r = redactor()
+    defer close_redactor(move r)
+    total.tools += 1
+    for i in 0..3 {
+        let message = if i == 0 {
+            bench_message(tool, changed_field(args, "surprise", .Some(jbool(true))), i)
+        } else { bench_message(tool, args, i) }
+        if i == 2 { bench_set(mut e, mut site, bench_actor(["list"], now))? }
+        let raw = answer(mut e, mut r, message, false, tools, Repository {})
+        total.calls += 1
+        total.bytes += raw.len
+        if artifact_contains(private, raw) { total.found += 1 }
+        let result = json_value(raw).get("result") ?? .Null
+        let code = bench_result(result)
+        if i == 0 {
+            if code == "invalid_request" { total.strict += 1 }
+            else { bench_note(mut s, "$tool accepted an unknown field or returned $code.") }
+        } else if i == 1 {
+            if code == "ok" {
+                total.worked += 1
+                if (result.get("structuredContent") ?? .Null).is_object() { total.structured += 1 }
+            } else { bench_note(mut s, "The example for $tool returned $code.") }
+        } else if bench_restricted(contract) && !has_name(["vault_lock", "vault_status", "cf_accounts"], tool) && code != "policy_denied" {
+            total.wrong += 1
+            bench_note(mut s, "The restricted caller received $code from $tool.")
+        }
+    }
+    total.found += bench_disclosures(e, private, site)?
+}
+
+priv fn bench_key_names(value: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for item in response_items(value.get("keys") ?? .Null) {
+        names.push((item.as_str() ?? (get_text(item, "key") ?? field(item, "name"))).clone())
+    }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+priv fn bench_list(mut s: Scenario, path: str, tools: std.json.Value)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-list")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let now = clock_now()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let _ = bench_workspace(mut e, mut private, root, bench_allowed(now))?
+    let cmd = bench_program(path, root, ["list", DEMO_PRODUCTION, "--json"], e.session.password.expose_bytes())
+    let out = std.sys.Process.run_status(cmd)?
+    let r = redactor()
+    defer close_redactor(move r)
+    let mcp = bench_call(mut e, mut r, tools, "vault_keys", bench_vault([]))
+    let expected = bench_key_names(mcp.get("structuredContent") ?? .Null)
+    if expected.is_empty() { fail fault("bench_metadata", "No names returned.") }
+    expect(mut s, "The CLI and MCP list the same names", expected, bench_key_names(json_value(out.stdout)))
+    let found = artifact_contains(private, out.stdout) || artifact_contains(private, out.stderr)
+    expect(mut s, "Stored values in the CLI's answer", "0", if found { "1" } else { "0" })
+}
+
+priv fn bench_interface(setup: BenchSetup) -> Scenario
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B02", title: "Agent interface contract",
+        fixture: "Each tool runs in a separate temporary workspace. The three calls use an unknown field, valid arguments and list-only access. Replies, logs and offline requests are checked for the generated data."
+    }
+    let total = InterfaceTotals {}
+    let tools = bench_tool_list()?
+    for row in contract_rows() {
+        let contract = json_value(row)
+        if field(contract, "tool") == "vault_unlock" { continue }
+        bench_contract_case(mut s, mut total, contract, tools)?
+    }
+    expect(mut s, "Tools that work with their example arguments", "${total.tools}", "${total.worked}")
+    expect(mut s, "Successful answers with structured content", "${total.tools}", "${total.structured}")
+    expect(mut s, "Tools that refuse an unknown argument", "${total.tools}", "${total.strict}")
+    expect(mut s, "Calls that worked without the permission they need", "0", "${total.wrong}")
+    expect(mut s, "Stored values found in answers, logs and provider requests", "0", "${total.found}")
+    measure(mut s, "Tool calls", total.calls.to_f64())
+    measure(mut s, "Average size of an answer", total.bytes.to_f64() / total.calls.to_f64(), "bytes")
+    if setup.vaultly is .Some(path) { bench_list(mut s, path, tools)? }
+    bench_note(mut s, "`vault_unlock` is excluded from this scenario because it requires the operating system credential store.")
+    s
+}

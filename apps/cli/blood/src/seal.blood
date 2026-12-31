@@ -1,0 +1,61 @@
+namespace vaultly
+
+priv struct Record {
+    path: str
+    generation: u64
+    deleted: bool
+}
+
+// Match serde's SealBody field order, BTreeMap sorting and omission of false.
+priv fn seal_body(minutes: Option<u64>, entries: Vec<Record>) -> str fails { Invalid } {
+    let order: Vec<u64> = []
+    for i in 0..entries.len() { order.push(i) }
+    order.sort_by { a, b => entries[a].path.cmp(entries[b].path) }
+    let body = "{\"autoLockMinutes\":${std.json.encode(minutes)},\"entries\":{"
+    let last = ""
+    for i in order {
+        let entry = entries[i]
+        if entry.path == "" || entry.path == last { fail Invalid {} }
+        if last != "" { body.push(",") }
+        body.push(std.json.encode(entry.path))
+        body.push(":{\"generation\":${entry.generation}")
+        if entry.deleted { body.push(",\"deleted\":true") }
+        body.push("}")
+        last = entry.path.clone()
+    }
+    body.push("}}")
+    body
+}
+
+priv fn check_generation(record: Record, generation: u64) -> bool {
+    generation > record.generation || (!record.deleted && generation == record.generation)
+}
+
+
+priv const SET_LABEL: str = "vaultly/v4/vault-set-seal-key"
+
+priv fn kind_name(kind: Kind) -> str {
+    match kind { .Vault => "vault", .History => "history", .Trash => "trash" }
+}
+
+priv fn seal_mac(key: [u8], domain: str, bytes: [u8]) -> str needs { Crypto } fails { Invalid } {
+    hex(purpose_mac(key, domain, bytes)?)
+}
+
+priv fn owner_mac(key: [u8], purpose: str, bytes: [u8]) -> str needs { Crypto } fails { Invalid } {
+    seal_mac(key, "vaultly/owner-mac/v1/$purpose", bytes)?
+}
+
+priv fn valid_owner_mac(key: [u8], purpose: str, bytes: [u8], mac: str) -> bool needs { Crypto } {
+    let expected = owner_mac(key, purpose, bytes) catch { Invalid {} => return false }
+    let text = mac.trim()
+    if text.len() != 64 { return false }
+    std.crypto.ct_eq(expected, std.text.ascii_lower_str(text))
+}
+
+priv fn verify_set(key: [u8], minutes: Option<u64>, entries: Vec<Record>, mac: str)
+    needs { Crypto } fails { Invalid } {
+    if mac.len() != 64 { fail Invalid {} }
+    let body = seal_body(minutes, entries)?
+    if !std.crypto.ct_eq(seal_mac(key, SET_LABEL, body)?, mac) { fail Invalid {} }
+}

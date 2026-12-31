@@ -9,7 +9,12 @@ on:
       - "apps/cli/install.sh"
       - "apps/cli/setup.sh"
       - "apps/cli/scripts/**"
-      - "apps/web/public/install.sh"
+      - "apps/web/blood/public/install.sh"
+      - "scripts/blood/**"
+      - "packages/release/**"
+      - "apps/cli/blood/release/**"
+      - "workspace.blood"
+      - "package.lock"
       - "Formula/**"
       - ".github/workflows/install-ci.yml"
   pull_request:
@@ -17,7 +22,12 @@ on:
       - "apps/cli/install.sh"
       - "apps/cli/setup.sh"
       - "apps/cli/scripts/**"
-      - "apps/web/public/install.sh"
+      - "apps/web/blood/public/install.sh"
+      - "scripts/blood/**"
+      - "packages/release/**"
+      - "apps/cli/blood/release/**"
+      - "workspace.blood"
+      - "package.lock"
       - "Formula/**"
       - ".github/workflows/install-ci.yml"
 
@@ -34,30 +44,33 @@ jobs:
   install-smoke:
     # Runs install.sh from this checkout in a throwaway HOME and install root,
     # then re-runs it to check the "already installed" exit.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no release tags upstream)
-        with:
-          toolchain: stable
+      - name: Install the native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-21 clang-21 lld-21 cmake
+      - name: Verify downgrade and failed-build behavior offline
+        run: python3 scripts/blood/test_install.py
       - name: Install into a throwaway HOME
         run: |
           set -euo pipefail
           sandbox="$RUNNER_TEMP/install-smoke"
           mkdir -p "$sandbox/home" "$sandbox/root/bin"
-          export CARGO_INSTALL_ROOT="$sandbox/root" VAULTLY_DIR="$sandbox/vault"
+          export VAULTLY_BIN_DIR="$sandbox/root/bin" VAULTLY_DIR="$sandbox/vault"
           export PATH="$sandbox/root/bin:$PATH"
-          # RUSTUP_HOME and CARGO_HOME keep the runner's toolchain; only the
-          # install destination and the user's files move.
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          HOME="$sandbox/home" SHELL=/bin/bash bash apps/cli/install.sh
-          expected=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' apps/cli/rust/Cargo.toml | head -n 1)
+          export HOME="$sandbox/home"
+          SHELL=/bin/bash bash apps/cli/install.sh
+          expected=$(python3 scripts/blood/cli_version.py)
           test "$("$sandbox/root/bin/vaultly" version)" = "$expected"
-          HOME="$sandbox/home" SHELL=/bin/bash bash apps/cli/install.sh | tee "$sandbox/rerun.log"
+          SHELL=/bin/bash bash apps/cli/install.sh | tee "$sandbox/rerun.log"
           grep -q "is already installed" "$sandbox/rerun.log"
+          test ! -e "$VAULTLY_DIR"
+          git diff --exit-code -- package.lock
 
   short-install:
     # Installs the newest published release the way the website says.
@@ -72,7 +85,7 @@ jobs:
           persist-credentials: false
       - run: |
           set -euo pipefail
-          cat apps/web/public/install.sh | VAULTLY_BIN_DIR="$RUNNER_TEMP/bin" bash
+          cat apps/web/blood/public/install.sh | VAULTLY_BIN_DIR="$RUNNER_TEMP/bin" bash
           "$RUNNER_TEMP/bin/vaultly" version
 
   formula:

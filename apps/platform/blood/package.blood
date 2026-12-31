@@ -1,0 +1,5 @@
+Package {
+    name: "platform"
+    caps: []
+    deps: [Dep { name: "wire", caps: [] }]
+}

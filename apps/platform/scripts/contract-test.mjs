@@ -2,14 +2,18 @@
 // starts its own throwaway instance on the loopback interface, with random
 // tokens and empty storage, and removes it again.
 //
-//   node scripts/contract-test.mjs binary [path]     the Rust service
+//   node scripts/contract-test.mjs binary [path]     the native service
 //   node scripts/contract-test.mjs image [tag]       the container image
-//   node scripts/contract-test.mjs worker            the Worker with local D1
+//   node scripts/contract-test.mjs worker            the Blood Worker with local D1
+//   node scripts/contract-test.mjs worker typescript the archived Worker in the comparison project
+//   node scripts/contract-test.mjs worker typescript-to-blood    upgrade on the same storage
+//   node scripts/contract-test.mjs worker blood-to-typescript    rollback on the same storage
 //
 // --json prints a summary with timings instead of text.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { stageWorker } from "./stage-worker.mjs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -51,16 +55,22 @@ function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+// Keep the data directory across restarts and use a fresh origin for each
+// process. Node's fetch pool can reuse a socket from the previous server
+// before the close notification arrives.
+const usedPorts = new Set();
 async function freePort() {
   const probe = createServer().listen(0, "127.0.0.1");
   await new Promise((ready) => probe.once("listening", ready));
   const { port } = probe.address();
   await new Promise((closed) => probe.close(closed));
+  if (usedPorts.has(port)) return freePort();
+  usedPorts.add(port);
   return port;
 }
 
-function serve(command, commandArgs, env) {
-  const child = spawn(command, commandArgs, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+function serve(command, commandArgs, env, cwd = root) {
+  const child = spawn(command, commandArgs, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => (output += data));
   const exited = new Promise((done) => child.once("exit", done));
@@ -69,7 +79,7 @@ function serve(command, commandArgs, env) {
     running: () => child.exitCode === null && child.signalCode === null,
     stop: async () => {
       child.kill("SIGTERM");
-      await Promise.race([exited, wait(10_000).then(() => child.kill("SIGKILL"))]);
+      await Promise.race([exited, wait(10_000, undefined, { ref: false }).then(() => child.kill("SIGKILL"))]);
       await exited;
     },
   };
@@ -78,14 +88,20 @@ function serve(command, commandArgs, env) {
 // How to start each implementation twice on the same storage.
 const implementations = {
   async binary() {
-    const binary = resolve(what ?? join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "debug/vaultly-platform"));
-    if (!existsSync(binary)) throw new Error(`${binary} does not exist; run cargo build first`);
-    const port = await freePort();
-    const env = {
-      PATH: process.env.PATH, PLATFORM_TOKEN: viewer, PLATFORM_ADMIN_TOKEN: admin,
-      PLATFORM_PORT: String(port), PLATFORM_DATA_DIR: join(scratch, "data"),
+    const binary = resolve(what ?? join(root, "target/blood/vaultly-platform"));
+    if (!existsSync(binary)) {
+      const hint = what ? "Check the supplied binary path." : "Run npm run build:native in apps/platform first.";
+      throw new Error(`${binary} does not exist. ${hint}`);
+    }
+    const start = async () => {
+      const port = await freePort();
+      const env = {
+        PATH: process.env.PATH, PLATFORM_TOKEN: viewer, PLATFORM_ADMIN_TOKEN: admin,
+        PLATFORM_PORT: String(port), PLATFORM_DATA_DIR: join(scratch, "data"),
+      };
+      return { base: `http://127.0.0.1:${port}`, ...serve(binary, [], env) };
     };
-    return { vaults: false, start: async () => ({ base: `http://127.0.0.1:${port}`, ...serve(binary, [], env) }) };
+    return { vaults: false, start };
   },
   async image() {
     const name = `vaultly-platform-contract-${process.pid}`;
@@ -108,20 +124,25 @@ const implementations = {
     };
   },
   async worker() {
-    const wrangler = join(root, "node_modules/.bin/wrangler");
+    const variant = what ?? "blood";
+    if (args.length > 2 || !["typescript", "blood", "typescript-to-blood", "blood-to-typescript"].includes(variant)) {
+      throw new Error("usage: contract-test.mjs worker [typescript|blood|typescript-to-blood|blood-to-typescript]");
+    }
+    const [initial, next = initial] = variant.split("-to-");
     const state = join(scratch, "state");
-    writeFileSync(join(scratch, "cf.json"), "{}");
-    // An own configuration directory: the user's Cloudflare login is not read.
-    const env = {
-      PATH: process.env.PATH, HOME: scratch, XDG_CONFIG_HOME: scratch, CI: "true",
-      WRANGLER_SEND_METRICS: "false", WRANGLER_SEND_ERROR_REPORTS: "false",
-      WRANGLER_LOG_PATH: join(scratch, "logs"), CLOUDFLARE_CF_FETCH_PATH: join(scratch, "cf.json"),
+    const first = stageWorker(scratch, initial === "blood");
+    // The second project gets a separate bundle and configuration. Both
+    // processes use the same D1 and Durable Object files, migrated only once.
+    const second = initial === next ? first : stageWorker(join(scratch, "restart"), next === "blood");
+    await run(first.wrangler, ["d1", "migrations", "apply", "vaultly-platform", "--local", "--persist-to", state],
+      { cwd: first.cwd, env: first.env });
+    const start = async ({ wrangler, cwd, env }) => {
+      const port = await freePort();
+      const options = ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()),
+        "--persist-to", state, "--var", `PLATFORM_TOKEN:${viewer}`, "--var", `PLATFORM_ADMIN_TOKEN:${admin}`,
+        "--show-interactive-dev-session=false"];
+      return { base: `http://127.0.0.1:${port}`, ...serve(wrangler, options, env, cwd) };
     };
-    await run(wrangler, ["d1", "migrations", "apply", "vaultly-platform", "--local", "--persist-to", state], { cwd: root, env });
-    const port = await freePort();
-    const options = ["dev", "--local", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()),
-      "--persist-to", state, "--var", `PLATFORM_TOKEN:${viewer}`, "--var", `PLATFORM_ADMIN_TOKEN:${admin}`,
-      "--show-interactive-dev-session=false"];
     // What the Worker wrote to D1, read from the file after it has stopped.
     const mirrored = async () => {
       const { DatabaseSync } = await import("node:sqlite");
@@ -129,7 +150,7 @@ const implementations = {
       check(files.length === 1, `D1 files: ${files}`);
       return new DatabaseSync(join(state, files[0])).prepare("SELECT event_id AS id, ts, label FROM audit_events ORDER BY event_id").all();
     };
-    return { vaults: true, mirrored, start: async () => ({ base: `http://127.0.0.1:${port}`, ...serve(wrangler, options, env) }) };
+    return { vaults: true, mirrored, start: () => start(first), restart: () => start(second) };
   },
 };
 
@@ -149,8 +170,14 @@ function client(base) {
     if (label !== undefined) body = JSON.stringify({ label });
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const started = performance.now();
-    const response = await fetch(base + path, { method, headers, body });
-    const text = await response.text();
+    let response, text;
+    try {
+      response = await fetch(base + path, { method, headers, body });
+      text = await response.text();
+    } catch (error) {
+      const code = error.cause?.code ?? "incomplete response";
+      throw new Error(`${method} ${path}, request #${checks} (${body?.length ?? 0} characters): ${code}`);
+    }
     (timings[`${method} ${path.split("?")[0]}`] ??= []).push(performance.now() - started);
     const where = `${method} ${path}`;
     for (const [name, expected] of Object.entries(securityHeaders)) {
@@ -253,13 +280,14 @@ async function contract(call, vaults) {
   check(race.reduce((sum, answer) => sum + answer.is(200).data.recorded, 0) === 1, "a receipt sent five times at once is recorded once");
   const received = await events(`after=${all[21].id}&limit=1000`);
   check(received.length === 102 && received.every((event) => event.ts === 1_700_000_000), `receipts: ${received.length}`);
+  const snapshot = { events: [...all, ...received] };
 
   // Vault names exist only where there is a D1 database.
   const register = (name, token = admin) => call("/v1/admin/vaults", { token, method: "PUT", body: JSON.stringify({ name }) });
   if (!vaults) {
     (await call("/v1/vaults", { token: viewer })).is(404);
     (await register("cf-example")).is(404);
-    return;
+    return snapshot;
   }
   check((await call("/v1/vaults", { token: viewer })).is(200).data.length === 0, "no vault names yet");
   (await register("cf-example", viewer)).is(403, "Admin access required");
@@ -269,13 +297,16 @@ async function contract(call, vaults) {
   check((await register("cf-example")).is(200).data.vault.id === vault.id, "registering again keeps the id");
   const listed = (await call("/v1/vaults", { token: viewer })).is(200).data;
   check(listed.length === 1 && listed[0].name === "cf-example", `vaults: ${JSON.stringify(listed)}`);
+  return { ...snapshot, vaults: listed };
 }
 
 async function ready(instance) {
   for (let attempt = 0; attempt < 150; attempt += 1) {
     if (!instance.running()) break;
     try {
-      if ((await fetch(`${instance.base}/health`)).ok) return;
+      const response = await fetch(`${instance.base}/health`);
+      await response.arrayBuffer();
+      if (response.ok) return;
     } catch {
       // not listening yet
     }
@@ -293,21 +324,26 @@ try {
   instance = await implementation.start();
   await ready(instance);
   const startMs = performance.now() - launched;
-  await contract(client(instance.base), implementation.vaults);
+  const snapshot = await contract(client(instance.base), implementation.vaults);
 
   // The same storage after a restart: nothing lost, nothing repeated.
   await instance.stop();
-  instance = await implementation.start();
+  instance = await (implementation.restart ?? implementation.start)();
   await ready(instance);
   const call = client(instance.base);
   const kept = (await call("/v1/admin/events?limit=1000", { token: admin })).is(200).data;
-  check(kept.length === 124, `after a restart: ${kept.length} events`);
+  check(kept.length === 124 && JSON.stringify(kept) === JSON.stringify(snapshot.events),
+    `after a restart: expected the same 124 events, received ${kept.length}`);
   (await call("/v1/admin/record", { token: admin, method: "POST", label: "after restart" })).is(201);
   const repeated = await call("/v1/admin/receipts", { token: admin, method: "POST", body: '{"events":[{"id":"op_00000001","ts":1,"label":"again"}]}' });
   check(repeated.is(200).data.known === 1, "a receipt from before the restart is known");
   const last = (await call(`/v1/admin/events?after=${kept[123].id}`, { token: admin })).is(200).data;
   check(last.length === 1 && last[0].label === "after restart", "ids continue after a restart");
-  if (implementation.vaults) check((await call("/v1/vaults", { token: viewer })).data.length === 1, "vault names are kept");
+  if (implementation.vaults) {
+    const listed = await call("/v1/vaults", { token: viewer });
+    check(listed.status === 200 && JSON.stringify(listed.data) === JSON.stringify(snapshot.vaults),
+      "vault names, IDs, team and timestamps are kept");
+  }
   if (implementation.mirrored) {
     await instance.stop();
     const rows = await implementation.mirrored();
@@ -322,7 +358,8 @@ try {
     console.log(`Platform contract holds for ${kind} (${checks} checks, restart included)`);
   }
 } catch (error) {
-  console.error(`Platform contract (${kind}): ${error.message}`);
+  const message = error.message.replaceAll(admin, "[redacted]").replaceAll(viewer, "[redacted]");
+  console.error(`Platform contract (${kind}): ${message}`);
   process.exitCode = 1;
 } finally {
   await instance?.stop();

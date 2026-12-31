@@ -1,0 +1,195 @@
+namespace vaultly
+
+@derive(std.Json, Eq)
+priv struct Verdict {
+    file: str
+    safe: bool
+    reason: str
+}
+
+@derive(Copy)
+priv enum SqlKind { Word, Quoted, Literal, Punct }
+priv struct SqlToken {
+    kind: SqlKind
+    text: str = ""
+}
+
+priv fn sql_letter(c: u32) -> bool {
+    if c == '_' || c == 36 { return true }
+    if c < 1114112 && (c < 55296 || c > 57343) { return std.text.is_alphanumeric(std.text.Char(c)) }
+    false
+}
+
+priv fn sql_tokens(sql: str) -> Vec<SqlToken> fails { SyntaxIssue } {
+    let s = characters(sql)
+    let out: Vec<SqlToken> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let next = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if white(c) { i += 1; continue }
+        if c == '-' && next == '-' {
+            while i < s.len() && s[i] != 10 { i += 1 }
+            continue
+        }
+        if c == '/' && next == '*' {
+            i += 2
+            while i + 1 < s.len() && (s[i] != '*' || s[i + 1] != '/') { i += 1 }
+            if i + 1 >= s.len() { fail syntax_error("unterminated /* comment") }
+            i += 2
+            continue
+        }
+        if c == 39 || c == 34 || c == 96 || c == '[' {
+            let close: u32 = if c == '[' { ']' } else { c }
+            let body = ""
+            i += 1
+            loop {
+                if i == s.len() {
+                    if c == 39 { fail syntax_error("unterminated string literal") }
+                    fail syntax_error("unterminated quoted identifier")
+                }
+                let ch = s[i]
+                i += 1
+                if ch == close {
+                    if c == '[' || i == s.len() || s[i] != close { break }
+                    i += 1
+                }
+                std.text.push_scalar(mut body, ch)
+            }
+            let kind = if c == 39 { SqlKind.Literal } else { SqlKind.Quoted }
+            out.push(SqlToken { kind, text: std.text.lower(body) })
+        } else if sql_letter(c) {
+            let name = ""
+            while i < s.len() && sql_letter(s[i]) {
+                std.text.push_scalar(mut name, s[i])
+                i += 1
+            }
+            if (name == "x" || name == "X") && i < s.len() && s[i] == 39 { continue }
+            out.push(SqlToken { kind: .Word, text: std.text.lower(name) })
+        } else {
+            let mark = ""
+            std.text.push_scalar(mut mark, c)
+            out.push(SqlToken { kind: .Punct, text: mark })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn sql_word(tokens: Vec<SqlToken>, i: u64, word: str) -> bool {
+    i < tokens.len() && tokens[i].kind is .Word && tokens[i].text == word
+}
+
+priv fn sql_punct(tokens: Vec<SqlToken>, i: u64, mark: str) -> bool {
+    i < tokens.len() && tokens[i].kind is .Punct && tokens[i].text == mark
+}
+
+priv fn sql_name(tokens: Vec<SqlToken>, i: u64) -> Option<str> {
+    if i < tokens.len() && (tokens[i].kind is .Word || tokens[i].kind is .Quoted) { return .Some(tokens[i].text.clone()) }
+    .None
+}
+
+// SQLite also accepts a string literal where a table name belongs.
+priv fn sql_table(tokens: Vec<SqlToken>, i: u64) -> Option<str> {
+    if i < tokens.len() && tokens[i].kind is .Literal { return .Some(tokens[i].text.clone()) }
+    sql_name(tokens, i)
+}
+
+priv fn sql_object(tokens: Vec<SqlToken>, start: u64) -> Option<str> {
+    let i = start
+    if sql_word(tokens, i, "if") && sql_word(tokens, i + 1, "exists") { i += 2 }
+    let first = sql_table(tokens, i)
+    if first.is_some() && sql_punct(tokens, i + 1, ".") {
+        if sql_table(tokens, i + 2) is .Some(second) { return .Some(second) }
+    }
+    first
+}
+
+priv fn sql_guard(tokens: Vec<SqlToken>, i: u64) -> Option<Vec<str>> {
+    if !sql_word(tokens, i, "create") { return .None }
+    let j = i + 1
+    if sql_word(tokens, j, "temp") || sql_word(tokens, j, "temporary") { j += 1 }
+    if !sql_word(tokens, j, "trigger") { return .None }
+    j += 1
+    if sql_word(tokens, j, "if") && sql_word(tokens, j + 1, "not") && sql_word(tokens, j + 2, "exists") { j += 3 }
+    if sql_object(tokens, j) != .Some("_migration_guard_abort") { return .None }
+    while j < tokens.len() && !sql_word(tokens, j, "begin") { j += 1 }
+    if j == tokens.len() { return .None }
+    let depth: u64 = 0
+    j += 1
+    while j < tokens.len() {
+        if sql_word(tokens, j, "case") { depth += 1 }
+        else if sql_word(tokens, j, "end") {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        j += 1
+    }
+    if j == tokens.len() { return .None }
+    let raises = false
+    let names: Vec<str> = []
+    for k in i..j + 1 {
+        if k + 2 <= j && sql_word(tokens, k, "raise") && sql_punct(tokens, k + 1, "(") &&
+           sql_word(tokens, k + 2, "abort") { raises = true }
+        if sql_name(tokens, k) is .Some(word) { names.push(word) }
+    }
+    if !raises { return .None }
+    .Some(names)
+}
+
+priv fn migration_verdict(file: str, sql: str) -> Verdict {
+    let tokens = sql_tokens(sql) catch {
+        SyntaxIssue { detail } => return Verdict { file: file.clone(), safe: false, reason: "cannot classify SQL ($detail) — refuse" },
+    }
+    let destructive: Vec<(str, Option<str>)> = []
+    // A table statement whose table cannot be read is never guarded.
+    let unreadable: Vec<str> = []
+    let guarded = std.Set.new<str>()
+    let any_guard = false
+    let alter: Option<str> = .None
+    let altering = false
+    for i in 0..tokens.len() {
+        if sql_guard(tokens, i) is .Some(names) {
+            any_guard = true
+            for name in names { let _ = guarded.insert(name.clone()) }
+        }
+        if sql_punct(tokens, i, ";") { altering = false }
+        if sql_word(tokens, i, "alter") && sql_word(tokens, i + 1, "table") {
+            alter = sql_object(tokens, i + 2)
+            altering = true
+        }
+        if sql_word(tokens, i, "drop") {
+            if sql_word(tokens, i + 1, "table") {
+                let t = sql_object(tokens, i + 2)
+                if t.is_none() { unreadable.push("DROP TABLE") }
+                destructive.push(("DROP TABLE ${t ?? ""}", t))
+            } else if sql_word(tokens, i + 1, "index") { destructive.push(("DROP INDEX", .None)) }
+            else if altering {
+                if alter.is_none() { unreadable.push("ALTER TABLE DROP") }
+                destructive.push(("ALTER TABLE ${alter ?? ""} DROP", alter.clone()))
+            }
+            else if sql_word(tokens, i + 1, "column") { destructive.push(("DROP COLUMN", .None)) }
+        } else if sql_word(tokens, i, "truncate") {
+            let at = if sql_word(tokens, i + 1, "table") { i + 2 } else { i + 1 }
+            let t = sql_object(tokens, at)
+            if t.is_none() { unreadable.push("TRUNCATE") }
+            destructive.push(("TRUNCATE ${t ?? ""}", t))
+        } else if sql_word(tokens, i, "delete") && sql_word(tokens, i + 1, "from") {
+            let t = sql_object(tokens, i + 2)
+            if t.is_none() { unreadable.push("DELETE FROM") }
+            destructive.push(("DELETE FROM ${t ?? ""}", t))
+        }
+    }
+    if destructive.is_empty() { return Verdict { file: file.clone(), safe: true, reason: "no destructive statements" } }
+    let refused = unreadable.clone()
+    for pair in destructive {
+        let (label, name) = pair
+        let found = if name is .Some(table) { guarded.contains(table) } else { any_guard }
+        if !found && !has_name(refused, label.trim()) { refused.push(label.trim()) }
+    }
+    if refused.is_empty() {
+        return Verdict { file: file.clone(), safe: true, reason: "destructive but guarded by _migration_guard_abort" }
+    }
+    Verdict { file: file.clone(), safe: false,
+              reason: "destructive WITHOUT _migration_guard_abort guard — refuse (${std.text.join(refused, ", ")})" }
+}

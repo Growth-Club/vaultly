@@ -1,0 +1,113 @@
+namespace vaultly
+
+test "CLI and terminal padding count Unicode scalars without truncating text" {
+    assert padded("café東京", 8) == "café東京  "
+    assert padded("e\u{301}", 3) == "e\u{301} "
+    assert padded("🔐", 2) == "🔐 "
+    assert padded("long", 2) == "long"
+    assert padded("zero", 0) == "zero"
+    assert padded("", 2) == "  "
+}
+
+test "terminal width clips by display columns and leaves room for the editing cursor" {
+    assert fit_width("終わり終わり", 5) == "終わ"
+    assert fit_width("abc\u{7}def", 4) == "abcd"
+    assert fit_width("vault", 0) == ""
+    assert wrap_width("終わり終", 4) == ["終わ", "り終"]
+    assert wrap_width("abcdef", 4) == ["abcd", "ef"]
+    let draft = draft_text("/list café 終")
+    assert show_draft(draft, 3) == "終▏"
+    edit_draft(mut draft, Stroke { key: .Left })
+    edit_draft(mut draft, Stroke { key: .EraseWord })
+    assert draft.text == "/list 終"
+    edit_draft(mut draft, Stroke { key: .EraseLeft })
+    assert draft.text == "終" && draft.cursor == 0
+    edit_draft(mut draft, Stroke { key: .EraseRight })
+    assert draft.text.is_empty()
+}
+
+test "command and flag completion preserve surrounding text and avoid trailing child arguments" {
+    provide { Desktop } {
+        let catalog = tui_catalog()?
+        let menu = draft_menu(catalog, draft_text("/cf dns list --j"), false)
+        assert menu.items.len() == 1 && menu.items[0].name == "--json"
+        let usage = menu.usage ?? ""
+        assert usage.starts_with("/cf dns list ") && usage.contains("<ACCOUNT>") && usage.contains("<ZONE>")
+        let short = draft_menu(catalog, draft_text("/audit -n"), false)
+        assert short.items[0].name == "-n"
+        for input in ["/audit -- --j", "/audit --vault 'unfinished --j", "/audit --vault=--j",
+                      "/run demo node --h", "/run --cwd dir demo node --h"] {
+            assert draft_menu(catalog, draft_text(input), false).items.is_empty()
+        }
+        let draft = draft_text("/audit --veri --json")
+        draft.cursor = "/audit --ve".len
+        let offer = draft_menu(catalog, draft, false)
+        complete_draft(mut draft, offer, 0)
+        assert draft.text == "/audit --verify --json" && draft.cursor == "/audit --verify ".len
+    }
+}
+
+test "command history contains public catalog paths only" {
+    provide { Desktop } {
+        let composer = Composer { catalog: tui_catalog()? }
+        let action = submit_draft(mut composer, "/cf dns list demo zone --json")?
+        assert action is .Run { .. }
+        assert composer.history == ["cf dns list"]
+        assert submit_draft(mut composer, "/vaults")? is .Browse
+        assert submit_draft(mut composer, "/tui")? is .Browse
+        assert (try submit_draft(mut composer, "/unknown")).is_err()
+        let bad: Option<TuiAction> = try submit_draft(mut composer, "/audit --caller invalid")
+        assert bad.is_none() && composer.history == ["cf dns list"]
+        let state = Prompt { draft: draft_text("/preflight"), recalled: 1 }
+        let menu = draft_menu(composer.catalog, state.draft, false)
+        assert prompt_input(mut composer, mut state, menu, Stroke { key: .Enter }).is_none()
+        assert state.notice.contains("<TARGET>")
+        assert submit_draft(mut composer, "/preflight --help")? is .Run { .. }
+        assert submit_draft(mut composer, "/preflight demo")? is .Run { .. }
+        assert composer.history == ["cf dns list", "preflight"]
+        let next = Prompt { recalled: 2 }
+        assert prompt_input(mut composer, mut next, Menu {}, Stroke { key: .Up }).is_none()
+        assert next.draft.text == "/preflight"
+        assert prompt_rows(next, Menu {}, 90, 24, false).len() == 4
+    }
+}
+
+test "filter, select and return from vault without retaining its filter" {
+    let b = Browser { owner: false, rows: [BrowserRow { text: "First", id: "a" }, BrowserRow { text: "Second", id: "b" }] }
+    assert navigate(mut b, Stroke { key: .Char, text: "f" }, false) is .Stay
+    assert navigate(mut b, Stroke { key: .Paste, text: "co終" }, false) is .Stay
+    assert browser_matches(b).is_empty()
+    assert navigate(mut b, Stroke { key: .Backspace }, false) is .Stay
+    assert browser_matches(b) == [1u64]
+    assert navigate(mut b, Stroke { key: .Enter }, false) is .Stay
+    assert navigate(mut b, Stroke { key: .Enter }, false) is .Open(.Keys)
+    assert b.vault == "b"
+    assert navigate(mut b, Stroke { key: .Cancel }, false) is .Stay
+    assert b.filter.is_empty()
+    b.tab = .Keys
+    assert navigate(mut b, Stroke { key: .Cancel }, false) is .Open(.Vaults)
+}
+
+test "request commands honor the caller and ignore pasted action letters" {
+    let b = Browser { owner: false, tab: .Requests, rows: [BrowserRow { text: "pending", id: "test-id" }] }
+    for letter in ["y", "n"] {
+        assert navigate(mut b, Stroke { key: .Char, text: letter.clone() }, false) is .Stay
+    }
+    let .Run(cancel) = navigate(mut b, Stroke { key: .Char, text: "x" }, false) else { assert false; return }
+    assert cancel == ["approvals", "cancel", "test-id"]
+    assert navigate(mut b, Stroke { key: .Paste, text: "x" }, false) is .Stay
+    b.owner = true
+    let .Run(revoke) = navigate(mut b, Stroke { key: .Char, text: "x" }, false) else { assert false; return }
+    assert revoke == ["approvals", "revoke", "test-id"]
+    b.filter = "hidden"
+    assert navigate(mut b, Stroke { key: .Enter }, false) is .Stay
+}
+
+test "browser strips terminal codes and limits visible lines to the window" {
+    let b = Browser { owner: false, rows: [BrowserRow { text: "Wide\r\n終\u{1b}[2J" }] }
+    let screen = browser_screen(b, Window { width: 8, height: 4 }, false)
+    assert screen.contains("> Wide終")
+    assert std.text.split(screen, "\r\n").len() == 4
+    assert !screen.contains("終\u{1b}[2J")
+    assert browser_screen(b, Window { width: 1, height: 1 }, false) == "\u{1b}[?7l\u{1b}[H\u{1b}[2JV\u{1b}[?7h"
+}

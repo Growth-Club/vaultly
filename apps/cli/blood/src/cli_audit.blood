@@ -1,0 +1,157 @@
+namespace vaultly
+
+priv fn cli_audit(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let lines = num(cmd, "lines")
+    let query = AuditQuery {
+        all: true, withhold_locked: false, vault: opt(cmd, "vault"), caller: opt(cmd, "caller"),
+        limit: if lines == 0 { std.u64.MAX } else { lines },
+    }
+    if opt(cmd, "after") is .Some(at) {
+        query.after = parse_instant(at)
+        if query.after.is_none() { fail usage_error("--after must be an RFC 3339 timestamp, e.g. 2026-01-31T00:00:00Z") }
+    }
+    let entries = audit_entries(mut e, query, now)?
+    if e.caller.agent.is_none() && e.session.unlocked {
+        let used: Option<Vec<Trap>> = try traps(mut e, true)
+        if used is .Some(rows) { annotate_traps(mut entries, rows) }
+    }
+    let problems: Vec<std.json.Value> = []
+    try {
+        for issue in verify_audit(e.root, session_key(e.session))? {
+            problems.push(jobject([("line", jnum(issue.index)), ("reason", jstr(issue.reason))]))
+        }
+    } catch {
+        Fault { message, .. } => problems.push(jobject([("reason", jstr(message))])),
+        std.sys.IoError { .. } => problems.push(jobject([("reason", jstr(io_fault().message))])),
+    }
+    let ok = problems.is_empty()
+    let json = has(cmd, "json")
+    let verify = has(cmd, "verify")
+    let result = Output {}
+    if json {
+        result = print_doc(jobject([("ok", jbool(ok)), ("entries", values_json(entries)), ("violations", values_json(problems))]))
+    } else if entries.is_empty() {
+        if !verify { result.out.push("No audit entries match.\n") }
+    } else {
+        for entry in entries { result.out.push("${format_doc(entry, false)}\n") }
+    }
+    if ok {
+        if !json { result.out.push("${green("✓", cmd.color)} audit chain intact\n") }
+    } else {
+        let sign = if verify { red("✗", cmd.color) } else { yellow("⚠", cmd.color) }
+        result.err = "$sign audit chain tampered (${problems.len()} problem(s))\n"
+        if !json { for problem in problems { result.err.push("  ${format_doc(problem, false)}\n") } }
+        if verify { result.code = 1 }
+    }
+    result
+}
+
+priv fn retry_advice(r: Receipt) -> str {
+    match r.retry ?? "" {
+        "safe" => "Safe to run again.",
+        "check_first" => "The provider may already have acted: check its current state before you run it again.",
+        _ => "",
+    }
+}
+
+priv fn receipt_state(state: str, color: bool, width: u64 = 0) -> str {
+    let text = padded(state, width)
+    match state {
+        "succeeded" => green(text, color),
+        "failed" | "denied" => red(text, color),
+        _ => yellow(text, color),
+    }
+}
+
+priv fn receipt_table(entry: ReceiptEntry, color: bool) -> str {
+    let out = "${bold(entry.summary, color)}  ${receipt_state(entry.state, color)}\n"
+    let .Some(r) = entry.receipt else {
+        out.push("  ${padded("by", 18)} ${entry.caller}\n  ${padded("at", 18)} ${entry.at}\n")
+        if entry.state == "unknown" {
+            out.push("  No outcome was recorded: the process ended before it could write one. Check the provider before you retry.\n")
+        }
+        return out
+    }
+    let rows: Vec<(str, str)> = [("operation id", r.operationId.clone()), ("by", entry.caller.clone()), ("vault", r.vault.clone())]
+    if r.target is .Some(id) { rows.push(("target", id.clone())) }
+    if r.details is .Some(details) {
+        let names = keys_of(details)
+        names.sort()
+        for name in names { rows.push((name.clone(), field(details, name))) }
+    }
+    let basis = if r.approvalId is .Some(id) { "approval $id" } else { r.allowedBy.replace("_", " ") }
+    rows.push(("allowed by", basis))
+    rows.push(("started", r.startedAt.clone()))
+    rows.push(("took", "${r.durationMs} ms"))
+    if r.providerReference is .Some(id) { rows.push(("provider id", id.clone())) }
+    if r.url is .Some(url) { rows.push(("url", url.clone())) }
+    if r.verification is .Some(v) { rows.push(("verified", v.replace("_", " "))) }
+    if r.errorCode is .Some(code) { rows.push(("error code", code.clone())) }
+    for row in rows {
+        let (name, value) = row
+        out.push("  ${padded(name, 18)} $value\n")
+    }
+    for note in r.unverified { out.push("  ${yellow("!", color)} not verified: $note\n") }
+    let advice = retry_advice(r)
+    if !advice.is_empty() { out.push("  $advice\n") }
+    out
+}
+
+priv fn cli_receipts(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let json = has(cmd, "json")
+    let show = cmd.path == "receipts show"
+    let summary = has(cmd, "summary")
+    if show && (summary || has(cmd, "retry")) { fail usage_error("--summary and --retry cannot be used with receipts show") }
+    let filter = ReceiptFilter { id: opt(cmd, "operation_id") }
+    if !show {
+        filter.vault = opt(cmd, "vault")
+        filter.target = opt(cmd, "target")
+        filter.operation = opt(cmd, "operation")
+        filter.caller = opt(cmd, "agent")
+        filter.state = opt(cmd, "state")
+        filter.retry = opt(cmd, "retry")
+        filter.offset = num(cmd, "offset")
+        if opt(cmd, "from") is .Some(at) { filter.since = parse_instant(at) }
+        if opt(cmd, "before") is .Some(at) { filter.until = parse_instant(at) }
+        if opt_num(cmd, "since") is .Some(minutes) {
+            let at = instant(now.time)
+            at.seconds -= minutes.to_i64() * 60
+            filter.since = .Some(at)
+        }
+    }
+    let limit: u64 = if show { 1 } else if summary { std.u64.MAX } else { num(cmd, "limit") }
+    let log = receipts(mut e, filter, limit, now)?
+    if show {
+        if log.entries.is_empty() {
+            let start = if log.historyStartsAt is .Some(at) { ", which starts on $at" } else { "" }
+            return print_error("No operation with that id in the audit log$start.", cmd.color)
+        }
+        if json { return print_doc(json_value(std.json.encode(log.entries[0]))) }
+        return Output { out: receipt_table(log.entries[0], cmd.color) }
+    }
+    if summary {
+        let value = summary_reply(log)
+        if json { return print_doc(changed_field(value.data, "entries", .None)) }
+        return print_out(value.text)
+    }
+    if json { return print_doc(json_value(std.json.encode(log))) }
+    let out = ""
+    if log.totalMatches == 0 { out.push("No matching operations.\n") }
+    else if log.entries.is_empty() { out.push("No more operations. ${log.totalMatches} matched.\n") }
+    for row in log.entries {
+        let at = prefix_chars(row.at, 16).replace("T", " ")
+        out.push("  $at  ${receipt_state(row.state, cmd.color, 11)}  ${padded(row.operationId ?? "-", 20)}  ${row.summary}\n")
+        out.push("                    ${dim("by ${row.caller}", cmd.color)}\n")
+    }
+    if log.nextOffset is .Some(next) {
+        out.push("Showing ${filter.offset + 1}–$next of ${log.totalMatches}. For the next page, use the same filters with --offset $next.\n")
+    }
+    let err = if log.chainIntact { "" }
+              else { "${yellow("⚠", cmd.color)} The audit log does not verify, so this list may be incomplete or altered. Run: vaultly audit --verify\n" }
+    if !has(cmd, "quiet") && log.historyStartsAt is .Some(at) {
+        out.push("\n${dim("The oldest visible audit entry is from $at.", cmd.color)}\n")
+    }
+    Output { out, err }
+}

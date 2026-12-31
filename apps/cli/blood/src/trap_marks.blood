@@ -1,0 +1,124 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct TrapUse {
+    at: str
+    agent: str
+    tool: str
+}
+
+@derive(std.Json)
+priv struct Trap {
+    vault: str
+    key: str
+    since: str
+    deleted: bool
+    valueReplaced: bool
+    uses: Vec<TrapUse> = []
+}
+
+priv struct Mark {
+    trap: Trap
+    until: Option<Instant> = .None
+}
+
+priv fn mark_entry(mut marks: Vec<Mark>, vault: str, name: str, d: Dates, current: Option<Dates>) {
+    if !d.created.ends_with("z") { return }
+    let since = trap_date(d.created, false)
+    for i in 0..marks.len() {
+        let known = marks[i].trap
+        if known.vault != vault || known.key != name { continue }
+        if since < known.since { marks[i].trap.since = since.clone() }
+        return
+    }
+    let until: Option<Instant> = .None
+    let live = false
+    let replaced = false
+    if current is .Some(entry) {
+        live = entry.created.ends_with("z")
+        if live { replaced = entry.updated != trap_date(entry.created, false) }
+        else { until = parse_instant(entry.created) }
+    }
+    marks.push(Mark { trap: Trap { vault: vault.clone(), key: name.clone(), since, deleted: !live, valueReplaced: replaced }, until })
+}
+
+priv fn vault_marks(mut marks: Vec<Mark>, s: Store, key: [u8], vault: str)
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let current = read_entries(s, .Vault, vault, key)?
+    defer std.crypto.Secret.wipe(move current)
+    let src = current.expose_bytes()
+    let live = entry_ranges(vault, src)?
+    for row in live {
+        let d = entry_dates(vault, src[row.range.start..row.range.end])?
+        mark_entry(mut marks, vault, row.name, d, .Some(d.clone()))
+    }
+    for kind in [Kind.History, Kind.Trash] {
+        let raw = read_entries(s, kind, vault, key)?
+        defer std.crypto.Secret.wipe(move raw)
+        let bytes = raw.expose_bytes()
+        for group in versions(vault, bytes, kind)? {
+            let present: Option<Dates> = .None
+            if locate(live, group.name) is .Some(range) {
+                present = .Some(entry_dates(vault, src[range.start..range.end])?)
+            }
+            for item in group.items {
+                let entry = bytes[item.range.start..item.range.end]
+                let d = if kind == .Trash { entry_dates(vault, deleted_entry(vault, entry)?)? } else { entry_dates(vault, entry)? }
+                mark_entry(mut marks, vault, group.name, d, present)
+            }
+        }
+    }
+}
+
+priv fn record_trap_use(mut marks: Vec<Mark>, entry: std.json.Value) {
+    if field(entry, "action") != "CREDENTIAL_CALL" { return }
+    let vault = field(entry, "vault")
+    let detail = field(entry, "detail")
+    let at = field(entry, "ts")
+    let .Some(time) = parse_instant(at) else { return }
+    if !detail.starts_with("tool=") { return }
+    for i in 0..marks.len() {
+        if marks[i].trap.vault != vault { continue }
+        let suffix = " credential=$vault/${marks[i].trap.key}"
+        if !detail.ends_with(suffix) || detail.len() <= suffix.len() + 5 { continue }
+        if parse_instant(marks[i].trap.since) is .Some(start) { if before(time, start) { continue } }
+        if marks[i].until is .Some(stop) { if before(stop, time) { continue } }
+        let tool = detail[5..detail.len() - suffix.len()].clone()
+        marks[i].trap.uses.push(TrapUse { at: at.clone(), agent: get_text(entry, "agent") ?? "unknown", tool })
+    }
+}
+
+priv fn traps(mut e: Engine, used_only: bool) -> Vec<Trap>
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Only the owner may list traps.") }
+    let s = require_store(mut e)?
+    let marks: Vec<Mark> = []
+    for vault in file_names(e.root, .Vault)? { vault_marks(mut marks, s, session_key(e.session), vault)? }
+    if marks.is_empty() { return [] }
+    for line in read_logs(e.root, true)? {
+        if line.contains("CREDENTIAL_CALL") { record_trap_use(mut marks, json_value(line)) }
+    }
+    let rows: Vec<Trap> = []
+    for m in marks { if !used_only || !m.trap.uses.is_empty() { rows.push(m.trap.clone()) } }
+    rows.sort_by { a, b =>
+        if a.uses.is_empty() != b.uses.is_empty() { if a.uses.is_empty() { .Greater } else { .Less } }
+        else if a.vault != b.vault { a.vault.cmp(b.vault) }
+        else { a.key.cmp(b.key) }
+    }
+    rows
+}
+
+priv fn annotate_traps(mut entries: Vec<std.json.Value>, used: Vec<Trap>) {
+    for row in used {
+        let suffix = " credential=${row.vault}/${row.key}"
+        for i in 0..entries.len() {
+            if field(entries[i], "action") != "CREDENTIAL_CALL" || !field(entries[i], "detail").ends_with(suffix) { continue }
+            for call in row.uses {
+                if call.at == field(entries[i], "ts") {
+                    entries[i] = changed_field(entries[i], "trap", .Some(jbool(true)))
+                    break
+                }
+            }
+        }
+    }
+}

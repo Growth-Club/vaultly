@@ -1,0 +1,52 @@
+// Versions come from the sources the compiler reads, never from a tag.
+namespace release
+
+// The text between two markers, when the first marker occurs exactly once.
+priv fn quoted(text: str, before: str, after: str) -> Option<str> {
+    let start = (text.find(before) ?? return .None) + before.len()
+    if text[start..text.len()].contains(before) { return .None }
+    let end = text.find_from(after, start) ?? return .None
+    .Some(text[start..end].clone())
+}
+
+priv fn is_version(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { return false } }
+    }
+    true
+}
+
+priv fn contract_version(contract: str) -> str fails { Refused } {
+    let found: Vec<str> = []
+    for line in contract.lines() {
+        if line.starts_with("priv const VERSION: str = ") { found.push(line.clone()) }
+    }
+    let wrong = Refused { reason: "Expected one numeric CLI version in contract.blood" }
+    if found.len() != 1 { fail wrong }
+    let .Some(value) = quoted(found[0], "= r##\"", "\"##") else { fail wrong }
+    if !is_version(value) || found[0] != "priv const VERSION: str = r##\"$value\"##" { fail wrong }
+    value
+}
+
+// The checkout, target and version that a package claims to come from.
+priv struct Origin { root: str, target: str, tag: str }
+
+priv fn cli_version(root: str) -> str needs { std.sys.Fs } fails { Refused } {
+    contract_version(read_text("$root/apps/cli/blood/src/contract.blood")?)?
+}
+
+priv fn toolchain(root: str) -> str needs { std.sys.Fs } fails { Refused } {
+    quoted(read_text("$root/workspace.blood")?, "toolchain: \"", "\"") ?? fail Refused { reason: "Expected one compiler version in workspace.blood" }
+}
+
+priv fn check_sdk(root: str, sdk: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Refused } {
+    let expected = "blood ${toolchain(root)?}"
+    // Some builds of the compiler print their version to standard error.
+    let reported = output(inherited(), root, ["sh", "-c", "exec \"$0\" --version 2>&1", "$sdk/blood"])?.trim()
+    if reported != expected && !reported.starts_with("$expected ") && !reported.starts_with("$expected\n") {
+        fail Refused { reason: "The SDK is not the compiler that workspace.blood pins" }
+    }
+}

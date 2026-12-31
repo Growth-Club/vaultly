@@ -1,5 +1,9 @@
 # 10. Performance report
 
+> This report describes the original Rust implementation. Use the
+> [Blood benchmark suite](15-blood-port.md#platform-database-website-and-benchmarks)
+> to measure the current implementation.
+
 What Vaultly costs in time and memory, what was slow, and what was done about it. The
 current numbers for 10 to 50,000 credentials are in
 [scenario B09](benchmarks/results.md#b09); this page explains them.

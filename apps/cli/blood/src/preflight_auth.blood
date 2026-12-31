@@ -1,0 +1,85 @@
+namespace vaultly
+
+priv fn report_credential(mut e: Engine, t: Target, mut r: Preflight, now: Now) -> bool
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let store = require_store(mut e)?
+    let vault = t.vault
+    let rows = vault_metadata(store, session_key(e.session), vault, now)?
+    let scoped = has_meta(rows, CF_TOKEN)
+    let global = has_meta(rows, CF_GLOBAL) && has_meta(rows, CF_EMAIL)
+    let netlify = t.provider == "netlify"
+    let provider = if netlify { "Netlify" } else { "Cloudflare" }
+    let missing = if netlify {
+        if has_meta(rows, NETLIFY_TOKEN) { "" } else { NETLIFY_TOKEN }
+    } else if !scoped && !global { CF_TOKEN }
+    else if !has_meta(rows, CF_ACCOUNT) { CF_ACCOUNT } else { "" }
+    if !missing.is_empty() {
+        blocked(mut r, "credential", "Vault '$vault' has no $missing",
+                "Owner: store it with `VAULTLY_HUMAN_MODE=1 vaultly add $vault $missing`", .MissingConfiguration)
+        return false
+    }
+    let expiring: Vec<str> = []
+    let keys: Vec<str> = if netlify { [NETLIFY_TOKEN] } else { cf_keys() }
+    for key in keys {
+        let .Some(i) = metadata_index(rows, key) else { continue }
+        let m = rows[i]
+        let state = expiry_state(m, now, 14)
+        if state == "expired" {
+            let when = if m.expiresAt is .Some(at) { " on $at" } else { "" }
+            let reason = "'$key' in vault '$vault' expired$when. Replace it with a new one from the provider; updating only the date does not renew it there"
+            blocked(mut r, "credential", reason,
+                    "Owner: create a new one at $provider, then store it with `VAULTLY_HUMAN_MODE=1 vaultly add $vault $key`", .Expired)
+            return false
+        }
+        if state == "expiring_soon" { expiring.push("$key expires on ${m.expiresAt ?? ""}") }
+    }
+    if !netlify {
+        if !scoped && limits_for(e.policy, e.caller).forbid_global {
+            blocked(mut r, "credential", "Vault '$vault' holds only the global API key, which the owner's policy forbids this agent to use",
+                    "Owner: store a scoped token with `VAULTLY_HUMAN_MODE=1 vaultly add $vault CLOUDFLARE_API_TOKEN`")
+            return false
+        }
+        if resolve_account(mut e, vault, now)? != t.account_id {
+            blocked(mut r, "credential", "Vault '$vault' now belongs to another Cloudflare account than the target",
+                    "Use the vault of the target's account, or adopt the target again")
+            return false
+        }
+    }
+    if expiring.is_empty() { report_ok(mut r, "credential", "Present and not expired") }
+    else { attention(mut r, "credential", std.text.join(expiring, "; "), "Owner: replace it before then") }
+    true
+}
+
+priv fn report_netlify(mut e: Engine, t: Target, unchanged: bool, mut r: Preflight, now: Now)
+    needs { std.sys.Fs, std.sys.Clock, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    r.environment = .Some("production")
+    if unchanged {
+        let why = ""
+        try { let _ = netlify_config(t)? } catch {
+            Fault { message, .. } => { why = short_reason(message) },
+            std.sys.IoError { .. } => { why = io_fault().message },
+        }
+        if why.is_empty() { report_ok(mut r, "static", "The site is static files only") }
+        else { blocked(mut r, "static", why, "Change the project so that its build is static files only, then run the preflight again") }
+    }
+    if !report_credential(mut e, t, mut r, now)? {
+        unknown_check(mut r, "project", "The site was not read; see 'credential'")
+        return
+    }
+    let site = target_site(mut e, t) catch {
+        Fault { code, message } => {
+            if code == "policy_denied" || code == "invalid_request" {
+                blocked(mut r, "project", short_reason(message), "Correct this at Netlify, or remove the target and adopt the right site")
+            } else { unknown_check(mut r, "project", "Netlify site lookup: $message") }
+            return
+        },
+        std.sys.IoError { .. } => { unknown_check(mut r, "project", "Netlify site lookup: ${io_fault().message}"); return },
+    }
+    r.projectFound = .Some(true)
+    let git = if site.git { ". Netlify also builds it from Git, so the next push there replaces this deploy" } else { "" }
+    report_ok(mut r, "project", "Netlify site '${site.name}' exists; this deploy goes to production$git")
+    if site.locked {
+        attention(mut r, "publishing", "Publishing is locked at Netlify: a deploy is uploaded, but the site keeps its current version",
+                  "Owner: unlock publishing in the project's list of deploys at Netlify")
+    }
+}

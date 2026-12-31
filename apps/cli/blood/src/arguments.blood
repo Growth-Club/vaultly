@@ -1,0 +1,152 @@
+namespace vaultly
+
+priv fn invalid_argument(message: str) -> Fault { fault("invalid_request", message) }
+
+priv fn arg_text(args: std.json.Value, name: str) -> Option<str> fails { Fault } {
+    let text = maybe_text(args, name) catch {
+        Invalid {} => fail invalid_argument("Argument '$name' must be a string.")
+    }
+    if text == .Some("") { return .None }
+    text
+}
+
+priv fn required(args: std.json.Value, name: str) -> str fails { Fault } {
+    let .Some(s) = arg_text(args, name)? else { fail invalid_argument("Missing required argument '$name'.") }
+    s
+}
+
+priv fn arg_flag(args: std.json.Value, name: str) -> bool fails { Fault } {
+    let .Some(v) = args.get_view(name) else { return false }
+    if v.is_null() { return false }
+    let .Some(b) = v.as_bool() else { fail invalid_argument("Argument '$name' must be a boolean.") }
+    b
+}
+
+priv fn arg_number(args: std.json.Value, name: str) -> Option<u64> fails { Fault } {
+    let .Some(v) = args.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 && f < 1.8e19 {
+            let n = f.to_u64()
+            if n.to_f64() == f { return .Some(n) }
+        }
+    }
+    fail invalid_argument("Argument '$name' must be a non-negative whole number.")
+}
+
+priv fn arg_time(args: std.json.Value, name: str) -> Option<Instant> fails { Fault } {
+    let .Some(s) = arg_text(args, name)? else { return .None }
+    let .Some(t) = parse_instant(s) else {
+        fail invalid_argument("$name must be an RFC 3339 timestamp such as 2026-12-31T00:00:00Z.")
+    }
+    .Some(t)
+}
+
+priv fn arg_expiry(args: std.json.Value, now: Now) -> Option<str> fails { Fault } {
+    let at = arg_time(args, "expiresAt")?
+    let ttl = arg_number(args, "ttlSeconds")?
+    if at.is_some() && ttl.is_some() {
+        fail invalid_argument("ttlSeconds and expiresAt are mutually exclusive — pass only one.")
+    }
+    if ttl is .Some(seconds) {
+        let expiry = ttl_expiry(now.time, seconds) catch {
+            Fault { .. } => fail invalid_argument("ttlSeconds is out of range.")
+        }
+        return .Some(expiry)
+    }
+    if at is .Some(end) { return .Some(format_instant(end)?) }
+    .None
+}
+
+priv fn arg_generation(args: std.json.Value) -> (u64, bool) fails { Fault } {
+    let length = arg_number(args, "length")? ?? 32
+    if length < 16 || length > 1024 { fail invalid_argument("length must be between 16 and 1024.") }
+    (length, arg_flag(args, "symbols")?)
+}
+
+priv fn arg_secret(raw: [u8], name: str) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    let item = std.json.Cursor.new(raw).opt_field(name) catch {
+        std.json.Bad { .. } => fail invalid_argument("Invalid arguments.")
+    }
+    let missing = invalid_argument("Missing required argument '$name'.")
+    let .Some(value) = item else { fail missing }
+    if (value.kind() ?? .Null) is .Null { fail missing }
+    let bytes = value.as_str_raw() catch {
+        std.json.Bad { .. } => fail invalid_argument("Argument '$name' must be a string.")
+    }
+    if bytes.len == 0 { fail missing }
+    decode_secret(bytes) catch { Invalid {} => fail invalid_argument("Invalid argument '$name'.") }
+}
+
+priv fn unavailable_tool(name: str) -> Fault {
+    let message = match name {
+        "vault_run" => "Agents cannot run commands with credentials. Use deploy_target_exec for an approved repository script.",
+        "cf_deploy" | "cf_pages_deploy" => "Use deploy_target_adopt once, then deploy_target.",
+        _ => return invalid_argument("Unknown tool. tools/list shows the supported ones."),
+    }
+    fault("policy_denied", "This operation is disabled for agents. $message")
+}
+
+priv fn definition(name: str) -> std.json.Value fails { Fault } {
+    for row in definition_rows() {
+        let tool = std.json.Value.parse(row) ?? .Null
+        if field(tool, "name") == name { return tool.clone() }
+    }
+    fail unavailable_tool(name)
+}
+
+// Parse only non-sensitive arguments into a DOM. Credential inputs and
+// nested operations are decoded from the original wipeable frame on demand.
+priv fn arguments(name: str, raw: [u8]) -> std.json.Value fails { Fault } {
+    let tool = definition(name)?
+    let schema = tool.get("inputSchema") ?? .Null
+    let known = keys_of(schema.get("properties") ?? .Null)
+    let rows = index_object(raw) catch {
+        Invalid {} => fail invalid_argument("Invalid arguments."),
+        std.json.Bad { .. } => fail invalid_argument("Invalid arguments."),
+    }
+    let obj = std.json.object()
+    for row in rows {
+        let key = row.name
+        if !has_name(known, key) {
+            let accepted = if known.is_empty() { "none" } else { std.text.join(known, ", ") }
+            fail invalid_argument("$name has no argument ${printable(key)}. It accepts: $accepted.")
+        }
+        if key == "value" || key == "entriesJson" || key == "arguments" { continue }
+        let v = std.json.Value.parse_bytes(raw[row.range.start..row.range.end]) catch {
+            std.json.Bad { .. } => fail invalid_argument("Invalid arguments."),
+        }
+        obj.push(key, v)
+    }
+    obj.finish()
+}
+
+priv struct Reply {
+    text: str
+    data: std.json.Value
+    legacy: Vec<(str, std.json.Value)> = []
+}
+
+priv fn reply(text: str, fields: Vec<(str, std.json.Value)>) -> Reply {
+    Reply { text: text.clone(), data: jobject(fields) }
+}
+
+priv fn bullets(names: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for name in names { parts.push("  - $name") }
+    std.text.join(parts, "\n")
+}
+
+priv fn expires_note(at: Option<str>) -> str {
+    if at is .Some(text) { return ", expires $text" }
+    ""
+}
+
+priv fn reply_field(mut result: Reply, name: str, value: std.json.Value) {
+    result.data = changed_field(result.data, name, .Some(value.clone()))
+}
+
+priv fn add_expiry(mut result: Reply, expiry: Option<str>) {
+    if expiry is .Some(at) { reply_field(mut result, "expiresAt", jstr(at)) }
+}

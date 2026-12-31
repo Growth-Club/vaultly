@@ -1,0 +1,345 @@
+namespace vaultly
+
+priv fn named_option(schema: Grammar, name: str, long: bool) -> Option<CliOption> from {} {
+    if name.is_empty() { return .None }
+    for spec in schema.args {
+        if (long && spec.long == name) || (!long && spec.short == name) { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+priv fn cli_position(schema: Grammar, index: u64) -> Option<CliOption> {
+    for spec in schema.args { if spec.position == index { return .Some(spec.clone()) } }
+    .None
+}
+
+priv fn cli_child(cmd: Cli, schema: Grammar, value: str) -> Option<str> {
+    let name = if cmd.path.is_empty() && value == "gen" { "generate" } else { value.clone() }
+    if !has_name(schema.children, name) { return .None }
+    if cmd.path.is_empty() { return .Some(name) }
+    .Some("${cmd.path} $name")
+}
+
+priv fn sensitive_option(id: str) -> bool {
+    has_name(["token", "value", "api_key", "email", "account_id", "content"], id)
+}
+
+// A detached value is pending until the parser recognizes another argument
+// or finishes the command. An unrecognized next word takes precedence.
+priv fn cli_resolve(pending: Option<Fault>) fails { Fault } {
+    if pending is .Some(err) { fail fault(err.code, err.message) }
+}
+
+priv fn cli_add(mut cmd: Cli, schema: Grammar, spec: CliOption, words: Vec<str>, i: u64, offset: u64,
+                mut pending: Option<Fault>) fails { Fault } {
+    cli_resolve(pending)?
+    let scope = cmd.path.len()
+    if !spec.repeat && has(cmd, spec.id) {
+        // Clap merges global flags across parent and child commands. It
+        // still rejects a second use within a single command.
+        if spec.shared && spec.kind == "flag" {
+            for j in 0..cmd.args.len() {
+                if cmd.args[j].id == spec.id && cmd.args[j].scope != scope {
+                    cmd.args[j].scope = scope
+                    return
+                }
+            }
+        }
+        fail cli_error("the argument '${cli_invalid(spec.display)}' cannot be used multiple times\n\n${schema.usage}")
+    }
+    let item = CliValue { id: spec.id.clone(), scope, detached: spec.kind != "flag" && offset == 0 }
+    if spec.kind == "flag" { item.value = "true" }
+    else if sensitive_option(spec.id) && cmd.path != "target add" {
+        // Keep a span into argv. Never copy a submitted credential into the
+        // general option map, its errors, or the parsed operation preview.
+        item.source = .Some(i)
+        item.offset = offset
+    } else {
+        item.value = cli_validate(spec, words[i][offset..].clone()) catch {
+            Fault { code, message } => {
+                if !item.detached { fail fault(code, message) }
+                pending = .Some(fault(code, message))
+                ""
+            },
+        }
+    }
+    cmd.args.push(item)
+}
+
+priv fn cli_input(cmd: Cli, words: Vec<str>, name: str) -> [u8] from {words} {
+    for item in cmd.args {
+        if item.id == name && item.source is .Some(i) && i < words.len() && item.offset <= words[i].len() {
+            let input: [u8] = words[i]
+            return input[item.offset..]
+        }
+    }
+    ""
+}
+
+priv fn starts_option(value: str) -> bool { value.starts_with("-") && value.len() > 1 }
+
+// A trailing positional that allows hyphens consumes an unrecognized option
+// as a whole word. Known options still belong to the enclosing command.
+priv fn positional_option(schema: Grammar, position: u64, word: str) -> bool {
+    let .Some(spec) = cli_position(schema, position) else { return false }
+    if !spec.hyphens { return false }
+    if word.starts_with("--") {
+        let end = std.bytes.find(word, 2, word.len(), "=")
+        let name = word[2..end].clone()
+        return name != "help" && named_option(schema, name, true).is_none()
+    }
+    for i in 1..word.len() {
+        if word.byte(i) > 127 { return true }
+        let name = word[i..i + 1].clone()
+        if name == "h" { continue }
+        let .Some(flag) = named_option(schema, name, false) else { return true }
+        if flag.kind != "flag" { return false }
+    }
+    false
+}
+
+priv fn cli_unexpected_position(cmd: Cli, schema: Grammar, word: str, tail: bool) -> Fault {
+    if tail && !schema.children.is_empty() && (word == "help" || cli_child(cmd, schema, word).is_some()) {
+        return cli_error("unexpected argument '${cli_invalid(word)}' found\n\n  $CLI_TIP subcommand '${cli_valid(word)}' exists; to use it, remove the '${cli_invalid("--")}' before it\n\n${schema.usage}")
+    }
+    if !schema.children.is_empty() && !has(cmd, "agent") {
+        return cli_bad_subcommand(cmd, schema, word, false)
+    }
+    for option in schema.args {
+        if sensitive_option(option.id) { return cli_error("unexpected argument found\n\n${schema.usage}") }
+    }
+    cli_error("unexpected argument ${cli_identifier(word)} found\n\n${schema.usage}")
+}
+
+priv fn parse_named(mut cmd: Cli, schema: Grammar, words: Vec<str>, index: u64, position: u64,
+                    mut pending: Option<Fault>) -> u64 fails { Fault } {
+    let word = words[index]
+    let long = word.starts_with("--")
+    let start: u64 = if long { 2 } else { 1 }
+    while start < word.len() {
+        let end = if long { std.bytes.find(word, start, word.len(), "=") } else { start + 1 }
+        if !long && word.byte(start) > 127 { fail cli_error("unexpected short option") }
+        let name = word[start..end].clone()
+        if long && end < word.len() && (name == "help" || (name == "version" && cmd.path.is_empty())) {
+            fail cli_extra_value(cmd, schema, "", "--$name", word[end + 1..])
+        }
+        if (long && name == "help") || (!long && name == "h") {
+            cli_resolve(pending)?
+            cmd.display = if long { "help" } else { "short" }
+            return index + 1
+        }
+        if cmd.path.is_empty() && ((long && name == "version") || (!long && name == "V")) {
+            cli_resolve(pending)?
+            cmd.display = "version"
+            return index + 1
+        }
+        let .Some(spec) = named_option(schema, name, long) else {
+            let label = if long { "--$name" } else { "-$name" }
+            fail cli_unknown(cmd, schema, label, !long)
+        }
+        let eq = end < word.len() && word.byte(end) == '='
+        if spec.kind == "flag" {
+            if eq && long { fail cli_extra_value(cmd, schema, spec.id, spec.display, word[end + 1..]) }
+            cli_add(mut cmd, schema, spec, words, index, 0, mut pending)?
+            start = end
+            continue
+        }
+        if end < word.len() {
+            let offset = if eq { end + 1 } else { end }
+            cli_add(mut cmd, schema, spec, words, index, offset, mut pending)?
+            return index + 1
+        }
+        // When the next positional permits hyphens, an unknown flag is a
+        // value. A waiting option takes that value before the positional.
+        if index + 1 >= words.len() || words[index + 1] == "--" ||
+           (starts_option(words[index + 1]) && !positional_option(schema, position, words[index + 1])) {
+            cli_resolve(pending)?
+            pending = .Some(cli_missing_value(spec))
+            return index + 1
+        }
+        cli_add(mut cmd, schema, spec, words, index + 1, 0, mut pending)?
+        return index + 2
+    }
+    index + 1
+}
+
+priv fn parse_cli(words: Vec<str>, color: bool = false) -> Cli fails { Fault } {
+    cli_parse_words(words) catch {
+        Fault { code, message } => {
+            if !color && code == "usage" { fail fault(code, cli_plain(message)) }
+            fail fault(code, message)
+        },
+    }
+}
+
+priv fn cli_parse_words(words: Vec<str>) -> Cli fails { Fault } {
+    let cmd = Cli {}
+    let schema = cli_schema("")?
+    let index: u64 = 0
+    let position: u64 = 1
+    let tail = false
+    let helping = false
+    let pending: Option<Fault> = .None
+    let parent: Option<Fault> = .None
+    while index < words.len() {
+        let word = words[index]
+        // After the help subcommand, every word names another command.
+        // Even flags and the separator are literal topic names here.
+        if helping {
+            if word == "help" && !schema.children.is_empty() {
+                cmd.path = if cmd.path.is_empty() { "help" } else { "${cmd.path} help" }
+                if index + 1 < words.len() {
+                    let unknown = cli_identifier(words[index + 1])
+                    fail fault("usage", "$CLI_ERROR_LABEL unrecognized subcommand $unknown\n\n${cli_heading(cmd.path)} [COMMAND]...")
+                }
+                break
+            }
+            let .Some(topic) = cli_child(cmd, schema, word) else { fail cli_bad_subcommand(cmd, schema, word, true) }
+            cmd.path = topic
+            schema = cli_schema(cmd.path)?
+            index += 1
+            continue
+        }
+        if !tail && word == "--" { tail = true; index += 1; continue }
+        if !tail && starts_option(word) && !positional_option(schema, position, word) {
+            index = parse_named(mut cmd, schema, words, index, position, mut pending)?
+            if !cmd.display.is_empty() { return cmd }
+            continue
+        }
+        if !tail && !schema.children.is_empty() {
+            if word == "help" { helping = true; index += 1; continue }
+            let .Some(next) = cli_child(cmd, schema, word) else { fail cli_bad_subcommand(cmd, schema, word, false) }
+            // Clap parses a subcommand before resolving pending parent
+            // arguments. Child help is available even for an invalid parent.
+            if pending.is_some() { parent = pending; pending = .None }
+            if next == "mcp install" && has(cmd, "agent") {
+                if parent.is_none() {
+                    parent = .Some(usage_error("Pass --agent after `install`: vaultly mcp install --agent <name>"))
+                }
+                // The server and installer options have separate scopes.
+                for i in 0..cmd.args.len() {
+                    if cmd.args[i].id == "agent" { let _ = cmd.args.try_remove(i); break }
+                }
+            }
+            cmd.path = next
+            schema = cli_schema(cmd.path)?
+            index += 1
+            position = 1
+            continue
+        }
+        let .Some(spec) = cli_position(schema, position) else {
+            fail cli_unexpected_position(cmd, schema, word, tail)
+        }
+        cli_add(mut cmd, schema, spec, words, index, 0, mut pending)?
+        if spec.trailing { tail = true }
+        if !spec.repeat { position += 1 }
+        index += 1
+    }
+    if helping { cmd.display = "help"; return cmd }
+    cli_resolve(pending)?
+    cli_finish(mut cmd, schema)?
+    cli_resolve(parent)?
+    cmd
+}
+
+test "the CLI grammar is connected and both help variants and five completion scripts decode" {
+    provide { Desktop } {
+        let paths: Vec<str> = [""]
+        let i: u64 = 0
+        while i < paths.len() {
+            let path = paths[i].clone()
+            let schema = cli_schema(path)?
+            assert cli_help(path, true)?.contains("Usage: vaultly")
+            assert cli_help(path, false)?.contains("Usage: vaultly")
+            for name in schema.children { paths.push(if path.is_empty() { name.clone() } else { "$path $name" }) }
+            i += 1
+        }
+        assert paths.len() == 127
+        for shell in ["bash", "zsh", "elvish", "powershell", "fish"] {
+            assert cli_data(cli_completion_data(shell))?.contains("vaultly")
+        }
+    }
+}
+
+test "the parser preserves terminal styles only when requested" {
+    provide { Desktop } {
+        let styled = cli_help("list", true, true)?
+        let plain = cli_help("list", true)?
+        assert styled.contains(CLI_USAGE_LABEL) && styled.contains(cli_bold("--help"))
+        assert cli_plain(styled) == plain && !plain.contains("\u{1b}")
+        for colors in [true, false] {
+            let result = ""
+            let _ = parse_cli(["list", "--jsn"], colors) catch {
+                Fault { message, .. } => { result = message; Cli {} },
+            }
+            assert result.contains(CLI_ERROR_LABEL) == colors && result.contains(CLI_TIP) == colors
+            assert cli_plain(result).contains("a similar argument exists: '--json'")
+        }
+    }
+}
+
+test "CLI parses nested commands, repeated arguments, joined options and literal trailing words" {
+    let add = parse_cli(["-q", "agent", "add", "test", "--profile", "read-only", "--vault=one", "--vault", "two"])?
+    assert has(add, "quiet") && add.path == "agent add" && opts(add, "vault") == ["one", "two"]
+    let show = parse_cli(["receipts", "--since=8h", "-n30", "--json"])?
+    assert num(show, "limit") == 30 && num(show, "since") == 480 && has(show, "json")
+    let request = parse_cli(["approvals", "request", "--reason", "publish", "--", "deploy", "site", "--json"])?
+    assert opts(request, "command") == ["deploy", "site", "--json"]
+    assert arg(request, "reason") == "publish" && !has(request, "json")
+    let dashed = parse_cli(["approvals", "request", "--reason", "-example", "--", "deploy", "site"])?
+    assert arg(dashed, "reason") == "-example" && opts(dashed, "command") == ["deploy", "site"]
+    assert parse_cli(["gen", "-sql12"])?.path == "generate"
+    assert num(parse_cli(["rollback", "a", "b", "--version=0"])?, "version") == 0
+    let words: Vec<str> = ["add", "a", "b", "--value=example"]
+    let cmd = parse_cli(words)?
+    assert arg(cmd, "value").is_empty()
+    assert std.bytes.eq(cli_input(cmd, words, "value"), "example")
+}
+
+test "CLI rejects conflicting, missing, out-of-range and duplicate arguments before opening any store" {
+    assert (try parse_cli(["add", "a"])).is_err()
+    assert (try parse_cli(["add", "a", "b", "--key", "also"])).is_err()
+    assert (try parse_cli(["rotate", "a", "--json"])).is_err()
+    assert (try parse_cli(["rotate", "a", "b", "--ttl", "0"])).is_err()
+    assert (try parse_cli(["rollback", "a", "b"])).is_err()
+    assert (try parse_cli(["mcp", "--agent", "bad identity"])).is_err()
+    assert (try parse_cli(["receipts", "--summary", "-n", "1"])).is_err()
+    assert (try parse_cli(["receipts", "--since=372d"])).is_err()
+    assert (try parse_cli(["cf", "pages", "account", "--json", "--json"])).is_err()
+    assert (try parse_cli(["cf", "secrets", "account", "worker", "--value-stdin"])).is_err()
+    assert (try parse_cli(["capabilities", "--markdown", "--json"])).is_err()
+}
+
+test "help topics are literal and pending argument errors never reach a handler" {
+    assert parse_cli(["help", "cf", "dns", "help"])?.path == "cf dns help"
+    assert (try parse_cli(["help", "list", "-h"])).is_err()
+    assert (try parse_cli(["help", "help", "help"])).is_err()
+    assert (try parse_cli(["receipts", "--limit", "invalid", "show", "example"])).is_err()
+    assert (try parse_cli(["receipts", "--limit", "invalid", "--json"])).is_err()
+    assert (try parse_cli(["audit", "--caller", "--"])).is_err()
+    assert (try parse_cli(["rotate", "--json"])).is_err()
+    assert (try parse_cli(["mcp", "--agent", "example", "install"])).is_err()
+    assert (try parse_cli(["mcp", "--agent", "example", "install", "--agent", "two"])).is_err()
+    assert parse_cli(["mcp", "--agent", "example", "install", "--help"])?.display == "help"
+    assert (try parse_cli(["mcp", "--agent", "bad identity", "install"])).is_err()
+}
+
+test "usage errors show the applicable options without echoing submitted values" {
+    let inputs: Vec<Vec<str>> = [
+        ["add", "app", "ITEM", "--value=omitted-marker", "--value-stdin"],
+        ["cf", "secrets", "app", "worker", "--value", "omitted-marker"],
+        ["list", "--json=omitted-marker"],
+        ["add", "app", "--value", "omitted-marker", "--unrecognized"],
+    ]
+    for words in inputs {
+        let message = ""
+        let _ = parse_cli(words) catch {
+            Fault { message: reason, .. } => { message = reason; Cli {} },
+        }
+        assert message.contains("Usage: vaultly")
+        assert !message.contains("omitted-marker")
+    }
+    assert num(parse_cli(["expire", "--days=-0"])?, "days") == 0
+    assert num(parse_cli(["phone", "serve", "--port=-0"])?, "port") == 0
+    assert (try parse_cli(["expire", "--days=-1"])).is_err()
+}

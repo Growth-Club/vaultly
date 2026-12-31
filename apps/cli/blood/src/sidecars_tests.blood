@@ -1,0 +1,32 @@
+namespace vaultly
+
+test "history retains the oldest version and applies a global cap in timestamp and key order" {
+    let src = r#" { "B" : [ {"updatedAt":"0"}, {"updatedAt":"1"} ], "A":[{"updatedAt":"0"},{"updatedAt":"1"}] } "#
+    let groups = side_index(src, .History)?
+    trim_side(mut groups, 3, true)?
+    assert groups[0].name == "A" && groups[0].items.len() == 1
+    let saved = side_bytes(src, groups, "")
+    defer std.crypto.Secret.wipe(move saved)
+    assert std.bytes.eq(saved.expose_bytes(), r#"{"A":[{"updatedAt":"0"}],"B":[{"updatedAt":"0"},{"updatedAt":"1"}]}"#)
+    trim_side(mut groups, 1, true)?
+    assert groups[0].items.is_empty() && groups[1].items.len() == 1
+    let trash = side_index(r#"{"a":[{"deletedAt":"0"},{"deletedAt":"1"}],"b":[{"deletedAt":"2"}]}"#, .Trash)?
+    trim_side(mut trash, 2, false)?
+    assert trash[0].items[0].stamp == "1"
+}
+
+test "the per key history limit preserves the first and newest entries" {
+    let src = "{\"A\":["
+    for i in 0..100 {
+        if i != 0 { src.push(",") }
+        src.push("{\"updatedAt\":\"$i\"}")
+    }
+    src.push("]}")
+    let doc = push_side(src, .History, "A", r#"{"updatedAt":"100"}"#, "100")?
+    defer std.crypto.Secret.wipe(move doc)
+    let groups = side_index(doc.expose_bytes(), .History)?
+    assert groups[0].items.len() == 100
+    assert groups[0].items[0].stamp == "0"
+    assert groups[0].items[1].stamp == "2"
+    assert groups[0].items[99].stamp == "100"
+}

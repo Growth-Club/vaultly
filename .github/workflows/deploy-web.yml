@@ -1,12 +1,11 @@
 name: Deploy website to Cloudflare Pages
 on:
   workflow_dispatch:
+  # A push to main starts Blood parity. The site can only go out once that has
+  # passed for the commit, so wait for it instead of racing it.
   workflow_run:
-    workflows: ["Release"]
+    workflows: ["Release", "Blood parity"]
     types: [completed]
-  push:
-    branches: [main]
-    paths: ["apps/web/**"]
 permissions:
   contents: read
 
@@ -21,21 +20,53 @@ concurrency:
 # comment); update a pin and its comment together, by hand.
 jobs:
   build:
-    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || (github.event_name != 'workflow_run' && github.ref == 'refs/heads/main')
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.name == 'Release' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')))
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 20
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      verified: ${{ steps.source.outputs.verified }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           persist-credentials: false
+      - uses: ./.github/actions/release-tool
       - id: source
-        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        name: Select the renderer for the checked out commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          verified=$(vaultly-release parity "$GITHUB_REPOSITORY" "$commit")
+          [[ "$verified" = true || "$verified" = false ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "verified=$verified" >> "$GITHUB_OUTPUT"
+      # A later commit on main starts its own run. Someone who asked for this
+      # deployment must not see a green run that published nothing.
+      - name: Report a commit without a finished parity run
+        if: steps.source.outputs.verified != 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          echo "::warning::Nothing was deployed: Blood parity has not passed on main for $COMMIT"
+          [[ "$EVENT" != workflow_dispatch ]]
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with: { node-version: "22" }
+        if: steps.source.outputs.verified == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
       - name: Select the published installer
+        if: steps.source.outputs.verified == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -43,7 +74,7 @@ jobs:
           tag=$(jq -r 'flatten | map(select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) and any(.assets[]; .name == "install-release.sh"))) | first.tag_name // empty' "$RUNNER_TEMP/releases.json")
           echo "VAULTLY_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
       - name: Verify the curl installer before advertising it
-        if: env.VAULTLY_RELEASE_TAG != ''
+        if: steps.source.outputs.verified == 'true' && env.VAULTLY_RELEASE_TAG != ''
         env:
           VAULTLY_BIN_DIR: ${{ runner.temp }}/vaultly-release-bin
           # Releases from v1.2.4 on must carry a valid build-provenance
@@ -60,16 +91,29 @@ jobs:
           fi
           bash install-release.sh "$VAULTLY_RELEASE_TAG"
           test "$("$VAULTLY_BIN_DIR/vaultly" version)" = "${VAULTLY_RELEASE_TAG#v}"
-      - run: cd apps/web && npm ci && npm run build
+      - uses: ./.github/actions/blood-wasm
+        if: steps.source.outputs.verified == 'true'
+      - id: site
+        name: Build and verify the Pages export
+        if: steps.source.outputs.verified == 'true'
+        env:
+          VERIFIED: ${{ steps.source.outputs.verified }}
+        run: |
+          [[ "$VERIFIED" = true ]]
+          npm ci --prefix apps/web --ignore-scripts --no-audit --no-fund
+          bash apps/web/blood/build.sh
+          echo 'path=apps/web/build/blood/site' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.source.outputs.verified == 'true'
         with:
           name: website
-          path: apps/web/out
+          path: ${{ steps.site.outputs.path }}
           if-no-files-found: error
           retention-days: 1
 
   deploy:
     needs: build
+    if: needs.build.outputs.verified == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Protected environment: its secrets and rules apply instead of

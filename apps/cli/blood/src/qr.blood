@@ -1,0 +1,108 @@
+namespace vaultly
+
+// Mask selection and rendering for the phone pairing page. The scoring
+// follows qrcodegen 1.8.0 (Project Nayuki, MIT, see qr-NOTICE.txt).
+priv fn qr_line(q: Qr, start: u64, step: u64) -> u64 {
+    // Lengths alternate light and dark. Count the quiet zone for detecting
+    // false finder patterns, but not for the five-identical-modules rule.
+    let lengths: [u64; 179] = [0; 179]
+    let run: u64 = 0
+    let score: u64 = 0
+    for i in 0..q.size {
+        let color = q.cells[start + i * step] & 1
+        if color.to_u64() != run % 2 { run += 1 }
+        lengths[run] += 1
+        if lengths[run] == 5 { score += 3 }
+        else if lengths[run] > 5 { score += 1 }
+    }
+    if run % 2 == 1 { run += 1 }
+    lengths[0] += q.size
+    lengths[run] += q.size
+    let i: u64 = 0
+    while i + 6 <= run {
+        let n = lengths[i + 1]
+        if lengths[i + 2] == n && lengths[i + 3] == 3 * n && lengths[i + 4] == n &&
+           lengths[i + 5] == n && lengths[i] >= n && lengths[i + 6] >= n {
+            if lengths[i] >= 4 * n { score += 40 }
+            if lengths[i + 6] >= 4 * n { score += 40 }
+        }
+        i += 2
+    }
+    score
+}
+
+priv fn qr_penalty(q: Qr) -> u64 {
+    let score: u64 = 0
+    let n = q.size
+    let dark: u64 = 0
+    for i in 0..n {
+        score += qr_line(q, i * n, 1) + qr_line(q, i, n)
+        for j in 0..n {
+            let k = i * n + j
+            let color = q.cells[k] & 1
+            dark += color.to_u64()
+            if i + 1 < n && j + 1 < n && (q.cells[k + 1] & 1) == color &&
+               (q.cells[k + n] & 1) == color && (q.cells[k + n + 1] & 1) == color { score += 3 }
+        }
+    }
+    let count = n * n
+    score + (qr_distance(20 * dark, 10 * count) - 1) / count * 10
+}
+
+priv fn qr_link(link: str) -> Option<Qr> {
+    if link.len > 2953 { return .None }
+    let version: u64 = 1
+    let level: u64 = 0
+    for v in 1..41 {
+        let needed = link.len + if v < 10 { 2 } else { 3 }
+        if qr_capacity(v, 0) >= needed {
+            version = v
+            for l in 1..4 { if qr_capacity(v, l) >= needed { level = l } }
+            break
+        }
+    }
+    let size = 17 + version * 4
+    let q = Qr { size, cells: std.Vec.zeroed_u8(size * size) }
+    qr_patterns(mut q, version, level)
+    let words = qr_words(link, version, level)
+    defer std.Vec.zeroize(mut words)
+    qr_place(mut q, words)
+    let lowest: u64 = 3000000
+    let best: u64 = 0
+    for mask in 0..8 {
+        qr_mask(mut q, mask)
+        qr_format(mut q, level, mask)
+        let score = qr_penalty(q)
+        if score < lowest { lowest = score; best = mask }
+        qr_mask(mut q, mask)
+    }
+    qr_mask(mut q, best)
+    qr_format(mut q, level, best)
+    for i in 0..q.cells.len() { q.cells[i] = q.cells[i] & 1 }
+    .Some(move q)
+}
+
+priv fn qr_cell(q: Qr, x: u64, y: u64) -> bool {
+    x >= 2 && y >= 2 && x < q.size + 2 && y < q.size + 2 &&
+        q.cells[(y - 2) * q.size + x - 2] == 1
+}
+
+priv fn qr_text(link: str, color: bool) -> str {
+    let q = qr_link(link) ?? return ""
+    defer std.Vec.zeroize(mut q.cells)
+    let out = ""
+    let y: u64 = 0
+    while y < q.size + 4 {
+        let row = ""
+        for x in 0..(q.size + 4) {
+            let top = qr_cell(q, x, y)
+            let bottom = qr_cell(q, x, y + 1)
+            if top { row.push(if bottom { "█" } else { "▀" }) }
+            else { row.push(if bottom { "▄" } else { " " }) }
+        }
+        out.push("  ${paint(row, "47;30", color)}\n")
+        y += 2
+    }
+    out.push("\n")
+    out
+}

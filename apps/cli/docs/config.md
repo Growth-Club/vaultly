@@ -222,15 +222,16 @@ limit, malformed calls, and calls during the pause do not count.
 | `VAULTLY_PLATFORM_TOKEN` | Platform token for `vaultly platform login` instead of the hidden prompt (prefer the prompt or `--token-stdin`) |
 | `VAULTLY_COMPLETIONS_DIR` | Base directory for `vaultly completions <shell> --install` |
 | `NO_COLOR` | Disable colored output (same as `--no-color`) |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | Honoured by the MCP server (from the owner's client configuration) and the human-mode CLI. **Ignored by the agent-mode CLI** for provider HTTP clients (Cloudflare, Vercel, GitHub API) and the Platform client, so an agent cannot route provider tokens through a proxy it chose |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | The Blood CLI and MCP server make direct HTTP connections to providers and the Platform in every mode and ignore these settings. Agent-mode CLI requests ignore them in both builds. |
 
 The master password is never persisted in `config.json`, passed to builds, or
 returned through MCP.
 
 Agent identities are `mcp-agent` for MCP tool calls (or the owner's
 `vaultly mcp --agent <name>` from the client configuration) and `cli-agent`
-for every agent-mode CLI call. No environment variable changes them. Test builds also read `VAULTLY_ALLOW_NON_TTY_HUMAN`, but only with the
-non-default `test-hooks` Cargo feature; release builds ignore it.
+for every agent-mode CLI call. No environment variable changes them.
+Only the archived Rust test harness with the `test-hooks` feature reads
+`VAULTLY_ALLOW_NON_TTY_HUMAN`. Blood builds and published binaries ignore it.
 
 
 ## Windows (experimental)
@@ -255,7 +256,7 @@ What differs in protection, and what does not work, is in the
 
 ## Linux desktop auto-unlock
 
-Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Build this version with a current stable Rust toolchain; its Linux cryptography dependencies require Rust 1.89 or newer.
+Vaultly (since 1.2.2) supports Linux Secret Service (GNOME Keyring, or a compatible desktop service) directly through encrypted D-Bus sessions. No `secret-tool` executable is required. Published builds are produced with the pinned Blood toolchain (see `workspace.blood`); the archived Rust reference is not used to build releases.
 
 The owner runs `VAULTLY_HUMAN_MODE=1 vaultly keychain store` in a desktop terminal (after `init`) and enters the existing vault's master password at Vaultly's hidden prompt. A custom store also needs its exact `VAULTLY_DIR` and the explicit `VAULTLY_ALLOW_KEYCHAIN=1` opt-in on that command and subsequent CLI/MCP launches. This does not change the master password, recreate the vault, or grant deployment/maintenance permissions.
 

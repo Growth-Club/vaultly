@@ -1,0 +1,185 @@
+namespace vaultly
+
+// Only reached from the benchmark entry point. The checks contain public
+// observations. Comparisons of private material are recorded as booleans.
+@derive(std.Json)
+priv struct BenchCheck {
+    what: str
+    expected: str
+    actual: str
+    holds: bool
+}
+
+@derive(std.Json)
+priv struct Measure {
+    name: str
+    value: f64
+    unit: str
+}
+
+@derive(std.Json)
+priv struct BenchTable {
+    title: str
+    columns: Vec<str>
+    rows: Vec<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct Scenario {
+    id: str
+    title: str
+    fixture: str
+    seconds: f64 = 0.0
+    checks: Vec<BenchCheck> = []
+    measures: Vec<Measure> = []
+    tables: Vec<BenchTable> = []
+    limits: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct BenchReport {
+    vaultlyVersion: str = VERSION
+    commit: str
+    modified: bool
+    system: str
+    blood: str
+    processor: str
+    load: str
+    optimized: Option<bool>
+    at: str
+    scenarios: Vec<Scenario> = []
+}
+
+priv struct BenchSetup {
+    vaultly: Option<str> = .None
+    platforms: Vec<str> = []
+    only: Vec<str> = []
+    out: Option<str> = .None
+}
+
+priv fn expect(mut s: Scenario, what: str, expected: str, actual: str) {
+    s.checks.push(BenchCheck { what: what.clone(), expected: expected.clone(), actual: actual.clone(), holds: expected == actual })
+}
+
+priv fn bench_ok(mut s: Scenario, what: str, actual: bool) { expect(mut s, what, "true", "$actual") }
+
+priv fn measure(mut s: Scenario, name: str, value: f64, unit: str = "") {
+    s.measures.push(Measure { name: name.clone(), value: std.f64.round(value * 1000.0) / 1000.0, unit: unit.clone() })
+}
+
+priv fn bench_note(mut s: Scenario, text: str) { s.limits.push(text.clone()) }
+
+priv fn hits(s: Scenario) -> u64 {
+    let count: u64 = 0
+    for c in s.checks { if c.holds { count += 1 } }
+    count
+}
+
+priv fn bench_ms(start: u64) -> f64 needs { std.sys.Clock } {
+    elapsed(std.sys.Clock.now(), start).to_f64() / 1000000.0
+}
+
+priv fn bench_seconds(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn bench_number(n: f64) -> str {
+    if n >= 0.0 && n < 1e18 && n.to_u64().to_f64() == n { return "${n.to_u64()}" }
+    "$n"
+}
+
+priv fn bench_markdown(report: BenchReport) -> str {
+    let change = if report.modified { " with local changes" } else { "" }
+    let out = "# Benchmark results\n\nVaultly ${report.vaultlyVersion} at `${report.commit}`$change, ${report.system}, ${report.processor}, ${report.blood}, load ${report.load}. ${report.at}\n\n"
+    out.push("Written by `vaultly-bench`. [How to read this](../08-benchmark-results.md)\n\n")
+    out.push("| Scenario | Expectations met | Seconds |\n|---|---|---|\n")
+    for s in report.scenarios {
+        out.push("| [${s.id} ${s.title}](#${std.text.lower(s.id)}) | ${hits(s)} of ${s.checks.len()} | ${bench_seconds(s.seconds)} |\n")
+    }
+    for s in report.scenarios {
+        out.push("\n<a id=\"${std.text.lower(s.id)}\"></a>\n\n## ${s.id} ${s.title}\n\n${s.fixture}\n")
+        if !s.checks.is_empty() { out.push("\n| Check | Expected | Actual | |\n|---|---|---|---|\n") }
+        for c in s.checks {
+            let mark = if c.holds { "ok" } else { "**differs**" }
+            out.push("| ${c.what} | ${c.expected} | ${c.actual} | $mark |\n")
+        }
+        if !s.measures.is_empty() { out.push("\n| Measured | |\n|---|---|\n") }
+        for m in s.measures { out.push("| ${m.name} | ${bench_number(m.value)} ${m.unit} |\n") }
+        for table in s.tables {
+            out.push("\n${table.title}\n\n| ${std.text.join(table.columns, " | ")} |\n|")
+            for _ in table.columns { out.push("---|") }
+            out.push("\n")
+            for row in table.rows { out.push("| ${std.text.join(row, " | ")} |\n") }
+        }
+        if !s.limits.is_empty() { out.push("\nLimits\n\n") }
+        for limit in s.limits { out.push("- $limit\n") }
+    }
+    out
+}
+
+priv fn bench_save(report: BenchReport, dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let json = std.json.format_pretty(std.json.encode(report)) ?? std.json.encode(report)
+    publish(fs_join(dir, "results.json"), "$json\n", false)?
+    publish(fs_join(dir, "results.md"), bench_markdown(report), false)?
+}
+
+priv fn bench_first(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = NS_SECOND * 10
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    if !(out.status is .Code { code: 0 }) { return "" }
+    std.text.split(out.stdout, "\n")[0].trim().clone()
+}
+
+priv fn bench_report() -> BenchReport needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Desktop } {
+    let cpu = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    let model = "unknown processor"
+    for line in std.text.split(cpu, "\n") {
+        if line.starts_with("model name") {
+            if (try std.text.split_once(line, ": ")) is .Ok(pair) { model = pair.after.clone(); break }
+        }
+    }
+    let avg = std.sys.Fs.read_text("/proc/loadavg") catch { std.Malformed { .. } | std.sys.IoError { .. } => "unknown" }
+    let load = std.text.split(avg, " ")[0].clone()
+    let cores = bench_first("nproc", [])
+    let time = iso(std.sys.Clock.wall())
+    let compiler = bench_first("blood", ["--version"])
+    BenchReport {
+        commit: bench_first("git", ["rev-parse", "--short", "HEAD"]),
+        modified: !bench_first("git", ["status", "--porcelain"]).is_empty(),
+        system: bench_first("uname", ["-srm"]), blood: if compiler.is_empty() { "Blood" } else { compiler },
+        optimized: match Desktop.optimized() { 1 => .Some(true), 0 => .Some(false), _ => .None },
+        processor: model, load: if cores.is_empty() { load.clone() } else { "$load on $cores processors" },
+        at: "${time[..16].clone().replace("T", " ")} UTC"
+    }
+}
+
+priv fn bench_args(args: Vec<str>) -> BenchSetup needs { Desktop } fails { Fault } {
+    let setup = BenchSetup {}
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { fail usage_error("Each benchmark option needs a value.") }
+        let value = args[i + 1]
+        match args[i] {
+            "--vaultly" => setup.vaultly = .Some(canonical_path(value)?),
+            "--platform" => setup.platforms.push(value.clone()),
+            "--only" => {
+                setup.only = []
+                for part in std.text.split(value, ",") {
+                    let id = std.text.upper(part)
+                    if !has_name(bench_ids(), id) { fail usage_error("Expected a benchmark ID from B01 to B10.") }
+                    setup.only.push(id)
+                }
+            },
+            "--out" => setup.out = .Some(value.clone()),
+            _ => fail usage_error("Expected --vaultly, --platform, --only or --out."),
+        }
+        i += 2
+    }
+    setup
+}
+
+priv fn bench_ids() -> Vec<str> { ["B01", "B02", "B03", "B04", "B05", "B06", "B07", "B08", "B09", "B10"] }

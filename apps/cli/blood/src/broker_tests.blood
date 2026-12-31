@@ -1,0 +1,62 @@
+namespace vaultly
+
+test "build frames bind lengths, paths and contents, and remove the private staging area" {
+    provide { VaultHost, std.os.Libc, Desktop } {
+        let tmp = std.test.TempDir.with_prefix("vaultly-handover")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let files = stage_build(tmp.path())?
+        let dir = (files.dir ?? "").clone()
+        assert !dir.is_empty() && is_dir(fs_join(dir, ".git"))
+        for name in ["", ".", "x/..", "x//y", "/file", "a/", ".git", "x/.git/hooks", "a\nb", "a\u{85}"] {
+            assert (try admit_entry(mut files, name, 0)).is_err()
+        }
+        assert (try admit_entry(mut files, "file", MAX_ASSET_BYTES + 1)).is_err()
+        assert files.files == 0 && files.bytes == 0
+        let file = receive_file(mut files, "out/index", 3)?
+        defer close_lease(move file)
+        if file is .Held(fd) {
+            std.sys.Fs.write_all(fd, "abc")?
+            files.hash.update("abc")
+        }
+        assert read_text(fs_join(dir, "out/index"))? == "abc"
+        let repo = received_repo(files, .None)
+        let reference: Vec<u8> = []
+        reference.push_u64_le(9)
+        reference.push_u64_le(3)
+        reference.push_str("out/indexabc")
+        assert repo.broker && repo.files == 1 && repo.bytes == 3
+        assert repo.digest == hex(std.hash.blake3(reference))
+        files.space = 4095
+        assert (try admit_entry(mut files, "empty", 0)).is_err()
+        files.error = .Some("incomplete")
+        assert received_repo(files, .None).root.is_none()
+        remove_files(mut files)
+        assert !is_dir(dir)
+    }
+}
+
+test "the broker extension only recognizes deployment subjects with request IDs" {
+    let input = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"deploy_target_preflight\",\"arguments\":{\"targetId\":\"web\"}}}"
+    let request = Forward { original: std.bytes.Bytes.new() }
+    defer clear_forward(mut request)
+    let tx = std.bytes.Bytes.new()
+    defer std.bytes.Bytes.zeroize(mut tx)
+    forward_request(mut request, mut tx, input)
+    assert request.kind == .Settings && request.phase == .Target
+    let message = wrapped_message(tx.view_of()) ?? ""
+    assert std.bytes.eq(message, input)
+    assert handed_subject(input.replace("\"id\":7,", "")).is_none()
+    assert handed_subject(input.replace("deploy_target_preflight", "vault_list")).is_none()
+    let outer = "{\"method\":\"tools/call\",\"id\":\"id\",\"params\":{\"name\":\"approval_request\",\"arguments\":{\"tool\":\"deploy_target\",\"arguments\":{\"targetId\":\"site\"}}}}"
+    let subject = handed_subject(outer)
+    assert subject.is_some()
+    if subject is .Some(s) { assert s.kind == .Commit && s.target == "site" }
+    assert checked_revision(jobject([("revision", jstr("short"))])).is_none()
+}
+
+test "broker user grants are unique per numeric uid and ordered like the reference" {
+    let cmd = parse_cli(["broker", "serve", "--socket", "a", "--agent", "two=12", "--agent", "one=1"])?
+    assert broker_label(broker_agents(cmd)?) == "one (user 1), two (user 12)"
+    let repeated = parse_cli(["broker", "serve", "--socket", "a", "--agent", "two=1", "--agent", "one=1"])?
+    assert (try broker_agents(repeated)).is_err()
+}

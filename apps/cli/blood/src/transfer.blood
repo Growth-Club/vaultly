@@ -1,0 +1,191 @@
+namespace vaultly
+
+priv fn device_file(name: str) -> bool {
+    let parts = std.text.split(name, ".")
+    if parts.is_empty() { return false }
+    let stem = std.text.ascii_upper_str(std.text.trim_end(parts[0]))
+    if has_name(["CON", "PRN", "AUX", "NUL"], stem) { return true }
+    (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 &&
+        stem.byte(3) >= '0' && stem.byte(3) <= '9'
+}
+
+priv fn validate_export_name(name: str) fails { Fault } {
+    let error = invalid_argument("export file must be a plain file name (letters, digits, '.', '-', '_') inside the exports directory")
+    if name.trim().is_empty() || name.len() > 255 || name.starts_with(".") || name.ends_with(".") ||
+       name.ends_with(" ") || !key_name_ok(name) || device_file(name) { fail error }
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' ||
+           c == '<' || c == '>' || c == '|' { fail error }
+    }
+}
+
+priv fn export_path(root: str, name: str) -> str
+    needs { VaultFiles, std.os.Libc } fails { Fault, std.sys.IoError } {
+    validate_export_name(name)?
+    let dir = fs_join(root, "exports")
+    let info: Option<std.sys.Stat> = try std.sys.Fs.lstat(dir)
+    if info is .Some(meta) {
+        if meta.kind != .Dir {
+            fail invalid_argument("the exports directory must be a real directory, not a symlink")
+        }
+    }
+    prepare_dir(dir)?
+    let path = fs_join(dir, name)
+    if (fs_parent(path) ?? "") != dir || (fs_name(path) ?? "") != name {
+        fail invalid_argument("export file must stay inside the exports directory")
+    }
+    let existing: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    if existing is .Some(meta) {
+        if meta.kind == .Symlink { fail invalid_argument("export file must be a regular file, not a symlink") }
+        if meta.kind != .File { fail invalid_argument("export file must be a regular file, not a directory") }
+    }
+    path
+}
+
+priv fn import_batch(mut e: Engine, vault: str, data: [u8], encrypted: bool, now: Now) -> u64
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    gate(mut e, "write", vault, now.time, now.tick)?
+    let s = require_store(mut e)?
+    let count = import_items(data, encrypted, e.caller.agent.is_some(), vault)?.len()
+    let action = if encrypted { "IMPORT_ENCRYPTED" } else { "IMPORT" }
+    let detail = if encrypted { "$vault/$count keys" } else { "$vault: $count secrets" }
+    audit(e, action, detail, now.time)?
+    import_values(mut s, session_key(e.session), vault, data, encrypted, e.caller.agent.is_some(), now.time) catch {
+        Fault { code, message } => {
+            audit(e, "${action}_FAILED", "$detail error=${prefix_chars(message, 200)}", now.time)?
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+}
+
+priv fn import_reply(mut e: Engine, args: std.json.Value, raw: [u8], now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let entries = arg_secret(raw, "entriesJson")?
+    defer std.crypto.Secret.wipe(move entries)
+    let src = entries.expose_bytes()
+    if src.len > 8388608 { fail fault("value_too_large", "entriesJson exceeds the 8 MiB import limit.") }
+    let items = plain_import_index(src)?
+    if items.is_empty() { fail invalid_argument("entriesJson must contain at least one key.") }
+    if items.len() > 1000 { fail invalid_argument("entriesJson has more than 1000 entries; import in smaller batches.") }
+    for item in items {
+        if src[item.range.start] != '"' {
+            fail invalid_argument("Every entriesJson value must be a string (numbers, objects, arrays and null are rejected).")
+        }
+    }
+    let n = import_batch(mut e, vault, src, false, now)?
+    reply("✓ Imported $n secrets into '$vault'. Stored encrypted — values not shown.",
+          [("vault", jstr(vault)), ("imported", jnum(n))])
+}
+
+priv fn export_file(path: str) -> EncryptedExport needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let meta = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail fault("io", "cannot open the export file (entity not found)"),
+        other => fail other,
+    }
+    if meta.kind != .File { fail fault("io", "export file must be a regular file") }
+    if meta.len > 10485760 { fail fault("io", "Encrypted export file exceeds the 10 MiB import limit") }
+    let raw = read_text(path, 10485760)?
+    if !wire.valid_unicode(raw) { fail invalid_argument("Not a valid encrypted export.") }
+    std.json.decode<EncryptedExport>(raw) catch {
+        std.json.Bad { at, .. } => fail parse_fault("Not a valid encrypted export", raw, at)
+    }
+}
+
+priv fn restore_export_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let file = required(args, "file")?
+    let path = export_path(e.root, file)?
+    let vault = arg_text(args, "vaultName")? ?? "imported"
+    let blob = export_file(path)?
+    gate(mut e, "write", vault, now.time, now.tick)?
+    let s = require_store(mut e)?
+    let key = session_key(e.session)
+    let data = read_export(s, blob, key, e.session.password.expose_bytes())?
+    defer std.crypto.Secret.wipe(move data)
+    let agent = e.caller.agent.is_some()
+    let src = data.expose_bytes()
+    let count = import_items(src, true, agent, vault)?.len()
+    audit(e, "IMPORT_ENCRYPTED", "$vault/$count keys", now.time)?
+    let n = import_values(mut s, key, vault, src, true, agent, now.time)?
+    reply("✓ Imported $n secrets into '$vault' from encrypted export.",
+          [("vault", jstr(vault)), ("imported", jnum(n))])
+}
+
+test "export file names stay in the dedicated directory on every host" {
+    for bad in ["", "..", ".a", "a./b", "a\\b", "NUL.backup", "com0.json", "a:", "doc.", "name ", "a?"] {
+        assert (try validate_export_name(bad)).is_err()
+    }
+    validate_export_name("app-01_backup.json")?
+}
+
+// Write the file before the operation ends, so that a receipt never reports
+// an export which does not exist.
+priv fn authorized_export(mut e: Engine, mut active: Operation, vault: str, path: str, now: Now) -> EncryptedExport
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    spend(mut e, mut active, now)?
+    let s = require_store(mut e)?
+    let (blob, count) = encrypt_export(s, vault, session_key(e.session), now.time)?
+    audit(e, "EXPORT", "$vault/$count keys", now.time)?
+    if !path.is_empty() {
+        let raw = std.json.format_pretty(std.json.encode(blob)) catch {
+            std.json.Bad { .. } => fail fault("io", "Serialization failed.")
+        }
+        publish(path, raw, false)?
+    }
+    blob
+}
+
+priv fn protected_export(mut e: Engine, vault: str, now: Now, path: str = "") -> EncryptedExport
+    needs { VaultFiles, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let scope = Scope { operation: "export_encrypted", vault: vault.clone() }
+    let active = begin_operation(mut e, scope, false, now)?
+    let blob = authorized_export(mut e, mut active, vault, path, now) catch {
+        Fault { code, message } => {
+            fail_operation(mut e, active, code, clock_now())
+            fail Fault { code, message }
+        },
+        other => {
+            fail_operation(mut e, active, "io", clock_now())
+            fail other
+        },
+    }
+    finish_operation(mut e, active, Outcome {}, clock_now())
+    blob
+}
+
+priv fn export_reply(mut e: Engine, args: std.json.Value, now: Now) -> Reply
+    needs { VaultFiles, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let vault = required(args, "vaultName")?
+    let file = required(args, "file")?
+    let path = export_path(e.root, file)?
+    let _ = protected_export(mut e, vault, now, path)?
+    reply("✓ Encrypted export of '$vault' → $path (AES-256-GCM, portable). No plaintext values exposed.",
+          [("vault", jstr(vault)), ("file", jstr(file))])
+}
+
+priv fn parse_fault(label: str, input: [u8], offset: u64) -> Fault {
+    let line: u64 = 1
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < input.len && i < offset {
+        if input[i] == 10 { line += 1; column = 0 } else { column += 1 }
+        i += 1
+    }
+    invalid_argument("$label (parse error at line $line column $column).")
+}
+
+priv fn plain_import_index(src: [u8]) -> Vec<NamedChunk> fails { Fault } {
+    let label = "entriesJson must be a JSON object of string values"
+    let cursor = std.json.Cursor.new(src)
+    let first = cursor.next_doc() catch {
+        std.json.Bad { at, .. } => fail parse_fault(label, src, if at < src.len { at + 1 } else { at }),
+    }
+    let .Some(doc) = first else { fail parse_fault(label, src, src.len) }
+    if (doc.kind() ?? .Null) != .Object { fail parse_fault(label, src, 0) }
+    index_object(src) catch {
+        Invalid {} => fail invalid_argument("$label."),
+        std.json.Bad { at, .. } => fail parse_fault(label, src, at),
+    }
+}

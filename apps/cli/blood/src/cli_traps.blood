@@ -1,0 +1,90 @@
+namespace vaultly
+
+priv fn trap_minute(ts: str) -> str {
+    let head = if ts.len() <= 16 { ts.clone() } else { ts[..16].clone() }
+    "${head.replace("T", " ")} UTC"
+}
+
+priv fn trap_alarm(t: Trap) -> str {
+    let count = t.uses.len()
+    if count == 0 { return "" }
+    let last = t.uses[count - 1]
+    let more = if count > 1 { ", $count calls in all" } else { "" }
+    "TRAP USED: ${last.agent} called ${last.tool} on ${t.vault}/${t.key}, ${trap_minute(last.at)}$more"
+}
+
+priv struct TrapReport {
+    data: std.json.Value = .Null
+    warning: str = ""
+}
+
+priv fn trap_report(mut e: Engine) -> TrapReport needs { std.sys.Fs, Crypto } {
+    if e.caller.agent.is_some() { return TrapReport {} }
+    if !e.session.unlocked {
+        return TrapReport { warning: "  Traps:       not checked while locked. Run: VAULTLY_HUMAN_MODE=1 vaultly trap list\n" }
+    }
+    let used = traps(mut e, true) catch {
+        Fault { message, .. } => return TrapReport { warning: "⚠ The traps could not be checked: $message\n" },
+        std.sys.IoError { .. } => return TrapReport { warning: "⚠ The traps could not be checked: ${io_fault().message}\n" },
+    }
+    let warning = ""
+    if !used.is_empty() {
+        warning.push("\n")
+        for item in used { warning.push("⚠ ${trap_alarm(item)}\n") }
+        warning.push("  What happened, and what to do: VAULTLY_HUMAN_MODE=1 vaultly trap list\n")
+    }
+    TrapReport { data: json_value(std.json.encode(used)), warning }
+}
+
+priv fn trap_list(rows: Vec<Trap>, quiet: bool) -> Output {
+    if rows.is_empty() { return print_out("No traps. Set one: vaultly trap add <VAULT> <KEY>") }
+    let out = ""
+    let warn = false
+    for item in rows {
+        let count = item.uses.len()
+        if count > 0 { warn = true }
+        let state = match count { 0 => "not used", 1 => "USED once", _ => "USED $count times" }
+        out.push("  ${item.vault}/${item.key}  $state  set ${trap_minute(item.since)}\n")
+        if item.deleted {
+            out.push("    It is no longer in the vault. Set it again with trap add, or end the warning with trap remove.\n")
+        }
+        if item.valueReplaced {
+            out.push("    Its value was replaced. If somebody stored a real credential here, remove the trap and store it again.\n")
+        }
+        let hidden = if count > 10 { count - 10 } else { 0 }
+        if hidden > 0 { out.push("    $hidden earlier\n") }
+        for i in hidden..count {
+            let used = item.uses[i]
+            out.push("    ${trap_minute(used.at)}  ${used.agent}  ${used.tool}\n")
+        }
+    }
+    if warn && !quiet {
+        out.push("\nNobody has a reason to use a trap. Stop the agent (vaultly agent block <NAME>, or vaultly kill for all of them), then look at what it did (vaultly audit) and at what it had read before: a web page, an issue or a file can carry instructions. Settle the warning with trap add, which sets a new trap, or trap remove.\n")
+    }
+    Output { out }
+}
+
+priv fn cli_traps(mut e: Engine, cmd: Cli) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    if cmd.path == "trap list" {
+        let rows = traps(mut e, false)?
+        if has(cmd, "json") { return print_doc(jobject([("traps", json_value(std.json.encode(rows)))])) }
+        return trap_list(rows, has(cmd, "quiet"))
+    }
+    let vault = arg(cmd, "vault_name")
+    let name = arg(cmd, "key")
+    if cmd.path == "trap remove" {
+        if !update_trap(mut e, vault, name, false, "", clock_now())? { return print_error("$vault/$name is not a trap") }
+        return print_out("✓ The trap $vault/$name is gone. What it held is in the trash.")
+    }
+    let value = if has(cmd, "value_stdin") { owner_secret(mut e, "", true)? } else { decoy(opt(cmd, "format") ?? trap_format(name))? }
+    defer std.crypto.Secret.wipe(move value)
+    let _ = update_trap(mut e, vault, name, true, value.expose_bytes(), clock_now())?
+    let out = "✓ $vault/$name is a trap now"
+    if !has(cmd, "quiet") {
+        out.push("\nAgents see it like any other name. When one uses, changes or deletes it, `vaultly status`, `vaultly health` and the terminal interface warn you.")
+    }
+    print_out(out)
+}

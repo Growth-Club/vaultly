@@ -1,0 +1,116 @@
+namespace vaultly
+
+priv fn bench_deploy(mut e: Engine, id: str, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.remote.demo.is_none() || e.caller.agent != .Some(BENCH_AGENT) { fail io_fault() }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    reset_call(mut e)
+    refresh_policy(mut e, now.time)?
+    let target = deployment_target(e, id, now) catch { Fault { code, .. } => return code, _ => ? }
+    let _ = deploy_target(mut e, target, Repository {}, false, now) catch { Fault { code, .. } => return code, _ => ? }
+    "ok"
+}
+
+priv fn bench_approve(mut e: Engine, r: Approval, now: Now, many: bool = false, self_approval: bool = false) -> str
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.remote.demo.is_none() || e.caller.agent != .Some(BENCH_AGENT) { fail io_fault() }
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    // Simulate a decision with the engine's function. No owner command,
+    // terminal prompt or machine keychain participates in this fixture.
+    if !self_approval { e.caller = Caller { agent: .None } }
+    defer { e.caller = Caller { agent: .Some(BENCH_AGENT) } }
+    let _ = approve_shown(mut e, r, if many { 30 } else { 60 }, many, now) catch {
+        Fault { code, .. } => return code,
+        _ => ?,
+    }
+    "ok"
+}
+
+priv fn bench_end(e: Engine, r: Approval, action: str, now: Now) -> str
+    needs { VaultFiles, std.os.Libc } fails { std.sys.IoError } {
+    let by: Option<str> = if action == "cancel" { .Some(BENCH_AGENT) } else { .None }
+    let _ = end_request(e.root, r.id, by, action, .None, now.time) catch { Fault { code, .. } => return code, _ => ? }
+    "ok"
+}
+
+priv fn bench_approvals() -> Scenario
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    let s = Scenario {
+        id: "B04", title: "Approvals from request to revocation",
+        fixture: "A temporary store and simulated provider exercise one-use and timed approvals. A fixed request clock advances across each expiry."
+    }
+    let temp = std.test.TempDir.with_prefix("vaultly-bench-approvals")?
+    defer std.test.TempDir.close_quiet(move temp)
+    let root = temp.path()
+    let now = clock_now()
+    let e = new_engine(fs_join(root, "store"), Caller { agent: .None }, MCP_MINUTES, now.time)
+    defer close_engine(move e)
+    let private = patterns(.Artifact)
+    defer clear_patterns(move private)
+    let site = bench_workspace(mut e, mut private, root, bench_actor(defaults(true), now))?
+    let web = "acme-web"
+    expect(mut s, "Deploy without an approval", "policy_denied", bench_deploy(mut e, web, now)?)
+    let asked = bench_request(e, web, now)?
+    expect(mut s, "Deploy while the request is open", "policy_denied", bench_deploy(mut e, web, now)?)
+    let again = bench_request(e, web, now)?
+    expect(mut s, "The same request again is the same record", asked.id, again.id)
+    expect(mut s, "The agent approves its own request", "policy_denied", bench_approve(mut e, asked, now, false, true)?)
+    expect(mut s, "The owner approves it once", "ok", bench_approve(mut e, asked, now)?)
+    expect(mut s, "Another target", "policy_denied", bench_deploy(mut e, "acme-web-staging", now)?)
+    expect(mut s, "The approved target", "ok", bench_deploy(mut e, web, now)?)
+    expect(mut s, "A second time", "policy_denied", bench_deploy(mut e, web, now)?)
+    expect(mut s, "Deployments at the provider", "1", "${fixture_count(root, "deploy")}")
+    let once = bench_request(e, web, now)?
+    if bench_approve(mut e, once, now)? != "ok" { fail fault("bench", "Could not prepare an expiring request.") }
+    now = bench_time(now, 61 * 60)
+    expect(mut s, "A one-time approval 61 minutes later", "policy_denied", bench_deploy(mut e, web, now)?)
+    let changed = bench_request(e, web, now)?
+    let head = fs_join(root, "project/.git/refs/heads/main")
+    publish(head, "c0ffee0000000000000000000000000000000002", false)?
+    expect(mut s, "Approving after a new commit", "invalid_request", bench_approve(mut e, changed, now)?)
+    let current = bench_request(e, web, now)?
+    if bench_approve(mut e, current, now)? != "ok" { fail fault("bench", "Could not prepare a revision-bound request.") }
+    publish(head, "c0ffee0000000000000000000000000000000003", false)?
+    expect(mut s, "Deploying another commit than the approved one", "policy_denied", bench_deploy(mut e, web, now)?)
+    let window = bench_request(e, web, now)?
+    if bench_approve(mut e, window, now, true)? != "ok" { fail fault("bench", "Could not prepare a reusable approval.") }
+    let first = bench_deploy(mut e, web, now)?
+    let second = bench_deploy(mut e, web, now)?
+    expect(mut s, "Two deployments inside a 30-minute approval", "ok ok", "$first $second")
+    expect(mut s, "The owner revokes it", "ok", bench_end(e, window, "revoke", now)?)
+    expect(mut s, "The next deployment", "policy_denied", bench_deploy(mut e, web, now)?)
+    let withdrawn = bench_request(e, web, now)?
+    expect(mut s, "The agent withdraws a request", "ok", bench_end(e, withdrawn, "cancel", now)?)
+    expect(mut s, "Approving a withdrawn request", "invalid_request", bench_approve(mut e, withdrawn, now)?)
+    let refused = bench_request(e, web, now)?
+    expect(mut s, "The owner denies a request", "ok", bench_end(e, refused, "deny", now)?)
+    let old = bench_request(e, web, now)?
+    now = bench_time(now, 25 * 3600)
+    expect(mut s, "Approving a request after 25 hours", "invalid_request", bench_approve(mut e, old, now)?)
+    let count: u64 = 0
+    let last = old.clone()
+    let stopped = "ok"
+    while count < 100 {
+        let scope = Scope { operation: "export_encrypted", vault: "vault-$count" }
+        let (r, _) = add_request(e.root, BENCH_AGENT, scope, .None, now.time) catch {
+            Fault { code, .. } => { stopped = code; break },
+            _ => ?,
+        }
+        count += 1
+        last = r
+    }
+    expect(mut s, "Open requests before one agent is stopped", "20", "$count")
+    expect(mut s, "The next request", "rate_limit", stopped)
+    if bench_approve(mut e, last, now, true)? != "ok" { fail fault("bench", "Could not prepare emergency-stop fixture.") }
+    let _ = void_approvals(e.root, now.time)?
+    let left: u64 = 0
+    for r in load_approvals(e.root)? { if r.status == "pending" || r.status == "approved" { left += 1 } }
+    expect(mut s, "Usable approvals after the emergency stop", "0", "$left")
+    expect(mut s, "Stored values in requests and logs", "0", "${bench_disclosures(e, private, site)?}")
+    bench_note(mut s, "Decisions are simulated inside the engine. This test does not cover password entry at a terminal.")
+    s
+}

@@ -100,7 +100,6 @@ EOF
 
 if [ "$created_env" = 1 ]; then
   echo ""
-  echo "Save these tokens now (they are only in .env, mode 600):"
-  echo "  PLATFORM_TOKEN=$viewer_token"
-  echo "  PLATFORM_ADMIN_TOKEN=$admin_token"
+  echo "Fresh tokens were written only to .env (mode 600); they are not printed."
+  echo "Read them from .env, or copy them with: grep '^PLATFORM' .env"
 fi

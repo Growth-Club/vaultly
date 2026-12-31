@@ -1,0 +1,13 @@
+# The Platform source image uses the repository root as its context.
+# Only the pinned build inputs belong on a Docker daemon.
+**
+!LICENSE
+!workspace.blood
+!package.lock
+!scripts/blood/sdk.py
+!scripts/blood/sdk.sha256
+!scripts/blood/platform_build.blood
+!apps/platform/Dockerfile
+!apps/platform/blood/*.blood
+!apps/platform/native/*.blood
+!packages/wire/*.blood

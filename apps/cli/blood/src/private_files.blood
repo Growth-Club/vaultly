@@ -1,0 +1,74 @@
+namespace vaultly
+
+// On Windows a POSIX mode only controls the read-only attribute. Apply a
+// protected DACL at creation. Retain the original handle until the Blood
+// descriptor has been proved to refer to that same, single-link file.
+priv shareable extern service WinAccess {
+    fn create(path: [u8], exclusive: i32) -> u64 = "vaultly_private_open"
+    fn same(file: u64, other: u64) -> i32 = "vaultly_private_same"
+    fn close(file: u64, discard: i32) = "vaultly_private_close"
+    fn directory(path: [u8]) -> i32 = "vaultly_private_directory"
+    fn inspect(path: [u8], fix: i32) -> i32 = "vaultly_private_inspect"
+    fn copy_permissions(path: [u8], file: u64) -> i32 = "vaultly_copy_permissions"
+}
+
+// Keep callers explicit about the ability to enforce access lists. All
+// executable roots wire the same private-file creation layer.
+priv bundle VaultFiles = { std.sys.SystemFs, WinAccess }
+priv bundle VaultHost = { std.sys.Host, WinAccess, ProtectedFiles }
+
+priv fn open_protected(path: std.path.OsPath, exclusive: bool) -> std.os.Fd from {}
+    needs { std.sys.Fs, WinAccess } fails { std.sys.IoError } {
+    let file = WinAccess.create(path.view_of(), if exclusive { 1 } else { 0 })
+    if file == 0 { fail file_error(path.display_safe()) }
+    if file == std.u64.MAX { fail std.sys.IoError { kind: .Exists, path: path.display_safe() } }
+    errdefer WinAccess.close(file, if exclusive { 1 } else { 0 })
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteNoFollow, PRIVATE_FILE)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let same = std.os.with_win32_handle(fd.borrow(), { handle => WinAccess.same(file, handle) })
+    if same != .Some(1) { fail file_error(path.display_safe()) }
+    WinAccess.close(file, 0)
+    move fd
+}
+
+priv layer ProtectedFiles: std.sys.Fs needs { std.sys.Fs, WinAccess } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if std.os.target() is .Windows {
+            if mode == PRIVATE_FILE && (how == .CreateNew || how == .ReadWriteCreateNoFollow) {
+                return open_protected(path, how == .CreateNew)?
+            }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if std.os.target() is .Windows && mode == PRIVATE_DIR {
+            match WinAccess.directory(path) {
+                1 => return,
+                0 => fail std.sys.IoError { kind: .Exists, path: path.clone() },
+                _ => fail file_error(path),
+            }
+        }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    ..
+}
+
+// This check is read-only, including on a custom keychain opt-in marker.
+// An unreadable ACL cannot establish exclusive write access.
+priv fn trusted_file_permissions(path: str, info: std.sys.Stat) -> bool needs { WinAccess } {
+    if std.os.target() is .Windows { return WinAccess.inspect(path, -1) == 0 }
+    (info.mode.to_u32() & 18) == 0
+}
+
+priv fn verify_controlled_file(path: str, info: std.sys.Stat) needs { WinAccess } fails { Fault } {
+    if info.kind == .Symlink { fail denied("refusing to use policy file '$path': it is a symbolic link") }
+    if info.kind != .File { fail denied("refusing to use policy file '$path': expected a regular file") }
+    if trusted_file_permissions(path, info) { return }
+    let mode = info.mode.to_u32() & 511
+    let owner = if mode >= 64 { "${mode / 64}" } else { "" }
+    let group = if mode >= 8 { "${(mode / 8) % 8}" } else { "" }
+    let advice = if std.os.target() is .Windows {
+        "take that right away in the file's security settings"
+    } else { "(mode $owner$group${mode % 8}); fix with `chmod 600`" }
+    fail denied("refusing to use group/other-writable policy file '$path' $advice")
+}

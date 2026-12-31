@@ -1,0 +1,72 @@
+[
+  {
+    "arch": "x86_64",
+    "package": "libc6",
+    "version": "2.36-9+deb12u14",
+    "file": "pool/main/g/glibc/libc6_2.36-9+deb12u14_amd64.deb",
+    "sha256": "ba4f88f73dbc3ae9055f3c20f4523bfdbaf1ad13ff95e258924f77d20b4fbedf"
+  },
+  {
+    "arch": "x86_64",
+    "package": "libc6-dev",
+    "version": "2.36-9+deb12u14",
+    "file": "pool/main/g/glibc/libc6-dev_2.36-9+deb12u14_amd64.deb",
+    "sha256": "0218fc2befcd784c1b0c6292c0a137ce89fad054efaa579ad083bee0f2c01aae"
+  },
+  {
+    "arch": "x86_64",
+    "package": "linux-libc-dev",
+    "version": "6.1.176-1",
+    "file": "pool/main/l/linux/linux-libc-dev_6.1.176-1_amd64.deb",
+    "sha256": "8bb258735b9dffbb111da778ebdd024750878e435ffd9dfcadcb6762ede6b4cf"
+  },
+  {
+    "arch": "x86_64",
+    "package": "libgcc-12-dev",
+    "version": "12.2.0-14+deb12u1",
+    "file": "pool/main/g/gcc-12/libgcc-12-dev_12.2.0-14+deb12u1_amd64.deb",
+    "sha256": "d720259380a84f2ffc6fe516eff5cbe9c8a005138e8d6a5748747ba4b3404a82"
+  },
+  {
+    "arch": "x86_64",
+    "package": "libgcc-s1",
+    "version": "12.2.0-14+deb12u1",
+    "file": "pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_amd64.deb",
+    "sha256": "3016e62cb4b7cd8038822870601f5ed131befe942774d0f745622cc77d8a88f7"
+  },
+  {
+    "arch": "aarch64",
+    "package": "libc6",
+    "version": "2.36-9+deb12u14",
+    "file": "pool/main/g/glibc/libc6_2.36-9+deb12u14_arm64.deb",
+    "sha256": "01f4330719fd4f65580e16ea5a0527f372fca750e8f588d26deaf09f2d3b1cf4"
+  },
+  {
+    "arch": "aarch64",
+    "package": "libc6-dev",
+    "version": "2.36-9+deb12u14",
+    "file": "pool/main/g/glibc/libc6-dev_2.36-9+deb12u14_arm64.deb",
+    "sha256": "8bc395bf2ee9939f1a6ae395f974cffdcf541d98f99adfe89ce7e4bef36d159e"
+  },
+  {
+    "arch": "aarch64",
+    "package": "linux-libc-dev",
+    "version": "6.1.176-1",
+    "file": "pool/main/l/linux/linux-libc-dev_6.1.176-1_arm64.deb",
+    "sha256": "eeca5ec13bed7206f8171fab9a48e84119dcc20cc79557f104628447a524ad10"
+  },
+  {
+    "arch": "aarch64",
+    "package": "libgcc-12-dev",
+    "version": "12.2.0-14+deb12u1",
+    "file": "pool/main/g/gcc-12/libgcc-12-dev_12.2.0-14+deb12u1_arm64.deb",
+    "sha256": "c83d28b7c3397c25f15ae17783fce78716a3d7cd415940940cc2af8dc4db8d6d"
+  },
+  {
+    "arch": "aarch64",
+    "package": "libgcc-s1",
+    "version": "12.2.0-14+deb12u1",
+    "file": "pool/main/g/gcc-12/libgcc-s1_12.2.0-14+deb12u1_arm64.deb",
+    "sha256": "576926b283613db80168ddf76380a3bd877602778cf0d226caa7bfbfa71eacf3"
+  }
+]

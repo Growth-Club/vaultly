@@ -1,0 +1,120 @@
+namespace vaultly
+
+@derive(std.Json, Eq)
+priv struct Dependent {
+    kind: str
+    name: str
+    @std.Json(omit_empty)
+    copiedAs: Option<str> = .None
+    @std.Json(omit_empty)
+    environment: Option<str> = .None
+}
+
+priv fn dependent_name(d: Dependent) -> str {
+    let kind = match d.kind {
+        "target" => "deployment target", "github" => "GitHub", "vercel" => "Vercel", _ => service_name(d.kind),
+    }
+    let out = "$kind ${d.name}"
+    if d.copiedAs is .Some(name) { out.push(" as $name") }
+    if d.environment is .Some(env) { out.push(" ($env)") }
+    out
+}
+
+priv struct KnownCopy {
+    vault: str
+    key: str
+    dest: Dependent
+    team: Option<str>
+    copied: Option<str> = .None
+}
+
+priv fn copy_from_rule(rule: SyncRule) -> KnownCopy {
+    let dest = rule.destination
+    let kind = if dest.contains("/") { "github" } else { "vercel" }
+    let name = dest.clone()
+    if (try std.text.split_once(dest, ":")) is .Ok(pair) {
+        if !service_name(pair.before).is_empty() { kind = pair.before; name = pair.after }
+    }
+    let d = Dependent { kind, name, copiedAs: .Some(rule.name.clone() ?? rule.key.clone()), environment: rule.environment.clone() }
+    KnownCopy { vault: rule.vault.clone(), key: rule.key.clone(), dest: d, team: rule.team.clone() }
+}
+
+priv fn copy_from_receipt(r: Receipt) -> Option<KnownCopy> {
+    let .Some(details) = r.details else { return .None }
+    let .Some(destination) = get_text(details, "destination") else { return .None }
+    let pair = std.text.split_once(destination, ":") catch { std.NotFound {} => return .None }
+    if !has_name(["vercel", "github", "render", "gitlab", "supabase"], pair.before) { return .None }
+    let .Some(key) = get_text(details, "key") else { return .None }
+    let .Some(name) = get_text(details, "name") else { return .None }
+    let d = Dependent { kind: pair.before, name: pair.after, copiedAs: .Some(name), environment: get_text(details, "environment") }
+    .Some(KnownCopy { vault: r.vault.clone(), key, dest: d, team: get_text(details, "team"), copied: .Some(r.startedAt.clone()) })
+}
+
+priv fn track_copy(mut copies: Vec<KnownCopy>, row: KnownCopy, vaults: Vec<str>) {
+    if !has_name(vaults, row.vault) { return }
+    for i in 0..copies.len() {
+        let old = copies[i]
+        if old.vault == row.vault && old.key == row.key && old.dest == row.dest && old.team == row.team {
+            if old.copied.is_none() { copies[i].copied = row.copied.clone() }
+            return
+        }
+    }
+    copies.push(row.clone())
+}
+
+priv fn known_copies(e: Engine, vaults: Vec<str>) -> Vec<KnownCopy> needs { std.sys.Fs, Crypto } {
+    let entries: Vec<AgentPolicy> = []
+    if e.caller.agent is .Some(agent) { entries.push(effective(e.policy, agent)) }
+    else {
+        entries = e.policy.entries.clone()
+        if policy_index(entries, "*").is_none() { entries.push(e.policy.base.clone()) }
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+    }
+    let copies: Vec<KnownCopy> = []
+    for p in entries { for rule in p.rules { track_copy(mut copies, copy_from_rule(rule), vaults) } }
+    let filter = ReceiptFilter { state: .Some("succeeded") }
+    let log: Option<ReceiptLog> = try receipt_log(e, .Some(vaults.clone()), filter, std.u64.MAX)
+    if log is .Some(history) {
+        for row in history.entries {
+            let .Some(r) = row.receipt else { continue }
+            if copy_from_receipt(r) is .Some(copy) { track_copy(mut copies, copy, vaults) }
+        }
+    }
+    copies
+}
+
+priv fn outdated_copies(e: Engine, vault: str, keys: Vec<str>) -> Vec<Dependent> needs { std.sys.Fs, Crypto } {
+    let rows: Vec<Dependent> = []
+    for c in known_copies(e, [vault.clone()]) {
+        if c.copied.is_some() && has_name(keys, c.key) { rows.push(c.dest.clone()) }
+    }
+    rows
+}
+
+priv fn track_dependent(mut used: Vec<Dependent>, d: Dependent) {
+    for other in used { if d == other { return } }
+    used.push(d.clone())
+}
+
+priv fn target_keys(t: Target) -> Vec<str> {
+    if t.provider == "netlify" { return ["NETLIFY_AUTH_TOKEN"] }
+    cf_keys()
+}
+
+priv fn dependents(e: Engine, vault: str, keys: Vec<str>) -> Vec<Dependent>
+    needs { std.sys.Fs, Crypto } {
+    let targets = load_targets(e.root) catch { Fault { .. } | std.sys.IoError { .. } => [] }
+    let copies = known_copies(e, [vault.clone()])
+    let used: Vec<Dependent> = []
+    for name in keys {
+        for t in targets {
+            if t.vault == vault && has_name(target_keys(t), name) {
+                track_dependent(mut used, Dependent { kind: "target", name: t.id.clone() })
+            }
+        }
+        for c in copies {
+            if c.vault == vault && c.key == name { track_dependent(mut used, c.dest) }
+        }
+    }
+    used
+}

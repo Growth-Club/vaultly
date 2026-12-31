@@ -1,0 +1,44 @@
+namespace vaultly
+
+// The standalone snapshot test binary has no filesystem, environment or provider access.
+priv struct DemoData {
+    keys: Vec<Metadata>
+    size: u64
+    created: str
+    updated: str
+}
+
+priv fn demo_data() -> DemoData needs { Crypto, std.sys.Random }
+    fails { Invalid, std.json.Bad, std.os.Errno, std.Malformed } {
+    let key = std.crypto.Secret.new(std.sys.Random.bytes(32)?)
+    defer std.crypto.Secret.wipe(move key)
+    let start = "2026-01-01T00:00:00Z"
+    let later = "2026-01-02T00:00:00Z"
+    let snapshot = empty_snapshot(key.expose_bytes(), "acme", start)?
+    generate_into(mut snapshot, key.expose_bytes(), "DEMO_KEY", 32, false, false, start)?
+    generate_into(mut snapshot, key.expose_bytes(), "DEMO_KEY", 32, true, true, later)?
+    let vault = decrypt_file(key.expose_bytes(), .Vault, snapshot.name, 4, snapshot.vault)?
+    defer std.crypto.Secret.wipe(move vault)
+    let rows = list_metadata(vault.expose_bytes(), std.time.parse_rfc3339(later)?)?
+    if rows.len() != 1 || rows[0].key != "DEMO_KEY" || rows[0].updatedAt != later { fail Invalid {} }
+    let history = decrypt_file(key.expose_bytes(), .History, snapshot.name, 4, snapshot.history)?
+    defer std.crypto.Secret.wipe(move history)
+    let entries = std.json.Cursor.new(history.expose_bytes()).field("DEMO_KEY")?
+    let .Some(first) = entries.next_elem()? else { fail Invalid {} }
+    if entries.next_elem()?.is_some() || first.field("updatedAt")?.as_str()? != start { fail Invalid {} }
+    DemoData {
+        keys: rows, size: std.json.encode(snapshot.vault).len(),
+        created: first.field("createdAt")?.as_str()?,
+        updated: first.field("updatedAt")?.as_str()?,
+    }
+}
+
+// Offline test fixture only. The CLI demo uses the full engine and MCP server.
+pub fn snapshot_demo.main() -> u8 {
+    provide { VaultHost, Crypto } {
+        let report: Option<DemoData> = try demo_data()
+        let .Some(data) = report else { return 1 }
+        let served: Option<()> = try serve(data)
+        if served.is_some() { 0 } else { 1 }
+    }
+}

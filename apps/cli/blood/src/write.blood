@@ -1,0 +1,127 @@
+namespace vaultly
+
+// In-memory transactions only. The two files are replaced together after
+// both encryptions succeed. No unsealed file is written to disk.
+priv struct Snapshot {
+    name: str
+    vault: VaultFile
+    history: VaultFile
+}
+
+priv fn empty_snapshot(key: [u8], name: str, at: str) -> Snapshot needs { Crypto } fails { Invalid } {
+    Snapshot {
+        name: name.clone(),
+        vault: encrypt_file(key, .Vault, name, .None, at, 1, "{}")?,
+        history: encrypt_file(key, .History, name, .None, at, 1, "{}")?,
+    }
+}
+
+priv fn next_file(key: [u8], kind: Kind, name: str, file: VaultFile, at: str, data: [u8])
+    -> VaultFile needs { Crypto } fails { Invalid } {
+    let .Some(generation) = file.generation else { fail Invalid {} }
+    if generation == std.u64.MAX { fail Invalid {} }
+    encrypt_file(key, kind, name, file.label, at, generation + 1, data)?
+}
+
+// Copy the unmodified entries verbatim without allocating strings for their
+// values. Require unique names and retain raw quoted keys from the old file.
+priv fn copy_others(src: [u8], target: str, mut out: std.bytes.Bytes)
+    fails { Invalid, std.json.Bad } {
+    let cursor = std.json.Cursor.new(src)
+    let names: Vec<str> = []
+    out.push_str("{")
+    loop {
+        let .Some(item) = cursor.next_field()? else { break }
+        let name = item.key_str()?
+        if name != target {
+            out.push_str("\"")
+            out.push_bytes(item.key_raw)
+            out.push_str("\":")
+            out.push_bytes(item.value.raw()?)
+            out.push_str(",")
+        }
+        names.push(move name)
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i] == names[i - 1] { fail Invalid {} }
+    }
+    std.json.push_str(mut out, target)
+    out.push_str(":")
+}
+
+priv fn append_history(key: [u8], snapshot: Snapshot, target: str, old: [u8], at: str)
+    -> VaultFile needs { Crypto } fails { Invalid, std.json.Bad } {
+    let history = decrypt_file(key, .History, snapshot.name, 4, snapshot.history)?
+    defer std.crypto.Secret.wipe(move history)
+    let src = history.expose_bytes()
+    let out = std.bytes.Bytes.with_capacity(src.len + old.len + target.len() * 6 + 16)
+    defer std.bytes.Bytes.zeroize(mut out)
+    copy_others(src, target, mut out)?
+    out.push_str("[")
+    let root = std.json.Cursor.new(src)
+    let total: u64 = 0
+    loop {
+        let .Some(item) = root.next_field()? else { break }
+        let cursor = item.value
+        let count: u64 = 0
+        loop {
+            if cursor.next_elem()?.is_none() { break }
+            count += 1
+            total += 1
+        }
+        if count > 100 { fail Invalid {} }
+        if item.key_eq(target) {
+            let entries = item.value
+            for i in 0..count {
+                let .Some(previous) = entries.next_elem()? else { fail Invalid {} }
+                // Preserve the original version when the per-key cap is hit.
+                if count == 100 && i == 1 { total -= 1; continue }
+                out.push_bytes(previous.raw()?)
+                out.push_str(",")
+            }
+        }
+    }
+    // Refuse the write until global oldest-entry eviction is ported.
+    if total >= 2000 { fail Invalid {} }
+    out.push_bytes(old)
+    out.push_str("]}")
+    next_file(key, .History, snapshot.name, snapshot.history, at, out)?
+}
+
+priv fn generate_into(mut snapshot: Snapshot, key: [u8], target: str, length: u64, symbols: bool,
+                      rotate: bool, at: str)
+    needs { Crypto, std.sys.Random } fails { Invalid, std.json.Bad, std.os.Errno } {
+    if target.is_empty() || target.len() > 262144 { fail Invalid {} }
+    for c in target.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail Invalid {} }
+    }
+    let plain = decrypt_file(key, .Vault, snapshot.name, 4, snapshot.vault)?
+    defer std.crypto.Secret.wipe(move plain)
+    let src = plain.expose_bytes()
+    let existing = std.json.Cursor.new(src).get_field(target)?
+    if rotate != existing.is_some() { fail Invalid {} }
+    let created = at.clone()
+    let history = snapshot.history.clone()
+    if existing is .Some(previous) {
+        // A carried expiry needs the original lifetime. Refuse to drop it.
+        if previous.opt_str("expiresAt")?.is_some() { fail Invalid {} }
+        created = previous.field("createdAt")?.as_str()?
+        history = append_history(key, snapshot, target, previous.raw()?, at)?
+    }
+    let value = generate(length, symbols)?
+    defer std.crypto.Secret.wipe(move value)
+    let out = std.bytes.Bytes.with_capacity(src.len + length + (target.len() + created.len() + at.len()) * 6 + 128)
+    defer std.bytes.Bytes.zeroize(mut out)
+    copy_others(src, target, mut out)?
+    out.push_str("{\"value\":\"")
+    out.push_bytes(value.expose_bytes())
+    out.push_str("\",\"createdAt\":")
+    std.json.push_str(mut out, created)
+    out.push_str(",\"updatedAt\":")
+    std.json.push_str(mut out, at)
+    out.push_str("}}")
+    let vault = next_file(key, .Vault, snapshot.name, snapshot.vault, at, out)?
+    snapshot.vault = move vault
+    snapshot.history = move history
+}

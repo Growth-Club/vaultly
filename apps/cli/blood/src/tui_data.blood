@@ -1,0 +1,191 @@
+namespace vaultly
+
+priv fn browser_reader(owner: bool) -> Caller {
+    Caller { agent: if owner { .None } else { .Some(CLI_AGENT) } }
+}
+
+priv fn browser_authorized(e: Engine, owner: bool, now: Now) -> bool needs { Desktop, std.sys.Fs, std.sys.Env, Crypto } {
+    if !owner { return false }
+    let .Some(a) = human_authorized(e.root, now.time) else { return false }
+    !e.session.unlocked || valid_owner_mac(session_key(e.session), "human-approval", approval_signed_data(a), a.mac)
+}
+
+priv fn browser_modified(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(meta.modified.ns)
+}
+
+priv fn browser_requests(mut b: Browser, mut e: Engine, now: Now)
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Crypto } {
+    b.approvals_changed = browser_modified(fs_join(e.root, "approvals.json"))
+    b.waiting = 0
+    b.paused = 0
+    let state = pauses(e.root, e.caller, now.time) ?? []
+    for p in state { if p.active { b.paused += 1 } }
+    if b.owner {
+        let records = list_approvals(mut e, now) catch { Fault { .. } | std.sys.IoError { .. } => return }
+        for r in records { if approval_status(r, now.time) == "pending" { b.waiting += 1 } }
+    }
+}
+
+priv fn browser_traps(mut b: Browser, mut e: Engine) needs { std.sys.Fs, Crypto } {
+    b.log_changed = browser_modified(audit_path(e.root, 0))
+    if !b.owner || !e.session.unlocked { return }
+    let used = traps(mut e, true) catch {
+        Fault { message, .. } => { b.alarm = "The traps could not be checked: $message"; return },
+        std.sys.IoError { .. } => { b.alarm = "The traps could not be checked: ${io_fault().message}"; return },
+    }
+    b.uses = 0
+    b.alarm = ""
+    let latest = ""
+    for m in used {
+        let n = m.uses.len()
+        b.uses += n
+        if n > 0 && m.uses[n - 1].at >= latest {
+            b.alarm = "${trap_alarm(m)}: /trap list"
+            latest = m.uses[n - 1].at.clone()
+        }
+    }
+}
+
+priv fn request_rank(status: str) -> u64 {
+    match status { "pending" => 0, "approved" => 1, _ => 2 }
+}
+
+priv fn browser_load(mut b: Browser, mut e: Engine, password: [u8], now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.os.Libc, std.sys.Random, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    // The reader can inspect non-secret request metadata at an owner terminal.
+    // Vault reads and Platform status use the separately approved identity.
+    if b.tab == .Vaults || b.tab == .Keys || b.tab == .Health {
+        e.caller = browser_reader(browser_authorized(e, b.owner, now))
+    }
+    match b.tab {
+        .Vaults => {
+            for name in list_vaults(mut e, now.time, now.tick)? { b.rows.push(BrowserRow { text: name.clone(), id: name.clone() }) }
+            "No local vaults yet. Create one: VAULTLY_HUMAN_MODE=1 vaultly add <VAULT> <KEY>"
+        },
+        .Keys | .Health => {
+            if !e.session.unlocked && (try cli_automatic(mut e, password, now)).is_err() {
+                return "Vault locked. Press u to type the master password. To unlock automatically, configure vaultly keychain store."
+            }
+            e.caller = browser_reader(browser_authorized(e, b.owner, now))
+            let single = b.tab == .Keys
+            let keys = health_report(mut e, if single { .Some(b.vault.clone()) } else { .None }, now)?
+            if single { keys.sort_by { a, other => a.key.cmp(other.key) } }
+            for item in keys {
+                let key = if single { padded(item.key, 36) } else { padded("${item.vault}/${item.key}", 44) }
+                b.rows.push(BrowserRow { text: "$key ${expiry_text(item, now)}", id: if single { item.key.clone() } else { "" } })
+            }
+            if single { "This vault has no keys." } else { "No credentials yet." }
+        },
+        .Requests => {
+            let records = list_approvals(mut e, now)?
+            // Keep the existing newest-first ordering within each status group.
+            for rank in 0..3 {
+                for record in records {
+                    let status = approval_status(record, now.time)
+                    if request_rank(status) == rank {
+                        b.rows.push(BrowserRow { text: "${padded(status, 9)}  ${approval_description(record)}", id: record.id.clone() })
+                    }
+                }
+            }
+            "No approval requests. An agent files one when it needs a permission it does not have."
+        },
+        .Activity => {
+            let log = receipts(mut e, ReceiptFilter {}, 200, now)?
+            if !log.chainIntact {
+                b.notice = "The audit log does not verify, so this list may be incomplete or altered. Run: /audit --verify"
+            }
+            for entry in log.entries {
+                let at = fit_width(entry.at, 16).replace("T", " ")
+                let text = "$at  ${padded(entry.state, 11)}  ${entry.summary}  by ${entry.caller}"
+                b.rows.push(BrowserRow { text, id: entry.operationId.clone() ?? "" })
+            }
+            "No operations yet."
+        },
+        .Targets => {
+            refresh_policy(mut e, now.time)?
+            for t in visible_targets(e, now)? {
+                let text = "${padded(t.id, 32)} ${t.provider} ${t.project}, vault ${t.vault}"
+                b.rows.push(BrowserRow { text, id: t.id.clone() })
+            }
+            "No deployment targets yet. Register one: /target adopt --vault <VAULT> --config <WRANGLER_CONFIG>"
+        },
+        .Platform => {
+            if !std.sys.Fs.exists(platform_path(e.root))? {
+                return "Connect with VAULTLY_HUMAN_MODE=1 vaultly platform login --url <HTTPS_URL>."
+            }
+            if !browser_authorized(e, b.owner, now) {
+                return "For authenticated status, approve owner access and open VAULTLY_HUMAN_MODE=1 vaultly."
+            }
+            b.confirm = true
+            "Check authenticated Platform status? Press y to confirm."
+        },
+    }
+}
+
+priv fn browser_status(mut b: Browser, mut e: Engine, password: [u8], now: Now)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if b.tab != .Platform || !browser_authorized(e, b.owner, now) { fail denied("Owner approval is required for Platform status.") }
+    if !e.session.unlocked { cli_automatic(mut e, password, now)? }
+    if !browser_authorized(e, b.owner, clock_now()) { fail denied("Owner approval is required for Platform status.") }
+    let config = read_platform(e.root)?
+    let token = connection_token(e.root, config)?
+    defer std.crypto.Secret.wipe(move token)
+    let response = platform_exchange(mut e, config.url, token.expose_bytes(), "/v1/status")?
+    audit(e, "PLATFORM_STATUS", "url=${config.url} httpStatus=${response.status}", now.time)?
+    let events = match (response.data.get("persistence") ?? .Null).as_bool() {
+        .Some(true) => "yes", .Some(false) => "no", .None => "unknown",
+    }
+    let status = get_text(response.data, "status") ?? "unknown"
+    let version = get_text(response.data, "version") ?? "unknown"
+    b.rows = [BrowserRow { text: "Service   ${config.url}" }, BrowserRow { text: "Status    $status" },
+              BrowserRow { text: "Version   $version" }, BrowserRow { text: "Audit log has events    $events" }]
+}
+
+priv fn browser_scrub(mut b: Browser, mut e: Engine) needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    if !e.session.unlocked { return }
+    let set = patterns(.Output)
+    defer clear_patterns(move set)
+    let store = require_store(mut e)?
+    absorb_store(mut set, store, session_key(e.session), e.session.password.expose_bytes())?
+    b.notice = scrub_output(set, b.notice)
+    b.alarm = scrub_output(set, b.alarm)
+    for i in 0..b.rows.len() {
+        b.rows[i].text = scrub_output(set, b.rows[i].text)
+        if scrub_output(set, b.rows[i].id) != b.rows[i].id { b.rows[i].id = "" }
+    }
+}
+
+priv fn browser_refresh(mut b: Browser, mut e: Engine, password: [u8], status: bool)
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto }
+    fails { Fault, std.sys.IoError } {
+    b.rows = []
+    b.notice = ""
+    b.confirm = false
+    start_transaction(mut e)?
+    defer end_transaction(mut e)
+    let now = clock_now()
+    let _ = expire(mut e.session, now.tick)
+    browser_requests(mut b, mut e, now)
+    if status {
+        browser_status(mut b, mut e, password, now)?
+    } else {
+        let empty = browser_load(mut b, mut e, password, now) catch {
+            Fault { message, .. } => message,
+            std.sys.IoError { .. } => io_fault().message,
+        }
+        if b.rows.is_empty() && b.notice.is_empty() { b.notice = empty }
+    }
+    e.caller = browser_reader(b.owner)
+    browser_traps(mut b, mut e)
+    browser_scrub(mut b, mut e) catch {
+        Fault { .. } | std.sys.IoError { .. } => {
+            b.rows = []
+            b.alarm = ""
+            b.notice = "The answer could not be checked for secrets."
+        },
+    }
+    b.selected = tui_min(b.selected, tui_sub(browser_matches(b).len(), 1))
+}

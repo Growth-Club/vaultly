@@ -1,0 +1,99 @@
+namespace vaultly
+
+// A vault used by a provider is scoped to a single operation. Only the
+// positions and metadata are indexed. Decode credentials on demand.
+priv linear struct Material {
+    vault: str
+    data: std.crypto.Secret<Vec<u8>>
+    index: Vec<NamedChunk>
+}
+
+priv fn clear_material(move m: Material) {
+    let Material { data, .. } = m
+    std.crypto.Secret.wipe(move data)
+}
+
+priv fn has_credential(m: Material, key: str) -> bool { locate(m.index, key).is_some() }
+
+priv fn credential(m: Material, key: str) -> std.crypto.Secret<Vec<u8>> fails { Fault } {
+    let .Some(part) = locate(m.index, key) else { fail missing_item(m.vault, key) }
+    entry_bytes(m.vault, m.data.expose_bytes()[part.start..part.end])?
+}
+
+priv fn check_expiry(m: Material, keys: Vec<str>, now: Now) fails { Fault } {
+    for item in m.index {
+        if !has_name(keys, item.name) { continue }
+        let dates = entry_dates(m.vault, m.data.expose_bytes()[item.range.start..item.range.end])?
+        if describe_entry(item.name, dates, now.time).expired {
+            let at = if dates.expires is .Some(text) { " on $text" } else { "" }
+            fail fault("credential_expired", "Credential expired: '${item.name}' in vault '${m.vault}' expired$at. Replace it with a new one from the provider; updating only the date does not renew it there")
+        }
+    }
+}
+
+priv fn material(mut e: Engine, vault: str, keys: Vec<str>, now: Now) -> Material
+    needs { std.sys.Fs, Crypto } fails { Fault, std.sys.IoError } {
+    let s = require_store(mut e)?
+    let data = read_entries(s, .Vault, vault, session_key(e.session))?
+    let index = entry_ranges(vault, data.expose_bytes()) catch {
+        Fault { code, message } => {
+            std.crypto.Secret.wipe(move data)
+            fail Fault { code, message }
+        },
+    }
+    let m = Material { vault: vault.clone(), data: move data, index: move index }
+    errdefer clear_material(move m)
+    check_expiry(m, keys, now)?
+    move m
+}
+
+priv fn include_credential(mut set: PatternSet, m: Material, key: str) fails { Fault } {
+    if !has_credential(m, key) { return }
+    let value = credential(m, key)?
+    defer std.crypto.Secret.wipe(move value)
+    absorb(mut set, value.expose_bytes())
+}
+
+priv fn auth_header(mut headers: std.bytes.Bytes, m: Material, key: str, prefix: str) fails { Fault } {
+    let value = credential(m, key)?
+    defer std.crypto.Secret.wipe(move value)
+    header(mut headers, prefix, value.expose_bytes())?
+}
+
+priv fn url_encode(bytes: [u8]) -> str {
+    let enc = std.bytes.Bytes.with_capacity(bytes.len * 3)
+    for b in bytes {
+        if alphanumeric(b) || b == '-' || b == '_' || b == '.' || b == '~' { enc.push_byte(b) }
+        else { enc.push_byte(37); enc.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    std.text.from_utf8_lossy(enc.view_of())
+}
+
+priv fn resource_id(text: str, label: str) -> str fails { Fault } {
+    let value = text.trim()
+    if !ascii_name(value, 128, "-_") { fail bad_request("invalid $label") }
+    value
+}
+
+priv fn response_items(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    }
+    out
+}
+
+priv fn scrub_data(set: PatternSet, value: std.json.Value) -> std.json.Value {
+    if value is .Str { value: text } { return jstr(scrub_output(set, text)) }
+    if value is .List { items } {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..items.len() { rows.push(scrub_data(set, items.get(i))) }
+        return values_json(rows)
+    }
+    if value is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() { out.push(keys.get(i), scrub_data(set, values.get(i))) }
+        return out.finish()
+    }
+    value.clone()
+}

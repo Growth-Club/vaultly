@@ -1,0 +1,84 @@
+namespace vaultly
+
+// The walkthrough and benchmark use this offline adapter. It has no URL,
+// subprocess, or store selected by the user. An unexpected route fails closed.
+priv const DEMO_STAGING: str = "acme-staging"
+priv const DEMO_PRODUCTION: str = "acme-production"
+priv const DEMO_AGENT: str = "claude-code"
+priv const DEMO_DATABASE: str = "0d1acee0-0000-4000-8000-000000000001"
+
+priv struct DemoSite {
+    root: str
+    until: Option<str> = .None
+    migrated: bool = false
+    blocked: bool = false
+    scenario: Option<FixtureProvider> = .None
+}
+
+priv fn demo_policy(site: DemoSite, now: std.time.Timestamp) -> Policies {
+    let policy = Policies { base: baseline(false, 60, now) }
+    if site.scenario is .Some(fixture) { policy.entries.push(fixture.actor.clone()); return policy }
+    let entry = policy.base.clone()
+    entry.name = DEMO_AGENT
+    entry.blocked = site.blocked
+    if site.until is .Some(at) {
+        entry.grants.push(Grant { operation: "deploy", vault: DEMO_STAGING, targets: ["acme-web-staging"], expires_at: .Some(at.clone()) })
+    }
+    policy.entries.push(entry)
+    policy
+}
+
+priv fn demo_program(name: str, args: Vec<str>) -> RunResult fails { Fault } {
+    let refused = fault("cli", "Unexpected build step in temporary project.")
+    if name != "npm" || args.len() < 2 || args[0] != "run" { fail refused }
+    let stdout = match args[args.len() - 1] {
+        "build" => "built dist/index.html\n",
+        "migrate:apply" => "applied 0002_order_status.sql\n",
+        "deploy" => "Uploaded acme-api\n",
+        _ => fail refused,
+    }
+    RunResult { stdout, stderr: "", code: 0 }
+}
+
+priv fn demo_http(site: DemoSite, service: Service, verb: Method, path: str, body: [u8]) -> HttpReply
+    needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    if site.scenario is .Some(fixture) {
+        if fixture_route(site.root, fixture, service, verb, path, body)? is .Some(response) {
+            return HttpReply { status: response.status, body: protected_copy(response.data) }
+        }
+    }
+    if service != .Cloudflare { fail fault("cli", "No external provider is available in the demo.") }
+    let route = std.text.split(path, "?")[0].clone()
+    let status: i32 = 200
+    let result = if verb == .Get && route.ends_with("/pages/projects/acme-web") {
+        r#"{"name":"acme-web","production_branch":"main","deployment_configs":{"production":{},"preview":{}}}"#
+    } else if verb == .Get && route.ends_with("/workers/scripts") {
+        let stamp = iso(std.sys.Clock.wall())
+        "[{\"id\":\"acme-api\",\"modified_on\":\"$stamp\"}]"
+    } else if verb == .Get && route.ends_with("/workers/scripts/acme-api/secrets") {
+        r#"[{"name":"STRIPE_SECRET_KEY","type":"secret_text"}]"#
+    } else if verb == .Get && route.ends_with("/pages/projects/acme-web/upload-token") {
+        r#"{"jwt":"temporary-demo-upload"}"#
+    } else if verb == .Post && route == "/pages/assets/check-missing" {
+        let doc = std.json.Value.parse_bytes(body) ?? .Null
+        (doc.get("hashes") ?? .Null).encode()
+    } else if verb == .Post && (route == "/pages/assets/upload" || route == "/pages/assets/upsert-hashes") {
+        "{}"
+    } else if (verb == .Post && route.ends_with("/pages/projects/acme-web/deployments")) ||
+              (verb == .Get && route.ends_with("/pages/projects/acme-web/deployments/dep00001")) {
+        r#"{"id":"dep00001","url":"https://dep00001.acme-web.pages.dev","environment":"preview","latest_stage":{"name":"deploy","status":"success"}}"#
+    } else if verb == .Get && route.ends_with("/d1/database/$DEMO_DATABASE") {
+        "{\"uuid\":\"$DEMO_DATABASE\",\"name\":\"acme-orders\"}"
+    } else if verb == .Post && route.ends_with("/d1/database/$DEMO_DATABASE/query") {
+        if site.migrated {
+            r#"[{"success":true,"results":[{"name":"0001_orders.sql"},{"name":"0002_order_status.sql"}]}]"#
+        } else { r#"[{"success":true,"results":[{"name":"0001_orders.sql"}]}]"# }
+    } else if verb == .Get && route.starts_with("/accounts/") && std.text.split(route, "/").len() == 3 {
+        r#"{"name":"Acme"}"#
+    } else {
+        status = 404
+        "null"
+    }
+    let data = "{\"success\":${status == 200},\"errors\":[],\"result\":$result}"
+    HttpReply { status, body: protected_copy(data) }
+}

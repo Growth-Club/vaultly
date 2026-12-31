@@ -1,0 +1,210 @@
+// D1 stores only metadata. The name registry never accepts credential values.
+namespace registry
+
+@derive(std.Json)
+pub struct Team {
+    pub id: str
+    pub name: str
+    pub createdAt: i64
+}
+
+@derive(Copy, Eq)
+pub enum Role { Owner, Admin, Member }
+
+pub fn Role.name(role: Role) -> str {
+    match role { .Owner => "owner", .Admin => "admin", .Member => "member" }
+}
+
+pub fn parse_role(name: str) -> Option<Role> {
+    match name {
+        "owner" => .Some(.Owner),
+        "admin" => .Some(.Admin),
+        "member" => .Some(.Member),
+        _ => .None,
+    }
+}
+
+pub struct Account {
+    pub id: str
+    pub teamId: str
+    pub email: str
+    pub role: Role = .Member
+    pub createdAt: i64
+}
+
+@derive(std.Json)
+pub struct Vault {
+    pub id: str
+    pub teamId: str
+    pub name: str
+    pub createdAt: i64
+    pub updatedAt: i64
+}
+
+@derive(std.Json)
+pub struct AuditEvent {
+    pub id: i64
+    pub eventId: i64
+    pub vaultId: Option<str>
+    pub ts: i64
+    pub label: str
+    pub createdAt: i64
+}
+
+// Metadata for the baseline and for the local Drizzle exporter. All names
+// and SQL defaults are constants in this package. No runtime input is used.
+@derive(std.Json)
+priv struct Reference {
+    table: str
+    column: str = "id"
+    onUpdate: str = "no action"
+    onDelete: str = "cascade"
+}
+
+@derive(std.Json)
+priv struct Column {
+    name: str
+    kind: str = "text"
+    primary: bool = false
+    autoIncrement: bool = false
+    nullable: bool = false
+    defaultSql: str = ""
+    reference: Option<Reference> = .None
+}
+
+@derive(std.Json)
+priv struct Index {
+    name: str
+    columns: Vec<str>
+    unique: bool = false
+}
+
+@derive(std.Json)
+priv struct Check {
+    name: str
+    sql: str
+}
+
+@derive(std.Json)
+priv struct Table {
+    name: str
+    columns: Vec<Column>
+    indices: Vec<Index> = []
+    checks: Vec<Check> = []
+}
+
+priv fn tables() -> Vec<Table> {
+    let id = Column { name: "id", primary: true }
+    let created = Column { name: "created_at", kind: "integer", defaultSql: "(unixepoch())" }
+    let team = Column { name: "team_id", reference: .Some(Reference { table: "teams" }) }
+    let name = Column { name: "name" }
+    [
+        Table {
+            name: "accounts",
+            columns: [
+                id.clone(), team.clone(), Column { name: "email" },
+                Column { name: "role", defaultSql: "'member'" }, created.clone(),
+            ],
+            indices: [Index { name: "accounts_team_email_unique", columns: ["team_id", "email"], unique: true }],
+            checks: [Check { name: "accounts_role_check", sql: "role in ('owner', 'admin', 'member')" }],
+        },
+        Table {
+            name: "audit_events",
+            columns: [
+                Column { name: "id", kind: "integer", primary: true, autoIncrement: true },
+                Column { name: "event_id", kind: "integer" },
+                Column { name: "vault_id", nullable: true,
+                         reference: .Some(Reference { table: "vaults", onDelete: "set null" }) },
+                Column { name: "ts", kind: "integer" }, Column { name: "label" }, created.clone(),
+            ],
+            indices: [
+                Index { name: "audit_events_event_id_unique", columns: ["event_id"], unique: true },
+                Index { name: "audit_events_ts_idx", columns: ["ts"] },
+                Index { name: "audit_events_vault_idx", columns: ["vault_id"] },
+            ],
+        },
+        Table { name: "teams", columns: [id.clone(), name.clone(), created.clone()] },
+        Table {
+            name: "vaults",
+            columns: [id, team, name, created, Column { name: "updated_at", kind: "integer", defaultSql: "(unixepoch())" }],
+            indices: [
+                Index { name: "vaults_team_name_unique", columns: ["team_id", "name"], unique: true },
+                Index { name: "vaults_team_idx", columns: ["team_id"] },
+            ],
+        },
+    ]
+}
+
+pub fn schema_json() -> str { std.json.encode(tables()) }
+
+priv fn column_sql(field: Column) -> str {
+    let sql = "`${field.name}` ${field.kind}"
+    if field.primary { sql.push(" PRIMARY KEY") }
+    if field.autoIncrement { sql.push(" AUTOINCREMENT") }
+    if !field.defaultSql.is_empty() { sql.push(" DEFAULT ${field.defaultSql}") }
+    if !field.nullable { sql.push(" NOT NULL") }
+    sql
+}
+
+// Match the checked-in baseline, including Wrangler's statement delimiters.
+// Previously applied migration files are immutable.
+pub fn baseline() -> str {
+    let statements: Vec<str> = []
+    for table in tables() {
+        let parts: Vec<str> = []
+        for field in table.columns { parts.push(column_sql(field)) }
+        for field in table.columns {
+            if field.reference is .Some(fk) {
+                parts.push("FOREIGN KEY (`${field.name}`) REFERENCES `${fk.table}`(`${fk.column}`) ON UPDATE ${fk.onUpdate} ON DELETE ${fk.onDelete}")
+            }
+        }
+        let columns = std.text.join(parts, ",\n\t")
+        statements.push("CREATE TABLE `${table.name}` (\n\t$columns\n);\n")
+        for index in table.indices {
+            let kind = if index.unique { "UNIQUE " } else { "" }
+            let names = std.text.join(index.columns, "`,`")
+            statements.push("CREATE ${kind}INDEX `${index.name}` ON `${table.name}` (`$names`);")
+        }
+    }
+    std.text.join(statements, "--> statement-breakpoint\n")
+}
+
+// SQLite cannot add a CHECK constraint in place, so 0001 rebuilds
+// `accounts`. The 0000 baseline above is immutable; this is the only
+// migration that renders the role check, byte-for-byte.
+pub fn migration_role_check() -> str {
+    let .Some(table) = find_table("accounts") else { return "" }
+    let parts: Vec<str> = []
+    for field in table.columns { parts.push(column_sql(field)) }
+    for field in table.columns {
+        if field.reference is .Some(fk) {
+            parts.push("FOREIGN KEY (`${field.name}`) REFERENCES `${fk.table}`(`${fk.column}`) ON UPDATE ${fk.onUpdate} ON DELETE ${fk.onDelete}")
+        }
+    }
+    for check in table.checks {
+        parts.push("CONSTRAINT \"${check.name}\" CHECK(${check.sql})")
+    }
+    let columns = std.text.join(parts, ",\n\t")
+    let quoted_parts: Vec<str> = []
+    for field in table.columns { quoted_parts.push("\"${field.name}\"") }
+    let quoted = std.text.join(quoted_parts, ", ")
+    let statements: Vec<str> = [
+        "PRAGMA foreign_keys=OFF;",
+        "CREATE TABLE `__new_accounts` (\n\t$columns\n);\n",
+        "INSERT INTO `__new_accounts`($quoted) SELECT $quoted FROM `accounts`;",
+        "DROP TABLE `accounts`;",
+        "ALTER TABLE `__new_accounts` RENAME TO `accounts`;",
+        "PRAGMA foreign_keys=ON;",
+    ]
+    for index in table.indices {
+        let kind = if index.unique { "UNIQUE " } else { "" }
+        let index_names = std.text.join(index.columns, "`,`")
+        statements.push("CREATE ${kind}INDEX `${index.name}` ON `accounts` (`$index_names`);")
+    }
+    std.text.join(statements, "--> statement-breakpoint\n")
+}
+
+priv fn find_table(name: str) -> Option<Table> {
+    for table in tables() { if table.name == name { return .Some(table.clone()) } }
+    .None
+}

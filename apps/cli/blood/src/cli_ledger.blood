@@ -1,0 +1,112 @@
+namespace vaultly
+
+priv fn database_missing(checks: Vec<DatabaseCheck>, wanted: Option<str>, file: str) -> DatabaseCheck fails { Fault } {
+    let names: Vec<str> = []
+    let errors: Vec<str> = []
+    let matched: Option<DatabaseCheck> = .None
+    for item in checks {
+        let db = item.report
+        if wanted is .Some(w) { if w != db.databaseId && w != db.databaseName { continue } }
+        if db.error is .Some(issue) { errors.push("${db.databaseName}: $issue") }
+        if has_name(db.appliedWithoutLocalFile, file) || has_name(db.acceptedWithoutLocalFile, file) {
+            names.push("${db.databaseName} (${db.databaseId})")
+            matched = .Some(item.clone())
+        }
+    }
+    if names.len() > 1 {
+        fail bad_request("More than one database has '$file' applied without a local file. Name one by its id with --database: ${std.text.join(names, ", ")}")
+    }
+    if matched is .Some(item) { return item.clone() }
+    if !errors.is_empty() { fail denied("Cannot read the applied migrations of ${std.text.join(errors, "; ")}") }
+    fail bad_request("No database of this target has '$file' applied without a local file. `vaultly preflight` shows the exact names")
+}
+
+priv fn change_migration(e: Engine, t: Target, accepted: Vec<AcceptedMigration>, event: str, detail: str, now: Now)
+    -> bool needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    audit(e, event, detail, now.time)?
+    let rows = load_targets(e.root)?
+    for i in 0..rows.len() {
+        if rows[i] != t { continue }
+        if rows[i].accepted_migrations == accepted {
+            audit(e, "${event}_RESULT", "$detail changed=false", now.time)?
+            return false
+        }
+        rows[i].accepted_migrations = accepted.clone()
+        save_targets(e.root, rows)?
+        return true
+    }
+    let message = "Deployment target '${t.id}' has changed. Try again"
+    audit(e, "${event}_FAILED", "$detail error=$message", now.time)?
+    fail denied(message)
+}
+
+priv fn accept_missing_migration(mut e: Engine, t: Target, db: Option<str>, file: str, why: str, now: Now)
+    -> (AcceptedMigration, bool) needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop }
+    fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let reason = why.trim()
+    if reason.is_empty() || prefix_chars(reason, 300) != reason || !key_name_ok(reason) {
+        fail bad_request("Give a reason of one line, at most 300 characters")
+    }
+    let op = Operation { id: "", scope: target_scope(t, .None, false, .None), basis: "owner", started: now, preview: true }
+    let missing = database_missing(check_databases(mut e, op, t, .None)?, db, file)?
+    let id = missing.report.databaseId
+    let table = missing.table
+    for item in t.accepted_migrations {
+        if item.databaseId == id && item.migrationsTable == table && item.migration == file { return (item.clone(), false) }
+    }
+    let record = AcceptedMigration { databaseId: id.clone(), migrationsTable: table.clone(), migration: file.clone(),
+                                     acceptedAt: cli_utc(std.sys.Clock.wall()), reason: reason.clone() }
+    let entries = t.accepted_migrations.clone()
+    entries.push(record.clone())
+    let detail = "target=${t.id} database=$id table=$table migration=$file reason=$reason"
+    let changed = change_migration(e, t, entries, "TARGET_ACCEPT_MIGRATION", detail, now)?
+    (record, changed)
+}
+
+priv fn cli_accept_migration(mut e: Engine, cmd: Cli, now: Now) -> Output
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
+    if e.caller.agent.is_some() { fail denied("Owner required.") }
+    let id = arg(cmd, "id")
+    let file = arg(cmd, "migration")
+    let db = opt(cmd, "database")
+    let t = cli_find_target(e.root, id)?
+    let accepted: Option<AcceptedMigration> = .None
+    let changed = false
+    if opt(cmd, "reason") is .Some(reason) {
+        let (record, done) = accept_missing_migration(mut e, t, db, file, reason, now)?
+        accepted = .Some(record)
+        changed = done
+    } else if has(cmd, "revoke") {
+        let rows: Vec<AcceptedMigration> = []
+        for item in t.accepted_migrations {
+            if item.migration == file && (db.is_none() || db == .Some(item.databaseId.clone())) { continue }
+            rows.push(item.clone())
+        }
+        let detail = "target=$id database=${db ?? "*"} migration=$file"
+        changed = change_migration(e, t, rows, "TARGET_REVOKE_MIGRATION", detail, now)?
+    } else { fail usage_error("Use --reason to accept a migration, or --revoke to take it back.") }
+    if has(cmd, "json") {
+        return print_doc(jobject([("target", jstr(id)), ("migration", jstr(file)), ("accepted", json_value(std.json.encode(accepted))),
+                                  ("changed", jbool(changed))]))
+    }
+    if accepted is .Some(record) {
+        if changed {
+            return print_out("✓ Accepted '$file' for database ${record.databaseId}. Nothing in the database has changed. Next: vaultly preflight $id")
+        }
+        return print_out("ℹ '$file' was already accepted on ${record.acceptedAt}: ${record.reason}")
+    }
+    if changed { return print_out("✓ '$file' is no longer accepted") }
+    print_out("ℹ '$file' was not accepted")
+}
+
+test "migration acceptance requires one matching applied file, including previous decisions" {
+    let a = DatabaseCheck { table: "table1", report: D1Preflight { databaseName: "a", databaseId: "id1", appliedWithoutLocalFile: ["01.sql"] } }
+    let b = DatabaseCheck { table: "table2", report: D1Preflight { databaseName: "b", databaseId: "id2", acceptedWithoutLocalFile: ["01.sql"] } }
+    let checks: Vec<DatabaseCheck> = [a, b]
+    assert database_missing(checks, .Some("a"), "01.sql")?.table == "table1"
+    assert database_missing(checks, .Some("id2"), "01.sql")?.table == "table2"
+    assert (try database_missing(checks, .None, "01.sql")).is_err()
+    assert (try database_missing(checks, .None, "02.sql")).is_err()
+}

@@ -1,0 +1,136 @@
+// Cross-build the experimental x64 Windows CLI on Linux for native smoke
+// tests. This command deliberately has no archive or publishing step.
+namespace release
+
+priv const MINGW: str = "x86_64-w64-mingw32-"
+priv const WINDOWS_IR: str = "x86_64-pc-windows-msvc"
+priv const WINDOWS_LINK: str = "x86_64-w64-windows-gnu"
+
+priv fn windows_libraries() -> Vec<str> {
+    ["ws2_32", "bcrypt", "crypt32", "secur32", "winmm", "advapi32", "shell32", "ole32", "uuid", "wer", "synchronization",
+     "normaliz", "iphlpapi", "user32", "version", "ntdll", "ssp", "msvcrt"]
+}
+
+// The COFF timestamp follows the PE signature, machine and section count.
+priv fn check_windows(image: [u8], headers: str, sources: str) fails { Refused } {
+    let allowed = windows_libraries()
+    append(mut allowed, ["kernel32", "api-ms-win-core-synch-l1-2-0"])
+    let imports: u64 = 0
+    for raw in headers.lines() {
+        let line = raw.trim()
+        if !line.starts_with("DLL Name: ") { continue }
+        imports += 1
+        let name = line[10..line.len()].clone().trim().lower()
+        if !name.ends_with(".dll") || !allowed.contains(name[0..name.len() - 4].clone()) { fail Refused { reason: "Unexpected Windows import $name" } }
+    }
+    if imports == 0 || contains(image, "VAULTLY_TEST_") { fail Refused { reason: "Unexpected Windows imports or private test hooks" } }
+    if image.len < 64 { fail Refused { reason: "Truncated Windows executable" } }
+    let pe = word(image, 0x3c)
+    if pe + 12 > image.len || word(image, pe + 8) != 0 || contains(image, sources) {
+        fail Refused { reason: "Windows executable contains a timestamp or local source path" }
+    }
+    for flag in ["DYNAMIC_BASE", "HIGH_ENTROPY_VA", "NX_COMPAT"] {
+        if !headers.contains(flag) { fail Refused { reason: "Missing Windows executable flags" } }
+    }
+}
+
+priv fn mingw_file(env: Vars, gcc: str, work: str, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    resolve(output(env, work, ["$gcc", "-print-file-name=$name"])?.trim())?
+}
+
+priv fn windows_native(root: str, env: Vars, work: str, gcc: str, cache: str, jobs: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let prefix = "$work/native"
+    new_dir(prefix, 0o755)?
+    let rc = program(env, "${MINGW}windres")?
+    for item in all_sources(root)? {
+        let src = unpack(env, item, cache, work)?
+        say("Building ${item.name} for Windows")?
+        if item.name == "openssl" {
+            run(env, src, ["perl", "Configure", "mingw64", "--cross-compile-prefix=$MINGW", "no-asm", "no-shared", "no-tests",
+                           "no-autoload-config", "no-apps", "no-module", "no-docs", "threads", "--prefix=/usr", "--libdir=lib"])?
+            run(env, src, ["make", "-j$jobs", "build_libs"])?
+            run(env, src, ["make", "DESTDIR=$work/staged", "install_dev"])?
+            run(env, src, ["cp", "-a", "$work/staged/usr/.", "$prefix"])?
+            continue
+        }
+        let build = "$work/${item.name}/build"
+        let argv: Vec<str> = ["cmake", "-S", "$src", "-B", "$build", "-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_C_COMPILER=$gcc",
+                              "-DCMAKE_RC_COMPILER=$rc", "-DCMAKE_INSTALL_PREFIX=$prefix", "-DCMAKE_INSTALL_LIBDIR=lib",
+                              "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_TESTING=OFF", "-DCMAKE_BUILD_TYPE=Release"]
+        append(mut argv, cmake_options(item.name, prefix, true))
+        run(env, src, argv)?
+        run(env, src, ["cmake", "--build", "$build", "-j", "$jobs"])?
+        run(env, src, ["cmake", "--install", "$build"])?
+    }
+}
+
+priv fn windows(a: WindowsArgs)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    let (system, _) = host()?
+    if system != "Linux" { fail Refused { reason: "Build the Windows executable on Linux" } }
+    let root = checkout()?
+    let jobs = job_count(a.jobs)
+    let sdk = resolve(a.sdk)?
+    let cc = program(inherited(), a.cc)?
+    let work = absolute(a.workspace)?
+    new_dir(work, 0o700)?
+    let env = without(clean_environment(build_environment(sdk, cc)), ["CC", "AR", "RANLIB"])
+    prepare(root, env, sdk)?
+    let gcc = program(env, "${MINGW}gcc-posix")?
+    // OpenSSL invokes the unqualified MinGW compiler. Keep the choice of
+    // threading model local to this build, independent of alternatives.
+    new_dir("$work/bin", 0o755)?
+    link(gcc, "$work/bin/${MINGW}gcc")?
+    env = with(env, [("PATH", "$work/bin:${value_of(env, "PATH")}"), ("BLOOD_CPU", "generic")])
+    let prefix = "$work/native"
+    windows_native(root, env, work, gcc, if a.cache.is_empty() { "$work/downloads" } else { absolute(a.cache)? }, jobs)?
+
+    let ir = "$work/ir"
+    run(env, root, ["blood", "build", "vaultly.main", "--release", "--frozen", "--target", WINDOWS_IR, "--emit", "ir", "-o", "$ir"])?
+    let items = modules(read_text("$ir/MANIFEST.txt")?, "vaultly.main", WINDOWS_IR)?
+    let complete = optimized(items)?
+    check_sizes(ir, items)?
+    new_dir("$work/obj", 0o755)?
+    let jobs_list: Vec<Vec<str>> = []
+    let objects: Vec<str> = []
+    let adapter = false
+    for i in 0..items.len() {
+        let path = "$ir/${items[i].path}"
+        let object = "$work/obj/$i.obj"
+        if path.ends_with("/windows_files.c") { adapter = true }
+        let argv: Vec<str> = []
+        if path.ends_with(".ll") {
+            // Use LLVM's Windows GNU runtime ABI for the MinGW stack probes
+            // and CRT. Blood's Windows frontend currently emits MSVC flags.
+            append(mut argv, ["$cc", "--target=$WINDOWS_LINK"])
+            let replaced: u64 = 0
+            for flag in items[i].options {
+                if flag == "--target=$WINDOWS_IR" || flag == "-fms-runtime-lib=dll" { replaced += 1 } else { argv.push(flag.clone()) }
+            }
+            if replaced != 2 { fail Refused { reason: "Unexpected Windows compiler flags" } }
+        } else {
+            // Keep __FILE__ in native diagnostics independent of the runner's checkout.
+            append(mut argv, ["$gcc", "-O2", "-Wall", "-Wextra", "-fstack-protector-strong", "-fvisibility=hidden",
+                              "-D_CRT_SECURE_NO_WARNINGS", "-DCURL_STATICLIB", "-ffile-prefix-map=$ir=vaultly",
+                              "-DYAML_DECLARE_STATIC", "-I", "$prefix/include"])
+        }
+        append(mut argv, ["-c", "$path", "-o", "$object"])
+        jobs_list.push(move argv)
+        objects.push(object)
+    }
+    if !complete || !adapter { fail Refused { reason: "Incomplete Windows build inputs" } }
+    run_all(env, work, jobs_list, jobs)?
+    let runtime = std.path.parent(std.path.parent(mingw_file(env, gcc, work, "libmsvcrt.a")?) ?? "/") ?? "/"
+    let dest = "$work/vaultly.exe"
+    let argv: Vec<str> = ["$cc", "--target=$WINDOWS_LINK", "--sysroot=$runtime", "-L",
+                          std.path.parent(mingw_file(env, gcc, work, "libgcc.a")?) ?? "/", "-fuse-ld=lld", "-static",
+                          "-Wl,--gc-sections,--dynamicbase,--nxcompat,--no-insert-timestamp"]
+    append(mut argv, objects)
+    for name in ["curl", "crypto", "brotlidec", "brotlicommon", "yaml", "zs"] { argv.push("$prefix/lib/lib$name.a") }
+    for name in windows_libraries() { argv.push("-l$name") }
+    append(mut argv, ["-o", "$dest"])
+    run(env, work, argv)?
+    check_windows(read(dest)?, output(env, work, ["${MINGW}objdump", "-p", "$dest"])?, ir)?
+    say("Experimental Windows CLI for native testing at $dest")?
+}

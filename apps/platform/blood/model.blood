@@ -1,0 +1,177 @@
+// The native server and the Cloudflare host call the same validation and
+// routing functions. Only the latter exposes D1-backed vault registrations.
+namespace platform
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_BODY: u64 = 65536
+pub const MAX_SENT_EVENTS: u64 = 100
+pub const MAX_OFFSET: u64 = 1000000
+pub const MAX_SAFE_INTEGER: u64 = 9007199254740991
+
+@derive(std.Json)
+pub struct SentEvent {
+    pub id: str
+    pub ts: u64
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct ListedEvent {
+    pub id: u64
+    pub ts: u64
+    pub label: str
+}
+
+@derive(std.Json, Copy)
+pub struct Page {
+    pub limit: u64 = 100
+    pub offset: u64 = 0
+    @std.Json(omit_empty)
+    pub after: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Role { Admin, Viewer, Anonymous, Misconfigured }
+
+priv fn starts_ignore_case(text: [u8], lowercase: [u8]) -> bool {
+    if text.len < lowercase.len { return false }
+    for i in 0..lowercase.len {
+        let c = text[i]
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != lowercase[i] { return false }
+    }
+    true
+}
+
+pub fn usable(token: [u8]) -> bool {
+    if token.len == 0 { return false }
+    for c in token {
+        if c < 33 || c > 126 { return false }
+    }
+    if starts_ignore_case(token, "replace-with-") { return false }
+    if token.len == 8 && starts_ignore_case(token, "changeme") { return false }
+    if token.len == 9 && (starts_ignore_case(token, "change-me") || starts_ignore_case(token, "change_me")) {
+        return false
+    }
+    true
+}
+
+pub fn bearer(header: [u8]) -> [u8] from { header } {
+    if starts_ignore_case(header, "bearer ") { header[7..] } else { header[0..0] }
+}
+
+// The hosts hand us bounded header bytes. Never put bearer material in
+// the JSON request, the routing decision, an error string or a log.
+pub fn authenticate(viewer: [u8], admin: [u8], header: [u8]) -> Role {
+    let token = bearer(header)
+    if token.len == 0 { return .Anonymous }
+    if admin.len != 0 && std.crypto.ct_eq(token, admin) { return .Admin }
+    if std.crypto.ct_eq(token, viewer) { return .Viewer }
+    .Anonymous
+}
+
+pub fn valid_label(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 { return false }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn alphanumeric(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !alphanumeric(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !alphanumeric(c) && c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() < 8 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !alphanumeric(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+pub fn page(query: str) -> Option<Page> {
+    let result = Page {}
+    let has_limit = false
+    let has_offset = false
+    for pair in query.split("&") {
+        let parts = pair.split("=")
+        if parts.is_empty() { continue }
+        let key = parts[0]
+        if key != "limit" && key != "after" && key != "offset" { continue }
+        if parts.len() != 2 || parts[1].is_empty() { return .None }
+        let n: u64 = 0
+        for c in parts[1].chars() {
+            if c < '0' || c > '9' { return .None }
+            let digit = (c - '0').to_u64()
+            if n > (MAX_SAFE_INTEGER - digit) / 10 { return .None }
+            n = n * 10 + digit
+        }
+        if key == "limit" {
+            if has_limit { return .None }
+            result.limit = std.num.clamp<u64>(n, 1, 1000)
+            has_limit = true
+        } else {
+            if has_offset || result.after.is_some() { return .None }
+            if key == "after" { result.after = .Some(n) }
+            else {
+                if n > MAX_OFFSET { return .None }
+                result.offset = n
+                has_offset = true
+            }
+        }
+    }
+    .Some(result)
+}
+
+priv fn receipt_timestamp(value: std.json.Value, worker: bool) -> Option<u64> {
+    if value.as_u64() is .Some(n) {
+        return if n <= MAX_SAFE_INTEGER { .Some(n) } else { .None }
+    }
+    // JSON.parse uses one numeric type. Native serde requires a u64 token.
+    if worker && value.as_f64() is .Some(n) {
+        if n >= 0.0 && n <= MAX_SAFE_INTEGER.to_f64() {
+            let whole = n.to_u64()
+            if whole.to_f64() == n { return .Some(whole) }
+        }
+    }
+    .None
+}
+
+// Both reference hosts parse receipts through a JSON object first. Repeated
+// names have the last value, and any unexpected name invalidates the batch.
+pub fn sent_events(body: std.json.Value, worker: bool) -> Option<Vec<SentEvent>> {
+    let .Object { keys, .. } = body else { return .None }
+    for i in 0..keys.len() { if keys.get(i) != "events" { return .None } }
+    let .Some(events) = body.get_view("events") else { return .None }
+    let .List { items } = events else { return .None }
+    if items.len() == 0 || items.len() > MAX_SENT_EVENTS { return .None }
+    let result: Vec<SentEvent> = []
+    for i in 0..items.len() {
+        let raw = items.get(i)
+        let .Object { keys: fields, .. } = raw else { return .None }
+        for j in 0..fields.len() {
+            let key = fields.get(j)
+            if key != "id" && key != "ts" && key != "label" { return .None }
+        }
+        let .Some(id_field) = raw.get_view("id") else { return .None }
+        let .Some(label_field) = raw.get_view("label") else { return .None }
+        let .Some(ts_field) = raw.get_view("ts") else { return .None }
+        let .Some(id) = id_field.as_str() else { return .None }
+        let .Some(label) = label_field.as_str() else { return .None }
+        let .Some(ts) = receipt_timestamp(ts_field, worker) else { return .None }
+        if !valid_id(id) || !valid_label(label) { return .None }
+        result.push(SentEvent { id, ts, label })
+    }
+    .Some(result)
+}

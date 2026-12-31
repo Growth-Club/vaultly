@@ -1,0 +1,256 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct Denial {
+    operation: str
+    vault: str
+    @std.Json(omit_empty)
+    target: Option<str> = .None
+    basis: str
+    @std.Json(omit_empty)
+    ownerCommand: Option<str> = .None
+    approvalCanHelp: bool
+}
+
+priv fn denial_for(op: str, vault: str, target: Option<str>, d: Decision) -> Denial {
+    Denial { operation: op.clone(), vault: vault.clone(), target: target.clone(), basis: d.basis.clone(),
+             ownerCommand: d.ownerCommand.clone(), approvalCanHelp: d.approvalCanHelp }
+}
+
+priv struct Operation {
+    id: str
+    scope: Scope
+    approval: Option<str> = .None
+    basis: str
+    spent: bool = false
+    started: Now
+    provider_change: bool = false
+    unknown: bool = false
+    preview: bool = false
+}
+
+priv struct Outcome {
+    state: str = "succeeded"
+    verification: Option<str> = .None
+    unverified: Vec<str> = []
+    reference: Option<str> = .None
+    url: Option<str> = .None
+    error: Option<str> = .None
+}
+
+priv fn decide_scope(e: Engine, scope: Scope, now: Now) -> Decision {
+    let d = decide(e.policy, e.caller, scope.operation, scope.vault, scope_target(scope), now.time)
+    if sync_request(scope) is .Some(req) { return decide_sync(e.policy, e.caller, scope.operation, req, d) }
+    d
+}
+
+priv fn matched_approval(e: Engine, scope: Scope, d: Decision, now: Now) -> Approval
+    needs { VaultFiles, Crypto } fails { Fault } {
+    let error = decision_error(d)
+    if !d.approvalCanHelp || !e.session.unlocked { fail error }
+    let result = find_approval(e.root, session_key(e.session), e.caller.agent ?? "unknown", scope, now.time) catch {
+        Fault { message, .. } => {
+            error.message.push(" (the approvals file cannot be used: $message)")
+            fail error
+        },
+        _ => {
+            error.message.push(" (the approvals file cannot be used: I/O error)")
+            fail error
+        },
+    }
+    if result.record is .Some(record) { return record }
+    error.message.push(result.hint ?? " (for this one operation only, file an approval request instead: MCP tool approval_request, or `vaultly approvals request`)")
+    fail error
+}
+
+priv fn note_scope(mut e: Engine, s: Scope, allowed: bool, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let .Some(name) = param(s, "key") else { return }
+    if s.operation == "provider_rotate" {
+        for key in std.text.split(name, ", ") {
+            note_credential(mut e, "secret_rotate_provider", s.vault, key, allowed, now)?
+        }
+        return
+    }
+    let tool = if s.operation == "github_sync" { "github_secret_sync" }
+               else if (param(s, "destination") ?? "").starts_with("vercel:") { "vercel_env_sync" } else { "secret_copy" }
+    note_credential(mut e, tool, s.vault, name, allowed, now)?
+}
+
+priv fn start_operation(mut e: Engine, scope: Scope, preview: bool, now: Now) -> Operation
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    e.operation = .None
+    e.last_receipt = .None
+    e.receipt_issue = false
+    enter(mut e, .Some(scope.vault.clone()), now.time, now.tick)?
+    let d = decide_scope(e, scope, now)
+    let approval: Option<str> = .None
+    if !d.allowed {
+        let found = matched_approval(e, scope, d, now) catch {
+            Fault { code, message } => {
+                let error = Fault { code, message }
+                record_denial(mut e, scope.operation, scope.vault, error, now.time, now.tick)?
+                e.last_denial = .Some(denial_for(scope.operation, scope.vault, scope.target, d))
+                fail error
+            },
+        }
+        approval = .Some(found.id)
+    }
+    charge_call(mut e, scope.operation, scope.vault, now.time, now.tick)?
+    let id = new_id("op")?
+    if !preview { e.operation = .Some(id.clone()) }
+    e.vault = .Some(scope.vault.clone())
+    let basis = if approval.is_some() { "approval" } else { d.basis.clone() }
+    Operation { id, scope: scope.clone(), approval, basis, started: now, preview }
+}
+
+priv fn begin_operation(mut e: Engine, scope: Scope, preview: bool, now: Now) -> Operation
+    needs { VaultFiles, std.sys.Env, std.sys.Random, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let active = start_operation(mut e, scope, preview, now) catch {
+        Fault { code, message } => {
+            note_scope(mut e, scope, false, now)?
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+    errdefer { e.operation = .None }
+    note_scope(mut e, scope, true, now)?
+    active
+}
+
+priv fn approval_record(root: str, id: str) -> Approval needs { VaultFiles } fails { Fault, std.sys.IoError } {
+    let rows = load_approvals(root)?
+    rows[approval_position(rows, id)?].clone()
+}
+
+priv fn approval_stands(r: Approval, op: Operation, now: Now) -> bool {
+    if !op.spent { return approval_status(r, now.time) == "approved" }
+    let .Some(end) = parse_instant(r.expiresAt) else { return false }
+    if !before(instant(now.time), end) { return false }
+    if r.status == "used" { return r.usedBy == .Some(op.id.clone()) }
+    r.status == "approved" && r.mode == .Some("until")
+}
+
+priv fn covers_step(s: Scope, op: str) -> bool {
+    if op == s.operation { return true }
+    if op == "cf_api" { return has_name(["deploy", "run", "cf_write"], s.operation) }
+    if op == "deploy" {
+        if approved_script(param(s, "script") ?? "") is .Some(script) { return script.publishes }
+    }
+    op == "write" && s.operation == "provider_rotate"
+}
+
+priv fn authorize_step(e: Engine, active: Operation, op: str, vault: str, now: Now)
+    needs { VaultFiles } fails { Fault, std.sys.IoError } {
+    let same = active.scope.vault == vault
+    let target: Option<str> = if same { active.scope.target.clone() } else { .None }
+    let d = decide(e.policy, e.caller, op, vault, target, now.time)
+    if d.allowed { return }
+    if same && covers_step(active.scope, op) && d.only_missing {
+        if active.approval is .Some(id) {
+            if approval_stands(approval_record(e.root, id)?, active, now) { return }
+            fail denied("approval '$id' was revoked or expired while the operation was running, so Vaultly stopped it")
+        }
+    }
+    fail decision_error(d)
+}
+
+priv fn authorized_by(active: Operation) -> str {
+    if active.approval is .Some(id) { return "Approved by the owner (approval '$id')" }
+    "Allowed by the owner's policy"
+}
+
+priv fn scope_changes(root: str, s: Scope, reusable: bool) -> Option<str>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let .Some(id) = s.target else { return .None }
+    for t in load_targets(root)? {
+        if t.id != id { continue }
+        let again = target_scope(t, param(s, "script"), param(s, "builtBy").is_some(), param(s, "claimedRevision"))
+        let changes = differences(s, again, reusable)
+        if changes.is_empty() { return .None }
+        return .Some(std.text.join(changes, "; "))
+    }
+    .Some("target '$id' is no longer registered")
+}
+
+priv fn spend_checked(mut e: Engine, active: Operation, id: str, now: Now)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let reusable = approval_record(e.root, id)?.mode == .Some("until")
+    if scope_changes(e.root, active.scope, reusable)? is .Some(changes) {
+        fail denied("approval '$id' no longer covers this operation: $changes")
+    }
+    let _ = require_store(mut e)?
+    let _ = consume_approval(e.root, session_key(e.session), e.caller.agent ?? "unknown",
+                             active.scope, id, active.id, now.time)?
+}
+
+priv fn spend(mut e: Engine, mut active: Operation, now: Now)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    if active.preview || active.spent { return }
+    let .Some(id) = active.approval else { return }
+    let op = active.scope.operation.clone()
+    let vault = active.scope.vault.clone()
+    spend_checked(mut e, active, id, now) catch {
+        Fault { code, message } => {
+            let error = Fault { code, message }
+            record_denial(mut e, op, vault, error, now.time, now.tick)?
+            fail error
+        },
+        _ => ?,
+    }
+    active.spent = true
+    e.vault = .Some(vault.clone())
+    audit(e, "APPROVAL_USED", "approval=$id op=$op vault=$vault", now.time)?
+}
+
+priv fn receipt_details(s: Scope) -> Option<std.json.Value> {
+    let .Some(params) = s.params else { return .None }
+    let fields = std.json.object()
+    let count: u64 = 0
+    for name in keys_of(params) {
+        if !has_name(["provider", "project", "site", "branch", "revision", "builtBy", "claimedRevision",
+                      "script", "destination", "name", "key", "environment", "action", "mayCreateResources"], name) { continue }
+        fields.push(name, params.get(name) ?? .Null)
+        count += 1
+    }
+    if count == 0 { return .None }
+    .Some(fields.finish())
+}
+
+priv fn make_receipt(op: Operation, outcome: Outcome, now: Now) -> Receipt {
+    let s = op.scope
+    let repeatable = has_name(["github_sync", "secret_sync", "cf_write"], s.operation)
+    let retry: Option<str> = .None
+    if outcome.state != "succeeded" && outcome.state != "denied" {
+        retry = if repeatable || !op.provider_change { .Some("safe") } else { .Some("check_first") }
+    }
+    Receipt {
+        operationId: op.id.clone(), operation: s.operation.clone(), vault: s.vault.clone(), target: s.target.clone(),
+        details: receipt_details(s), allowedBy: op.basis.clone(), approvalId: op.approval.clone(),
+        state: outcome.state.clone(), verification: outcome.verification.clone(), unverified: outcome.unverified.clone(),
+        providerChangeAttempted: op.provider_change, providerReference: outcome.reference.clone(), url: outcome.url.clone(),
+        startedAt: iso(op.started.time), finishedAt: iso(now.time), durationMs: elapsed(now.tick, op.started.tick) / 1000000,
+        errorCode: outcome.error.clone(), retry
+    }
+}
+
+// An audit write failure must never turn a completed provider action into a retry.
+priv fn finish_operation(mut e: Engine, op: Operation, outcome: Outcome, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } {
+    defer { e.operation = .None }
+    if op.preview { return }
+    let r = make_receipt(op, outcome, now)
+    e.vault = .Some(r.vault.clone())
+    let doc = std.json.Value.parse(std.json.encode(r)) ?? .Null
+    audit_engine(e, "RECEIPT", summary(r), .Some(doc), now.time) catch {
+        Fault { .. } | std.sys.IoError { .. } => { e.receipt_issue = true },
+    }
+    e.last_receipt = .Some(r)
+}
+
+priv fn fail_operation(mut e: Engine, op: Operation, code: str, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } {
+    let state = if code == "policy_denied" && !op.provider_change { "denied" }
+                else if op.unknown { "unknown" } else { "failed" }
+    finish_operation(mut e, op, Outcome { state, error: .Some(code.clone()) }, now)
+}

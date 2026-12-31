@@ -1,0 +1,59 @@
+namespace website
+
+priv fn pages() -> Vec<Page> {
+    [
+        Page {
+            name: "home", path: "/", title: "Vaultly | The credential boundary for AI agents",
+            description: "Vaultly lets AI coding agents deploy and manage services with your credentials and never returns a stored value to them. Encrypted vaults on your computer, permissions you set. Free and open source (MIT).",
+        },
+        Page {
+            name: "agents", path: "/agents/", title: "Agent quickstart | Vaultly",
+            description: "Connect Claude Code, Codex, Cursor or another MCP client to Vaultly. 43 tools with a policy check, none of which returns a stored value. Machine-readable docs at llms.txt.",
+        },
+        Page {
+            name: "docs", path: "/docs/", title: "Vaultly CLI quickstart | Vaultly",
+            description: "Install Vaultly, create a local vault, and list a sample key from your coding agent.",
+        },
+        Page {
+            name: "self_hosted", path: "/self-hosted/", title: "Vaultly Platform quickstart | Vaultly",
+            description: "Start the self-hosted Vaultly Platform service with Docker Compose and connect your CLI.",
+        },
+        Page {
+            name: "cloudflare", path: "/self-hosted/cloudflare/", title: "Run Vaultly Platform on Cloudflare | Vaultly",
+            description: "Deploy the self-hosted Vaultly Platform API to Cloudflare Workers with a Durable Object audit log, then connect your CLI over HTTPS.",
+        },
+        Page {
+            name: "security", path: "/security/", title: "Security model | Vaultly",
+            description: "What Vaultly protects against and what it does not: encryption, the agent boundary, owner grants, where the master password is stored, audit, and how to verify a download.",
+        },
+        Page {
+            name: "compare", path: "/compare/", title: "How Vaultly compares | Vaultly",
+            description: "What an AI agent gets from Vaultly, 1Password, Infisical, Doppler, HashiCorp Vault and Varlock, who approves, where secrets are stored, and when each one fits better. With sources.",
+        },
+        Page {
+            name: "pricing", path: "/pricing/", title: "Pricing | Vaultly",
+            description: "Vaultly CLI and Vaultly Platform are free, MIT-licensed and run on your own machines. There are no paid tiers.",
+        },
+        Page {
+            name: "changelog", path: "/changelog/", title: "Changelog | Vaultly",
+            description: "Vaultly release notes: what changed in each CLI release, with dates and links to the GitHub releases.",
+        },
+        Page {
+            name: "missing", path: "/404.html", title: "Page not found | Vaultly",
+            description: "This page does not exist on the Vaultly website.",
+        },
+    ]
+}
+
+priv fn command_named(name: str) -> str fails { Invalid } {
+    match name {
+        "command:install" => command("Install Vaultly", std.text.join([r#"curl -fsSL https://usevaultly.dev/install.sh | bash"#, r#"export PATH="$HOME/.local/bin:$PATH""#, r#"VAULTLY_HUMAN_MODE=1 vaultly init"#, r#"claude mcp add --scope user vaultly -- vaultly mcp"#], "\n"))?,
+        "command:claude" => command("Claude Code", "claude mcp add --scope user vaultly -- vaultly mcp")?,
+        "command:codex" => command("Codex", "codex mcp add vaultly -- vaultly mcp")?,
+        "command:clients" => command("Cursor, Gemini CLI and others with mcpServers", "{\n  \"mcpServers\": {\n    \"vaultly\": { \"command\": \"vaultly\", \"args\": [\"mcp\"] }\n  }\n}")?,
+        "command:linux" => command("Linux", "sha256sum -c vaultly-<target>-v<version>.sha256")?,
+        "command:macos" => command("macOS", "shasum -a 256 -c vaultly-<target>-v<version>.sha256")?,
+        "command:github" => command("GitHub CLI", "gh attestation verify install-release.sh --repo Growth-Club/vaultly \\\n  --signer-workflow Growth-Club/vaultly/.github/workflows/release.yml")?,
+        _ => fail Invalid {},
+    }
+}

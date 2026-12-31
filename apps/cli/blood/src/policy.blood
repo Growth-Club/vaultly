@@ -1,0 +1,234 @@
+namespace vaultly
+
+priv const MCP_AGENT: str = "mcp-agent"
+priv const CLI_AGENT: str = "cli-agent"
+
+priv fn valid_identity(name: str) -> bool {
+    if name.len() < 1 || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '_' && c != '-' && c != '.') { return false }
+    }
+    true
+}
+
+priv fn canonical_name(name: str) -> bool {
+    let safe = safe_name(name) catch { Fault { .. } => return false }
+    name == safe
+}
+
+priv fn operations() -> Vec<str> {
+    ["list", "read_keys", "read_value", "write", "delete", "delete_vault", "cf_api", "cf_write",
+     "deploy", "run", "github_sync", "secret_sync", "provider_rotate", "export_encrypted", "admin"]
+}
+
+priv fn approvable(op: str) -> bool {
+    match op {
+        "deploy" | "run" | "cf_write" | "github_sync" | "secret_sync" | "provider_rotate" | "export_encrypted" => true,
+        _ => false,
+    }
+}
+
+priv fn defaults(fresh: bool) -> Vec<str> {
+    if fresh { ["list", "read_keys", "write", "cf_api"] }
+    else { ["list", "read_keys", "write", "delete", "cf_api"] }
+}
+
+@derive(std.Json)
+priv struct SyncRule {
+    vault: str
+    key: str
+    destination: str
+    @std.Json(omit_empty)
+    name: Option<str> = .None
+    @std.Json(omit_empty)
+    environment: Option<str> = .None
+    @std.Json(omit_empty)
+    team: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Grant {
+    operation: str
+    vault: str
+    @std.Json(omit_empty)
+    targets: Vec<str> = []
+    @std.Json(omit_empty)
+    expires_at: Option<str> = .None
+}
+
+priv fn active(g: Grant, at: std.time.Timestamp) -> bool {
+    let .Some(text) = g.expires_at else { return true }
+    let .Some(end) = parse_instant(text) else { return false }
+    before(instant(at), end)
+}
+
+priv struct Allowed {
+    all: bool = false
+    list: Vec<str> = []
+}
+
+priv fn covers(set: Allowed, name: str) -> bool { set.all || has_name(set.list, name) }
+
+priv fn describe_allowed(set: Allowed) -> str {
+    if set.all { return "*" }
+    if set.list.is_empty() { return "(none)" }
+    std.text.join(set.list, ", ")
+}
+
+priv fn allowed_json(set: Allowed) -> std.json.Value {
+    if set.all { jstr("*") } else { strings(set.list) }
+}
+
+priv fn read_allowed(value: std.json.Value, ops: bool) -> Allowed fails { Invalid } {
+    if value.as_str() == .Some("*") { return Allowed { all: true } }
+    let names = to_strings(value)?
+    for i in 0..names.len() {
+        if ops {
+            let name = names[i].trim()
+            if !has_name(operations(), name) { fail Invalid {} }
+            names[i] = move name
+        } else if !canonical_name(names[i]) { fail Invalid {} }
+    }
+    Allowed { list: names }
+}
+
+priv struct Assigned {
+    name: str
+    ops: Allowed
+}
+
+priv fn assigned(entries: Vec<Assigned>, name: str) -> Option<Allowed> {
+    for entry in entries {
+        if entry.name == name { return .Some(entry.ops.clone()) }
+    }
+    .None
+}
+
+priv fn read_assignments(obj: std.json.Value, field_name: str) -> Vec<Assigned> fails { Invalid } {
+    let .Some(value) = obj.get_view(field_name) else { return [] }
+    let .Object { keys, values } = value else { fail Invalid {} }
+    let result: Vec<Assigned> = []
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        if field_name != "roles" && !(field_name == "denied_operations" && name == "*") &&
+           !canonical_name(name) { fail Invalid {} }
+        result.push(Assigned { name: name.clone(), ops: read_allowed(values.get(i), true)? })
+    }
+    result.sort_by { a, b => a.name.cmp(b.name) }
+    result
+}
+
+priv fn assignments_json(entries: Vec<Assigned>) -> std.json.Value {
+    let obj = std.json.object()
+    for entry in entries { obj.push(entry.name, allowed_json(entry.ops)) }
+    obj.finish()
+}
+
+priv struct AgentPolicy {
+    name: str
+    vaults: Allowed = Allowed { all: true }
+    ops: Allowed
+    by_vault: Vec<Assigned> = []
+    roles: Vec<Assigned> = []
+    vault_roles: Vec<(str, str)> = []
+    limit: u64 = 60
+    sync_keys: Option<Vec<str>> = .None
+    destinations: Option<Vec<str>> = .None
+    rules: Vec<SyncRule> = []
+    forbid_global: bool = false
+    grants: Vec<Grant> = []
+    denied_ops: Vec<Assigned> = []
+    blocked: bool = false
+    created: str
+}
+
+priv fn baseline(fresh: bool, limit: u64, at: std.time.Timestamp) -> AgentPolicy {
+    AgentPolicy { name: "*", ops: Allowed { list: defaults(fresh) }, limit, created: iso(at) }
+}
+
+priv fn policy_json(p: AgentPolicy) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("name", jstr(p.name))
+    obj.push("allowed_vaults", allowed_json(p.vaults))
+    obj.push("allowed_operations", allowed_json(p.ops))
+    if !p.by_vault.is_empty() { obj.push("vault_operations", assignments_json(p.by_vault)) }
+    if !p.roles.is_empty() { obj.push("roles", assignments_json(p.roles)) }
+    if !p.vault_roles.is_empty() {
+        let roles = std.json.object()
+        for pair in p.vault_roles { let (vault, role) = pair; roles.push(vault, jstr(role)) }
+        obj.push("vault_roles", roles.finish())
+    }
+    obj.push("max_ops_per_minute", jnum(p.limit))
+    if p.sync_keys is .Some(list) { obj.push("allowed_sync_keys", strings(list)) }
+    if p.destinations is .Some(list) { obj.push("allowed_sync_destinations", strings(list)) }
+    if !p.rules.is_empty() { obj.push("sync_rules", std.json.Value.parse(std.json.encode(p.rules)) ?? .Null) }
+    if p.forbid_global { obj.push("forbid_global_key", jbool(true)) }
+    if !p.grants.is_empty() { obj.push("scoped_grants", std.json.Value.parse(std.json.encode(p.grants)) ?? .Null) }
+    if !p.denied_ops.is_empty() { obj.push("denied_operations", assignments_json(p.denied_ops)) }
+    if p.blocked { obj.push("blocked", jbool(true)) }
+    obj.push("created_at", jstr(p.created))
+    obj.finish()
+}
+
+priv fn read_agent(name: str, obj: std.json.Value, limit: u64, at: std.time.Timestamp,
+                   restrict_missing: bool) -> AgentPolicy fails { Invalid } {
+    if !fields_valid(obj, ["name", "allowed_vaults", "allowed_operations", "vault_operations", "roles",
+        "vault_roles", "max_ops_per_minute", "allowed_sync_keys", "allowed_sync_destinations", "sync_rules",
+        "forbid_global_key", "scoped_grants", "denied_operations", "blocked", "created_at"]) { fail Invalid {} }
+    let p = baseline(false, limit, at)
+    p.name = name.clone()
+    if obj.get_view("allowed_vaults") is .Some(v) { p.vaults = read_allowed(v, false)? }
+    else if restrict_missing && name != "*" { p.vaults = Allowed {} }
+    if obj.get_view("allowed_operations") is .Some(v) { p.ops = read_allowed(v, true)? }
+    p.by_vault = read_assignments(obj, "vault_operations")?
+    p.roles = read_assignments(obj, "roles")?
+    p.denied_ops = read_assignments(obj, "denied_operations")?
+    if obj.get_view("vault_roles") is .Some(v) {
+        if !v.is_object() { fail Invalid {} }
+        for vault in keys_of(v) {
+            let role = require_text(v, vault)?
+            if !canonical_name(vault) || assigned(p.roles, role).is_none() { fail Invalid {} }
+            p.vault_roles.push((vault.clone(), role))
+        }
+    }
+    if obj.get_view("max_ops_per_minute") is .Some(v) {
+        let .Some(n) = v.as_u64() else { fail Invalid {} }
+        if n > 4294967295 { fail Invalid {} }
+        p.limit = n
+    }
+    p.sync_keys = maybe_strings(obj, "allowed_sync_keys")?
+    p.destinations = maybe_strings(obj, "allowed_sync_destinations")?
+    if obj.get_view("sync_rules") is .Some(v) {
+        let .List { items } = v else { fail Invalid {} }
+        for i in 0..items.len() {
+            let rule = items.get(i)
+            if !fields_valid(rule, ["vault", "key", "destination", "name", "environment", "team"]) { fail Invalid {} }
+            let vault = require_text(rule, "vault")?
+            if !canonical_name(vault) { fail Invalid {} }
+            p.rules.push(SyncRule {
+                vault, key: require_text(rule, "key")?, destination: require_text(rule, "destination")?,
+                name: maybe_text(rule, "name")?, environment: maybe_text(rule, "environment")?, team: maybe_text(rule, "team")?
+            })
+        }
+    }
+    if obj.get_view("scoped_grants") is .Some(v) {
+        let .List { items } = v else { fail Invalid {} }
+        for i in 0..items.len() {
+            let entry = items.get(i)
+            if !fields_valid(entry, ["operation", "vault", "targets", "expires_at"]) { fail Invalid {} }
+            let op = require_text(entry, "operation")?
+            let vault = require_text(entry, "vault")?
+            let g = Grant { operation: op.clone(), vault: vault.clone(), expires_at: maybe_text(entry, "expires_at")? }
+            if !has_name(operations(), op) || !canonical_name(vault) { fail Invalid {} }
+            if g.expires_at is .Some(end) { if parse_instant(end).is_none() { fail Invalid {} } }
+            if entry.get_view("targets") is .Some(targets) { g.targets = to_strings(targets)? }
+            p.grants.push(move g)
+        }
+    }
+    p.forbid_global = maybe_bool(obj, "forbid_global_key", false)?
+    p.blocked = maybe_bool(obj, "blocked", false)?
+    if obj.get_view("created_at").is_some() { p.created = require_text(obj, "created_at")? }
+    p
+}

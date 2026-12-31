@@ -1,0 +1,118 @@
+namespace vaultly
+
+test "an export preview leaves an approval usable and the operation links its receipt to the single use" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-operation")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [5; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, Caller { agent: .Some(MCP_AGENT) }, 120, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let scope = Scope { operation: "export_encrypted", vault: "app" }
+        let raw = r#"{"vaultName":"app","key":"A","value":"marker"}"#
+        let _ = add_reply(mut e, arguments("vault_add", raw)?, raw, false, now)?
+        let args = arguments("vault_export_encrypted", r#"{"vaultName":"app","file":"backup.json"}"#)?
+        let absent: Option<Reply> = try export_reply(mut e, args, now)
+        assert absent.is_none() && e.last_denial.is_some()
+        let (r, _) = add_request(root, MCP_AGENT, scope, .None, now.time)?
+        let _ = approve_request(root, session_key(e.session), r, "once", 5, now.time)?
+        let preview = begin_operation(mut e, scope, true, now)?
+        assert e.operation.is_none()
+        spend(mut e, mut preview, now)?
+        assert !preview.spent
+        finish_operation(mut e, preview, Outcome {}, now)
+        assert e.last_receipt.is_none()
+        let _ = export_reply(mut e, args, now)?
+        let .Some(receipt) = e.last_receipt else { fail Invalid {} }
+        assert receipt.allowedBy == "approval" && receipt.state == "succeeded"
+        assert receipt.approvalId == .Some(r.id.clone()) && receipt.retry.is_none()
+        let check = approval_record(root, r.id)?
+        assert check.usedBy == .Some(receipt.operationId.clone()) && check.status == "used"
+        let again: Option<Reply> = try export_reply(mut e, args, now)
+        assert again.is_none() && e.last_receipt.is_none()
+        let _ = restore_export_reply(mut e, args, now)?
+        assert verify_audit(root, session_key(e.session))?.is_empty()
+        let log = read_text(audit_path(root, 0))?
+        assert log.contains("APPROVAL_USED") && log.contains("RECEIPT") && !log.contains("marker")
+    }
+}
+
+test "receipts keep provider uncertainty and disclose only the approved detail fields" {
+    let now = Now { time: std.time.parse_rfc3339("2026-01-01T00:00:00Z")?, tick: 5 }
+    let s = Scope { operation: "deploy", vault: "app", target: .Some("site") }
+    set_param(mut s, "account", "hidden")
+    set_param(mut s, "directory", "/hidden")
+    set_param(mut s, "project", "visible")
+    let active = Operation { scope: s, basis: "grant", id: "op_2", started: now, provider_change: true }
+    let r = make_receipt(active, Outcome { state: "unknown", error: .Some("io") }, now)
+    assert r.retry == .Some("check_first")
+    assert !std.json.encode(r).contains("hidden") && std.json.encode(r).contains("visible")
+    active.scope.operation = "cf_write"
+    assert make_receipt(active, Outcome { state: "failed" }, now).retry == .Some("safe")
+    assert make_receipt(active, Outcome { state: "denied" }, now).retry.is_none()
+}
+
+test "pending calls deduplicate, redact private approval fields and cannot be seen or cancelled by another agent" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-requests")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [3; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, cli_agent(), 120, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let input = r#"{"tool":"cf_secrets","arguments":{"vaultName":"app","action":"set","scriptName":"service","name":"S"},"reason":"updating"}"#
+        let args = arguments("approval_request", input)?
+        let result = request_reply(mut e, args, input, false, .None, now)?
+        assert field(result.data, "status") == "pending"
+        let id = field(result.data.get("request")?, "id")
+        let again = request_reply(mut e, args, input, false, .None, now)?
+        assert again.text.contains("already requested") && again.text.contains(id)
+        let other = new_engine(root, Caller { agent: .Some("another") }, 120, now.time)
+        defer close_engine(move other)
+        assert list_approvals(mut other, now)?.is_empty()
+        let cancelled: Option<Reply> = try cancel_reply(mut other, id, now)
+        assert cancelled.is_none()
+        let visible = approvals_reply(mut e, now)?
+        assert visible.text.contains(id) && !visible.data.encode().contains("signature")
+        assert field(cancel_reply(mut e, id, now)?.data, "status") == "cancelled"
+        let info = policy_reply(mut e, arguments("policy_info", r#"{"tool":"cf_secrets","vaultName":"app"}"#)?, now)?
+        let d = info.data.get("decision")?
+        assert field(d, "operation") == "cf_write" && !flag(d, "allowed") && flag(d, "approvalCanHelp")
+        assert !d.encode().contains("only_missing")
+        assert verify_audit(root, session_key(e.session))?.is_empty()
+    }
+}
+
+test "requests refuse nested credential inputs and additional arguments" {
+    for bad in [r#"{"arguments":{"value":null}}"#, r#"{"arguments":{"value":"synthetic"}}"#,
+                r#"{"arguments":{"\u0076alue":true}}"#, r#"{"arguments":{"unknown":null}}"#,
+                r#"{"arguments":{"value":{"nested":"text"}}}"#, r#"{"arguments":[]}"#, "{}"] {
+        assert (try nested_call("cf_secrets", bad)).is_err()
+    }
+}
+
+test "auxiliary calls can use approvals only when a grant is the sole missing permission" {
+    let now = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let p = Policies { base: baseline(false, 60, now) }
+    p.base.ops.list = ["list"]
+    let actor = cli_agent()
+    let grant = decide(p, actor, "cf_api", "app", .None, now)
+    assert grant.only_missing && !grant.approvalCanHelp
+    let (env, _) = parse_policies(r#"{"*":{"allowed_operations":["list"],"allowed_vaults":"*"}}"#, 60, now, false)?
+    p.layers = [Restrictions { kind: .Environment, entries: env }]
+    assert !decide(p, actor, "cf_api", "app", .None, now).only_missing
+    let (role, _) = parse_policies(r#"{"*":{"allowed_operations":["list"],"roles":{"view":["list"]},"vault_roles":{"app":"view"},"allowed_vaults":"*"}}"#, 60, now, true)?
+    p.layers = []
+    p.entries = role
+    assert !decide(p, actor, "cf_api", "app", .None, now).only_missing
+}

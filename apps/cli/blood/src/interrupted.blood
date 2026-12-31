@@ -1,0 +1,93 @@
+namespace vaultly
+
+priv fn point_state(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = fs_join(dir, "state")
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(read_text(path, 1024)?.trim().clone())
+}
+
+priv fn reject_pending(root: str, cfg: StoreConfig) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for name in snapshot_dirs(root)? {
+        let dir = fs_join(root, name)
+        if (point_state(dir)? ?? "") != "in_progress" { continue }
+        if name.starts_with(RESTORE_PREFIX) {
+            let saved = read_text(fs_join(dir, "generation"), 128) ?? ""
+            if saved.trim() != generation_id(cfg) { continue }
+            if (try parse_manifest(read_text(fs_join(dir, "manifest.txt")) ?? "")).is_err() { continue }
+        }
+        fail recovery_issue("an interrupted restore or password change has to be settled first; lock and unlock the store, then try again. Nothing was written")
+    }
+}
+
+priv fn interrupted_rekey(root: str, dir: str, password: [u8], at: std.time.Timestamp)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let saved = load_config(dir) catch { _ => fail recovery_issue("snapshot config is unreadable or corrupt") }
+    let live = load_config(root)?
+    let undo = generation_id(saved) == generation_id(live)
+    if !undo {
+        if password.len == 0 { fail recovery_issue("the new config was committed; the master password is needed to decide") }
+        if !password_matches(live, password) {
+            if !password_matches(saved, password) { fail recovery_issue("the password matches neither the live nor the snapshot config") }
+            undo = true
+        }
+    }
+    let point = RestorePoint { dir: dir.clone(), rekey: true, manifest: RestoreManifest {} }
+    if undo {
+        point.manifest = file_plan(dir, true, [], [])?
+        audit_simple(root, "RECOVERY", "rolling back an interrupted rekey from its snapshot", at)?
+        roll_back(root, point)?
+    } else {
+        audit_simple(root, "RECOVERY", "interrupted rekey had committed; discarding its snapshot", at)?
+        finish_point(point, true)?
+    }
+}
+
+priv fn interrupted_restore(root: str, dir: str, at: std.time.Timestamp)
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let raw = read_text(fs_join(dir, "manifest.txt")) catch { _ => fail recovery_issue("manifest unreadable") }
+    let manifest = parse_manifest(raw)?
+    let recorded = read_text(fs_join(dir, "generation"), 128) ?? ""
+    if recorded.trim() != generation_id(load_config(root)?) {
+        fail recovery_issue("the store was re-keyed or replaced since the snapshot was taken; replaying it would install undecryptable vaults")
+    }
+    let count = manifest.targets.len()
+    audit_simple(root, "RECOVERY", "rolling back an interrupted restore ($count target(s))", at)?
+    roll_back(root, RestorePoint { dir: dir.clone(), rekey: false, manifest })?
+}
+
+priv fn recover_pending(root: str, password: [u8], at: std.time.Timestamp, strict: bool) -> Vec<str>
+    needs { VaultFiles, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let warnings: Vec<str> = []
+    for name in snapshot_dirs(root)? {
+        let dir = fs_join(root, name)
+        let rekey = name.starts_with(REKEY_PREFIX)
+        let state = point_state(dir)?
+        if state.is_none() {
+            if !rekey && std.sys.Fs.exists(fs_join(dir, "manifest.txt"))? {
+                warnings.push("⚠ Vaultly: restore snapshot '$name' from an older Vaultly version was left in place; it cannot be replayed safely. Inspect it and remove it by hand")
+            } else { snapshot_remove(dir)? }
+            continue
+        }
+        let tag = state ?? ""
+        if has_name(["committed", "rolled_back"], tag) { snapshot_remove(dir)?; continue }
+        let reason = if tag == "in_progress" {
+            let issue = ""
+            if rekey {
+                interrupted_rekey(root, dir, password, at) catch {
+                    Fault { code: "recovery_pending", message } => issue = "interrupted rekey snapshot '$name' was left in place: $message",
+                    _ => ?,
+                }
+            } else {
+                interrupted_restore(root, dir, at) catch {
+                    Fault { code: "recovery_pending", message } => issue = "interrupted restore snapshot '$name' was left in place: $message",
+                    _ => ?,
+                }
+            }
+            issue
+        } else { "snapshot '$name' has an unknown state '$tag'; left in place" }
+        if reason.is_empty() { continue }
+        if strict { fail recovery_issue("$reason. Run `vaultly unlock` with the master password, or resolve it by hand") }
+        warnings.push("⚠ Vaultly: $reason")
+    }
+    warnings
+}

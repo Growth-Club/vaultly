@@ -1,0 +1,127 @@
+namespace vaultly
+
+@derive(std.Json)
+priv struct D1Preflight {
+    databaseName: str
+    databaseId: str
+    @std.Json(omit_empty)
+    env: Option<str> = .None
+    applied: u64 = 0
+    pending: Vec<str> = []
+    verdicts: Vec<Verdict> = []
+    @std.Json(omit_empty)
+    unclassified: Vec<str> = []
+    @std.Json(omit_empty)
+    appliedWithoutLocalFile: Vec<str> = []
+    @std.Json(omit_empty)
+    acceptedWithoutLocalFile: Vec<str> = []
+    @std.Json(omit_empty)
+    error: Option<str> = .None
+}
+
+priv struct DatabaseCheck {
+    table: str
+    report: D1Preflight
+}
+
+priv fn short_reason(message: str) -> str {
+    for prefix in ["Policy denied: ", "Invalid request: ", "Invalid Cloudflare response: ", "Credential expired: "] {
+        if message.starts_with(prefix) { return message[prefix.len()..].clone() }
+    }
+    message.clone()
+}
+
+priv fn d1_missing(b: D1Binding, issue: str) -> D1Preflight {
+    D1Preflight { databaseName: b.name.clone(), databaseId: b.id.clone(), env: b.env.clone(), error: .Some(issue.clone()) }
+}
+
+priv fn accepted_migration(t: Target, id: str, table: str, file: str) -> bool {
+    for item in t.accepted_migrations {
+        if item.databaseId == id && item.migrationsTable == table && item.migration == file { return true }
+    }
+    false
+}
+
+priv fn database_query(mut e: Engine, op: Operation, vault: str, method: Method, suffix: str, body: [u8]) -> ApiResult
+    needs { VaultFiles, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    let now = clock_now()
+    authorize_step(e, op, "cf_api", vault, now)?
+    let path = account_path(mut e, vault, suffix, now)?
+    let changed = false
+    cf_send(mut e, vault, method, path, body, mut changed)?
+}
+
+priv fn database_check(mut e: Engine, op: Operation, t: Target, b: D1Binding, table: str, base: str, root: Option<str>) -> D1Preflight
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } {
+    if b.id.is_empty() {
+        return d1_missing(b, "binding '${b.binding}' has no database_id (provisioned by Wrangler); its migrations cannot be verified")
+    }
+    if placeholder_id(b.id) { return d1_missing(b, "the database does not exist yet (its id is a placeholder)") }
+    let directory = b.dir ?? "migrations"
+    let dir = workspace_join(base, directory)
+    let workspace = root.clone()
+    if e.caller.agent.is_some() {
+        if workspace.is_none() { workspace = try current_workspace(e) }
+        let inside = if workspace is .Some(path) {
+            if system_path(.Canonical, dir) is .Some(real) { under_dir(real, path) } else { false }
+        } else { false }
+        if !inside { return d1_missing(b, "migrations_dir '$directory' does not resolve inside the current workspace") }
+    }
+    let listing = migration_files(dir, b.pattern) catch {
+        Fault { message, .. } => return d1_missing(b, short_reason(message)),
+    }
+    let route = "/d1/database/${url_encode(b.id)}"
+    let lookup = database_query(mut e, op, t.vault, .Get, route, "") catch {
+        Fault { message, .. } => return d1_missing(b, "database lookup failed: $message"),
+        std.sys.IoError { .. } => return d1_missing(b, "database lookup failed: ${io_fault().message}"),
+    }
+    if !success_status(lookup.status) { return d1_missing(b, "database lookup failed: ${cf_failure(route, lookup)}") }
+    let body = jobject([("sql", jstr(migration_sql(table)))]).encode()
+    let query = database_query(mut e, op, t.vault, .Post, "$route/query", body) catch {
+        Fault { message, .. } => return d1_missing(b, "migration query failed: $message"),
+        std.sys.IoError { .. } => return d1_missing(b, "migration query failed: ${io_fault().message}"),
+    }
+    let applied = parse_applied(query.data, table) catch {
+        SyntaxIssue { detail } => return d1_missing(b, "migration query failed: $detail"),
+    }
+    let report = D1Preflight { databaseName: b.name.clone(), databaseId: b.id.clone(), env: b.env.clone(),
+                               applied: applied.len(), pending: pending_migrations(listing.files, applied),
+                               unclassified: listing.unclassified }
+    for name in applied {
+        if has_name(listing.files, name) { continue }
+        if accepted_migration(t, b.id, table, name) { report.acceptedWithoutLocalFile.push(name.clone()) }
+        else { report.appliedWithoutLocalFile.push(name.clone()) }
+    }
+    for name in report.pending {
+        let path = fs_join(dir, name)
+        if workspace is .Some(w) {
+            if system_path(.Canonical, path) is .Some(real) {
+                if !under_dir(real, w) { return d1_missing(b, "cannot read migration '$name': outside the current workspace") }
+            }
+        }
+        let sql = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => return d1_missing(b, "cannot read migration '$name': stream did not contain valid UTF-8"),
+            std.sys.IoError { .. } => return d1_missing(b, "cannot read migration '$name': I/O error"),
+        }
+        report.verdicts.push(migration_verdict(name, sql))
+    }
+    report
+}
+
+priv fn check_databases(mut e: Engine, op: Operation, t: Target, root: Option<str>) -> Vec<DatabaseCheck>
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { Fault } {
+    let .Some(path) = target_config(t) else {
+        fail denied("No single default Wrangler config found in target directory '${t.project_dir}'")
+    }
+    let base = fs_parent(path) ?? t.project_dir.clone()
+    let rows: Vec<DatabaseCheck> = []
+    let seen = std.Set.new<str>()
+    for b in d1_bindings(wrangler(path)?)? {
+        let id = strings([b.id.clone(), b.dir.clone() ?? "", b.pattern.clone() ?? "", b.table.clone() ?? ""]).encode()
+        if !b.id.is_empty() && !seen.insert(id) { continue }
+        let table = b.table.clone() ?? MIGRATIONS_TABLE
+        let report = database_check(mut e, op, t, b, table, base, root)
+        rows.push(DatabaseCheck { table, report })
+    }
+    rows
+}

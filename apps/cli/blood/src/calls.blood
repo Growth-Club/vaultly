@@ -1,0 +1,142 @@
+namespace vaultly
+
+priv fn visible_targets(e: Engine, now: Now) -> Vec<Target>
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let rows: Vec<Target> = []
+    for t in load_targets(e.root)? {
+        if decide(e.policy, e.caller, "list", t.vault, .None, now.time).allowed ||
+           decide(e.policy, e.caller, "deploy", t.vault, .Some(t.id.clone()), now.time).allowed ||
+           decide(e.policy, e.caller, "run", t.vault, .Some(t.id.clone()), now.time).allowed {
+            rows.push(t.clone())
+        }
+    }
+    rows
+}
+
+priv fn deployment_target(e: Engine, id: str, now: Now) -> Target
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    for t in visible_targets(e, now)? { if t.id == id { return t.clone() } }
+    fail bad_request("deployment target ${printable(id)} was not found")
+}
+
+priv fn target_script(target: Target, script: str) -> ApprovedScript fails { Fault } {
+    if target.provider == "netlify" {
+        fail bad_request("'${target.id}' is a Netlify site. The approved scripts are for Cloudflare: they run with its credentials, on its databases. A Netlify site has only preflight and deploy")
+    }
+    if approved_script(script) is .Some(s) { return s }
+    let names: Vec<str> = []
+    for s in approved_scripts() { names.push(s.name.clone()) }
+    let approved = std.text.join(names, ", ")
+    fail denied("Script '$script' is not an approved target maintenance script for '${target.id}'. Approved: $approved")
+}
+
+priv fn call_optional(args: std.json.Value, name: str) -> Option<str> fails { Fault } {
+    arg_text(args, name) catch { Fault { .. } => fail bad_request("'$name' must be a string") }
+}
+
+priv fn call_required(args: std.json.Value, name: str) -> str fails { Fault } {
+    let .Some(v) = call_optional(args, name)? else { fail bad_request("the call needs '$name'") }
+    v
+}
+
+priv fn call_scope(e: Engine, tool: str, args: std.json.Value, now: Now) -> Scope
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if args.get_view("value").is_some() { fail bad_request("leave 'value' out: an approval request never carries a credential value") }
+    match tool {
+        "deploy_target" | "deploy_target_exec" => {
+            let t = deployment_target(e, call_required(args, "targetId")?, now)?
+            if tool == "deploy_target" { return target_scope(t, .None, false, .None) }
+            let script = target_script(t, call_required(args, "script")?)?
+            target_scope(t, .Some(script.name), false, .None)
+        },
+        "cf_secrets" => worker_secret_scope(call_required(args, "vaultName")?, call_required(args, "action")?,
+                         call_required(args, "scriptName")?, call_optional(args, "name")?)?,
+        "github_secret_sync" => github_scope(credential_ref(call_required(args, "sourceVault")?, call_required(args, "sourceKey")?),
+                         call_required(args, "repo")?, call_required(args, "secretName")?, call_optional(args, "environment")?)?,
+        "vercel_env_sync" => {
+            let key = call_required(args, "sourceKey")?
+            vercel_scope(credential_ref(call_required(args, "sourceVault")?, key), call_required(args, "project")?,
+                         call_optional(args, "env")? ?? key, call_required(args, "target")?, call_optional(args, "teamId")?)?
+        },
+        "secret_copy" => {
+            let key = call_required(args, "sourceKey")?
+            service_scope(credential_ref(call_required(args, "sourceVault")?, key), call_required(args, "destination")?,
+                          call_optional(args, "name")? ?? key, call_optional(args, "environment")?)?
+        },
+        "secret_rotate_provider" => {
+            let keys = to_strings(args.get("keys") ?? .Null) catch {
+                Invalid {} => fail bad_request("the call needs 'keys', a list of names"),
+            }
+            provider_scope(call_required(args, "vaultName")?, call_required(args, "role")?, keys)?
+        },
+        "vault_export_encrypted" => Scope { operation: "export_encrypted", vault: call_required(args, "vaultName")? },
+        _ => fail bad_request("the owner cannot approve single calls of this tool; policy_info shows the grant it needs"),
+    }
+}
+
+priv fn scope_effects(s: Scope) -> Vec<str> {
+    let effects: Vec<str> = []
+    let files = "Uses the files as they are at that moment, uncommitted changes included"
+    let directory = param(s, "directory") ?? "?"
+    let project = param(s, "project") ?? "?"
+    let key = param(s, "key") ?? "?"
+    let dest = param(s, "destination") ?? "?"
+    let name = param(s, "name") ?? "?"
+    match s.operation {
+        "deploy" => {
+            let handed = param(s, "builtBy").is_some()
+            let command = param(s, "command") ?? "?"
+            if handed { effects.push("Takes finished files from the agent, which is to build them with `$command` in $directory") }
+            else { effects.push("Runs `$command` in $directory, without credentials") }
+            let provider = param(s, "provider") ?? ""
+            if provider == "cloudflare-worker" {
+                effects.push("Runs the repository's deploy step for Cloudflare Worker '$project', with the scoped Cloudflare credentials")
+            } else if provider == "netlify" {
+                effects.push("Uploads the result to Netlify site '$project', which then serves it to everybody")
+            } else {
+                let branch = if param(s, "branch") is .Some(b) { ", branch '$b'" } else { "" }
+                effects.push("Uploads the result to Cloudflare Pages project '$project'$branch")
+            }
+            if handed {
+                let source = if param(s, "claimedRevision") is .Some(c) { "commit $c" } else { "a commit it did not name" }
+                effects.push("Vaultly cannot check what the files were built from. That it is $source is the agent's statement")
+            } else { effects.push(files) }
+            if param(s, "mayCreateResources").is_some() {
+                effects.push("May create the project and the D1/R2 storage its Wrangler config declares")
+            }
+        },
+        "run" => {
+            let script = param(s, "script") ?? "?"
+            effects.push("Runs the repository's `npm run $script` in $directory with the scoped Cloudflare credentials")
+            if approved_script(script) is .Some(info) { effects.push(info.description.clone()) }
+            effects.push(files)
+        },
+        "github_sync" | "secret_sync" => effects.push("Copies the value of '$key' to $dest as '$name'; Vaultly cannot take it back"),
+        "provider_rotate" => {
+            effects.push("Resets the password of $dest at the provider: the old one stops working and open connections are dropped")
+            effects.push("Stores the new password in $key, without showing it; the previous version stays in the history")
+            effects.push("Everything else that uses the old password needs the new one")
+        },
+        "cf_write" => {
+            let action = param(s, "action") ?? "?"
+            effects.push("Will $action secret '$name' of $dest; Cloudflare cannot give the previous value back")
+            if action == "set" { effects.push("The agent supplies the new value; it is not recorded here") }
+        },
+        "export_encrypted" => effects.push("Copies every value of the vault out as an encrypted blob"),
+        _ => (),
+    }
+    effects
+}
+
+priv fn tool_target(e: Engine, id: str, now: Now) -> Target
+    needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    deployment_target(e, id, now) catch {
+        Fault { code, message } => {
+            if code == "invalid_request" {
+                fail invalid_argument("Deployment target ${printable(id)} was not found. deploy_targets lists the ones you can use.")
+            }
+            fail Fault { code, message }
+        },
+        _ => ?,
+    }
+}

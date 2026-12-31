@@ -1,0 +1,84 @@
+namespace vaultly
+
+test "agent re-adoption keeps all pins after drift and refreshes only config metadata" {
+    provide { VaultHost, std.os.Libc, Desktop, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-adoption")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = canonical_path(temp.path())?
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let now = clock_now()
+        let key: [u8; 32] = [5; 32]
+        let _ = seed_test_store(root, key)?
+        let e = new_engine(root, cli_agent(), 60, now.time)
+        defer close_engine(move e)
+        let _ = install_key(mut e.session, std.crypto.Secret.from_mut(mut key), "", .None, true, now.tick)
+        let project = fs_join(root, "app")
+        private_dir(project)?
+        let cfg = fs_join(project, "wrangler.jsonc")
+        let npm = fs_join(project, "package.json")
+        let lock = fs_join(root, "pnpm-lock.yaml")
+        publish(lock, "lockfileVersion: 9", true)?
+        publish(fs_join(root, "package.json"), "{}", true)?
+        publish(npm, r#"{"scripts":{"build":"build","deploy":"deploy"}}"#, true)?
+        publish(cfg, r#"{"name":"hello","main":"worker.js"}"#, true)?
+        assert workspace_root(root, .None)? == root
+        assert (try workspace_root(root, .Some(project.clone()))).is_err()
+        assert !under_dir("$root-other", root)
+        let account = "0123456789abcdef0123456789abcdef"
+        let adopted = adopted_target(discover(cfg, root)?, "team", account, false, now)?
+        let first = register_adopted(mut e, adopted, false, now)?
+        assert first.pinned_files.len() == 3 && first.pinned_files[1].digest.is_none()
+        assert first.pinned_files[2].path == lock
+        verify_package(e, first)?
+        verify_config(first)?
+        publish(fs_join(project, ".npmrc"), "audit=true", true)?
+        publish(npm, r#"{"scripts":{"build":"changed","deploy":"deploy"}}"#, false)?
+        publish(lock, "lockfileVersion: 10", false)?
+        publish(cfg, r#"{"name":"hello","main":"worker.js","compatibility_date":"2026-02-01"}"#, false)?
+        assert (try verify_config(first)).is_err()
+        let updated = adopted_target(discover(cfg, root)?, "team", account, true, now)?
+        let refreshed = register_adopted(mut e, updated, false, now)?
+        assert refreshed.pinned_files == first.pinned_files && refreshed.allow_create
+        assert refreshed.compatibility_date == .Some("2026-02-01")
+        verify_config(refreshed)?
+        assert drifted_files(refreshed.pinned_files)?.len() == 3
+        assert (try verify_package(e, refreshed)).is_err()
+        updated.vault = "other"
+        let refused: Option<Target> = try register_adopted(mut e, updated, false, now)
+        assert refused.is_none()
+        assert load_targets(root)?[0] == refreshed
+        assert read_text(audit_path(root, 0))?.contains("pins_drifted=true")
+        assert verify_audit(root, session_key(e.session))?.is_empty()
+    }
+}
+
+test "Netlify settings select production, check build inputs and require linked static projects" {
+    provide { VaultHost, Desktop } {
+        let temp = std.test.TempDir.with_prefix("vaultly-netlify")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = canonical_path(temp.path())?
+        let app = fs_join(root, "app")
+        private_dir(app)?
+        publish(fs_join(app, "package.json"), r#"{"scripts":{"build":"build","build:prod":"release"}}"#, true)?
+        let base = "[build]\nbase='app'\npublish='/dist/'\ncommand='npm run build'\n[build.environment]\nMODE='dev'\nPROD=false\n"
+        let raw = "${base}[context.production]\ncommand='npm  run build:prod'\npublish='./public/'\n[context.production.environment]\nPROD=true\n[context.main]\n"
+        let cfg = site_config(raw, root, root)?
+        assert cfg.build == "npm run build:prod" && cfg.output == "public" && cfg.project == app
+        assert cfg.env.len() == 2 && cfg.env[1] == ("PROD", "true")
+        assert (try check_site_branch(cfg, .None)).is_err()
+        check_site_branch(cfg, .Some("trunk"))?
+        for bad in ["PATH='x'", "[functions]", "[[redirects]]", "[context.production]\npublish='..'",
+                    "[context.production]\npublish='.'", "[context.production]\ncommand='npm run build arg'"] {
+            assert (try site_config("$base$bad", root, root)).is_err()
+        }
+        assert (try linked_site(root)).is_err()
+        private_dir(fs_join(root, ".netlify"))?
+        publish(fs_join(root, ".netlify/state.json"), r#"{"siteId":"site-1"}"#, true)?
+        assert linked_site(root)? == "site-1"
+        only_static(app, root)?
+        private_dir(fs_join(app, "netlify/functions"))?
+        publish(fs_join(app, "netlify/functions/index.js"), "{}", true)?
+        assert (try only_static(app, root)).is_err()
+    }
+}

@@ -1,0 +1,160 @@
+namespace vaultly
+
+@derive(std.Json, Eq)
+priv struct Scope {
+    operation: str
+    vault: str
+    @std.Json(omit_empty)
+    target: Option<str> = .None
+    @std.Json(omit_empty)
+    params: Option<std.json.Value> = .None
+}
+
+priv fn set_param(mut scope: Scope, name: str, value: str) {
+    let raw = changed_field(scope.params ?? .Null, name, .Some(jstr(value)))
+    let sorted = std.json.object()
+    for key in keys_of(raw) { sorted.push(key, raw.get(key) ?? .Null) }
+    scope.params = .Some(sorted.finish())
+}
+
+priv fn param(scope: Scope, name: str) -> Option<str> {
+    let .Some(obj) = scope.params else { return .None }
+    get_text(obj, name)
+}
+
+priv fn scope_target(scope: Scope) -> Option<str> {
+    if scope.operation == "provider_rotate" { return param(scope, "destination") }
+    scope.target.clone()
+}
+
+priv fn sync_request(s: Scope) -> Option<SyncRule> {
+    if s.operation != "secret_sync" && s.operation != "github_sync" { return .None }
+    let .Some(dest) = param(s, "destination") else { return .None }
+    let .Some(key) = param(s, "key") else { return .None }
+    let .Some(name) = param(s, "name") else { return .None }
+    let destination = if dest.starts_with("github:") || dest.starts_with("vercel:") { dest[7..].clone() } else { dest.clone() }
+    .Some(SyncRule { vault: s.vault.clone(), key, destination, name: .Some(name),
+                     environment: param(s, "environment"), team: param(s, "team") })
+}
+
+priv fn target_scope(t: Target, script: Option<str>, handed_over: bool, revision: Option<str>) -> Scope
+    needs { std.sys.Fs } {
+    let identity = t.clone()
+    identity.created_at = ""
+    let digest = hex(std.hash.blake3(target_json(identity).encode()))
+    let s = Scope { operation: if script.is_some() { "run" } else { "deploy" },
+                    vault: t.vault.clone(), target: .Some(t.id.clone()) }
+    let provider = if t.provider == "netlify" { "netlify" } else { "cloudflare-${t.provider}" }
+    set_param(mut s, "provider", provider)
+    set_param(mut s, "account", t.account_id)
+    set_param(mut s, "project", t.project)
+    if t.site_id is .Some(site) { set_param(mut s, "site", site) }
+    set_param(mut s, "directory", t.project_dir)
+    if t.branch is .Some(branch) { set_param(mut s, "branch", branch) }
+    set_param(mut s, "targetMetadata", digest[..16])
+    if t.allow_create { set_param(mut s, "mayCreateResources", "true") }
+    if script is .Some(name) { set_param(mut s, "script", name) }
+    else { set_param(mut s, "command", t.build_command) }
+    if handed_over && script.is_none() {
+        set_param(mut s, "builtBy", "agent")
+        if revision is .Some(id) { set_param(mut s, "claimedRevision", id) }
+    } else if repository_revision(t.project_dir) is .Some(id) { set_param(mut s, "revision", id) }
+    s
+}
+
+// Keep the source pair together from authorization through execution.
+priv struct CredentialRef {
+    vault: str
+    key: str
+}
+
+priv fn credential_ref(vault: str, key: str) -> CredentialRef {
+    CredentialRef { vault: vault.clone(), key: key.clone() }
+}
+
+priv fn copy_scope(source: CredentialRef, destination: str, name: str, environment: Option<str>, team: Option<str>) -> Scope {
+    let op = if destination.starts_with("github:") { "github_sync" } else { "secret_sync" }
+    let s = Scope { operation: op, vault: source.vault.clone() }
+    set_param(mut s, "key", source.key)
+    set_param(mut s, "destination", destination)
+    set_param(mut s, "name", name)
+    if environment is .Some(env) { set_param(mut s, "environment", env) }
+    if team is .Some(id) { set_param(mut s, "team", id) }
+    s
+}
+
+priv fn rotation_scope(vault: str, role: str, keys: Vec<str>) -> Scope {
+    let s = Scope { operation: "provider_rotate", vault: vault.clone() }
+    set_param(mut s, "destination", role)
+    set_param(mut s, "key", std.text.join(keys, ", "))
+    s
+}
+
+priv fn misleading(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0xad || c == 0x34f || c == 0x61c || c == 0x180e ||
+        (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) ||
+        (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) ||
+        (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+priv fn clean_note(text: str) -> Option<str> {
+    let out = ""
+    for c in text.chars() {
+        if misleading(c) { out.push(" ") } else { std.text.push_scalar(mut out, c) }
+    }
+    let joined = std.text.join(std.text.split_whitespace(out), " ")
+    if joined.is_empty() { return .None }
+    .Some(prefix_chars(joined, 300))
+}
+
+priv fn check_scope_field(value: str) fails { Fault } {
+    let valid = value.len() <= 512
+    for c in value.chars() { if misleading(c) { valid = false; break } }
+    if !valid { fail bad_request("an approval request field is too long or contains control characters") }
+}
+
+priv fn validate_scope(s: Scope) fails { Fault } {
+    if !canonical_name(s.vault) { fail invalid_vault(s.vault) }
+    if !has_name(operations(), s.operation) { fail bad_request("unknown operation") }
+    if s.target is .Some(t) { check_scope_field(t)? }
+    if s.params is .Some(obj) {
+        if !obj.is_object() { fail bad_request("invalid approval parameters") }
+        for name in keys_of(obj) {
+            let .Some(text) = get_text(obj, name) else { fail bad_request("invalid approval parameter") }
+            check_scope_field(name)?
+            check_scope_field(text)?
+        }
+    }
+}
+
+priv fn subject_equal(a: Scope, b: Scope) -> bool {
+    if a.operation != b.operation || a.vault != b.vault || a.target != b.target { return false }
+    for key in ["script", "destination", "name", "key"] {
+        if param(a, key) != param(b, key) { return false }
+    }
+    true
+}
+
+priv fn quoted_field(v: Option<str>) -> str {
+    if v is .Some(value) { return "'$value'" }
+    "absent"
+}
+
+priv fn scope_difference(mut diffs: Vec<str>, field_name: str, a: Option<str>, b: Option<str>) {
+    if a != b { diffs.push("$field_name was ${quoted_field(a)}, is ${quoted_field(b)}") }
+}
+
+priv fn differences(a: Scope, b: Scope, reusable: bool) -> Vec<str> {
+    let diffs: Vec<str> = []
+    scope_difference(mut diffs, "operation", .Some(a.operation.clone()), .Some(b.operation.clone()))
+    scope_difference(mut diffs, "vault", .Some(a.vault.clone()), .Some(b.vault.clone()))
+    scope_difference(mut diffs, "target", a.target, b.target)
+    let names = keys_of(a.params ?? .Null)
+    for name in keys_of(b.params ?? .Null) { if !has_name(names, name) { names.push(name.clone()) } }
+    names.sort()
+    for name in names {
+        if reusable && (name == "revision" || name == "claimedRevision") { continue }
+        scope_difference(mut diffs, name, param(a, name), param(b, name))
+    }
+    diffs
+}

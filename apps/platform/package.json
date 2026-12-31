@@ -8,20 +8,26 @@
   },
   "packageManager": "npm@10.9.9",
   "scripts": {
+    "build:native": "node -e \"require('node:fs').mkdirSync('target/blood', { recursive: true })\" && blood build native.main --frozen --release -o target/blood/vaultly-platform",
+    "build:worker": "node -e \"require('node:fs').mkdirSync('target/blood', { recursive: true })\" && blood build worker --frozen --target wasm32-unknown-unknown --emit cdylib --opt z -o target/blood/worker.wasm",
+    "predev": "npm run build:worker",
     "dev": "wrangler dev",
-    "release:worker": "node scripts/release-worker.mjs",
+    "release:worker": "vaultly-release worker",
     "deploy": "wrangler deploy",
-    "check:worker": "npm run typecheck && wrangler deploy --dry-run",
-    "test:worker": "npm run types && sh scripts/worker-test/run.sh",
+    "check:worker": "npm run typecheck && npm run build:worker && wrangler deploy --dry-run",
+    "test:worker": "sh scripts/worker-test/run.sh",
     "test:contract": "node --experimental-sqlite scripts/contract-test.mjs",
     "db:migrate:local": "wrangler d1 migrations apply vaultly-platform --local",
     "db:migrate:remote": "wrangler d1 migrations apply vaultly-platform --remote",
     "types": "node -e \"require('node:fs').mkdirSync('.wrangler', { recursive: true })\" && wrangler types .wrangler/worker-configuration.d.ts --include-runtime=false",
-    "typecheck": "npm run types && tsc --noEmit"
+    "typecheck": "node --check cloudflare/blood.mjs && blood check worker --frozen"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
     "typescript": "7.1.2",
     "wrangler": "4.177.0"
+  },
+  "overrides": {
+    "ws": "8.23.4"
   }
 }

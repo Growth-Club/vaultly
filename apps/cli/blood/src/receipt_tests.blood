@@ -1,0 +1,20 @@
+namespace vaultly
+
+test "receipts group outcomes by id, keep unknowns and filter before pagination" {
+    let rows: Vec<str> = [
+        r#"{"action":"BEGIN","caller":"agent","agent":"cli-agent","ts":"2026-01-01T00:00:00Z","detail":"","op":"op1","vault":"app"}"#,
+        r#"{"action":"BEGIN","caller":"agent","agent":"cli-agent","ts":"2026-01-01T00:01:00Z","detail":"","op":"op2","vault":"app"}"#,
+        r#"{"action":"DENY","caller":"agent","agent":"cli-agent","ts":"2026-01-01T00:02:00Z","detail":"op=delete vault=app","vault":"app"}"#,
+        r#"{"action":"DENY","caller":"agent","agent":"cli-agent","ts":"2026-01-01T00:03:00Z","detail":"op=write","vault":"hidden"}"#,
+        r#"{"action":"RECEIPT","caller":"agent","agent":"cli-agent","ts":"2026-01-01T00:04:00Z","detail":"","op":"op1","vault":"app","receipt":{"operationId":"op1","operation":"deploy","vault":"app","allowedBy":"agent_grant","state":"submitted","providerChangeAttempted":true,"startedAt":"2026-01-01T00:00:00Z","finishedAt":"2026-01-01T00:04:00Z","durationMs":240000,"retry":"check_first"}} "#
+    ]
+    let log = assemble_receipts(rows, .Some(["app"]), ReceiptFilter {}, 2)
+    assert log.entries.len() == 2
+    assert log.totalMatches == 3 && log.nextOffset == .Some(2)
+    assert log.entries[0].state == "denied" && log.entries[1].state == "unknown"
+    let only = assemble_receipts(rows, .Some(["app"]), ReceiptFilter { retry: .Some("check_first") }, 100)
+    assert only.entries.len() == 1
+    assert only.entries[0].state == "submitted"
+    let offset = assemble_receipts(rows, .None, ReceiptFilter { offset: 4 }, 100)
+    assert offset.totalMatches == 4 && offset.entries.is_empty()
+}

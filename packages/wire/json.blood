@@ -1,0 +1,25 @@
+namespace wire
+
+// Blood 0.0.25 replaces lone UTF-16 escapes with U+FFFD. On the wire this
+// would change names, signed text and user data. Reject unpaired surrogates
+// before decoding, without rejecting a literal U+FFFD or an escaped backslash.
+pub fn valid_unicode(src: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8_range(src, 0, src.len) { return false }
+    let i: u64 = 0
+    while i < src.len {
+        if src[i] != '\\' { i += 1; continue }
+        if i + 1 == src.len { return false }
+        if src[i + 1] != 'u' { i += 2; continue }
+        if src.len - i < 6 { return false }
+        let .Some(first) = std.json.decode_hex4(src, i + 2) else { return false }
+        i += 6
+        if first >= 0xdc00 && first < 0xe000 { return false }
+        if first >= 0xd800 && first < 0xdc00 {
+            if src.len - i < 6 || src[i] != '\\' || src[i + 1] != 'u' { return false }
+            let .Some(second) = std.json.decode_hex4(src, i + 2) else { return false }
+            if second < 0xdc00 || second >= 0xe000 { return false }
+            i += 6
+        }
+    }
+    true
+}

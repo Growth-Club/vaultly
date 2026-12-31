@@ -1,0 +1,5 @@
+Package {
+    name: "registry"
+    caps: []
+    test_caps: [.Fs]
+}

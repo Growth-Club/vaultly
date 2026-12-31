@@ -43,6 +43,10 @@ verify_provenance() {
     return 0
   fi
   if ! version_ge "${tag#v}" 1.2.4; then
+    if [[ -n "${VAULTLY_REQUIRE_ATTESTATION:-}" ]]; then
+      echo "VAULTLY_REQUIRE_ATTESTATION is set but $tag predates signed release attestations (v1.2.4+)." >&2
+      exit 1
+    fi
     warn "Release provenance not verified: $tag predates signed release attestations (v1.2.4+)."
     return 0
   fi

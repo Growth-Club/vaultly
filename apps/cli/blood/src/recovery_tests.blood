@@ -1,0 +1,58 @@
+namespace vaultly
+
+test "durable set, rotate, rollback, soft-delete, recovery and selective purge" {
+    provide { VaultHost, std.os.Libc, Crypto } {
+        let temp = std.test.TempDir.with_prefix("vaultly-recovery")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let guard = store_lock(root, true)?
+        defer std.sys.Fs.close_quiet(move guard)
+        let key: [u8; 32] = [19; 32]
+        let at = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+        let later = std.time.parse_rfc3339("2026-01-03T00:00:00Z")?
+        let s = seed_test_store(root, key)?
+        let add = Mutation { expiry: .Some("2026-01-02T00:00:00.000Z") }
+        let rotate = Mutation { change: .Rotate, carry: true }
+        let del = Mutation { change: .Delete }
+        let rejected: Option<Written> = try mutate(mut s, key, "app", "A", "test", rotate, at)
+        assert rejected.is_none()
+        save_entries(mut s, .Vault, "app", key, "{}", .Some("test label"), at)?
+        let refused: Option<Written> = try mutate(mut s, key, "app", "A", "test", rotate, at)
+        assert refused.is_none()
+        let _ = mutate(mut s, key, "app", "A", "first", add, at)?
+        let _ = mutate(mut s, key, "app", "B", "first", Mutation { trap: true }, at)?
+        let result = mutate(mut s, key, "app", "A", "second", rotate, later)?
+        assert result.expiry == .Some("2026-01-04T00:00:00.000Z")
+        let saved = open_store(root, key)?
+        verify_files(saved, key)?
+        let past = history_list(saved, key, "app", "A", later)?
+        assert past.len() == 1 && past[0].expired && past[0].key == "v0"
+        assert !recover(mut saved, key, "app", "A", .Some(7), later)?
+        assert recover(mut saved, key, "app", "A", .Some(0), later)?
+        assert mutate(mut saved, key, "app", "A", "", del, later)?.changed
+        assert !mutate(mut saved, key, "app", "A", "", del, later)?.changed
+        let rows = trash_list(saved, key, "app")?
+        assert rows.len() == 1 && rows[0].key == "A" && rows[0].expiresAt == add.expiry
+        assert recover(mut saved, key, "app", "A", .None, later)?
+        assert !recover(mut saved, key, "app", "A", .None, later)?
+        assert load_file(saved, .Trash, "app")?.is_none()
+        let _ = mutate(mut saved, key, "app", "B", "third", Mutation {}, later)?
+        let _ = mutate(mut saved, key, "app", "A", "", del, later)?
+        assert purge_trash(mut saved, key, "app", later)?
+        assert !purge_trash(mut saved, key, "app", later)?
+        let left = history_list(saved, key, "app", "A", later)?
+        assert left.len() == 1 && left[0].expiresAt == result.expiry
+        let other = history_list(saved, key, "app", "B", later)?
+        assert other.len() == 1 && other[0].createdAt == iso(at)
+        assert purge_history(mut saved, key, "app", .Some("B"), later)? == 1
+        assert purge_history(mut saved, key, "app", .None, later)? == 1
+        let latest = open_store(root, key)?
+        assert load_file(latest, .History, "app")?.is_none()
+        if load_file(latest, .Vault, "app")? is .Some(f) { assert f.label == .Some("test label") }
+        assert delete_vault(mut latest, key, "app", later)?
+        verify_files(open_store(root, key)?, key)?
+        assert verify_audit(root, key)?.is_empty()
+        let log = read_text(audit_path(root, 0))?
+        assert !log.contains("first") && !log.contains("second") && !log.contains("third")
+    }
+}

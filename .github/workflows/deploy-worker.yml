@@ -10,9 +10,70 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # Build the module on a runner without access to the production environment.
+  module:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      verified: ${{ steps.source.outputs.verified }}
+      digest: ${{ steps.build.outputs.digest }}
+      tool: ${{ steps.build.outputs.tool }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-tool
+      - id: source
+        name: Check parity for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verified=$(vaultly-release parity "$GITHUB_REPOSITORY" "$GITHUB_SHA")
+          [[ "$verified" = true || "$verified" = false ]]
+          echo "verified=$verified" >> "$GITHUB_OUTPUT"
+      - name: Refuse a commit without a finished parity run
+        if: steps.source.outputs.verified != 'true'
+        run: |
+          echo "::error::Nothing was deployed: Blood parity has not passed on main for $GITHUB_SHA"
+          exit 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.source.outputs.verified == 'true'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/platform/package-lock.json
+      - uses: ./.github/actions/blood-wasm
+        if: steps.source.outputs.verified == 'true'
+      - id: build
+        name: Compile the verified Worker and registry
+        if: steps.source.outputs.verified == 'true'
+        run: |
+          mkdir -p apps/platform/target/blood
+          module=apps/platform/target/blood/worker.wasm
+          blood build worker --frozen --target wasm32-unknown-unknown --emit cdylib --opt z -o "$module"
+          echo "digest=$(sha256sum "$module" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          # The production job runs this exact release tool.
+          cp "$(command -v vaultly-release)" apps/platform/target/blood/
+          echo "tool=$(sha256sum apps/platform/target/blood/vaultly-release | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.source.outputs.verified == 'true'
+        with:
+          name: worker-module
+          path: |
+            apps/platform/target/blood/worker.wasm
+            apps/platform/target/blood/vaultly-release
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    needs: module
+    if: github.ref == 'refs/heads/main' && needs.module.outputs.verified == 'true'
+    # The release tool was linked on this image.
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: production
     defaults:
@@ -27,12 +88,35 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/platform/package-lock.json
-      - run: npm ci
-      - run: npm ci && npm test
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm test
         working-directory: packages/db
-      - run: npm run test:worker && npm run check:worker
-      - run: npm run release:worker
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.module.outputs.verified == 'true'
+        with:
+          name: worker-module
+          path: apps/platform/target/blood
+      - name: Check the exact Worker module with local storage
+        if: needs.module.outputs.verified == 'true'
         env:
+          DIGEST: ${{ needs.module.outputs.digest }}
+          TOOL: ${{ needs.module.outputs.tool }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$TOOL" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  target/blood/worker.wasm\n' "$DIGEST" | sha256sum -c -
+          printf '%s  target/blood/vaultly-release\n' "$TOOL" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/release-tool"
+          install -m 755 target/blood/vaultly-release "$RUNNER_TEMP/release-tool/"
+          echo "$RUNNER_TEMP/release-tool" >> "$GITHUB_PATH"
+          npm run test:worker -- --blood
+          npm run test:contract -- worker blood
+      - name: Release the tested Worker
+        run: |
+          [[ "$VERIFIED" = true ]]
+          npm run release:worker -- --blood
+        env:
+          VERIFIED: ${{ needs.module.outputs.verified }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PLATFORM_TOKEN: ${{ secrets.PLATFORM_TOKEN }}

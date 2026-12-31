@@ -1,0 +1,66 @@
+namespace vaultly
+
+// Parser-only entry for generated syntax checks. Neither the store nor the
+// command dispatcher is reachable here. Report argument IDs without values.
+// Compare the complete diagnostic, including the newline printed by the CLI,
+// without writing its potentially sensitive arguments to a test log.
+priv fn syntax_diagnostic(styled: str) -> str {
+    let message = cli_plain(styled)
+    let kind = if message.starts_with("error: unexpected argument") || message.starts_with("error: unexpected short") { "UnknownArgument" }
+        else if message.starts_with("error: unrecognized subcommand") { "InvalidSubcommand" }
+        else if message.starts_with("error: the argument") { "ArgumentConflict" }
+        else if message.starts_with("error: unexpected value") { "TooManyValues" }
+        else if message.starts_with("error: the following required") { "MissingRequiredArgument" }
+        else if message.contains("requires a subcommand") { "MissingSubcommand" }
+        else if message.starts_with("error: a value is required") || message.contains("[possible values:") { "InvalidValue" }
+        else { "ValueValidation" }
+    let usage = ""
+    for line in std.text.split(message, "\n") {
+        if line.starts_with("Usage: vaultly") { usage = line.clone() }
+    }
+    let checksum = hex(std.crypto.sha256("$message\n"))
+    let color = hex(std.crypto.sha256("$styled\n"))
+    "error/$kind|$checksum:$color|$usage"
+}
+
+priv fn syntax_display(kind: str, styled: str) -> str {
+    let line = cli_plain(styled).replace("\\", "\\\\").replace("\n", "\\n")
+    let color = hex(std.crypto.sha256(styled))
+    "$kind|$color|$line"
+}
+
+priv fn syntax_result(words: Vec<str>) -> str needs { Desktop } fails { Fault } {
+    let cmd = parse_cli(words, true) catch { Fault { message, .. } => return syntax_diagnostic(message) }
+    match cmd.display {
+        "missing" => return syntax_display("error/DisplayHelpOnMissingArgumentOrSubcommand", cli_help(cmd.path, false, true)?),
+        "help" | "short" => return syntax_display("@help", cli_help(cmd.path, cmd.display == "help", true)?),
+        "version" => return syntax_display("@version", "vaultly $VERSION\n"),
+        _ => {},
+    }
+    let ids: Vec<str> = []
+    for item in cmd.args {
+        if !item.fallback { ids.push(item.id.clone()) }
+    }
+    ids.sort()
+    "${cmd.path}|${std.text.join(ids, ",")}"
+}
+
+priv fn syntax_stream() -> u8 needs { std.sys.Stdio, Desktop } fails { std.sys.IoError, Fault } {
+    let data = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    loop {
+        part.clear()
+        let n = std.sys.Stdio.read_in(mut part)?
+        if n == 0 { break }
+        if data.len() + n > 8388608 { return 2 }
+        data.push_bytes(part.view_of())
+    }
+    let cases: Option<Vec<Vec<str>>> = try std.json.decode_bytes<Vec<Vec<str>>>(data.view_of())
+    let .Some(rows) = cases else { return 2 }
+    for words in rows { std.sys.Stdio.write_out("SYNTAX ${syntax_result(words)?}\n")? }
+    0
+}
+
+pub fn syntax.main() -> u8 {
+    provide { std.sys.Host, Desktop } { syntax_stream() ?? 1 }
+}

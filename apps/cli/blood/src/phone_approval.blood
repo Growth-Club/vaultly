@@ -1,0 +1,110 @@
+namespace vaultly
+
+priv fn phone_requests(records: Vec<Approval>, now: Now) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for status in ["pending", "approved"] {
+        let i = records.len()
+        while i > 0 {
+            i -= 1
+            let r = records[i]
+            if approval_status(r, now.time) != status { continue }
+            out.push(jobject([("request", approval_view(r, now)), ("seen", jstr(request_fingerprint(r)))]))
+        }
+    }
+    jobject([("requests", values_json(out))])
+}
+
+priv fn phone_prepare(mut session: PhoneSession, root: str, doc: std.json.Value, now: Now)
+    -> std.json.Value needs { VaultFiles } fails { Fault, std.sys.IoError } {
+    let id = phone_argument(doc, "id")?
+    let seen = phone_argument(doc, "seen")?
+    let records = load_approvals(root)?
+    let index = approval_position(records, id)?
+    let shown = records[index]
+    if request_fingerprint(shown) != seen { fail phone_refuse("The request changed after it was shown. Reload the page.") }
+    if killed(root)? { fail killed_error() }
+    let many = false
+    let minutes: u64 = 60
+    if doc.get_view("minutes") is .Some(value) {
+        if !(value is .Null) {
+            let .Some(n) = value.as_i64() else { fail phone_invalid() }
+            if n < 1 || n > 60 { fail bad_request("an approval from a phone lasts between 1 and 60 minutes") }
+            many = true
+            minutes = n.to_u64()
+        }
+    }
+    if scope_changes(root, shown.scope, many)? is .Some(changes) {
+        fail bad_request("the target changed since this was requested ($changes); the agent must file a new request")
+    }
+    let record = prepare_approval(shown, shown, if many { "until" } else { "once" }, minutes, now.time)?
+    let challenge = b64url(phone_challenge(record))
+    session.waiting = .Some(WaitingApproval { record, minutes, until: now.tick + 3 * NS_MINUTE })
+    jobject([("challenge", jstr(challenge))])
+}
+
+priv fn log_phone_decision(root: str, action: str, r: Approval, extra: str, now: Now)
+    needs { std.sys.Fs, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let detail = "approval=${r.id} agent=${r.agent} op=${r.scope.operation}$extra"
+    let entry = AuditEntry { ts: iso(now.time), action: action.clone(), detail, caller: "human", vault: .Some(r.scope.vault.clone()) }
+    append_audit(root, entry, "", now.time)?
+}
+
+priv fn phone_approve(mut session: PhoneSession, root: str, phones: Vec<Phone>, doc: std.json.Value, now: Now)
+    -> std.json.Value needs { VaultFiles, std.sys.Stdio, std.os.Libc, Crypto } fails { Fault, std.sys.IoError } {
+    let id = phone_argument(doc, "id")?
+    let assertion = phone_assertion(doc)?
+    let late = phone_refuse("That took too long. Approve it again.")
+    let .Some(waiting) = std.mem.replace(mut session.waiting, .None) else { fail late }
+    if waiting.until <= now.tick || waiting.record.id != id { fail late }
+    if killed(root)? { fail killed_error() }
+    let r = waiting.record
+    let signature = PhoneSignature { phone: session.phone.clone(), assertion }
+    let signed = r.clone()
+    signed.signature = .Some(signature.clone())
+    if !approval_signed_by(signed, phones) { fail denied("the phone's signature is not valid") }
+    let extra = " target=${r.scope.target ?? "-"} mode=${r.mode ?? "once"} minutes=${waiting.minutes} phone=${session.phone}"
+    log_phone_decision(root, "APPROVAL_GRANT", r, extra, now)?
+    let record = approve_on_phone(root, r, signature, now.time) catch {
+        Fault { code, message } => {
+            log_phone_decision(root, "APPROVAL_GRANT_FAILED", r, "$extra error=$message", now)?
+            fail fault(code, message)
+        },
+        _ => {
+            log_phone_decision(root, "APPROVAL_GRANT_FAILED", r, "$extra error=I/O error", now)?
+            fail io_fault()
+        },
+    }
+    std.sys.Stdio.write_out("✓ Approved '${record.id}' for ${record.agent}, until ${record.expiresAt}\n")?
+    jobject([])
+}
+
+priv fn phone_call(mut page: PhonePage, root: str, key: [u8], route: str, token: str, body: [u8], now: Now)
+    -> std.json.Value needs { VaultFiles, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.os.Libc, Crypto }
+    fails { Fault, std.sys.IoError } {
+    if body.len > PHONE_BODY { fail phone_refuse("The page sent too much.") }
+    expire_page(mut page, now.tick)
+    if route == "start" && page.pairing.is_none() && page.paired.is_none() { return start_phone(mut page, now)? }
+    let guard = store_lock(root, true)?
+    defer std.sys.Fs.close_quiet(move guard)
+    if route == "pair" || route == "paired" { return pair_device(mut page, root, key, route, phone_body(body)?, now)? }
+    if page.pairing.is_some() || page.paired.is_some() {
+        fail phone_refuse("Your computer is pairing a phone. Run `vaultly phone serve` afterwards.")
+    }
+    if route != "open" && token.is_empty() { fail phone_locked() }
+    let phones = load_phones(root, "", false)?
+    if route == "open" { return open_phone(mut page, phones, phone_assertion(phone_body(body)?)?, now)? }
+    let i = phone_session(mut page, token, phones, now.tick)?
+    match route {
+        "requests" => phone_requests(load_approvals(root)?, now),
+        "prepare" => phone_prepare(mut page.sessions[i], root, phone_body(body)?, now)?,
+        "approve" => phone_approve(mut page.sessions[i], root, phones, phone_body(body)?, now)?,
+        "deny" | "revoke" => {
+            let id = phone_argument(phone_body(body)?, "id")?
+            let record = end_request(root, id, .None, route, .None, now.time)?
+            let action = if route == "deny" { "APPROVAL_DENY" } else { "APPROVAL_REVOKE" }
+            log_phone_decision(root, action, record, "", now)?
+            jobject([])
+        },
+        _ => fail fault("phone_missing", "Unknown request."),
+    }
+}

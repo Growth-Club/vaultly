@@ -1,0 +1,176 @@
+namespace vaultly
+
+priv fn resource_list() -> std.json.Value {
+    let policy = jobject([("uri", jstr("vaultly://policy")), ("name", jstr("Agent policy")),
+                          ("description", jstr("Your entry in the agent policy: operations, vaults and limits.")),
+                          ("mimeType", jstr("application/json"))])
+    let status = jobject([("uri", jstr("vaultly://status")), ("name", jstr("Vaultly status")),
+                          ("description", jstr("Lock state, killswitch state, vault names, platform and version.")),
+                          ("mimeType", jstr("application/json"))])
+    jobject([("resources", values_json([policy, status]))])
+}
+
+priv fn resource_payload(mut e: Engine, uri: str, now: Now) -> std.json.Value
+    needs { VaultFiles, std.sys.Env, std.os.Libc, Desktop, Crypto } fails { Fault, std.sys.IoError } {
+    if uri == "vaultly://policy" {
+        refresh_policy(mut e, now.time)?
+        return values_json([policy_json(effective(e.policy, e.caller.agent ?? ""))])
+    }
+    let names = list_vaults(mut e, now.time, now.tick)?
+    jobject([("version", jstr(VERSION)), ("platform", jstr(system_name())), ("unlocked", jbool(e.session.unlocked)),
+             ("killswitch", jbool(killed(e.root)?)), ("vaults", strings(names))])
+}
+
+priv fn rpc_resource(mut e: Engine, mut r: Redactor, id: str, stateless: bool, params: std.json.Cursor, now: Now) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.os.Libc, Desktop, Crypto } fails { RpcError } {
+    let .Some(uri) = rpc_text(params, "uri") else {
+        fail protocol_error(id, -32602, "Invalid params: uri must be a string")
+    }
+    if uri != "vaultly://policy" && uri != "vaultly://status" {
+        let error = protocol_error(id, if stateless { -32602 } else { -32002 }, "Resource not found")
+        error.data = .Some(jobject([("uri", jstr(uri))]))
+        fail error
+    }
+    let guard = store_lock(e.root, true) catch {
+        Fault { code, .. } => fail protocol_error(id, -32603, "Resource unavailable ($code)"),
+        _ => fail protocol_error(id, -32603, "Resource unavailable (io)"),
+    }
+    defer std.sys.Fs.close_quiet(move guard)
+    refresh_redactor(mut r, mut e, now)
+    defer { if !e.session.unlocked { wipe_redactor(mut r) } }
+    let payload = resource_payload(mut e, uri, now) catch {
+        Fault { code, .. } => fail protocol_error(id, -32603, "Resource unavailable ($code)"),
+        _ => fail protocol_error(id, -32603, "Resource unavailable (io)"),
+    }
+    if r.unavailable {
+        fail protocol_error(id, -32603, "Response withheld: Vaultly could not read every vault to check it for credentials")
+    }
+    let text = std.json.format_pretty(canonical(payload, false) ?? payload.encode()) ?? "{}"
+    if r.files.is_some() {
+        let none = patterns(.Mcp)
+        defer clear_patterns(move none)
+        text = redact_text(r.known, none, text).text
+    }
+    let item = jobject([("uri", jstr(uri)), ("mimeType", jstr("application/json")), ("text", jstr(text))])
+    complete(id, stateless, jobject([("contents", values_json([item]))]), .Some(0))
+}
+
+priv fn result_text(result: std.json.Value) -> str {
+    let content = result.get("content") ?? .Null
+    if content is .List { items } { if items.len() > 0 { return field(items.get(0), "text") } }
+    ""
+}
+
+priv fn tool_transaction(mut e: Engine, mut r: Redactor, name: str, raw: [u8], params: [u8], repo: Repository, now: Now)
+    -> std.json.Value needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } {
+    start_transaction(mut e) catch {
+        Fault { code, message } => return failure_result(Fault { code, message }, .None, .None, []),
+        std.sys.IoError { .. } => return failure_result(io_fault(), .None, .None, []),
+    }
+    defer end_transaction(mut e)
+    let echoes = request_echoes(params)
+    defer clear_patterns(move echoes)
+    refresh_redactor(mut r, mut e, now)
+    defer { if !e.session.unlocked { wipe_redactor(mut r) } }
+    let result = invoke_tool(mut e, name, raw, repo, now)
+    if e.released { return withheld_result() }
+    refresh_after(mut r, mut e, clock_now())
+    if field(result, "code") == "integrity_violation" {
+        integrity_alert(mut e, "$name: ${result_text(result)}", clock_now().time) catch {
+            Fault { code, message } => return failure_result(Fault { code, message }, e.last_receipt, .None, []),
+        }
+    }
+    let tool = if has_name(["cf_deploy", "cf_pages_deploy", "vault_run"], name) { "retired" } else { name.clone() }
+    finalize_result(e, r, tool, result, echoes, now)
+}
+
+priv fn rpc_call(mut e: Engine, mut r: Redactor, id: str, stateless: bool, params: std.json.Cursor, repo: Repository, now: Now)
+    -> str needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { RpcError } {
+    let .Some(name) = rpc_text(params, "name") else {
+        fail protocol_error(id, -32602, "Invalid params: name must be a string")
+    }
+    if repo.broker && broker_excludes(name) {
+        fail protocol_error(id, -32602, "Unknown tool here: a broker does not offer it, because it would open files or run repository code as the user that owns the store, or lock the store for others. Ask the owner to do it.")
+    }
+    if !has_name(["cf_deploy", "cf_pages_deploy", "vault_run"], name) && (try capability(name)).is_err() {
+        fail protocol_error(id, -32602, "Unknown tool. Use tools/list for the supported interface.")
+    }
+    let args = params_object(id, params, "arguments")?
+    let raw = args.raw() catch { _ => fail protocol_error(id, -32602, "Invalid params: arguments must be an object") }
+    let full = params.raw() catch { _ => fail protocol_error(id, -32602, "Invalid params: params must be an object") }
+    let result = tool_transaction(mut e, mut r, name, raw, full, repo, now)
+    complete(id, stateless, result, .None)
+}
+
+priv fn trimmed_message(raw: [u8]) -> [u8] from {raw} {
+    let start = raw.len
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < raw.len {
+        let prev = i
+        if !white(read_scalar(raw, mut i)) {
+            if start == raw.len { start = prev }
+            end = i
+        }
+    }
+    if end == 0 { return raw[..0] }
+    raw[start..end]
+}
+
+priv fn rpc_route(mut e: Engine, mut r: Redactor, input: [u8], tools: std.json.Value, repo: Repository, now: Now)
+    -> str needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } fails { RpcError } {
+    if !std.bytes.is_valid_utf8_range(input, 0, input.len) {
+        fail protocol_error("null", -32700, "Parse error: message is not valid UTF-8")
+    }
+    let raw = trimmed_message(input)
+    if raw.len == 0 { return "" }
+    let bad = protocol_error("null", -32700, "Parse error")
+    if !wire.valid_unicode(raw) { fail bad }
+    let cursor = std.json.Cursor.new(raw)
+    let .Some(obj) = cursor.next_doc() ?? .None else { fail bad }
+    if (cursor.next_doc() catch { _ => fail bad }).is_some() { fail bad }
+    let kind = obj.kind() catch { _ => fail bad }
+    if kind == .Array { fail protocol_error("null", -32600, "Invalid Request: batch requests are not supported") }
+    if kind != .Object { fail protocol_error("null", -32600, "Invalid Request: expected a JSON-RPC object") }
+    if rpc_field(obj, "method").is_none() && (rpc_field(obj, "result").is_some() || rpc_field(obj, "error").is_some()) { return "" }
+    let token = rpc_field(obj, "id")
+    let id = if token is .Some(v) { rpc_id(v) ?? "null" } else { "null" }
+    if rpc_text(obj, "jsonrpc") != .Some("2.0") {
+        fail protocol_error(id, -32600, "Invalid Request: jsonrpc must be \"2.0\"")
+    }
+    let .Some(method) = rpc_text(obj, "method") else {
+        fail protocol_error(id, -32600, "Invalid Request: method must be a string")
+    }
+    if token.is_none() { return "" }
+    if id == "null" { fail protocol_error(id, -32600, "Invalid Request: id must be a string or an integer") }
+    let params = params_object(id, obj, "params")?
+    let stateless = request_stateless(id, method, params)?
+    if !stateless {
+        if method == "ping" { return rpc_result(id, "{}") }
+        if method == "initialize" {
+            return rpc_result(id, initialize_mcp(rpc_text(params, "protocolVersion") ?? "").encode())
+        }
+    }
+    match method {
+        "server/discover" => complete(id, stateless, discover_mcp(), .Some(MCP_TTL)),
+        "tools/list" => complete(id, stateless, tools, .Some(MCP_TTL)),
+        "tools/call" => rpc_call(mut e, mut r, id, stateless, params, repo, now)?,
+        "resources/list" => complete(id, stateless, resource_list(), .Some(MCP_TTL)),
+        "resources/templates/list" => complete(id, stateless, jobject([("resourceTemplates", strings([]))]), .Some(MCP_TTL)),
+        "resources/read" => rpc_resource(mut e, mut r, id, stateless, params, now)?,
+        _ => fail protocol_error(id, -32601, "Method not found"),
+    }
+}
+
+priv fn answer(mut e: Engine, mut r: Redactor, raw: [u8], overflow: bool, tools: std.json.Value, repo: Repository) -> str
+    needs { VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, Desktop, Crypto } {
+    let now = clock_now()
+    if overflow || raw.len > MCP_MAX {
+        let error = protocol_error("null", -32600, "Invalid Request: message exceeds the 16 MiB limit")
+        error.oversized = true
+        return protocol_failure(mut e, error, now)
+    }
+    rpc_route(mut e, mut r, raw, tools, repo, now) catch {
+        error => return protocol_failure(mut e, error, now),
+    }
+}

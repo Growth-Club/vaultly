@@ -1,0 +1,7 @@
+{
+  "name": "vaultly-site-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node site.mjs" },
+  "devDependencies": { "playwright-core": "1.55.0" }
+}

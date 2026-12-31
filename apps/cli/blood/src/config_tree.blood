@@ -1,0 +1,190 @@
+namespace vaultly
+
+// Keep source offsets so replacing a provisioned database ID changes only
+// the string literal, including in JSONC and TOML with comments.
+priv struct ConfigEdge {
+    name: str
+    child: u64
+}
+
+priv struct ConfigNode {
+    kind: str
+    value: std.json.Value = .Null
+    children: Vec<ConfigEdge> = []
+    span: Option<Chunk> = .None
+    explicit: bool = false
+    closed: bool = false
+    table_array: bool = false
+}
+
+priv struct Document {
+    src: str
+    pos: u64 = 0
+    nodes: Vec<ConfigNode> = []
+}
+
+priv struct SyntaxIssue { detail: str }
+priv fn syntax_error(text: str) -> SyntaxIssue { SyntaxIssue { detail: text.clone() } }
+
+priv fn peek(doc: Document) -> u8 {
+    if doc.pos >= doc.src.len() { return 0 }
+    doc.src.byte(doc.pos)
+}
+
+priv fn begins(doc: Document, word: str) -> bool {
+    if doc.pos + word.len() > doc.src.len() { return false }
+    for i in 0..word.len() { if doc.src.byte(doc.pos + i) != word.byte(i) { return false } }
+    true
+}
+
+priv fn accept_word(mut doc: Document, word: str) -> bool {
+    if !begins(doc, word) { return false }
+    doc.pos += word.len()
+    true
+}
+
+priv fn new_node(mut doc: Document, node: ConfigNode) -> u64 {
+    let index = doc.nodes.len()
+    doc.nodes.push(node.clone())
+    index
+}
+
+priv fn node_at(doc: Document, index: u64, name: str) -> Option<u64> {
+    let children = doc.nodes[index].children
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        if children[i].name == name { return .Some(children[i].child) }
+    }
+    .None
+}
+
+priv fn add_edge(mut doc: Document, parent: u64, name: str, child: u64) {
+    doc.nodes[parent].children.push(ConfigEdge { name: name.clone(), child })
+}
+
+priv fn node_text(doc: Document, id: u64, name: str) -> Option<str> {
+    let .Some(child) = node_at(doc, id, name) else { return .None }
+    doc.nodes[child].value.as_str()
+}
+
+priv fn read_node(doc: Document, id: u64) -> std.json.Value {
+    let node = doc.nodes[id]
+    if node.kind == "list" {
+        let list: Vec<std.json.Value> = []
+        for edge in node.children { list.push(read_node(doc, edge.child)) }
+        return values_json(list)
+    }
+    if node.kind == "table" {
+        let values = std.json.object()
+        for edge in node.children { values.push(edge.name, read_node(doc, edge.child)) }
+        return values.finish()
+    }
+    node.value.clone()
+}
+
+priv fn skip_json_trivia(mut doc: Document) fails { SyntaxIssue } {
+    loop {
+        let b = peek(doc)
+        if b == 32 || b == 9 || b == 10 || b == 13 { doc.pos += 1; continue }
+        if accept_word(mut doc, "\u{feff}") { continue }
+        if accept_word(mut doc, "//") {
+            doc.pos = std.bytes.find_byte(doc.src, doc.pos, doc.src.len(), 10)
+            continue
+        }
+        if accept_word(mut doc, "/*") {
+            let end = std.bytes.find(doc.src, doc.pos, doc.src.len(), "*/")
+            if end == doc.src.len() { fail syntax_error("unterminated comment in Wrangler JSON") }
+            doc.pos = end + 2
+            continue
+        }
+        break
+    }
+}
+
+priv fn read_json_string(mut doc: Document) -> str fails { SyntaxIssue } {
+    let start = doc.pos
+    if peek(doc) != 34 { fail syntax_error("expected string at byte $start") }
+    doc.pos += 1
+    while doc.pos < doc.src.len() {
+        let b = peek(doc)
+        doc.pos += 1
+        if b == 92 { doc.pos += 1; continue }
+        if b == 34 {
+            let raw = doc.src[start..doc.pos]
+            if !wire.valid_unicode(raw) { fail syntax_error("invalid string at byte $start") }
+            return std.json.decode<str>(raw) catch {
+                std.json.Bad { at, .. } => fail syntax_error("invalid string at byte $start: invalid escape at line 1 column ${at + 1}"),
+            }
+        }
+    }
+    fail syntax_error("unterminated string in Wrangler JSON")
+}
+
+priv fn parse_jsonc_value(mut doc: Document, depth: u64) -> u64 fails { SyntaxIssue } {
+    if depth > 64 { fail syntax_error("Wrangler JSON is nested too deeply") }
+    skip_json_trivia(mut doc)?
+    let start = doc.pos
+    let b = peek(doc)
+    if start == doc.src.len() { fail syntax_error("unexpected end of Wrangler JSON") }
+    if b == '{' || b == '[' {
+        let object = b == '{'
+        let closing: u8 = if object { '}' } else { ']' }
+        let node = new_node(mut doc, ConfigNode { kind: if object { "table" } else { "list" } })
+        doc.pos += 1
+        loop {
+            skip_json_trivia(mut doc)?
+            if peek(doc) == closing { doc.pos += 1; return node }
+            let name = ""
+            if object {
+                name = read_json_string(mut doc)?
+                skip_json_trivia(mut doc)?
+                if peek(doc) != ':' { fail syntax_error("expected ':' at byte ${doc.pos}") }
+                doc.pos += 1
+            }
+            let child = parse_jsonc_value(mut doc, depth + 1)?
+            if object && node_at(doc, node, name).is_some() {
+                for i in 0..doc.nodes[node].children.len() {
+                    if doc.nodes[node].children[i].name == name { doc.nodes[node].children[i].child = child; break }
+                }
+            } else { add_edge(mut doc, node, name, child) }
+            skip_json_trivia(mut doc)?
+            if peek(doc) == ',' { doc.pos += 1 }
+            else if peek(doc) != closing {
+                let close = if object { "}" } else { "]" }
+                fail syntax_error("expected ',' or '$close' at byte ${doc.pos}")
+            }
+        }
+    }
+    let value = std.json.Value.Null
+    if b == 34 { value = jstr(read_json_string(mut doc)?) }
+    else {
+        while doc.pos < doc.src.len() {
+            let c = peek(doc)
+            if !alphanumeric(c) && c != '-' && c != '+' && c != '.' { break }
+            doc.pos += 1
+        }
+        value = std.json.Value.parse(doc.src[start..doc.pos]) catch { _ => fail syntax_error("invalid value at byte $start") }
+    }
+    let node = ConfigNode { kind: "scalar", value, span: .Some(Chunk { start, end: doc.pos }) }
+    new_node(mut doc, node)
+}
+
+priv fn parse_jsonc(text: str) -> Document fails { SyntaxIssue } {
+    let doc = Document { src: text.clone() }
+    let _ = parse_jsonc_value(mut doc, 0)?
+    skip_json_trivia(mut doc)?
+    if doc.pos != doc.src.len() { fail syntax_error("unexpected content at byte ${doc.pos}") }
+    doc
+}
+
+test "Wrangler JSONC keeps source offsets and ignores comments only outside strings" {
+    let src = "\u{feff} { /* binding */ \"a\": 1, \"a\": -1.2e3, \"path\": \"//x/*y*/\", \"array\": [ true, null, ], // comment\n}"
+    let doc = parse_jsonc(src)?
+    let obj = read_node(doc, 0)
+    assert field(obj, "path") == "//x/*y*/"
+    assert response_items(obj.get("array") ?? .Null).len() == 2
+    assert (try parse_jsonc("{\"a\": 1 /*")).is_err()
+    assert (try parse_jsonc("[false true]")).is_err()
+    assert (try parse_jsonc("[0]garbage")).is_err()
+}

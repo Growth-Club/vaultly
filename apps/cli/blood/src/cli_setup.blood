@@ -1,0 +1,71 @@
+namespace vaultly
+
+priv fn self_program() -> str needs { Desktop } { system_path(.Executable) ?? "vaultly" }
+
+priv fn cli_schedule(cmd: Cli) -> Output needs { Desktop } fails { Fault } {
+    let parts = std.text.split(arg(cmd, "at"), ":")
+    let error = fault("cli", "--at must be HH:MM (24h).")
+    if parts.len() != 2 { fail error }
+    let hour = cli_unsigned(parts[0]) ?? 24
+    let minute = cli_unsigned(parts[1]) ?? 60
+    if hour >= 24 || minute >= 60 { fail error }
+    let bin = self_program()
+    if bin.contains(" ") { bin = "\"$bin\"" }
+    let ttl = if opt_num(cmd, "ttl") is .Some(seconds) { " --ttl $seconds" } else { "" }
+    let vaults = opts(cmd, "vault")
+    let text = "# Replaces expired credentials with new random values, in Vaultly only.\n"
+    text.push("# Right for values your own software reads from Vaultly. Wrong for a\n")
+    text.push("# credential that a provider issued: the provider never learns the new value.\n")
+    if arg(cmd, "format") == "cron" {
+        text.push("# Vaultly: rotate expired credentials (installed by the owner)\n")
+        for vault in vaults { text.push("$minute $hour * * * $bin rotate $vault --expired$ttl --quiet\n") }
+        text.push("# Ensure the cron environment can reach the unlock source\n")
+        text.push("# (OS credential store in a desktop session, or VAULTLY_MASTER_PASSWORD).\n")
+    } else {
+        let hh = if hour < 10 { "0$hour" } else { "$hour" }
+        let mm = if minute < 10 { "0$minute" } else { "$minute" }
+        for vault in vaults {
+            let unit = "vaultly-rotate-$vault"
+            text.push("# ~/.config/systemd/user/$unit.service\n[Unit]\nDescription=Rotate expired Vaultly credentials in $vault\n\n")
+            text.push("[Service]\nType=oneshot\nExecStart=$bin rotate $vault --expired$ttl --quiet\n")
+            text.push("# Unlock source: the OS credential store in the user session.\n\n")
+            text.push("# ~/.config/systemd/user/$unit.timer\n[Unit]\nDescription=Daily Vaultly rotation for $vault\n\n")
+            text.push("[Timer]\nOnCalendar=*-*-* $hh:$mm:00\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n\n")
+            text.push("# systemctl --user enable --now $unit.timer\n\n")
+        }
+    }
+    Output { out: text }
+}
+
+priv fn auto_unlock_description(root: str, scope: str) -> str needs { VaultFiles, Desktop } {
+    if std.os.target() is .MacOs { return "enabled" }
+    if marker_matches(root, scope) { return "enabled (owner opted in; same-user processes can read the keyring item)" }
+    "disabled (owner opt-in required: VAULTLY_HUMAN_MODE=1 vaultly keychain store)"
+}
+
+priv fn cli_keychain_status(root: str, color: bool) -> Output needs { VaultFiles, std.sys.Env, Desktop } {
+    let scope = keychain_scope(root) ?? ""
+    if scope.is_empty() || keychain_action(scope, .Master, .Available, false, "") != 1 {
+        return print_out("${yellow("⚠", color)} OS credential store unavailable. ${unlock_hint()}")
+    }
+    let backend = keychain_name()
+    let text = if keychain_action(scope, .Master, .Present, false, "") == 1 { "${green("✓", color)} Master password is stored in $backend.\n" }
+               else { "${dim("", color)} No $backend entry. Run: vaultly keychain store\n" }
+    text.push("  Agent auto-unlock: ${auto_unlock_description(root, scope)}\n")
+    if default_store(root) && keychain_action(scope, .Master, .Present, true, "") == 1 {
+        text.push("${yellow("⚠", color)} A legacy unscoped master-password item (readable by any application) is still present. Run `vaultly keychain store` or `vaultly keychain remove` to migrate or delete it.\n")
+    }
+    Output { out: text }
+}
+
+priv fn approval_state_description(root: str, now: std.time.Timestamp) -> str needs { std.sys.Fs, std.sys.Env, Desktop } {
+    let a = human_approval(root) catch {
+        Fault { code: "other_store", .. } => return "minted for a different vault store",
+        Fault { code: "legacy", .. } => return "legacy (re-run `human approve`)",
+        Fault { .. } => return "absent",
+    }
+    if parse_instant(a.expires_at) is .Some(at) {
+        if before(instant(now), at) { return "active until ${a.expires_at}" }
+    }
+    "expired at ${a.expires_at}"
+}

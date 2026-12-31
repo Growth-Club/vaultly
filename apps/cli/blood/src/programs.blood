@@ -1,0 +1,173 @@
+namespace vaultly
+
+@derive(Copy, Eq)
+priv enum SystemPath { Canonical, Profile, ProgramFiles, SystemDirectory, Windows, Roaming, Local, Executable }
+
+priv fn system_path(which: SystemPath, name: str = "") -> Option<str> needs { Desktop } {
+    let action: i32 = match which {
+        .Canonical => 0, .Profile => 1, .ProgramFiles => 3, .SystemDirectory => 4,
+        .Windows => 5, .Roaming => 6, .Local => 7, .Executable => 8,
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    buf.resize(65536, 0)
+    let n = Desktop.system_path(action, name, mut buf.slice_mut(0, 65536))
+    if n <= 0 || n > 65536 { return .None }
+    buf.truncate(n.to_u64())
+    let value: Option<str> = try buf.to_str()
+    value
+}
+
+priv fn canonical_path(path: str) -> str needs { Desktop } fails { Fault } {
+    let .Some(resolved) = system_path(.Canonical, path) else { fail fault("io", "IO error: cannot resolve '$path'") }
+    resolved
+}
+
+priv fn unix_executable(kind: std.sys.FileKind, mode: u16, owner: u32, effective: u32) -> bool {
+    // Any execute bit, no group or world write, root or the current user.
+    kind == .File && (mode & 0o111) != 0 && (mode & 0o022) == 0 && (owner == 0 || owner == effective)
+}
+
+priv fn windows_executable(name: str, script: bool) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.is_empty() || lower.ends_with(".cmd") || lower.ends_with(".bat") { return false }
+    lower.ends_with(".exe") || script
+}
+
+priv fn trusted_program(path: str) -> bool needs { Desktop, std.os.Libc } {
+    if path.is_empty() || path.len() > 1048576 || path.contains("\u{0}") { return false }
+    if std.os.target() is .Windows {
+        // The OS binding checks the file and directory ACLs on the open
+        // handles and returns the final component after resolving links.
+        let name: [u8; 4096] = [0; 4096]
+        let script: [i32; 1] = [0; 1]
+        let n = Desktop.windows_program(path, mut name, mut script)
+        if n <= 0 || n.to_u64() > name.len { return false }
+        return windows_executable(std.text.from_utf8_slice(name[0..n.to_u64()]) ?? "", script[0] == 1)
+    }
+    let .Some(euid) = std.os.current_euid() else { return false }
+    let found: Option<std.sys.CStat> = try std.os.stat_bytes(path)
+    let .Some(stat) = found else { return false }
+    unix_executable(std.sys.stat_meta(stat).kind, std.sys.stat_mode(stat), std.sys.stat_uid(stat), euid)
+}
+
+priv fn path_separator() -> str needs { Desktop } { if std.os.target() is .Windows { ";" } else { ":" } }
+
+priv fn trust_rule() -> str needs { Desktop } {
+    if std.os.target() is .Windows {
+        return "must be an .exe, or a script with a #! line, that only you, the system and administrators can change, in a directory for which the same is true; .cmd and .bat files are not run"
+    }
+    "must be a regular executable owned by root or you, not group/world-writable"
+}
+
+priv fn local_programs() -> Providers needs { Desktop, std.sys.Env } {
+    let remote = Providers {}
+    if std.sys.Env.var("VAULTLY_TRUSTED_PATH") is .Some(extra) {
+        remote.extra_dirs = std.text.split(extra, path_separator())
+    }
+    remote
+}
+
+priv fn program_dirs(remote: Providers) -> Vec<str> needs { Desktop } {
+    let dirs: Vec<str> = []
+    if remote.demo is .Some(site) { return [fs_join(site.root, "bin")] }
+    if remote.loopback_port.is_some() {
+        let .Some(path) = remote.programs else { return dirs }
+        dirs.push(path.clone())
+        if std.os.target() is .Windows {
+            if system_path(.ProgramFiles) is .Some(files) { dirs.push(fs_join(files, "Git\\usr\\bin")) }
+        } else { dirs.push("/usr/bin"); dirs.push("/bin") }
+        return dirs
+    }
+    if std.os.target() is .Windows {
+        if system_path(.ProgramFiles) is .Some(files) {
+            for path in ["nodejs", "GitHub CLI", "Git\\cmd"] { dirs.push(fs_join(files, path)) }
+        }
+        if system_path(.SystemDirectory) is .Some(dir) { dirs.push(dir) }
+    } else {
+        dirs.push("/usr/local/sbin")
+        dirs.push("/usr/local/bin")
+        if std.os.target() is .MacOs { dirs.push("/opt/homebrew/bin") }
+        for path in ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] { dirs.push(path.clone()) }
+    }
+    for path in remote.extra_dirs { if fs_absolute(path) { dirs.push(path.clone()) } }
+    dirs
+}
+
+priv fn child_dirs(remote: Providers, path: str) -> Vec<str> needs { Desktop } {
+    let dirs = program_dirs(remote)
+    if (try fs_parent(path)) is .Ok(dir) { dirs.push(dir) }
+    dirs
+}
+
+priv fn program_candidates(dir: str, name: str) -> Vec<str> needs { Desktop } {
+    let result: Vec<str> = []
+    if std.os.target() is .Windows {
+        result.push(fs_join(dir, "$name.exe"))
+        if name == "npm" || name == "npx" { result.push(fs_join(dir, "node_modules\\npm\\bin\\${name}-cli.js")) }
+    }
+    result.push(fs_join(dir, name))
+    result
+}
+
+priv fn spawn_error(command: str, reason: str) -> Fault {
+    fault("command_spawn", "Command '$command' failed to start: $reason")
+}
+
+priv fn find_program(command: str, dirs: Vec<str>, first: bool = false) -> str
+    needs { Desktop, std.sys.Fs, std.os.Libc } fails { Fault } {
+    if command.contains("/") || command.contains("\\") {
+        if trusted_program(command) { return canonical_path(command)? }
+        fail spawn_error(command, "executable not found or not trusted (${trust_rule()})")
+    }
+    for dir in dirs {
+        for path in program_candidates(dir, command) {
+            if trusted_program(path) { return path.clone() }
+            if first && is_file(path) {
+                fail spawn_error(command, "the first '$command' on the child PATH, $path, is not trusted (${trust_rule()}); the child would run it, so fix its permissions or remove it")
+            }
+        }
+    }
+    let paths = std.text.join(dirs, path_separator())
+    fail spawn_error(command, "executable '$command' was not found in the trusted PATH ($paths). If it is installed elsewhere (for example nvm, volta or fnm), set VAULTLY_TRUSTED_PATH to its directory in the environment of the human CLI or of the MCP server process (agent-mode CLI runs ignore it); it ${trust_rule()}.")
+}
+
+priv struct Program {
+    name: str
+    path: str
+}
+
+priv fn shebang(raw: [u8]) -> Option<(str, bool)> {
+    if raw.len < 2 || raw[0] != '#' || raw[1] != '!' { return .None }
+    let line = std.text.from_utf8_slice(raw[2..std.bytes.find_byte(raw, 2, raw.len, 10)]) ?? ""
+    let words = std.text.split_whitespace(line)
+    if words.is_empty() { return .None }
+    if (fs_name(words[0]) ?? "") != "env" { return .Some((words[0].clone(), false)) }
+    for i in 1..words.len() {
+        if !words[i].starts_with("-") && !words[i].contains("=") { return .Some((words[i].clone(), true)) }
+    }
+    .None
+}
+
+priv fn program_chain(remote: Providers, command: str) -> Vec<Program>
+    needs { Desktop, std.sys.Fs, std.os.Libc } fails { Fault, std.sys.IoError } {
+    let path = find_program(command, program_dirs(remote))?
+    let label = fs_name(command) ?? command.clone()
+    let chain: Vec<Program> = [Program { name: label, path: path.clone() }]
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let _ = std.sys.Fs.read_some_max(fd, mut bytes, 256)?
+    let .Some(pair) = shebang(bytes.view_of()) else { return chain }
+    let (program, env) = pair
+    let name = if env { program.clone() } else { fs_name(program) ?? "interpreter" }
+    if !env && !(std.os.target() is .Windows) {
+        if !trusted_program(program) {
+            fail spawn_error(name, "interpreter $program is not trusted (${trust_rule()})")
+        }
+        chain.push(Program { name, path: program })
+    } else {
+        let interpreter = find_program(name, child_dirs(remote, path), true)?
+        chain.push(Program { name, path: interpreter })
+    }
+    chain
+}

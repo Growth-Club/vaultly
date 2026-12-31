@@ -1,0 +1,32 @@
+@font-face {
+  font-family: albertSans;
+  src: url(/assets/albert-sans.woff2) format("woff2");
+  font-display: swap;
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "albertSans Fallback";
+  src: local("Arial");
+  ascent-override: 91.32%;
+  descent-override: 24.03%;
+  line-gap-override: 0%;
+  size-adjust: 104.03%;
+}
+:root {
+  --font-albert: albertSans, "albertSans Fallback";
+  --font-sans: var(--font-albert), ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --default-font-family: var(--font-sans);
+  --default-mono-font-family: var(--font-mono);
+}
+.sr-only {
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border-width: 0;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  position: absolute;
+  overflow: hidden;
+}
