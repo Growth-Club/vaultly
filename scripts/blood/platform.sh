@@ -7,8 +7,11 @@ ref=${1:?Supply a reference binary directory}
 candidate=${2:?Supply the Blood candidate directory}
 reference=$(cd "$ref/../source/apps/platform" && pwd)
 python3 apps/platform/scripts/native-parity.py "$ref/vaultly-platform" "$candidate/vaultly-platform"
+# The pinned Rust reference predates the event-log lock, so only the
+# Blood candidate is checked for it.
+VAULTLY_CHECK_EVENT_LOCK=0 python3 apps/platform/scripts/ci-smoke.py "$ref/vaultly-platform"
+python3 apps/platform/scripts/ci-smoke.py "$candidate/vaultly-platform"
 for binary in "$ref/vaultly-platform" "$candidate/vaultly-platform"; do
-  python3 apps/platform/scripts/ci-smoke.py "$binary"
   node --experimental-sqlite apps/platform/scripts/contract-test.mjs binary "$binary"
 done
 (

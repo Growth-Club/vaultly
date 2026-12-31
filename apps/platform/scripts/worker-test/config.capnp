@@ -36,6 +36,7 @@ const test :Workerd.Config = (
       bindings = [
         (name = "AUDIT", durableObjectNamespace = (className = "AuditLog")),
         (name = "CHECK_ROLLBACK", text = "1"), # blood
+        (name = "CHECK_INDEX_CATCHUP", text = "1"), # blood
         (name = "TEST_DB", wrapped = (
           moduleName = "cloudflare-internal:d1-api",
           innerBindings = [(name = "fetcher", service = "d1-entry")]
