@@ -305,6 +305,14 @@ jobs:
         with:
           pattern: checked-blood-*
           path: ${{ runner.temp }}/checked
+      - name: Require all four checked archives
+        # An artifact that finalized but is no longer retrievable must fail
+        # here, not inside `vaultly-release assets` with a generic refusal.
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            test -d "$RUNNER_TEMP/checked/checked-blood-$target" || {
+              echo "::error::Missing checked-blood-$target; its upload was not retained. Re-run the workflow."; exit 1; }
+          done
       - name: Verify the entire release set and requested version
         env:
           TAG: ${{ inputs.tag }}
