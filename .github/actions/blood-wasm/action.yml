@@ -14,7 +14,10 @@ runs:
         sudo apt-get update
         sudo apt-get install -y llvm-21 clang-21 lld-21 binaryen
         want=$(sed -n 's/^[[:space:]]*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
-        have=$("$RUNNER_TEMP/sdk-cache/blood" --version 2>/dev/null | awk '{print $2}')
+        have=""
+        if [ -x "$RUNNER_TEMP/sdk-cache/blood" ]; then
+          have=$("$RUNNER_TEMP/sdk-cache/blood" --version 2>/dev/null | awk '{print $2}' || true)
+        fi
         if [ "$have" != "$want" ]; then
           rm -rf "$RUNNER_TEMP/sdk-cache"
           python3 scripts/blood/sdk.py "$RUNNER_TEMP/sdk-cache" --cache "$RUNNER_TEMP/downloads"
