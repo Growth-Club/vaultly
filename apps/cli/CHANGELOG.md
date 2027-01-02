@@ -7,6 +7,11 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ## [Unreleased]
 
+### Added
+
+- `vaultly capabilities --schemas` exports the full MCP input and output
+  schemas offline with the CLI version and tool list fingerprint.
+
 ### Upgrading from 1.3.0
 
 1. **Existing stores keep their permissions.** Only a store made by `vaultly
@@ -18,6 +23,8 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ### Changed
 
+- Phone approval cards show the request deadline and explain how one use
+  and repeated use affect later revisions of a deployment or script.
 - The [Blood workspace](../../docs/engineering/15-blood-port.md) builds the CLI,
   MCP server, Platform, website and D1 registry. The source installer builds
   from this checkout. Published installers continue to use the last release

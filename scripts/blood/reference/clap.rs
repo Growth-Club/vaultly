@@ -3,6 +3,23 @@
 use clap::{Command, CommandFactory, ValueEnum};
 use serde_json::{json, Value};
 
+// Extend the pinned grammar only in the parser and completion probes.
+// Public comparisons still use the unmodified pre-port executable.
+pub(super) fn candidate_command() -> Command {
+    crate::Cli::command().mut_subcommands(|cmd| {
+        if cmd.get_name() != "capabilities" {
+            return cmd;
+        }
+        cmd.arg(
+            clap::Arg::new("schemas")
+                .long("schemas")
+                .action(clap::ArgAction::SetTrue)
+                .conflicts_with_all(["json", "markdown", "verify"])
+                .help("Export the full MCP input and output schemas as JSON"),
+        )
+    })
+}
+
 fn collect(mut cmd: Command, path: &str, rows: &mut Vec<Value>) {
     let args: Vec<_> = cmd
         .get_arguments()
@@ -85,7 +102,7 @@ fn collect(mut cmd: Command, path: &str, rows: &mut Vec<Value>) {
         let args = std::iter::once("vaultly")
             .chain(path.split_whitespace())
             .chain(["help", "help"]);
-        let page = crate::Cli::command()
+        let page = candidate_command()
             .try_get_matches_from(args)
             .expect_err("Clap should display the help topic without dispatching a command");
         assert_eq!(page.kind(), clap::error::ErrorKind::DisplayHelp);
@@ -159,7 +176,7 @@ fn widths() -> Vec<u32> {
 #[test]
 #[ignore = "explicit input to the Blood grammar sync"]
 fn export() {
-    let mut root = crate::Cli::command();
+    let mut root = candidate_command();
     root.build();
     let mut rows = Vec::new();
     let mut hints = Vec::new();
@@ -168,7 +185,7 @@ fn export() {
     let mut scripts = serde_json::Map::new();
     for shell in clap_complete::Shell::value_variants() {
         let mut text = Vec::new();
-        clap_complete::generate(*shell, &mut crate::Cli::command(), "vaultly", &mut text);
+        clap_complete::generate(*shell, &mut candidate_command(), "vaultly", &mut text);
         scripts.insert(
             shell.to_string(),
             Value::String(String::from_utf8(text).unwrap()),
@@ -192,7 +209,7 @@ fn syntax() {
     let cases: Vec<Vec<String>> = serde_json::from_reader(std::io::stdin().lock()).unwrap();
     // Parse with the same lazy command as Cli::parse(). Only the metadata
     // lookup needs the fully built tree.
-    let parser = crate::Cli::command();
+    let parser = candidate_command();
     let mut root = parser.clone();
     root.build();
     for words in cases {

@@ -50,6 +50,12 @@
              .map(Some)
              .contains(&path.extension().and_then(|e| e.to_str()))
          {
+@@ -382 +382 @@
+-    use clap::Parser;
++    let parser = crate::blood_schema::candidate_command();
+@@ -394 +394 @@
+-            let Err(error) = crate::Cli::try_parse_from(words) else {
++            let Err(error) = parser.clone().try_get_matches_from(words) else {
 @@ -525,25 +525,39 @@
      let newest = "curl -fsSL https://usevaultly.dev/install.sh | bash";
      for file in [

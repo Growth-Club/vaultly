@@ -27,6 +27,14 @@
       }
       if (el.tag === "option") node.value = el.value;
       if (el.field) inputs.set(el.field, node);
+      if (el.repeated) {
+        const choice = inputs.get("minutes");
+        choice.setAttribute("aria-describedby", node.id);
+        node.setAttribute("aria-live", "polite");
+        choice.addEventListener("change", () => {
+          node.textContent = choice.value ? el.repeated : el.text;
+        });
+      }
       if (el.action) node.addEventListener("click", () => {
         if (node.isConnected) run(el.action, item, inputs);
       });

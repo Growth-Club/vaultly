@@ -52,9 +52,18 @@ test "the first interpreter on the child path is refused when a link leads to an
         private_dir(dir)?
         std.sys.Fs.symlink(file, fs_join(dir, "sh"))?
         assert is_file(fs_join(dir, "sh"))
-        let _ = find_program("sh", [dir.clone(), "/bin"])?
+        // Use a private fixture so a sandbox's ownership of /bin/sh cannot
+        // change the result of the trusted fallback lookup.
+        let fallback = temp.join("fallback")?
+        private_dir(fallback)?
+        let trusted = fs_join(fallback, "sh")
+        publish(trusted, "#!/bin/sh\n", true)?
+        let safe = std.sys.Fs.open(trusted, .Read)?
+        defer std.sys.Fs.close_quiet(move safe)
+        restrict_fd(safe, 0o700)?
+        assert find_program("sh", [dir.clone(), fallback.clone()])? == trusted
         let refused = false
-        let _ = find_program("sh", [dir.clone(), "/bin"], true) catch {
+        let _ = find_program("sh", [dir.clone(), fallback], true) catch {
             Fault { message, .. } => { refused = message.contains("the first 'sh' on the child PATH"); "" },
         }
         assert refused

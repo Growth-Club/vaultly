@@ -11,6 +11,21 @@ priv fn fact(mut nodes: Vec<Element>, parent: u64, label: str, value: str) {
     nodes.push(Element { tag: "dd", parent, text: value.clone() })
 }
 
+priv fn scope_note(operation: str, details: std.json.Value, repeated: bool) -> str {
+    let uses = if repeated { "Repeated use." } else { "One use." }
+    if operation != "deploy" && operation != "run" {
+        return "$uses Only the operation shown here is covered."
+    }
+    let supplied = !field(details, "builtBy").is_empty()
+    let note = uses
+    if repeated { note.push(" Later revisions of this target are also covered.") }
+    else if !field(details, "revision").is_empty() { note.push(" Vaultly checks the recorded commit.") }
+    else if !supplied { note.push(" No commit is recorded.") }
+    if supplied { note.push(" The agent supplies the build. Vaultly cannot verify it against a commit.") }
+    else { note.push(" Uncommitted files can still change.") }
+    note
+}
+
 priv fn request_card(r: std.json.Value) -> Vec<Element> {
     let agent = field(r, "agent")
     let vault = field(r, "vault")
@@ -54,16 +69,21 @@ priv fn request_card(r: std.json.Value) -> Vec<Element> {
         nodes.push(Element { tag: "p", parent: 1, style: "until" })
         let until = nodes.len()
         nodes.push(Element { tag: "strong", parent: until, text: "Approved until ", date: field(r, "expiresAt") })
+        nodes.push(Element { tag: "p", parent: 1, text: scope_note(operation, details, field(r, "mode") == "until") })
         nodes.push(Element { tag: "button", parent: 1, style: "second", text: "Take back", action: "revoke" })
     } else {
+        nodes.push(Element { tag: "dt", parent: dl, text: "Request expires" })
+        nodes.push(Element { tag: "dd", parent: dl, date: field(r, "expiresAt") })
         let id = "for-${field(r, "id")}"
         nodes.push(Element { tag: "label", parent: 1, labelFor: id.clone(), text: "Allow this" })
         nodes.push(Element { tag: "select", parent: 1, id, field: "minutes" })
         let choice = nodes.len()
         nodes.push(Element { tag: "option", parent: choice, text: "Once, within 60 minutes" })
         for minutes in ["15", "60"] {
-            nodes.push(Element { tag: "option", parent: choice, text: "Any number of times for $minutes minutes", value: minutes.clone() })
+            nodes.push(Element { tag: "option", parent: choice, text: "Repeat for $minutes minutes", value: minutes.clone() })
         }
+        nodes.push(Element { tag: "p", parent: 1, style: "scope", id: "scope-${field(r, "id")}",
+                             text: scope_note(operation, details, false), repeated: scope_note(operation, details, true) })
         nodes.push(Element { tag: "button", parent: 1, text: "Approve", action: "approve" })
         nodes.push(Element { tag: "button", parent: 1, style: "second", text: "Deny", action: "deny" })
     }

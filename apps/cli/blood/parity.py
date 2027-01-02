@@ -24,6 +24,21 @@ def invocation(exe):
     return [exe]
 
 
+def reference_completion(script):
+    """Remove only the candidate's new option before comparing with the pinned release."""
+    lines = script.splitlines(keepends=True)
+    additions = [line for line in lines if "--schemas" in line or " -l schemas " in line]
+    if len(additions) != 1:
+        raise AssertionError("Expected one schema completion")
+    added = additions[0]
+    if '--verify --schemas --no-color' in added:
+        return script.replace("--verify --schemas --no-color", "--verify --no-color")
+    if "Export the full MCP input and output schemas as JSON" not in added:
+        raise AssertionError("Unexpected schema completion")
+    lines.remove(added)
+    return "".join(lines)
+
+
 def compare(ref, port, home, *args):
     def invoke(binary):
         result = subprocess.run([*invocation(binary), *args], cwd=home, env={"HOME": home, "NO_COLOR": "1"},

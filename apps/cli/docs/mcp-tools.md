@@ -334,8 +334,27 @@ a fingerprint, and so has the whole list:
 ```bash
 vaultly capabilities                                 # the last line is the list's fingerprint
 vaultly capabilities --json                          # every tool with its own; save this in a file
+vaultly capabilities --schemas                       # full definitions in the Blood candidate
 vaultly capabilities --verify tools.json             # later: what changed since then?
 vaultly capabilities --verify <FINGERPRINT>          # only whether it changed
+```
+
+The Blood candidate's `--schemas` report contains `schemaVersion` (currently
+1), the CLI `version`, the list `fingerprint` and the `tools` array. Each entry
+has the input and output schemas from the full stdio list. The report works
+offline in an empty directory. Use `--schemas` on its own. The list describes
+the available calls. Use `policy_info` to check a particular agent's permissions.
+
+Save the output of `vaultly capabilities --schemas` to `tools.json`. For
+example, find the input schema for a read-only request and compare it
+with the arguments you plan to send.
+
+```bash
+jq '.tools[] | select(.name == "vault_keys") | .inputSchema' tools.json
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_keys","arguments":{"vaultName":"acme"}}}
 ```
 
 `--verify` exits with 0 when the lists are the same, with 1 when they differ and
