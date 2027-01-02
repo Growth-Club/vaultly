@@ -146,7 +146,7 @@ priv fn cli_approval_grant(mut e: Engine, cmd: Cli, shown: Approval, now: Now) -
     needs { std.sys.Random, VaultFiles, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, Crypto, Desktop } fails { Fault, std.sys.IoError } {
     if e.caller.agent.is_some() { fail denied("Owner required.") }
     let many = has(cmd, "minutes")
-    let minutes = opt_num(cmd, "minutes") ?? 60
+    let minutes = opt_num(cmd, "minutes") ?? DEFAULT_ONCE_MINUTES
     let what = if many { "any number of times for $minutes minute(s)" } else { "once, within $minutes minutes" }
     std.sys.Stdio.write_out("${approval_description_full(shown, now, cmd.color)}\nApproving allows this $what.\n")?
     typed_unlock(mut e)?

@@ -1,0 +1,86 @@
+namespace vaultly
+
+// Read only the answer from stdin. Drain the whole line so extra characters
+// cannot become a second answer or a command in the parent terminal.
+priv fn practice_answer() -> u8 needs { Desktop } fails { std.sys.IoError } {
+    let answer: u8 = 0
+    loop {
+        let .Some(byte) = tui_byte()? else { return 0 }
+        if byte == 10 { return answer }
+        if byte == 13 && std.os.target() is .Windows { continue }
+        if answer != 0 || byte == 0 { answer = 255 }
+        else { answer = byte }
+    }
+}
+
+priv fn practice_choose(first: str, second: str, correct: u8, explanation: str) -> bool
+    needs { std.sys.Stdio, Desktop } fails { std.sys.IoError } {
+    loop {
+        std.sys.Stdio.write_out("  1  $first\n  2  $second\n1 or 2, q to stop > ")?
+        let answer = practice_answer()?
+        if answer == 0 || answer == 'q' || answer == 'Q' { return false }
+        if answer == correct {
+            std.sys.Stdio.write_out("Correct. $explanation\n")?
+            return true
+        }
+        if answer == '1' || answer == '2' { std.sys.Stdio.write_out("Try again. $explanation\n")? }
+        else { std.sys.Stdio.write_out("Use only 1, 2 or q.\n")? }
+    }
+}
+
+priv fn practice_request(environment: str) needs { std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let scope = vercel_scope(credential_ref("storefront", "API_TOKEN"), "shop", "SHOP_KEY", environment, .None)?
+    let destination = param(scope, "destination") ?? ""
+    let key = param(scope, "key") ?? ""
+    let name = param(scope, "name") ?? ""
+    std.sys.Stdio.write_out("  preview-helper wants ${scope.operation} on $destination ($environment)\n")?
+    std.sys.Stdio.write_out("  From ${scope.vault}/$key as $name\n")?
+    std.sys.Stdio.write_out("  Agent's reason (unverified)  Test the preview build\n")?
+    std.sys.Stdio.write_out("  Request expires in $REQUEST_TTL_HOURS hours\n")?
+    for effect in scope_effects(scope) { std.sys.Stdio.write_out("  $effect\n")? }
+}
+
+priv fn practice_questions() -> bool needs { std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    std.sys.Stdio.write_out("\n1 of 4 | Check the destination\n")?
+    std.sys.Stdio.write_out("The plan is for preview-helper to copy storefront/API_TOKEN\nto the shop project's preview environment as SHOP_KEY, once.\n")?
+    practice_request("production")?
+    if !practice_choose("Allow one use", "Deny and ask for a corrected request", '2',
+                        "The reason mentions preview, but this request targets production.")? { return false }
+
+    std.sys.Stdio.write_out("\n2 of 4 | Choose the narrowest permission\n")?
+    practice_request("preview")?
+    std.sys.Stdio.write_out("Which choice matches the plan?\n")?
+    if !practice_choose("One use", "Repeated use for 15 minutes", '1',
+                        "Even a short time window allows more than one copy.")? { return false }
+    std.sys.Stdio.write_out("One use expires after $DEFAULT_ONCE_MINUTES minutes by default.\n")?
+    std.sys.Stdio.write_out("An attempt can spend it even if the operation fails.\n")?
+
+    std.sys.Stdio.write_out("\n3 of 4 | Read an uncertain outcome\nThe preview copy lost its reply.\n")?
+    std.sys.Stdio.write_out("  Local result: failed\n  Change attempted: yes\n  Provider confirmation: none\n  One use: spent\n")?
+    std.sys.Stdio.write_out("What comes next?\n")?
+    if !practice_choose("Immediately request another copy", "Check the destination with the owner", '2', CHECK_FIRST)? {
+        return false
+    }
+    std.sys.Stdio.write_out("A retry hint cannot grant another use.\nCheck with the owner for an unknown result too.\n")?
+
+    std.sys.Stdio.write_out("\n4 of 4 | End access\nA separate timed approval is still active.\n")?
+    std.sys.Stdio.write_out("How should the owner stop future copies?\n")?
+    if !practice_choose("Revoke the approval and review other grants", "Only remove the client entry", '1',
+                        "Removing a client entry leaves permissions in place.")? { return false }
+    std.sys.Stdio.write_out("Verify denial after reconnect. An earlier copy can remain\nat the destination even after access ends.\n")?
+    true
+}
+
+priv fn practice_review() -> u8 needs { std.sys.Stdio, Desktop } fails { Fault, std.sys.IoError } {
+    if Desktop.is_terminal(0) != 1 || Desktop.is_terminal(1) != 1 || Desktop.is_terminal(2) != 1 {
+        fail usage_error("Run vaultly demo --practice in a terminal without redirection.")
+    }
+    std.sys.Stdio.write_out("Vaultly | Practice only\nFour fictional questions. No store or provider is used.\n")?
+    std.sys.Stdio.write_out("Nothing you type here can authorize a change.\nType 1 or 2 and press Enter. Type q or leave blank to stop.\n")?
+    if practice_questions()? {
+        std.sys.Stdio.write_out("\nPractice complete. No access was granted or changed.\nRun vaultly demo to watch a simulated operation.\n")?
+    } else {
+        std.sys.Stdio.write_out("\nPractice stopped. No access was granted or changed.\n")?
+    }
+    0
+}
