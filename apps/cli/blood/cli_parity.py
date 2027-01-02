@@ -9,7 +9,7 @@ import tempfile
 
 from fixture import fresh_store
 from mcp_parity import assert_private, call, compare, exchange, normalize, protocol, verify_audit
-from parity import invocation
+from parity import invocation, reference_completion
 
 
 PUBLIC = ("", "-h", "--help", "help", "--version", "-V", "version", "list -h", "help list", "list --help",
@@ -107,6 +107,9 @@ def public(rust, blood):
         home = Path(d)
         env = isolated(home)
         a, b = [{args: invoke(exe, env, args) for args in PUBLIC} for exe in (rust, blood)]
+        for args in PUBLIC:
+            if args.startswith("completions "):
+                b[args]["out"] = reference_completion(b[args]["out"])
         compare(a, b, "public CLI")
         failures = [{args: invoke(exe, env, args) for args in PUBLIC_ERRORS} for exe in (rust, blood)]
         for results in failures:

@@ -114,6 +114,8 @@ also needs an exact rule (`--sync-key`, `--sync-dest`, and `--sync-name`,
 `vaultly capabilities` lists the tools agents get and the fingerprint of that
 list. `vaultly capabilities --verify <FILE>` names what differs from a list you
 saved; see [Check the tool list](mcp-tools.md#check-the-tool-list).
+In the Blood candidate, `vaultly capabilities --schemas` exports the full
+input and output definitions without starting a server or opening a store.
 
 ### Approvals
 
@@ -173,9 +175,12 @@ ours in between.
 
 The page shows nothing before a paired phone unlocks it. It then lists the open
 requests with the same details as `approvals show`, and you approve, deny or
-take back. Each approval asks for the fingerprint again and lasts 60 minutes at
-most. The page looks for new requests every five seconds while it is open; it
-does not send notifications.
+take back. The request deadline tells you when you must decide. An approval
+starts when you approve it. The default permits one use within 60 minutes.
+You can also allow repeated use for 15 or 60 minutes. For deployments and
+scripts, repeated use covers later revisions of the same target. The card
+shows how the selected duration affects the revision check. The page checks
+for new requests every five seconds while open.
 
 ```bash
 VAULTLY_HUMAN_MODE=1 vaultly phone list

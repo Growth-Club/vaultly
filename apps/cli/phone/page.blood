@@ -14,6 +14,8 @@ priv struct Element {
     value: str = ""
     @std.Json(omit_empty)
     field: str = ""
+    @std.Json(omit_empty)
+    repeated: str = ""
     action: str = ""
     date: str = ""
 }

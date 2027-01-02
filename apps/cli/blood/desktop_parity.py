@@ -11,8 +11,8 @@ import sys
 import tempfile
 
 from fixture import fresh_store
-from mcp_parity import assert_private, call, compare, encode, exchange, message, normalize, verify_audit
-from parity import invocation
+from mcp_parity import assert_private, call, compare, encode, exchange, fresh, message, normalize, verify_audit
+from parity import invocation, reference_completion
 
 
 def environment(home):
@@ -34,15 +34,41 @@ def public(exe, home, *args, usage_error=False):
     return output.decode().replace("\r\n", "\n")
 
 
+def check_schemas(blood, home, summary):
+    raw = public(blood, home, "capabilities", "--schemas")
+    if raw != public(blood, home, "capabilities", "--schemas", "--quiet"):
+        raise AssertionError("Unstable offline schemas")
+    report = json.loads(raw)
+    if report["schemaVersion"] != 1 or any(report[key] != summary[key] for key in ("version", "fingerprint")):
+        raise AssertionError("Schema version or fingerprint mismatch")
+    if [tool["name"] for tool in report["tools"]] != [tool["tool"] for tool in summary["tools"]]:
+        raise AssertionError("Schema names differ from the summary")
+    for flags in [("--json", "--schemas"), ("--schemas", "--markdown"), ("--verify", "missing", "--schemas")]:
+        if "--schemas" not in public(blood, home, "capabilities", *flags, usage_error=True):
+            raise AssertionError("Missing schema conflict diagnostic")
+    path = home / "schemas.json"
+    path.write_text(raw, encoding="utf-8")
+    result = json.loads(public(blood, home, "capabilities", "--verify", path.name, "--json"))
+    path.unlink()
+    if not result["matches"] or (home / "unused").exists():
+        raise AssertionError("Offline schema verification failed or created a store")
+    live, = fresh(blood, [message(1, "tools/list")], flags=("mcp",))
+    compare(report["tools"], live["result"]["tools"], "Offline and stdio MCP definitions")
+    if live["result"]["_meta"]["dev.usevaultly/toolsFingerprint"] != report["fingerprint"]:
+        raise AssertionError("MCP fingerprint mismatch")
+
+
 def check_cli(rust, blood):
     with tempfile.TemporaryDirectory(prefix="vaultly public ") as directory:
         home = Path(directory).resolve()
         for args in [("version",), ("--version",), ("--help",), ("mcp", "--help"),
                      ("help", "help"), ("help", "cf", "dns", "help"), ("cf", "help", "help"),
-                     ("help", "receipts", "show"), ("capabilities", "--markdown"),
-                     ("completions", "powershell")]:
+                     ("help", "receipts", "show"), ("capabilities", "--markdown")]:
             if public(rust, home, *args) != public(blood, home, *args):
                 raise AssertionError(f"Different output for {args}")
+        if public(rust, home, "completions", "powershell") != reference_completion(
+                public(blood, home, "completions", "powershell")):
+            raise AssertionError("Different PowerShell completions")
         # Exercise both the static and dynamic usage lines. On Windows the
         # executable name in those lines includes its .exe suffix.
         for args in [("list", "--unknown-option"), ("receipts", "-n", "3", "--summary"),
@@ -56,6 +82,7 @@ def check_cli(rust, blood):
         compare(*docs, "Desktop capabilities")
         if not docs[0]["tools"]:
             raise AssertionError("Empty catalog")
+        check_schemas(blood, home, docs[1])
         script = public(blood, home, "demo")
         if ("for the 10 stored values: none found." not in script or
                 script.count("Approved for one use") != 2 or "8. Did a credential leave the vault?" not in script):

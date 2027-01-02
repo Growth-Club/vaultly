@@ -99,11 +99,13 @@ priv fn capabilities(cmd: Cli) -> Output needs { std.sys.Fs } fails { Invalid, s
     let rows = contract_rows()
     let listed = std.text.join(rows, ",")
     let here = parse_list("[$listed]")?
-    if verify is .Some(source) {
+    if has(cmd, "schemas") || verify.is_some() {
         let definitions = std.text.join(definition_rows(), ",")
         let full = parse_list("[$definitions]")?
         if full.fingerprint != here.fingerprint { fail Invalid {} }
-        return compare(full, source, json, cmd.color)?
+        if verify is .Some(source) { return compare(full, source, json, cmd.color)? }
+        let text = "{\"schemaVersion\":1,\"version\":\"$VERSION\",\"fingerprint\":\"${full.fingerprint}\",\"tools\":[$definitions]}"
+        return Output { out: pretty(text)? }
     }
     if json {
         let text = "{\"fingerprint\":\"${here.fingerprint}\",\"tools\":[$listed],\"version\":\"$VERSION\"}"

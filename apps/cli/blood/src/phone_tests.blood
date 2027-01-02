@@ -85,8 +85,15 @@ test "phone server limits challenges and retires expired approvals and pairing l
         let stale = changed_field(input, "seen", .Some(jstr("unknown")))
         let changed: Option<std.json.Value> = try phone_prepare(mut session, root, stale, now)
         assert changed.is_none() && session.waiting.is_none()
-        let _ = phone_prepare(mut session, root, input, now)?
-        assert session.waiting.is_some()
+        let single = phone_prepare(mut session, root, input, now)?
+        let .Some(once) = session.waiting else { assert false; return }
+        assert once.record.mode == .Some("once") && once.minutes == 60
+        let repeated = changed_field(input, "minutes", .Some(jnum(15)))
+        let multi = phone_prepare(mut session, root, repeated, now)?
+        let .Some(window) = session.waiting else { assert false; return }
+        assert window.record.mode == .Some("until") && window.minutes == 15
+        assert window.record.expiresAt == ttl_expiry(now.time, 15 * 60)?
+        assert field(single, "challenge") != field(multi, "challenge")
         page.sessions.push(move session)
         expire_page(mut page, now.tick + 3 * NS_MINUTE)
         assert page.sessions[0].waiting.is_none()

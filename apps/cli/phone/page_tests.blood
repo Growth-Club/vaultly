@@ -84,10 +84,32 @@ test "approval cards render dynamic text and choose only the permitted buttons" 
     let nodes = request_card(std.json.Value.parse(sample)?)
     assert nodes[1].text == "bot wants copy on site"
     assert nodes[6].text == "<em>literal</em>" && nodes[6].tag == "blockquote"
+    assert nodes[nodes.len() - 3].text == "One use. Only the operation shown here is covered."
     assert nodes[nodes.len() - 2].action == "approve"
     assert nodes[nodes.len() - 1].action == "deny"
     for i in 0..nodes.len() { assert nodes[i].parent <= i }
     let granted = request_card(std.json.Value.parse("{\"status\":\"approved\"}")?)
     assert granted[granted.len() - 1].action == "revoke"
     for el in granted { assert el.action != "approve" && el.action != "deny" }
+}
+
+test "phone review distinguishes the request deadline, consent window and revision scope" {
+    let request = std.json.Value.parse(r#"{"id":"a","operation":"deploy","status":"pending","expiresAt":"2026-12-22T10:00:00Z","details":{"revision":"abc"}}"#)?
+    let nodes = request_card(request)
+    let note = nodes[nodes.len() - 3]
+    assert note.id == "scope-a"
+    assert note.text.contains("One use.") && note.text.contains("recorded commit")
+    assert note.repeated.contains("Repeated use.") && note.repeated.contains("Later revisions")
+    assert note.text.contains("Uncommitted files") && note.repeated.contains("Uncommitted files")
+    let expiry = false
+    for i in 0..nodes.len() {
+        if nodes[i].text == "Request expires" { expiry = nodes[i + 1].date == field(request, "expiresAt") }
+    }
+    assert expiry
+    let supplied = std.json.Value.parse(r#"{"operation":"deploy","status":"approved","mode":"until","details":{"builtBy":"agent","claimedRevision":"abc"}}"#)?
+    let granted = request_card(supplied)
+    let warning = granted[granted.len() - 2].text
+    assert warning.contains("Later revisions") && warning.contains("agent supplies the build")
+    assert !warning.contains("recorded commit")
+    assert scope_note("run", .Null, false).contains("No commit is recorded.")
 }
