@@ -25,17 +25,23 @@ def invocation(exe):
 
 
 def reference_completion(script):
-    """Remove only the candidate's new option before comparing with the pinned release."""
+    """Remove only the candidate's new options before comparing with the pinned release."""
     lines = script.splitlines(keepends=True)
-    additions = [line for line in lines if "--schemas" in line or " -l schemas " in line]
-    if len(additions) != 1:
-        raise AssertionError("Expected one schema completion")
-    added = additions[0]
-    if '--verify --schemas --no-color' in added:
-        return script.replace("--verify --schemas --no-color", "--verify --no-color")
-    if "Export the full MCP input and output schemas as JSON" not in added:
-        raise AssertionError("Unexpected schema completion")
-    lines.remove(added)
+    for flag, previous, help_text in [
+        ("schemas", "verify", "Export the full MCP input and output schemas as JSON"),
+        ("practice", "step", "Try four review questions in a terminal without a store or provider"),
+    ]:
+        additions = [line for line in lines if f"--{flag}" in line or f" -l {flag} " in line]
+        if len(additions) != 1:
+            raise AssertionError(f"Expected one {flag} completion")
+        added = additions[0]
+        bash = f"--{previous} --{flag} --no-color"
+        if bash in added:
+            lines[lines.index(added)] = added.replace(bash, f"--{previous} --no-color")
+        elif help_text in added:
+            lines.remove(added)
+        else:
+            raise AssertionError(f"Unexpected {flag} completion")
     return "".join(lines)
 
 

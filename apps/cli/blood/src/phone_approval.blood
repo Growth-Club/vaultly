@@ -24,7 +24,7 @@ priv fn phone_prepare(mut session: PhoneSession, root: str, doc: std.json.Value,
     if request_fingerprint(shown) != seen { fail phone_refuse("The request changed after it was shown. Reload the page.") }
     if killed(root)? { fail killed_error() }
     let many = false
-    let minutes: u64 = 60
+    let minutes = DEFAULT_ONCE_MINUTES
     if doc.get_view("minutes") is .Some(value) {
         if !(value is .Null) {
             let .Some(n) = value.as_i64() else { fail phone_invalid() }

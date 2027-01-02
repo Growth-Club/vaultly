@@ -37,6 +37,9 @@ mkdir -m 700 "$work/home"
 )
 ```
 
+Run `vaultly demo --practice` from the private build in a terminal to
+practice reviewing a fictional request. It needs no store or provider.
+
 The eight-step demo builds a temporary repository and store, exercises
 approval and deployment with simulated providers, and checks replies and
 records for accidental disclosure. Add `--step` to pause between steps.

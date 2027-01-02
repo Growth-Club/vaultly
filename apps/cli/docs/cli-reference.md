@@ -33,6 +33,20 @@ typed master password, `/` returns to the commands and Esc goes back. A new
 request rings the terminal's bell and shows up in every view. The browser only
 looks; an action runs the ordinary command, with the same proof as below.
 
+## Practice an approval review
+
+Run `vaultly demo --practice` in a terminal or enter `/demo --practice` in
+the command palette. The Blood candidate walks you through four decisions
+about a fictional copy request. Compare the planned destination with the
+actual request, choose a duration, decide what to do after a lost reply
+and end access.
+
+Type `1` or `2` and press Enter. A wrong choice gives you an explanation
+and another chance. Type `q` or press Enter on a blank line to stop.
+Practice needs a terminal for input, output and errors. It saves no answers
+and can run before you create a store. Use `vaultly demo --step` for the
+separate narrated simulation.
+
 ## Set up
 
 ```bash

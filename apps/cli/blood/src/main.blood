@@ -297,7 +297,7 @@ priv fn cli_entry(cmd: Cli, words: Vec<str>, supplied: [u8], remote: Providers) 
             fail usage_error("Invalid arguments or unreadable tool list. Use --help for supported commands.")
         },
         "completions" => cli_emit(completions(cmd)?),
-        "demo" => walkthrough(has(cmd, "step"))?,
+        "demo" => if has(cmd, "practice") { practice_review()? } else { walkthrough(has(cmd, "step"))? },
         "generate" => generate_cli(cmd)?,
         "doctor" => cli_emit(doctor(cmd, supplied.len > 0 || Desktop.empty_env() != 0)?),
         "schedule print" => cli_emit(cli_schedule(cmd)?),

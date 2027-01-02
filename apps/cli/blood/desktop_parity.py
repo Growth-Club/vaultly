@@ -83,6 +83,15 @@ def check_cli(rust, blood):
         if not docs[0]["tools"]:
             raise AssertionError("Empty catalog")
         check_schemas(blood, home, docs[1])
+        if "--practice" not in public(blood, home, "demo", "--help"):
+            raise AssertionError("Missing practice help")
+        for flags, expected in [
+            (("--practice",), "terminal"),
+            (("--practice", "--step"), "--step"),
+            (("--practice", "project"), "project"),
+        ]:
+            if expected not in public(blood, home, "demo", *flags, usage_error=True):
+                raise AssertionError("Unexpected practice diagnostic")
         script = public(blood, home, "demo")
         if ("for the 10 stored values: none found." not in script or
                 script.count("Approved for one use") != 2 or "8. Did a credential leave the vault?" not in script):

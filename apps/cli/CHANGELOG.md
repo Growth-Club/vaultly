@@ -9,6 +9,8 @@ version lives in [the Blood CLI contract](blood/src/contract.blood).
 
 ### Added
 
+- `vaultly demo --practice` offers four interactive approval questions in
+  a terminal. It uses fictional requests and saves no answers.
 - `vaultly capabilities --schemas` exports the full MCP input and output
   schemas offline with the CLI version and tool list fingerprint.
 

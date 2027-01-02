@@ -7,16 +7,23 @@ use serde_json::{json, Value};
 // Public comparisons still use the unmodified pre-port executable.
 pub(super) fn candidate_command() -> Command {
     crate::Cli::command().mut_subcommands(|cmd| {
-        if cmd.get_name() != "capabilities" {
-            return cmd;
+        match cmd.get_name() {
+            "demo" => cmd.arg(
+                clap::Arg::new("practice")
+                    .long("practice")
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with("step")
+                    .help("Try four review questions in a terminal without a store or provider"),
+            ),
+            "capabilities" => cmd.arg(
+                clap::Arg::new("schemas")
+                    .long("schemas")
+                    .action(clap::ArgAction::SetTrue)
+                    .conflicts_with_all(["json", "markdown", "verify"])
+                    .help("Export the full MCP input and output schemas as JSON"),
+            ),
+            _ => cmd,
         }
-        cmd.arg(
-            clap::Arg::new("schemas")
-                .long("schemas")
-                .action(clap::ArgAction::SetTrue)
-                .conflicts_with_all(["json", "markdown", "verify"])
-                .help("Export the full MCP input and output schemas as JSON"),
-        )
     })
 }
 

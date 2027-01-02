@@ -235,6 +235,65 @@ def exercise(exe, mcp, *, colors=False):
     return frames
 
 
+def practice(exe):
+    prompt = b"1 or 2, q to stop > "
+    with tempfile.TemporaryDirectory(prefix="vaultly-practice-") as d:
+        home = Path(d)
+        env = isolated(home)
+        # Refuse before reading even when just one stream is redirected.
+        master, slave = pty.openpty()
+        try:
+            for redirected in range(3):
+                streams = [slave, slave, slave]
+                streams[redirected] = subprocess.PIPE
+                result = subprocess.run([*invocation(exe), "demo", "--practice"], cwd=home, env=env,
+                                        stdin=streams[0], stdout=streams[1], stderr=streams[2], timeout=5)
+                assert result.returncode == 2
+                assert not result.stdout
+                if redirected == 2:
+                    assert b"terminal" in result.stderr
+                else:
+                    assert b"terminal" in os.read(master, 1024)
+        finally:
+            os.close(master)
+            os.close(slave)
+        for columns in (40, 80):
+            with Terminal(exe, env, [], ["demo", "--practice"]) as tty:
+                size(tty.slave, columns, 20)
+                assert b"vercel:shop (production)" in tty.capture(prompt)
+                for answer, expected in [
+                    (b"12", b"Use only"), (b"1", b"Try again."), (b"2", b"vercel:shop (preview)"),
+                    (b"1", b"One use: spent"), (b"2", b"check its current state"),
+                ]:
+                    os.write(tty.master, answer + b"\r")
+                    assert expected in tty.capture(prompt)
+                os.write(tty.master, b"1\r")
+                assert b"Practice complete" in tty.capture(b"Practice complete")
+                assert tty.proc.wait(timeout=5) == 0
+                assert tty.output.count(b"Correct.") == 4
+                assert b"after reconnect" in tty.output
+        for previous, stop in [(b"", b"q\r"), (b"2", b"\r"), (b"21", b"Q\r"), (b"212", b"\x04")]:
+            with Terminal(exe, env, [], ["demo", "--practice"]) as tty:
+                tty.capture(prompt)
+                for answer in previous:
+                    os.write(tty.master, bytes([answer]) + b"\r")
+                    tty.capture(prompt)
+                os.write(tty.master, stop)
+                tty.capture(b"Practice stopped")
+                assert tty.proc.wait(timeout=5) == 0
+                assert b"Practice complete" not in tty.output
+        with Terminal(exe, env, [], ["tui"]) as tty:
+            tty.frame()
+            os.write(tty.master, paste("/demo --practice") + b"\r")
+            tty.capture(prompt)
+            tty.frame(b"q\r")
+            assert b"Practice stopped" in tty.output
+            assert b"Vaultly command finished with" not in tty.output
+            tty.exit(b"\x04")
+        assert not list(home.iterdir()), "Practice left files in the temporary home"
+    print("Offline practice, early exits and command palette return passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rust", type=Path)
@@ -242,6 +301,7 @@ def main():
     args = parser.parse_args()
     rust, blood = (p.resolve(strict=True) for p in (args.rust, args.blood))
     parser_colors(rust, blood)
+    practice(blood)
     with tempfile.TemporaryDirectory() as d:
         env = isolated(Path(d))
         results = [invoke(exe, env, "tui") for exe in (rust, blood)]

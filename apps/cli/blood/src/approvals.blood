@@ -1,5 +1,8 @@
 namespace vaultly
 
+priv const REQUEST_TTL_HOURS: u64 = 24
+priv const DEFAULT_ONCE_MINUTES: u64 = 60
+
 @derive(std.Json, Eq)
 priv struct Approval {
     id: str
@@ -181,7 +184,7 @@ priv fn add_request(root: str, agent: str, scope: Scope, reason: Option<str>, no
     let record = Approval {
         id: new_id("apr")?, agent: agent.clone(), scope: scope.clone(),
         reason: clean_note(reason ?? ""), requestedAt: iso(now), status: "pending",
-        expiresAt: ttl_expiry(now, 86400)?
+        expiresAt: ttl_expiry(now, REQUEST_TTL_HOURS * 3600)?
     }
     rows.push(record.clone())
     save_approvals(root, rows)?

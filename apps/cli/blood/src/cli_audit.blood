@@ -47,10 +47,12 @@ priv fn cli_audit(mut e: Engine, cmd: Cli, now: Now) -> Output
     result
 }
 
+priv const CHECK_FIRST: str = "The provider may already have acted: check its current state before you run it again."
+
 priv fn retry_advice(r: Receipt) -> str {
     match r.retry ?? "" {
         "safe" => "Safe to run again.",
-        "check_first" => "The provider may already have acted: check its current state before you run it again.",
+        "check_first" => CHECK_FIRST,
         _ => "",
     }
 }
