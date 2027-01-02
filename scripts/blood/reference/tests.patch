@@ -50,12 +50,24 @@
              .map(Some)
              .contains(&path.extension().and_then(|e| e.to_str()))
          {
-@@ -382 +382 @@
+@@ -379,7 +379,7 @@
+ #[test]
+ fn documented_commands_exist() {
+     use clap::error::ErrorKind;
 -    use clap::Parser;
 +    let parser = crate::blood_schema::candidate_command();
-@@ -394 +394 @@
+     let mut checked = 0;
+     let mut wrong = Vec::new();
+     for (document, text) in documents(SOURCE_DOCS) {
+@@ -391,7 +391,7 @@
+             }
+             let words = shell_words(&line.replace("<seconds>", "60"));
+             checked += 1;
 -            let Err(error) = crate::Cli::try_parse_from(words) else {
 +            let Err(error) = parser.clone().try_get_matches_from(words) else {
+                 continue;
+             };
+             let allowed = match error.kind() {
 @@ -525,25 +525,39 @@
      let newest = "curl -fsSL https://usevaultly.dev/install.sh | bash";
      for file in [
